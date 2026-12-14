@@ -5,13 +5,8 @@ from __future__ import annotations
 import argparse
 import gzip
 from datetime import UTC
-from functools import partial
 from pathlib import Path
 from typing import Any
-
-from sqlalchemy import create_engine
-from sqlalchemy.orm import Session
-from sqlalchemy.pool import NullPool
 
 from research_system.market_data.contracts import (
     CoverageResult,
@@ -19,16 +14,16 @@ from research_system.market_data.contracts import (
     is_supported_uzi_contract_version,
 )
 from research_system.market_data.ingestion import snapshot_content_hash
+from research_system.market_data.models import MarketDataSnapshot
 from research_system.market_data.reference_validation import validate_bundle_reference
 from research_system.market_data.repository import MarketDataRepository
-from tests.replay.frozen import open_snapshot, write_fixture
+from tests.replay.frozen import market_repository, write_fixture
 
 
 def snapshot_input(
-    repository: MarketDataRepository, snapshot_id: str
+    repository: MarketDataRepository, snapshot: MarketDataSnapshot
 ) -> dict[str, Any]:
-    snapshot = repository.require_snapshot(snapshot_id)
-    points = repository.list_snapshot_series_points(snapshot_id)
+    points = repository.list_snapshot_series_points(snapshot.id)
     # SQLite stores the UTC instants without their offset. The hash contract requires UTC.
     digest = snapshot_content_hash(
         symbol=snapshot.symbol,
@@ -49,7 +44,7 @@ def snapshot_input(
         series_hashes=[point.content_hash for point in points],
     )
     if digest != snapshot.content_hash:
-        raise ValueError(f"Snapshot payload mismatch for {snapshot_id}")
+        raise ValueError(f"Snapshot payload mismatch for {snapshot.id}")
     return {
         "dimension": snapshot.dimension,
         "status": snapshot.status,
@@ -79,7 +74,9 @@ def gate_case(repository: MarketDataRepository, bundle_id: str) -> dict[str, Any
             slot.content_hash,
         ):
             raise ValueError(f"Coverage mismatch for {bundle_id} {item.dimension}")
-        snapshots[item.dimension] = snapshot_input(repository, item.snapshot_id)
+        snapshots[item.dimension] = snapshot_input(
+            repository, repository.require_snapshot(item.snapshot_id)
+        )
     return {
         "bundle_id": bundle_id,
         "manifest_hash": bundle.manifest_hash,
@@ -99,11 +96,7 @@ def gate_case(repository: MarketDataRepository, bundle_id: str) -> dict[str, Any
 
 
 def export_gate(backup: Path, bundle_ids: list[str], output: Path) -> None:
-    engine = create_engine(
-        "sqlite://", creator=partial(open_snapshot, backup), poolclass=NullPool
-    )
-    with Session(engine, autoflush=False) as session:
-        repository = MarketDataRepository(session)
+    with market_repository(backup) as repository:
         cases = [gate_case(repository, bundle_id) for bundle_id in bundle_ids]
     keys = {(case["as_of_date"], case["market"], case["symbol"]) for case in cases}
     if len(keys) != len(cases):

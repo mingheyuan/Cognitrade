@@ -3,10 +3,18 @@
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
+from sqlalchemy.pool import NullPool
+
+from research_system.market_data.repository import MarketDataRepository
 
 
 class ExecutionPlan(BaseModel):
@@ -37,3 +45,12 @@ def write_fixture(output: Path, payload: bytes) -> None:
     with target.open("xb") as stream:
         stream.write(payload)
     target.chmod(0o400)
+
+
+@contextmanager
+def market_repository(backup: Path) -> Iterator[MarketDataRepository]:
+    engine = create_engine(
+        "sqlite://", creator=partial(open_snapshot, backup), poolclass=NullPool
+    )
+    with Session(engine, autoflush=False) as session:
+        yield MarketDataRepository(session)
