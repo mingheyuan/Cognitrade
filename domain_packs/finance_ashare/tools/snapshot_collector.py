@@ -16,8 +16,12 @@ from decimal import Decimal
 from enum import Enum
 from pathlib import Path
 from threading import Event, Lock
+from time import monotonic, sleep
 from typing import Any
 from uuid import UUID
+from zoneinfo import ZoneInfo
+
+import requests
 
 from domain_packs.finance_ashare.skills.capital_flow_snapshot.skill import (
     CapitalFlowSnapshotSkill,
@@ -77,14 +81,44 @@ from research_system.adapters.vendors.provider_execution import (
     failure_facts,
 )
 from research_system.adapters.vendors.provider_registry import VendorProviderRegistry
+from research_system.adapters.vendors.tushare_client import TushareClientError
 from research_system.adapters.vendors.uzi_request_timeout import (
     uzi_request_timeout_scope,
 )
 from research_system.runtime.platform.settings import Settings
 from research_system.runtime.storage.jsonl import read_json, write_json
 
+
+class _BasicMarketSnapshotSkill(MarketSnapshotSkill):
+    """Retry transient 0_basic transport failures before price-only BaoStock."""
+
+    @staticmethod
+    def _market_loader(adapter, *args, **kwargs):
+        load = MarketSnapshotSkill._market_loader(adapter, *args, **kwargs)
+        # AkShare already retries its history request in the adapter.
+        if adapter.vendor_name not in {"efinance", "tushare"}:
+            return load
+
+        def load_with_retry():
+            for delay in (0.25, 0.5):
+                try:
+                    return load()
+                except (TimeoutError, ConnectionError, requests.Timeout, requests.ConnectionError):
+                    pass
+                except requests.HTTPError as exc:
+                    if exc.response is None or exc.response.status_code not in {408, 429, 500, 502, 503, 504}:
+                        raise
+                except TushareClientError as exc:
+                    if not str(exc).endswith(("transport failed", "rate limit")):
+                        raise
+                sleep(delay)
+            return load()
+
+        return load_with_retry
+
+
 _SYMBOL_SKILLS = {
-    "market": MarketSnapshotSkill,
+    "market": _BasicMarketSnapshotSkill,
     "fundamental": FundamentalSnapshotSkill,
     "notice": NoticeSnapshotSkill,
     "policy": PolicySnapshotSkill,
@@ -3327,145 +3361,84 @@ def _peer_observation_count(data: dict[str, Any]) -> int:
 
 
 def _apply_dimension_quality_contract(snapshot: dict[str, Any]) -> dict[str, Any]:
-    """Validate native payloads by report usefulness, not dict truthiness."""
+    """Use the pinned UZI field rules without extra host business requirements."""
+    from research_system.market_data.native_field_contracts import native_field_quality
 
     snapshot_type = str(snapshot.get("snapshot_type") or "")
-    data = _dimension_observations(snapshot)
-    gaps: list[str] = []
-    hard_gap = False
-    observation_status: str | None = None
+    dimension = _UZI_FETCHER_BY_SNAPSHOT_TYPE.get(snapshot_type)
+    if dimension is None:
+        return dict(snapshot)
+    if dimension == "11_governance":
+        from research_system.adapters.vendors.controller_pledge import sanitize_governance_pledge
 
-    if snapshot_type == "market":
-        price = data.get("price") or data.get("latest_price")
-        if not _positive_dimension_value(price):
-            gaps.append("market.price")
-            hard_gap = True
-        if _missing_dimension_value(data.get("name")):
-            gaps.append("market.name")
-        if _missing_dimension_value(data.get("industry")):
-            gaps.append("market.industry")
-        if not any(
-            _positive_dimension_value(data.get(field))
-            for field in ("market_cap_raw", "market_cap", "market_cap_yi")
-        ):
-            gaps.append("market.market_cap")
-    elif snapshot_type == "valuation":
-        has_pe = any(
-            _positive_dimension_value(data.get(field))
-            for field in ("pe", "pe_ttm", "pe_dynamic")
-        )
-        has_pb = _positive_dimension_value(data.get("pb"))
-        if not has_pe:
-            gaps.append("valuation.pe")
-        if not has_pb:
-            gaps.append("valuation.pb")
-        # Preserve UZI's dimension-local failure contract: a non-empty native
-        # observation with missing core multiples is partial, while a truly
-        # empty payload is a hard gap.
-        if not data:
-            hard_gap = True
-        if not data.get("pe_history"):
-            gaps.append("valuation.pe_history")
-        if _missing_dimension_value(data.get("pe_quantile")):
-            gaps.append("valuation.pe_quantile")
-        if _missing_dimension_value(data.get("pb_quantile")):
-            gaps.append("valuation.pb_quantile")
-    elif snapshot_type == "peers" and _peer_observation_count(data) < 1:
-        gaps.append("peers.comparable_company")
-        hard_gap = not data
-    elif snapshot_type == "materials":
-        if not data.get("materials_detail"):
-            gaps.append("materials.materials_detail")
-        if not data.get("price_history_12m"):
-            gaps.append("materials.price_history_12m")
-        hard_gap = not data
-    elif snapshot_type == "futures":
-        no_direct_contract = (
-            str(data.get("linked_contract") or "").strip() == "无直接关联品种"
-        )
-        if not no_direct_contract:
-            if not _positive_dimension_value(data.get("latest_price")):
-                gaps.append("futures.latest_price")
-            if not data.get("price_history_60d"):
-                gaps.append("futures.price_history_60d")
-            hard_gap = not data
-    elif snapshot_type == "governance":
-        observation_status = str(data.get("observation_status") or "")
-        coverage = data.get("source_coverage")
-        structured_complete = (
-            observation_status
-            in {
-                "verified_empty",
-                "verified_non_empty",
+        # Recovery and cached/native inputs can reach this boundary after the
+        # preferred source chain. Keep their company totals as supplementary
+        # observations rather than filling the controller-specific field.
+        facts = sanitize_governance_pledge(dict(snapshot.get("facts") or {}))
+        envelope = facts.get("_uzi_raw_result")
+        if isinstance(envelope, dict) and isinstance(envelope.get("data"), dict):
+            envelope_data = sanitize_governance_pledge(envelope["data"])
+            controller_fields = {"pledge", "pledges", "actual_controller", "controller", "controller_pledge_coverage"}
+            if envelope_data.get("pledge"):
+                for field in controller_fields:
+                    facts.pop(field, None)
+            elif facts.get("pledge"):
+                for field in controller_fields:
+                    envelope_data.pop(field, None)
+            facts["_uzi_raw_result"] = {
+                **envelope, "data": envelope_data,
             }
-            and isinstance(coverage, dict)
-            and all(
-                coverage.get(field) == "available"
-                for field in ("pledge", "insider_trades_1y")
-            )
-        )
-        qualitative_available = bool(
-            data.get("governance_evidence") or data.get("browser_evidence")
-        )
-        if not structured_complete and qualitative_available:
-            gaps.append("governance.structured_observation")
-            observation_status = observation_status or "qualitative_only"
-        elif not structured_complete:
-            gaps.append("governance.verified_observation")
-            observation_status = observation_status or "unverified_empty"
-            hard_gap = not data
-    elif snapshot_type == "lhb":
-        count = data.get("lhb_count_30d")
-        records = data.get("lhb_records") or data.get("lhb_statistics") or []
-        verified_empty = data.get("observation_status") == "verified_empty"
-        if count in (None, 0, "0") and not records and not verified_empty:
-            gaps.append("lhb.verified_30d_observation")
-            observation_status = "unverified_empty"
-            hard_gap = not data
-    elif snapshot_type == "contests":
-        if not any(
-            data.get(field)
-            for field in ("xueqiu_cubes", "tgb_mentions", "ths_simu", "dpswang")
-        ):
-            gaps.append("contests.verified_observation")
-            observation_status = "unverified_empty"
-            hard_gap = not data
-
+        snapshot = {**snapshot, "facts": facts}
+    data = _dimension_observations(snapshot)
+    contract = native_field_quality(dimension, {"raw": data})
+    native_envelope = _uzi_raw_result(snapshot)
+    envelope = native_envelope or {}
+    pipeline = envelope.get("_pipeline")
+    pipeline = pipeline if isinstance(pipeline, dict) else {}
+    error = str(envelope.get("error") or (
+        pipeline.get("error") if pipeline.get("quality") in {None, "", "error"} else ""
+    ) or "").strip()
+    source_error = bool(error or envelope.get("_timeout") or pipeline.get("quality") == "error")
+    if native_envelope is None and "uzi_pipeline_error" in (snapshot.get("degrade_reasons") or []):
+        source_error = True
+    declared = str(snapshot.get("quality_status") or snapshot.get("status") or "").lower()
+    transport_failure = declared in {
+        "error", "failed", "provider_unavailable", "rate_limited", "parse_failed", "timeout",
+    }
     facts = dict(snapshot.get("facts") or {})
-    existing_gaps = [str(item) for item in list(facts.get("data_gap") or []) if item]
-    all_gaps = list(dict.fromkeys([*existing_gaps, *gaps]))
-    if observation_status:
-        facts["observation_status"] = observation_status
-    if all_gaps:
-        facts["data_gap"] = all_gaps
-
-    current_quality = str(
-        snapshot.get("quality_status") or facts.get("availability") or "available"
-    ).lower()
-    if hard_gap:
-        quality = "data_gap"
-    elif gaps or all_gaps:
-        quality = "degraded"
-    elif current_quality in _UNAVAILABLE_QUALITY_STATUSES:
-        quality = current_quality
-    else:
-        quality = "available"
-
-    checked = dict(snapshot)
-    checked["facts"] = facts
-    checked["quality_status"] = quality
-    checked["degraded"] = quality != "available"
-    checked["missing_fields"] = list(
-        dict.fromkeys([*list(snapshot.get("missing_fields") or []), *all_gaps])
+    historical_disclosure = (
+        facts.get("availability") == "historically_unavailable"
+        or facts.get("excluded_from_scoring") is True
     )
-    if quality == "available":
-        checked["degrade_reason"] = None
-        checked["missing_fields"] = []
+    if source_error or transport_failure or historical_disclosure:
+        quality = declared if transport_failure else "data_gap"
+        native_quality = "error" if source_error or transport_failure else contract["quality"]
+        gaps = list(pipeline.get("data_gaps") or []) if source_error else list(contract["data_gaps"])
+        reasons = list(snapshot.get("degrade_reasons") or [])
+        if source_error:
+            reasons = list(dict.fromkeys([*reasons, "uzi_pipeline_error"]))
+        reason = error or snapshot.get("degrade_reason") or native_quality
     else:
-        checked["degrade_reason"] = (
-            ";".join(gaps) if gaps else snapshot.get("degrade_reason")
-        ) or quality
-    facts["availability"] = quality
+        native_quality = contract["quality"]
+        quality = {"full": "available", "partial": "degraded", "missing": "data_gap"}[native_quality]
+        gaps = list(contract["data_gaps"])
+        reasons = [] if native_quality == "full" else [f"uzi_pipeline_{native_quality}"]
+        reason = reasons[0] if reasons else None
+    # Existing provider diagnostic codes remain in their original fact/source
+    # envelope. Only declared native fields populate the business gap list.
+    if not historical_disclosure:
+        facts["availability"] = quality
+    checked = dict(snapshot)
+    checked.update(
+        facts=facts,
+        quality_status=quality,
+        native_quality_status=native_quality,
+        native_field_contract=contract,
+        degraded=quality != "available",
+        missing_fields=gaps,
+        degrade_reason=reason,
+        degrade_reasons=reasons,
+    )
     return checked
 
 
@@ -3742,44 +3715,26 @@ def _uzi_pipeline_quality_floor(
     pipeline_meta: dict[str, Any],
     error: str,
 ) -> tuple[str | None, list[str], list[str]]:
-    """Map pinned DimResult quality without changing its raw payload."""
+    """Project native field quality while retaining the native ERROR short circuit."""
+    del symbol
+    from research_system.market_data.native_field_contracts import native_field_quality
 
-    pipeline_quality = str(pipeline_meta.get("quality") or "").strip().lower()
-    pipeline_gaps = list(
-        dict.fromkeys(
-            str(item).strip()
-            for item in list(pipeline_meta.get("data_gaps") or [])
-            if str(item).strip()
-        )
+    if error or str(pipeline_meta.get("quality") or "").lower() == "error":
+        return "data_gap", list(pipeline_meta.get("data_gaps") or []), ["uzi_pipeline_error"]
+    dimension = _UZI_FETCHER_BY_SNAPSHOT_TYPE.get(snapshot_type)
+    if dimension is None:
+        return None, [], []
+    result = native_field_quality(dimension, {"raw": data})
+    quality = result["quality"]
+    return (
+        {"full": "available", "partial": "degraded", "missing": "data_gap"}[quality],
+        result["data_gaps"],
+        [] if quality == "full" else [f"uzi_pipeline_{quality}"],
     )
-    if error or pipeline_quality in {"error", "missing"}:
-        return "data_gap", pipeline_gaps, ["uzi_pipeline_error"]
-    if pipeline_quality == "partial" or pipeline_gaps:
-        if snapshot_type == "capital_flow" and not _capital_flow_has_target_observation(
-            data,
-            symbol=symbol,
-        ):
-            return (
-                "data_gap",
-                list(
-                    dict.fromkeys([*pipeline_gaps, "capital_flow_target_observation"])
-                ),
-                ["capital_flow_target_observation_missing", "uzi_pipeline_partial"],
-            )
-        return "degraded", pipeline_gaps, ["uzi_pipeline_partial"]
-    if pipeline_quality == "full":
-        if data:
-            return None, [], []
-        return "data_gap", [], ["uzi_pipeline_data_missing"]
-    return None, [], []
 
 
 def _apply_quality_floor(declared: str, quality_floor: str | None) -> str:
-    if quality_floor == "data_gap":
-        return "data_gap"
-    if quality_floor == "degraded" and declared == "available":
-        return "degraded"
-    return declared
+    return quality_floor if quality_floor is not None else declared
 
 
 def _load_snapshot_cache(

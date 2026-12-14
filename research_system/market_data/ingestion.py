@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Mapping
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any
@@ -22,6 +23,7 @@ from research_system.market_data.dimension_contracts import (
     DimensionContract,
     DimensionRegistry,
 )
+from research_system.market_data.native_field_contracts import native_contract_data, native_field_quality
 from research_system.market_data.models import (
     MarketDataConflict,
     MarketDataEvidence,
@@ -586,6 +588,10 @@ def validate_available_snapshot_payload(
     query_manifest: dict[str, Any],
     contract: DimensionContract,
 ) -> list[str]:
+    if contract.field_contract_basis == "native_uzi":
+        # UZI's validator checks only declared top-level field presence. Row
+        # counts, types and history spans are not additional business gates.
+        return []
     errors: list[str] = []
     for requirement in contract.item_count_requirements:
         found, value = _path_value(payload, requirement.path)
@@ -719,6 +725,11 @@ def validate_snapshot_contract_payload(
     except ValueError:
         return [f"unsupported snapshot status: {status}"]
     if resolved_status == SnapshotStatus.AVAILABLE:
+        if contract.field_contract_basis == "native_uzi":
+            quality = native_field_quality(contract.dimension, payload)
+            # Optional gaps yield native PARTIAL, never an ingestion error.
+            missing = quality["missing_required"]
+            return ["native required fields missing: " + ", ".join(missing)] if missing else []
         errors: list[str] = []
         missing_fields: list[str] = []
         for path in contract.required_fields:
@@ -836,6 +847,20 @@ class SnapshotIngestionService:
         # quality.  The richer PIT/evidence/shape checks remain visible for
         # audit and backtest diagnostics, but are not report publication gates.
         hard_validation_errors = [] if native_uzi_gate else validation_errors
+        if ingest.status == SnapshotStatus.AVAILABLE and not hard_validation_errors:
+            # BaoStock can return a price without a name. Neither that partial
+            # fallback nor a K-line snapshot without bars is available data.
+            if ingest.dimension == "0_basic":
+                missing = native_field_quality("0_basic", ingest.payload)["missing_required"]
+                if missing:
+                    hard_validation_errors = ["native required fields missing: " + ", ".join(missing)]
+            elif ingest.dimension == "2_kline":
+                bars = (
+                    ingest.payload.get("ohlcv"),
+                    (ingest.payload.get("raw") or {}).get("ohlcv"),
+                )
+                if not any(isinstance(rows, list) and rows for rows in bars):
+                    hard_validation_errors = ["2_kline ohlcv empty"]
         final_status = (
             ingest.status if not hard_validation_errors else SnapshotStatus.DATA_GAP
         )
@@ -851,6 +876,8 @@ class SnapshotIngestionService:
             "audit_passed": not validation_errors,
             "audit_errors": validation_errors,
         }
+        if native_uzi_gate and hard_validation_errors:
+            validation.update(native_available=False, native_gate_passed=False)
 
         series_hashes = [
             self._series_point_hash(ingest, point) for point in ingest.series_points

@@ -710,9 +710,13 @@ def test_parent_completion_and_candidate_are_committed_together(harness, monkeyp
     assert len(observations) == 1
 
 
-def _seed_real_equity_snapshots(database, symbols: list[str]) -> tuple[datetime, date]:
+def _seed_real_equity_snapshots(
+    database, symbols: list[str], *, price_only_symbol: str | None = None,
+) -> tuple[datetime, date]:
     """Persist production-valid 22-slot snapshots without publishing Bundles."""
 
+    from research_system.adapters.vendors.chairman_disclosures import POLICY as CHAIRMAN_POLICY
+    from research_system.adapters.vendors.controller_pledge import POLICY as PLEDGE_POLICY
     from tests.market_data.test_pit_core import AS_OF, NOW, _input
 
     with database.session() as session:
@@ -721,12 +725,24 @@ def _seed_real_equity_snapshots(database, symbols: list[str]) -> tuple[datetime,
             for dimension in DEFAULT_DIMENSION_REGISTRY.dimension_ids:
                 value = _input(dimension)
                 payload = dict(value.payload)
+                expected = SnapshotStatus.AVAILABLE
                 if dimension == "0_basic":
                     payload["symbol"] = symbol
+                    if symbol == price_only_symbol:
+                        payload = {"raw": {"price": 100.0}}
+                        value = value.model_copy(update={
+                            "validation": {"adapter": "cognitrade_uzi_native_gate_v1", "native_available": True},
+                            "source_version": "baostock_market",
+                        })
+                        expected = SnapshotStatus.DATA_GAP
+                if dimension == "11_governance":
+                    # Current governance receipts keep the fixture reusable.
+                    payload["raw"].update(chairman_source_policy=CHAIRMAN_POLICY,
+                                          controller_pledge_coverage={"policy": PLEDGE_POLICY, "status": "missing"})
                 persisted = ingestion.ingest(
                     value.model_copy(update={"symbol": symbol, "payload": payload})
                 )
-                assert persisted.status == SnapshotStatus.AVAILABLE.value
+                assert persisted.status == expected.value
     return NOW, AS_OF
 
 
@@ -1511,6 +1527,44 @@ def test_fund_and_stock_may_share_six_digits_when_canonical_assets_differ() -> N
             assert child is not None
             assert "000001.SZ" in child.symbols_json
             assert "000001" not in child.symbols_json
+    finally:
+        coordinator.close()
+        equity.close()
+        database.close()
+
+
+def test_price_only_basic_after_retry_requires_explicit_degraded_freeze() -> None:
+    database = StrategyDatabase("sqlite://")
+    database.create_schema()
+    equity = _TrackingEquityCollection(database)
+    symbol = HOLDING_SYMBOLS[0]
+    now, as_of = _seed_real_equity_snapshots(database, HOLDING_SYMBOLS, price_only_symbol=symbol)
+    coordinator = FundHoldingCollectionCoordinator(
+        database, equity_collection=equity, fund_snapshot_loader=_FundSkill(),
+        adapter=_FundAdapter(), clock=lambda: now,
+    )
+    try:
+        job_id = _create_parent(coordinator, as_of_date=as_of)["id"]
+        with database.session() as session:
+            coordinator._parent_task(session, job_id).max_attempts = 1
+        coordinator.run_job_now(job_id)
+        result = coordinator.get_job(job_id, tenant_id="tenant", user_id="user")
+        assert len(equity.run_calls) == 1
+        assert not result["tasks"][0]["retryable"]
+        assert result["freeze_status"] == "ready_degraded"
+        candidate = result["publication_candidate"]
+        assert candidate["missing_dimensions"] == [f"{symbol}:0_basic"]
+        assert candidate["gap_reasons"] == ["degraded_0_basic"]
+        confirmation = dict(tenant_id="tenant", user_id="user", actor_id="actor",
+                            proposal_hash=candidate["proposal_hash"])
+        with pytest.raises(CollectionJobError) as exc:
+            coordinator.confirm_freeze(job_id, **confirmation)
+        assert exc.value.code == "collection_freeze_degraded_ack_required"
+        with database.session() as session:
+            assert session.query(MarketDataBundle).count() == 0
+        frozen = coordinator.confirm_freeze(job_id, **confirmation, accept_degraded=True)
+        assert frozen["freeze_status"] == "frozen"
+        assert len(frozen["checkpoint"]["stock_bundles_by_symbol"]) == 10
     finally:
         coordinator.close()
         equity.close()

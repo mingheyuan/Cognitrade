@@ -1,9 +1,9 @@
 # Vendored UZI source
 
 - Repository: `https://github.com/wbh604/UZI-Skill`
-- Analysis commit: `b3665e85b8666477038e11157d8e8feb0e006b76`
+- Analysis commit: `1306528f989987a79547d550f206ad93e48c5772`
 - Analysis version: `3.9.4`
-- Report presentation commit: `b3665e85b8666477038e11157d8e8feb0e006b76`
+- Report presentation commit: `1306528f989987a79547d550f206ad93e48c5772`
 - Report presentation version: `3.9.4`
 - License: MIT; see `LICENSE`
 - Imported capability roots:
@@ -60,3 +60,10 @@ before recovery, lane-specific raw envelopes round-trip without display aliases,
 while any recovered field is an explicit, traced mutation rather than vendored
 source parity. Pipeline resume entries now require a valid per-fetcher TTL and a
 numeric `fetched_at`; old timestamp-free envelopes are collected again.
+
+## Local patches
+
+- `scripts/lib/pipeline/score_fns.py` (upstream lines 67 and 1219–1234) uses
+  `_f` to handle `None` in ROE history, PE, debt ratio and minimum ROE. The
+  feature dictionary no longer shadows `_f`, and empty ROE history still
+  uses the current ROE.

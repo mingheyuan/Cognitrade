@@ -958,6 +958,127 @@ class ReportOrchestrationTests(unittest.TestCase):
         self.assertEqual(completed["attempts"][0]["error_summary"], "worker_lease_expired")
         self.assertEqual(completed["attempts"][1]["status"], "completed")
 
+    def _interrupt_job(self, *, before_submission=False, end_date=date(2026, 8, 3)):
+        service = self.orchestration
+        with patch.object(service, "_submit"):
+            job = service.create_job(
+                self.owner, assignment_id=self._assignment("110011")["id"],
+                start_date=date(2026, 8, 3), end_date=end_date, source_run_id="source-a",
+            )
+
+        def interrupt(*args, **kwargs):
+            with self.database.session() as session:
+                row = session.get(OrchestrationJob, job["id"])
+                if row.progress_json["current_date"] != end_date.isoformat():
+                    return self.holding_service.detail(args[0])
+                row.lease_until = datetime.now(UTC) - timedelta(seconds=1)
+            # A slow local worker still owns this job until it exits.
+            with patch.object(service, "_submit") as submit:
+                service._recover_stale_leases()
+                submit.assert_not_called()
+            raise SystemExit
+
+        target = (self.holding_service, "create_batch") if before_submission else (service, "_wait_batch")
+        with patch.object(*target, side_effect=interrupt), self.assertRaises(SystemExit):
+            service._execute_job(job["id"], job["attempts"][0]["id"])
+        return job["id"]
+
+    def test_scheduler_reclaims_expired_lease_after_startup(self) -> None:
+        service = self.orchestration
+        job_id = self._interrupt_job()
+        with (
+            patch.object(service._scheduler_stop, "wait", side_effect=[False, True]),
+            patch.object(service, "run_due_schedules") as schedules,
+            patch.object(service, "_submit") as submit,
+        ):
+            service._schedule_loop()
+        schedules.assert_called_once_with()
+        job = service.get_job(self.owner, job_id)
+        expired, queued = job["attempts"]
+        self.assertEqual(expired["status"], "failed")
+        self.assertEqual(expired["error_summary"], "worker_lease_expired")
+        self.assertIsNotNone(expired["completed_at"])
+        self.assertEqual(queued["status"], "queued")
+        submit.assert_called_once_with(job_id, queued["id"])
+        with self.database.session() as session:
+            row = session.get(OrchestrationJob, job_id)
+            self.assertIsNone(row.lease_owner)
+            self.assertIsNone(row.lease_until)
+
+    def test_recovery_adopts_active_batch_with_original_inputs(self) -> None:
+        service = self.orchestration
+        manifest = {"items": [{"symbol": "600001", "bundle_manifest_hash": "a" * 64}]}
+        with patch.object(self.holding_service, "freeze_report_inputs", create=True, return_value=manifest):
+            job_id = self._interrupt_job()
+        batch = self.holding_service.batches["batch-1"]
+        with (
+            patch.object(self.holding_service, "frozen_report_manifest", create=True, return_value=manifest),
+            patch.object(self.holding_service, "detail", side_effect=[{**batch, "status": "running"}, batch]),
+            patch.object(self.holding_service, "create_batch") as create,
+            patch.object(service, "_wait_batch", wraps=service._wait_batch) as wait,
+        ):
+            service._recover_stale_leases()
+            job = self._wait_job(job_id)
+        self.assertEqual(job["status"], "completed")
+        create.assert_not_called()
+        self.assertEqual(wait.call_args.args[0], "batch-1")
+        self.assertEqual(wait.call_args.kwargs["canonical_keys"], set())
+        self.assertEqual(self.holding_service.model_calls, 10)
+        report = service.get_report_set(self.owner, job["progress"]["report_set_ids"][-1])
+        self.assertEqual(report["status"], "final")
+        node = next(item for item in report["nodes"] if item["subject_code"] == "600001")
+        self.assertIn("a" * 64, node["canonical_key"])
+        with self.database.session() as session:
+            self.assertEqual(session.query(CanonicalUziAnalysis).filter_by(status="completed").count(), 10)
+
+    def test_recovery_settles_terminal_batch_without_resubmission(self) -> None:
+        job_id = self._interrupt_job(end_date=date(2026, 8, 4))
+        self.orchestration._recover_stale_leases()
+        job = self._wait_job(job_id)
+        self.assertEqual(job["status"], "completed")
+        self.assertEqual(job["progress"]["completed"], 2)
+        self.assertEqual(len(job["progress"]["report_set_ids"]), 2)
+        self.assertEqual(self.holding_service.counter, 2)
+        self.assertEqual(self.holding_service.model_calls, 20)
+
+    def test_recovery_respects_child_cancellation(self) -> None:
+        self.holding_service.fail_once_symbols.add("600003")
+        job_id = self._interrupt_job()
+        self.holding_service.batches["batch-1"].update(status="completed_partial", cancel_requested=True)
+        self.orchestration._recover_stale_leases()
+        job = self._wait_job(job_id)
+        self.assertEqual(job["status"], "completed_partial")
+        self.assertEqual(job["progress"]["failed_symbols"], ["600003"])
+        self.assertEqual(self.holding_service.counter, 1)
+        self.assertEqual(self.holding_service.model_calls, 10)
+
+    def test_recovery_retries_only_failed_supported_holdings(self) -> None:
+        self.holding_service.fail_once_symbols.add("600003")
+        job_id = self._interrupt_job()
+        batch = self.holding_service.batches["batch-1"]
+        batch["status"] = "completed_partial"
+        batch["holdings"].append({"symbol": "unsupported", "supported": False, "status": "unsupported"})
+        with patch.object(self.holding_service, "create_batch", wraps=self.holding_service.create_batch) as create:
+            self.orchestration._recover_stale_leases()
+            job = self._wait_job(job_id)
+        self.assertEqual(job["status"], "completed")
+        self.assertEqual(job["progress"]["batches"], {"2026-08-03": "batch-2"})
+        self.assertEqual(create.call_args.kwargs["selected_symbols"], ["600003"])
+        self.assertTrue(create.call_args.kwargs["force"])
+        self.assertEqual(len(create.call_args.kwargs["canonical_reuse"]), 9)
+        self.assertEqual(self.holding_service.model_calls, 11)
+        report = self.orchestration.get_report_set(self.owner, job["progress"]["report_set_ids"][-1])
+        self.assertEqual(report["status"], "final")
+        self.assertEqual(sum(bool(node["source"].get("canonical_reused")) for node in report["nodes"]), 9)
+
+    def test_recovery_before_batch_id_uses_normal_submission(self) -> None:
+        job_id = self._interrupt_job(before_submission=True)
+        self.orchestration._recover_stale_leases()
+        job = self._wait_job(job_id)
+        self.assertEqual(job["status"], "completed")
+        self.assertEqual(job["progress"]["batches"], {"2026-08-03": "batch-1"})
+        self.assertEqual(self.holding_service.model_calls, 10)
+
     def test_backfill_estimate_uses_canonical_hits_and_enforces_sixty_sessions(self) -> None:
         assignment = self._assignment("110011")
         before = self.orchestration.estimate(

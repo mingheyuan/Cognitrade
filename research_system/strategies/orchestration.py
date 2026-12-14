@@ -328,10 +328,11 @@ class ReportOrchestrationService:
             thread_name_prefix="cognitrade-report-job",
         )
         self._futures: dict[str, Future] = {}
+        self._active_jobs: set[str] = set()
         self._closed = False
         self._scheduler_stop = Event()
         self._scheduler_thread: Thread | None = None
-        self._recover_jobs()
+        self._recover_stale_leases(startup=True)
         if start_scheduler:
             self._scheduler_thread = Thread(
                 target=self._schedule_loop,
@@ -798,6 +799,8 @@ class ReportOrchestrationService:
                 self._futures.pop(job_id, None)
 
     def _execute_job(self, job_id: str, attempt_id: str) -> None:
+        with self._lock:
+            self._active_jobs.add(job_id)
         try:
             claimed = self._claim_job(job_id, attempt_id)
             if claimed is None:
@@ -805,11 +808,16 @@ class ReportOrchestrationService:
             request, progress = claimed
             dates = [date.fromisoformat(value) for value in request.get("dates") or []]
             failed = 0
-            completed = 0
             report_ids = list(progress.get("report_set_ids") or [])
             batches = dict(progress.get("batches") or {})
             report_outcomes = dict(progress.get("report_outcomes") or {})
             attempted_dates = {value.isoformat() for value in dates}
+            # A prior day with a persisted final outcome already has its signal.
+            settled_dates = {
+                day for day in attempted_dates
+                if not request.get("retry") and report_outcomes.get(day, {}).get("status") == "final"
+            }
+            completed = len(settled_dates)
             # Errors belong to a date attempt, not to the lifetime of the job.
             # A successful retry/resume must not keep an old timeout visible or
             # use it as the new attempt's error_summary.
@@ -817,12 +825,12 @@ class ReportOrchestrationService:
                 dict(row)
                 for row in list(progress.get("errors") or [])
                 if isinstance(row, dict)
-                and str(row.get("as_of_date") or "") not in attempted_dates
+                and row.get("as_of_date") and row["as_of_date"] not in attempted_dates
             ]
-            failed_symbols: set[str] = set(progress.get("failed_symbols") or [])
-            retry_symbols = set(str(value) for value in request.get("retry_symbols") or [])
-            if request.get("full_rerun"):
-                failed_symbols.clear()
+            failed_symbols: set[str] = set()
+            retry_symbols = set(request.get("retry_symbols", []))
+            if request.get("retry") and not request.get("full_rerun"):
+                failed_symbols.update(progress.get("failed_symbols", []))
             with self.database.session() as session:
                 job = session.get(OrchestrationJob, job_id)
                 if job is None:
@@ -831,7 +839,7 @@ class ReportOrchestrationService:
                 current_progress.update(
                     {
                         "total": len(dates),
-                        "completed": 0,
+                        "completed": completed,
                         "failed": 0,
                         "errors": errors,
                         "failed_symbols": sorted(failed_symbols),
@@ -839,6 +847,8 @@ class ReportOrchestrationService:
                 )
                 job.progress_json = current_progress
             for as_of in dates:
+                if as_of.isoformat() in settled_dates:
+                    continue
                 control = self._heartbeat(job_id)
                 if control != JobStatus.RUNNING.value:
                     raise _JobControlRequested(control)
@@ -885,7 +895,7 @@ class ReportOrchestrationService:
                     job = session.get(OrchestrationJob, job_id)
                     if job is not None:
                         current = dict(job.progress_json or {})
-                        batches = {**dict(current.get("batches") or {}), **batches}
+                        batches.update(current.get("batches", {}))
                         report_ids = list(dict.fromkeys([*list(current.get("report_set_ids") or []), *report_ids]))
                         job.progress_json = {
                             **current,
@@ -949,6 +959,9 @@ class ReportOrchestrationService:
                     attempt.status = JobStatus.FAILED.value
                     attempt.error_summary = str(exc)
                     attempt.completed_at = datetime.now(UTC)
+        finally:
+            with self._lock:
+                self._active_jobs.discard(job_id)
 
     def _claim_job(
         self,
@@ -1062,7 +1075,10 @@ class ReportOrchestrationService:
                 .order_by(DailyReportSet.revision.desc())
                 .limit(1)
             )
-            if existing is not None and not request.get("retry") and not has_bundle_boundary:
+            if (
+                existing is not None and not request.get("retry")
+                and not has_bundle_boundary and not previous_batch_id
+            ):
                 self._recompute_signal(
                     scope,
                     assignment.id,
@@ -1210,18 +1226,17 @@ class ReportOrchestrationService:
 
         self._record_inflight_batch(job_id, as_of, report_set_id, None)
 
-        retry_symbols = list(request.get("retry_symbols") or [])
-        claim_symbols = (
-            set(str(value) for value in retry_symbols)
-            if request.get("retry") and not request.get("full_rerun")
-            else None
-        )
+        selected_symbols = request.get("retry_symbols")
+        if request.get("full_rerun"):
+            previous_batch_id = None
+            selected_symbols = None
+        supported_holding_symbols = [row["symbol"] for row in frozen["holdings"] if row["supported"]]
         report_manifest = None
         revision = dict(request.get("input_revisions") or {}).get(as_of.isoformat())
         if revision:
             report_manifest = self.holding_report_service.load_revised_report_inputs(
                 revision, fund_code=assignment.fund_code,
-                symbols=[str(row["symbol"]) for row in frozen.get("holdings") or [] if row.get("supported")],
+                symbols=supported_holding_symbols,
                 **self._runtime_scope(scope),
             )
         load_frozen_manifest = getattr(
@@ -1237,7 +1252,6 @@ class ReportOrchestrationService:
         if (
             previous_batch_id
             and report_manifest is None
-            and not request.get("full_rerun")
             and callable(load_frozen_manifest)
         ):
             report_manifest = load_frozen_manifest(
@@ -1245,13 +1259,9 @@ class ReportOrchestrationService:
                 **self._runtime_scope(scope),
             )
         freeze_report_inputs = getattr(self.holding_report_service, "freeze_report_inputs", None)
-        if report_manifest is None and callable(freeze_report_inputs):
+        if not previous_batch_id and report_manifest is None and callable(freeze_report_inputs):
             report_manifest = freeze_report_inputs(
-                [
-                    str(row.get("symbol") or "")
-                    for row in frozen.get("holdings") or []
-                    if bool(row.get("supported")) and str(row.get("symbol") or "")
-                ],
+                supported_holding_symbols,
                 as_of_date=as_of,
                 profile=document.report_inputs.research_profile,
                 pin_set_hash=uzi_pin_hash,
@@ -1272,65 +1282,81 @@ class ReportOrchestrationService:
                     } if is_report_conditions(document) else {}),
                 },
             )
-        supported_holding_symbols = [
-            str(row.get("symbol") or "")
-            for row in frozen.get("holdings") or []
-            if bool(row.get("supported")) and str(row.get("symbol") or "")
-        ]
         analysis_input_hashes = frozen_analysis_input_hashes(
             report_manifest,
             supported_holding_symbols,
         )
-        reuse, owned_canonical = self._canonical_plan(
-            scope,
-            job_id=job_id,
-            holdings=list(frozen.get("holdings") or []),
-            as_of=as_of,
-            pin_hash=uzi_pin_hash,
-            manifest_hashes=analysis_input_hashes,
-            claim_symbols=claim_symbols,
+        timeout_seconds = self._batch_timeout_seconds(
+            request, profile=document.report_inputs.research_profile,
         )
-        batch_options = {"fund_bundle_id": pinned_fund_bundle_id} if pinned_fund_bundle_id else {}
-        batch = self.holding_report_service.create_batch(
-            source_run_id,
-            fund_code=assignment.fund_code,
-            profile=document.report_inputs.research_profile,
-            source_artifact_id=str(snapshot.get("artifact_id") or "") or None,
-            confirm_stale=True,
-            force=bool(request.get("retry")),
-            top_n=document.report_inputs.top_n,
-            as_of_date=as_of,
-            pin_set_hash=uzi_pin_hash,
-            canonical_reuse=reuse,
-            report_manifest=report_manifest,
-            selected_symbols=(
-                retry_symbols
-                if request.get("retry") and not request.get("full_rerun")
-                else None
-            ),
-            **self._runtime_scope(scope),
-            **batch_options,
-        )
-        self._record_inflight_batch(job_id, as_of, report_set_id, str(batch["batch_id"]))
-        batch = self._wait_batch(
-            str(batch["batch_id"]),
-            scope,
-            job_id=job_id,
-            canonical_keys=set(owned_canonical.values()),
-            timeout_seconds=self._batch_timeout_seconds(
-                request,
+
+        def canonical_plan(symbols: list[str] | None):
+            return self._canonical_plan(
+                scope,
+                job_id=job_id,
+                holdings=frozen["holdings"],
+                as_of=as_of,
+                pin_hash=uzi_pin_hash,
+                manifest_hashes=analysis_input_hashes,
+                claim_symbols=set(symbols) if symbols is not None else None,
+            )
+
+        def publish(batch: dict[str, Any], owned: dict[str, str]) -> None:
+            self._publish_canonical_results(
+                scope, job_id=job_id, owned=owned, batch=batch,
+                as_of=as_of, pin_hash=uzi_pin_hash, report_manifest=report_manifest,
+            )
+
+        batch = None
+        if previous_batch_id:
+            batch = self.holding_report_service.detail(previous_batch_id, **self._runtime_scope(scope))
+            terminal = self._batch_terminal(batch)
+            if terminal:
+                self._record_batch_execution_progress(job_id, batch, stopping=False)
+            else:
+                batch = self._wait_batch(
+                    previous_batch_id, scope, job_id=job_id,
+                    canonical_keys=set(), timeout_seconds=timeout_seconds,
+                )
+            # Settle the original reservations before planning any retry. The
+            # report set is immutable once finalized, so finalize it only once.
+            _, owned = canonical_plan(selected_symbols)
+            publish(batch, owned)
+            if terminal and not batch.get("cancel_requested") and batch["status"] != "cancelled":
+                failed_symbols = [
+                    item["symbol"] for item in batch["holdings"]
+                    if item["supported"] and item["status"] != "completed" and not item["report_available"]
+                    and (selected_symbols is None or item["symbol"] in selected_symbols)
+                ]
+                if failed_symbols:
+                    selected_symbols = failed_symbols
+                    batch = None
+
+        if batch is None:
+            reuse, owned = canonical_plan(selected_symbols)
+            batch_options = {"fund_bundle_id": pinned_fund_bundle_id} if pinned_fund_bundle_id else {}
+            batch = self.holding_report_service.create_batch(
+                source_run_id,
+                fund_code=assignment.fund_code,
                 profile=document.report_inputs.research_profile,
-            ),
-        )
-        self._publish_canonical_results(
-            scope,
-            job_id=job_id,
-            owned=owned_canonical,
-            batch=batch,
-            as_of=as_of,
-            pin_hash=uzi_pin_hash,
-            report_manifest=report_manifest,
-        )
+                source_artifact_id=str(snapshot.get("artifact_id") or "") or None,
+                confirm_stale=True,
+                force=bool(request.get("retry") or selected_symbols),
+                top_n=document.report_inputs.top_n,
+                as_of_date=as_of,
+                pin_set_hash=uzi_pin_hash,
+                canonical_reuse=reuse,
+                report_manifest=report_manifest,
+                selected_symbols=selected_symbols,
+                **self._runtime_scope(scope),
+                **batch_options,
+            )
+            self._record_inflight_batch(job_id, as_of, report_set_id, batch["batch_id"])
+            batch = self._wait_batch(
+                batch["batch_id"], scope, job_id=job_id,
+                canonical_keys=set(owned.values()), timeout_seconds=timeout_seconds,
+            )
+            publish(batch, owned)
         failed_symbols = self._finalize_report_set(
             scope,
             report_set_id=report_set_id,
@@ -2155,6 +2181,13 @@ class ReportOrchestrationService:
             .limit(1)
         )
 
+    @staticmethod
+    def _batch_terminal(batch: dict[str, Any]) -> bool:
+        terminal = {"completed", "completed_partial", "failed", "cancelled", "unsupported"}
+        return batch.get("status") in terminal and all(
+            item.get("status") in terminal for item in batch.get("holdings", [])
+        )
+
     def _wait_batch(
         self,
         batch_id: str,
@@ -2621,52 +2654,41 @@ class ReportOrchestrationService:
             "source": row.source_json,
         }
 
-    def _recover_jobs(self) -> None:
-        try:
-            now = datetime.now(UTC)
-            with self.database.session() as session:
-                rows = list(
-                    session.scalars(
-                        select(OrchestrationJob).where(
-                            OrchestrationJob.status.in_([JobStatus.QUEUED.value, JobStatus.RUNNING.value])
-                        )
-                    )
+    def _recover_stale_leases(self, *, startup: bool = False) -> None:
+        now = datetime.now(UTC)
+        running = OrchestrationJob.status == JobStatus.RUNNING.value
+        recoverable = running & (OrchestrationJob.lease_until <= now)
+        if startup:
+            recoverable |= (OrchestrationJob.status == JobStatus.QUEUED.value) | (
+                running & OrchestrationJob.lease_until.is_(None)
+            )
+        recover: list[tuple[str, str]] = []
+        with self._lock, self.database.session() as session:
+            query = select(OrchestrationJob).where(recoverable).with_for_update(skip_locked=True)
+            for job in session.scalars(query):
+                if job.id in self._active_jobs:
+                    continue
+                attempts = self.repository.list_attempts(session, job.id)
+                if job.status == JobStatus.RUNNING.value and attempts:
+                    attempts[-1].status = JobStatus.FAILED.value
+                    attempts[-1].error_summary = "worker_lease_expired"
+                    attempts[-1].completed_at = now
+                attempt = (
+                    attempts[-1]
+                    if attempts and attempts[-1].status == JobStatus.QUEUED.value
+                    else self._new_attempt(session, job, selected_nodes=[])
                 )
-                recover: list[tuple[str, str]] = []
-                for job in rows:
-                    lease_until = _aware_utc(job.lease_until)
-                    if (
-                        job.status == JobStatus.RUNNING.value
-                        and lease_until is not None
-                        and lease_until > now
-                    ):
-                        continue
-                    attempts = self.repository.list_attempts(session, job.id)
-                    if job.status == JobStatus.RUNNING.value:
-                        if attempts:
-                            attempts[-1].status = JobStatus.FAILED.value
-                            attempts[-1].error_summary = "worker_lease_expired"
-                            attempts[-1].completed_at = now
-                        attempt = self._new_attempt(session, job, selected_nodes=[])
-                    else:
-                        attempt = (
-                            attempts[-1]
-                            if attempts and attempts[-1].status == JobStatus.QUEUED.value
-                            else self._new_attempt(session, job, selected_nodes=[])
-                        )
-                    job.status = JobStatus.QUEUED.value
-                    job.lease_owner = None
-                    job.lease_until = None
-                    attempt.status = JobStatus.QUEUED.value
-                    recover.append((job.id, attempt.id))
-            for job_id, attempt_id in recover:
-                self._submit(job_id, attempt_id)
-        except Exception:
-            return
+                job.status = JobStatus.QUEUED.value
+                job.lease_owner = None
+                job.lease_until = None
+                recover.append((job.id, attempt.id))
+        for job_id, attempt_id in recover:
+            self._submit(job_id, attempt_id)
 
     def _schedule_loop(self) -> None:
         while not self._scheduler_stop.wait(30.0):
             try:
+                self._recover_stale_leases()
                 self.run_due_schedules()
             except Exception:
                 continue

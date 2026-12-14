@@ -5,7 +5,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from research_system.market_data.contracts import CONTRACT_VERSION
+from research_system.market_data.contracts import CONTRACT_VERSION, LEGACY_UZI_CONTRACT_VERSIONS
+from research_system.market_data.native_field_contracts import native_field_contracts
 
 VerifiedEmptyPolicy = Literal[
     "never",
@@ -134,6 +135,8 @@ class DimensionContract(BaseModel):
     label: str
     description: str
     required_fields: tuple[str, ...]
+    optional_fields: tuple[str, ...] = ()
+    field_contract_basis: Literal["ingestion", "native_uzi"] = "ingestion"
     freshness_seconds: int = Field(gt=0)
     history_requirement: str
     min_evidence_count: int = Field(default=1, ge=1)
@@ -270,7 +273,7 @@ def _value(
 
 # This order is the backend-owned UZI v1 acquisition contract.  The three
 # report-derived dimensions (20/21/22) intentionally do not appear here.
-DEFAULT_DIMENSION_CONTRACTS: tuple[DimensionContract, ...] = (
+LEGACY_DIMENSION_CONTRACTS: tuple[DimensionContract, ...] = (
     _contract(
         "0_basic",
         0,
@@ -922,7 +925,34 @@ DEFAULT_DIMENSION_CONTRACTS: tuple[DimensionContract, ...] = (
 )
 
 
+def _native_contract(contract: DimensionContract) -> DimensionContract:
+    spec = native_field_contracts()[0][contract.dimension]
+    return contract.model_copy(update={
+        "required_fields": tuple(spec.get("required", ())),
+        "optional_fields": tuple(spec.get("optional", ())),
+        "field_contract_basis": "native_uzi",
+        "description": "原生 UZI " + contract.label + "；必需字段：" + ("、".join(spec.get("required", ())) or "无") + "；其余声明字段为可选。",
+        "history_requirement": "仅按固定原生 UZI 声明判断业务字段完整性；历史可见性另行校验",
+        "min_evidence_count": 1,
+        "verified_empty_minimum_window_days": 0,
+        "item_count_requirements": (), "item_status_requirements": (),
+        "field_query_requirements": (), "history_span_requirements": (),
+        "coverage_value_requirements": (), "field_value_requirements": (),
+    })
+
+
+DEFAULT_DIMENSION_CONTRACTS = tuple(_native_contract(item) for item in LEGACY_DIMENSION_CONTRACTS)
 DEFAULT_DIMENSION_REGISTRY = DimensionRegistry(DEFAULT_DIMENSION_CONTRACTS)
+
+
+def registry_for_contract_version(version: str) -> DimensionRegistry:
+    """Keep frozen snapshots/bundles on their original immutable validation rules."""
+    if version == CONTRACT_VERSION:
+        return DEFAULT_DIMENSION_REGISTRY
+    if version in LEGACY_UZI_CONTRACT_VERSIONS:
+        return DimensionRegistry(LEGACY_DIMENSION_CONTRACTS, contract_version=version)
+    raise ValueError(f"unsupported UZI contract version: {version}")
+
 registry = DEFAULT_DIMENSION_REGISTRY
 EXPECTED_DIMENSION_COUNT = registry.expected_dimension_count
 DIMENSION_IDS = registry.dimension_ids
@@ -934,6 +964,8 @@ def get_dimension_contract(dimension: str) -> DimensionContract:
 
 __all__ = [
     "DEFAULT_DIMENSION_CONTRACTS",
+    "LEGACY_DIMENSION_CONTRACTS",
+    "registry_for_contract_version",
     "DEFAULT_DIMENSION_REGISTRY",
     "DIMENSION_IDS",
     "EXPECTED_DIMENSION_COUNT",

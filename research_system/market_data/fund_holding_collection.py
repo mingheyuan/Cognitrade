@@ -684,17 +684,21 @@ class FundHoldingCollectionCoordinator:
         actor_id: str,
         proposal_hash: str,
         acknowledge_degraded: bool = False,
+        accept_degraded: bool = False,
     ) -> dict[str, Any]:
         with self._lock:
             with self.database.session() as session:
-                self._owned_parent_job(
+                job = self._owned_parent_job(
                     session, job_id, tenant_id=tenant_id, user_id=user_id
                 )
-            self._refresh_publication_candidate(job_id)
+                published = job.checkpoint_json.get("publication", {}).get("status") == "published"
+            # Keep a changed proposal available for the next confirmation.
+            if not published:
+                self._refresh_publication_candidate(job_id)
             self._confirm_freeze_job(
                 job_id,
                 proposal_hash=proposal_hash,
-                acknowledge_degraded=acknowledge_degraded,
+                acknowledge_degraded=acknowledge_degraded or accept_degraded,
                 published_by=actor_id,
             )
             return self.get_job(job_id, tenant_id=tenant_id, user_id=user_id)
@@ -2348,7 +2352,7 @@ class FundHoldingCollectionCoordinator:
                         if finished
                         else None
                     )
-            if candidate is not None:
+            if candidate is not None and "degraded_0_basic" not in candidate["gap_reasons"]:
                 try:
                     self._confirm_freeze_job(
                         claimed["job_id"],
@@ -3921,6 +3925,7 @@ class FundHoldingCollectionCoordinator:
             MarketDataRepository(session), registry=self.equity_collection.registry
         )
         bundles = [fund_proposal]
+        gap_reasons = set()
         for symbol in symbols:
             market, exchange_timezone = market_scope(symbol)
             proposal = equity_publisher.propose(
@@ -3934,6 +3939,16 @@ class FundHoldingCollectionCoordinator:
                 != evaluated_at.astimezone(ZoneInfo(exchange_timezone)).date(),
             )
             proposal["asset_role"] = "holding"
+            # A retained price can pass the native report gate despite an
+            # incomplete identity. Keep the actual snapshot and require consent.
+            if any(item["dimension"] == "0_basic" and item["status"] == SnapshotStatus.DATA_GAP.value
+                   for item in proposal["items"]):
+                gap_reasons.add("degraded_0_basic")
+                proposal["quality"] = "degraded"
+                proposal["missing_dimensions"] = sorted({*proposal["missing_dimensions"], "0_basic"})
+                proposal["degraded_dimensions"] = [
+                    gap for gap in proposal["degraded_dimensions"] if gap["dimension"] != "0_basic"
+                ] + [{"dimension": "0_basic", "status": "data_gap", "reason": "degraded_0_basic"}]
             bundles.append(proposal)
         proposal_payload = {
             "version": "market-data-freeze-proposal-v1",
@@ -3954,6 +3969,7 @@ class FundHoldingCollectionCoordinator:
             "proposal_hash": canonical_hash(proposal_payload),
             "bundle_count": len(bundles),
             "missing_dimensions": missing_dimensions,
+            "gap_reasons": sorted(gap_reasons),
             "degraded": degraded,
             "quality": "degraded" if degraded else "strict",
         }

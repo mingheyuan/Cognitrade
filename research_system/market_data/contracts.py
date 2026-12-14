@@ -10,8 +10,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-CONTRACT_VERSION = "uzi-3.9.4-b3665e8-v1"
-LEGACY_UZI_CONTRACT_VERSIONS = frozenset({"uzi-3.9.4-1b5cdcb-v1"})
+CONTRACT_VERSION = "uzi-3.9.4-b3665e8-native-v2"
+LEGACY_UZI_CONTRACT_VERSIONS = frozenset({"uzi-3.9.4-1b5cdcb-v1", "uzi-3.9.4-b3665e8-v1"})
 SUPPORTED_UZI_CONTRACT_VERSIONS = frozenset(
     {CONTRACT_VERSION, *LEGACY_UZI_CONTRACT_VERSIONS}
 )
