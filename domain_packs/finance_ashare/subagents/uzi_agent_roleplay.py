@@ -25,6 +25,7 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from domain_packs.finance_ashare import prompt_templates as prompts
 from domain_packs.finance_ashare.subagents.uzi_llm_support import (
     EXHAUSTED_MODEL_FAILURES,
     model_failure_record,
@@ -85,15 +86,6 @@ _GROUP_BATCHES: tuple[tuple[str, frozenset[str]], ...] = (
     ("F · A股游资", frozenset({"F"})),
     ("G+H+I · 量化、科技领袖与AI瓶颈", frozenset({"G", "H", "I"})),
 )
-_ROLEPLAY_REPAIR_HINTS = {
-    "roleplay_override_reason_missing":
-        "对应评委声明覆盖规则但 override_reason 为空；说明实际覆盖的依据，不改变评分或评级来规避校验。",
-    "roleplay_active_score_missing":
-        "对应评委给出了看多/看空/中性立场但缺少有效的 0–100 数值评分 score；请补全有限数值 score（若因数据缺失/证据不足弃评请使用 signal='skip' 与对应的 abstention_category）。",
-    "roleplay_rationale_grounding_missing":
-        ("对应评委的理由未通过事实依据检查；引用已有冻结事实、明确数据缺口或合法弃评依据，"
-         "不编造数字，不改变评分或评级来规避校验。"),
-}
 
 
 class AgentRoleplayVote(BaseModel):
@@ -150,25 +142,55 @@ class Persona:
     is_flagship: bool
 
     def prompt_block(self) -> str:
-        status = "flagship（YAML 优先于规则 headline）" if self.is_flagship else "stub（规则结果优先，禁止扩写历史言论）"
+        status = (
+            prompts.TEMPLATES["flagship"]
+            if self.is_flagship
+            else prompts.TEMPLATES["stub"]
+        )
         sections = [
-            f"## {self.name} ({self.investor_id}) · Group {self.group} · {status}",
-            f"流派: {self.school or '未标注'}",
+            prompts.TEMPLATES["persona_title"].format(
+                name=self.name,
+                investor=self.investor_id,
+                group=self.group,
+                status=status,
+            ),
+            prompts.TEMPLATES["persona_school"].format(school=self.school or "未标注"),
         ]
         if self.philosophy:
-            sections.append(f"理念: {self.philosophy.strip()[:800]}")
+            sections.append(
+                prompts.TEMPLATES["persona_philosophy"].format(
+                    value=self.philosophy.strip()[:800]
+                )
+            )
         if self.key_metrics:
-            sections.append("关键指标:\n" + "\n".join(f"- {item}" for item in self.key_metrics[:8]))
+            sections.append(
+                prompts.TEMPLATES["persona_metrics"].format(
+                    value="\n".join(f"- {item}" for item in self.key_metrics[:8]),
+                )
+            )
         if self.avoids:
-            sections.append("回避条件:\n" + "\n".join(f"- {item}" for item in self.avoids[:6]))
+            sections.append(
+                prompts.TEMPLATES["persona_avoids"].format(
+                    value="\n".join(f"- {item}" for item in self.avoids[:6]),
+                )
+            )
         if self.a_share_view:
-            sections.append(f"A股视角: {self.a_share_view.strip()[:600]}")
+            sections.append(
+                prompts.TEMPLATES["persona_market"].format(
+                    value=self.a_share_view.strip()[:600]
+                )
+            )
         if self.voice:
-            sections.append(f"表达风格: {self.voice.strip()[:500]}")
+            sections.append(
+                prompts.TEMPLATES["persona_voice"].format(
+                    value=self.voice.strip()[:500]
+                )
+            )
         if self.famous_positions:
             sections.append(
-                "历史材料（只可表述为 persona 文件记载，不能推断当前持仓）:\n"
-                + "\n".join(f"- {item}" for item in self.famous_positions[:5])
+                prompts.TEMPLATES["persona_history"].format(
+                    value="\n".join(f"- {item}" for item in self.famous_positions[:5]),
+                )
             )
         return "\n".join(sections)
 
@@ -310,17 +332,24 @@ def apply_deep_agent_roleplay(
                 notify_group(label, cache_hit=True, cache_reason=cache_reason)
                 continue
         if prior:
-            user_prompt += "\nOUTPUT_REPAIR=" + json.dumps(prior, ensure_ascii=False)
+            user_prompt += prompts.TEMPLATES["roleplay_repair"].format(
+                feedback=json.dumps(prior, ensure_ascii=False)
+            )
             # The old votes.N/value_error pair cannot identify which custom
             # obligation failed. Explain only codes emitted by our validators;
             # unknown/legacy failures are not retrospectively guessed.
-            hints = list(dict.fromkeys(
-                _ROLEPLAY_REPAIR_HINTS[reason["code"]]
-                for reason in prior.get("validation_reasons", [])
-                if isinstance(reason, dict) and reason.get("code") in _ROLEPLAY_REPAIR_HINTS
-            ))
+            hints = list(
+                dict.fromkeys(
+                    prompts.ROLEPLAY_REPAIR_HINTS[reason["code"]]
+                    for reason in prior.get("validation_reasons", [])
+                    if isinstance(reason, dict)
+                    and reason.get("code") in prompts.ROLEPLAY_REPAIR_HINTS
+                )
+            )
             if hints:
-                user_prompt += "\n定向修复说明：\n" + "\n".join(hints)
+                user_prompt += prompts.TEMPLATES["roleplay_hints"].format(
+                    hints="\n".join(hints)
+                )
         pending_batches.append((label, group_votes, user_prompt, cache_path))
     ordered_batches = sorted(pending_batches, key=lambda item: -len(item[1]))
     with ThreadPoolExecutor(
@@ -496,36 +525,33 @@ def _batch_user_prompt(
         )
     assignment = ""
     if include_assignment:
-        assignment = (
-            "本调用只处理当前子组，你不是主控；原生参考文档中的全流程和旧人数仅为背景。"
-            "以下 ROLEPLAY_ASSIGNMENT 来自本次原生评委表，是唯一成员清单；"
-            "每个 ID 恰好一次，不增加、不省略，votes 数组长度必须等于 required_investor_count。"
-            "观点、评分和是否 skip 仍按原生规则与冻结事实判断；合法 skip 席位也保留，不编造判断。\n"
-            "ROLEPLAY_ASSIGNMENT=" + json.dumps({
-                "group": group_label.split("·", 1)[0].strip(),
-                "required_investor_ids": [str(vote["investor_id"]) for vote in votes],
-                "required_investor_count": len(votes),
-            }, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n\n"
+        assignment = prompts.TEMPLATES["roleplay_assignment"].format(
+            assignment=json.dumps(
+                {
+                    "group": group_label.split("·", 1)[0].strip(),
+                    "required_investor_ids": [
+                        str(vote["investor_id"]) for vote in votes
+                    ],
+                    "required_investor_count": len(votes),
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
         )
-    return (
-        f"负责分组：{group_label}\n\n" + assignment +
-        "逐一扮演下面列出的每位评委。规则引擎只是可审计参考，不是最终判断。"
-        "flagship 必须优先遵守 YAML persona 的 key_metrics、avoids 与 voice；stub 只能依据规则和已给数据，"
-        "不得编造公开言论、当前持仓或未提供的事实。非 A 股标的对游资应 skip。"
-        "signal 仅可取 bullish / bearish / neutral / skip 四种；非 skip 必须给出 0-100 有限数值 score；"
-        "因数据缺失或证据不足弃评时必须使用 signal='skip'、score=null，并在 abstention_category 中准确填写 "
-        "missing_data（数据缺失）或 unverified_data（证据未核验）等原生枚举，同时填写 skip_reason 与 required_evidence。"
-        "每个 headline 必须引用一个具体数字、已观测事实或明确的数据缺口；reasoning 必须说明其方法论如何作用于这些证据。"
-        "若覆盖规则结论，override_rule_engine=true 且给出 override_reason。"
-        "必须且只能返回本组每个 investor_id 一次。\n\n"
-        "PERSONAS:\n" + "\n\n".join(persona_blocks)
-        + "\n原始 YAML 优先；无 YAML 的评委依照原生台词库与规则。以下静态历史资料不能证明当前或目标历史日持仓，"
-        "不得把台词模板当成本股事实或强制照抄；真实持仓/言论只有冻结证据支持时才能断言。\n"
-        + "PINNED_PERSONA_CONTEXT="
-        + json.dumps(pinned_persona_context([str(row.get("investor_id") or "") for row in votes]),
-                     ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        + "\n\nRULE_ENGINE_REFERENCE:\n"
-        + json.dumps(rule_reference, ensure_ascii=False, sort_keys=True)
+    return prompts.TEMPLATES["roleplay_user"].format(
+        group=group_label,
+        assignment=assignment,
+        personas="\n\n".join(persona_blocks),
+        context=json.dumps(
+            pinned_persona_context(
+                [str(row.get("investor_id") or "") for row in votes]
+            ),
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ),
+        rules=json.dumps(rule_reference, ensure_ascii=False, sort_keys=True),
     )
 
 
@@ -533,23 +559,34 @@ def _system_prompt(snapshot_json: str, *, research_context: dict[str, Any] | Non
                    raw: dict[str, Any] | None = None) -> str:
     research_prompt = ""
     if research_context:
-        research_prompt = (
-            "以下是Task2.5实际输出；结论、关联和影响估计是研究推断，不是新增原始事实。"
-            "结合本人的方法论审查其因果、引用及未知披露，不照抄、不把部分研究说成已完成。"
-            "不得将估计数字写回真实特征、原生规则分或交易计划。\n"
-            "EXECUTED_QUALITATIVE_RESEARCH_CONTEXT="
-            + json.dumps(research_context, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-            + "\n"
+        research_prompt = prompts.TEMPLATES["roleplay_research"].format(
+            research=json.dumps(
+                research_context,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
         )
-    raw_prompt = ("FROZEN_RAW_SUMMARY=" + json.dumps(roleplay_raw_summary(raw),
-        ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n") if raw is not None else ""
-    return (
-        "你是 UZI 完整 Agent 工作流的投资者角色评审执行器。使用下方冻结原始摘要、真实特征、已执行研究和 persona/规则参考。"
-        "缺失数据必须写成缺口，禁止补值、禁止把历史 persona 材料当成当前持仓，禁止输出真人投资建议。"
-        "同一研究的所有分组共用本 system message，保持字节级稳定。\n"
-        f"UZI_SOURCE_COMMIT={LATEST_UZI_SOURCE_COMMIT}\n"
-        f"{native_agent_protocol('roleplay')}{research_prompt}{raw_prompt}"
-        f"FROZEN_FEATURE_SNAPSHOT={snapshot_json}"
+    raw_prompt = (
+        (
+            prompts.TEMPLATES["roleplay_raw"].format(
+                raw=json.dumps(
+                    roleplay_raw_summary(raw),
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ),
+            )
+        )
+        if raw is not None
+        else ""
+    )
+    return prompts.TEMPLATES["roleplay_system"].format(
+        commit=LATEST_UZI_SOURCE_COMMIT,
+        protocol=native_agent_protocol("roleplay"),
+        research=research_prompt,
+        raw=raw_prompt,
+        snapshot=snapshot_json,
     )
 
 

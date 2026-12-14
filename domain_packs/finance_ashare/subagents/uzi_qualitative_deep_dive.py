@@ -28,6 +28,7 @@ from pydantic import (
     model_validator,
 )
 
+from domain_packs.finance_ashare import prompt_templates as prompts
 from domain_packs.finance_ashare.subagents.uzi_agent_roleplay import (
     LATEST_UZI_SOURCE_COMMIT,
 )
@@ -58,21 +59,7 @@ _QUALITATIVE_STAGE_CACHE_SCHEMA_VERSION = "uzi-3.9.4-qualitative-stage-v9-bound-
 
 # Shared by report research and data-center research; this explains provenance
 # without introducing a new validator or a verbatim-quote research contract.
-QUALITATIVE_SOURCE_ATTRIBUTION_RULES = (
-    "\nRESEARCH_SOURCE_ATTRIBUTION_V1\n"
-    "raw/已有快照是固定采集结果，可以参与分析；保留其 source/error/_timeout 等来源与质量含义，"
-    "不能借用相邻文档的 URL 充当其来源。"
-    "allowed_urls 仅表示可引用目录，不代表其中任一文档支持任一 finding。"
-    "有原文支持的事实可以转述，不要求逐字引用；推断应写明依据、条件与无法量化的限制，不能冒充原文事实。"
-    '事实本身缺少可核实依据时，source="unknown"，把缺口解释放在 finding，'
-    "不在 source 中追加缺口说明，不附无关 URL，不编造抓取日期；没有来源时 url/retrieved_at 用 null。"
-    "凡是没有本次冻结归档 http(s):// 原文链接（url 为 null）的条目，source 必须严格填 \"unknown\"，"
-    "严禁把 Tushare/AkShare/东方财富/券商或接口名称填进无 URL 条目的 source。"
-    "提供者未知但文档确有支持的事实，仍可使用 source=unknown 并引用该文档的真实绑定 URL 和归档日期。"
-    "无 URL 的 unknown 只披露缺口，不能充当有效事实引用或无风险结论。"
-    "同一 URL 可以支持不同事实，不得为满足证据数量要求补造关联或重复同一 finding。"
-    "严格按 JSON Schema 返回单个纯 JSON 对象，禁止 Markdown 代码块围栏、额外说明文字或任何 Schema 未定义字段（严禁输出 *_omitted 等额外键）。\n"
-)
+QUALITATIVE_SOURCE_ATTRIBUTION_RULES = prompts.TEMPLATES["source_attribution"]
 
 _DIMENSION_TYPES: dict[str, tuple[str, ...]] = {
     "3_macro": ("macro",),
@@ -262,42 +249,35 @@ def apply_qualitative_deep_dive(
             errors=["agent_os_llm_provider_unavailable"],
             evidence_bundle=evidence_bundle,
         )
-    system_prompt = (
-        "你是 UZI 完整 Agent 工作流的六维定性研究执行器。已核实结论只能引用本次输入包里的 URL 和事实；"
-        "禁止补造来源、补造数字或把爬虫片段直接改写成无引用结论。每维至少两条证据，"
-        "同一真实 URL 中不同 finding 可以分别引用，重复同一 finding 不能凑数。"
-        f"{QUALITATIVE_SOURCE_ATTRIBUTION_RULES}"
-        "证据缺口不是启动分析的门槛：完成可完成的研判并披露未知项。"
-        "报告阶段不联网补采，仅正常调用模型分析固定输入；最终是否可交付由输出质量门判断。"
-        "当前资料是本次研究工作版，不是永久不可扩展的白名单。"
-        "尚未归档的新来源不能冒充本轮已核实证据；宿主会将此类公开 URL 列为待核实补证请求，"
-        "由用户显式启动数据中心归档后，用新输入版本继续研究，不覆盖旧版。"
-        "并明确跨域因果链。三个分析组共用同一冻结证据前缀。\n"
-        "FROZEN_COMPANY_CONTEXT 是本次固定公司的身份、日期及已有事实背景，所有组均可读取；"
-        "shared_native_transport 按内容 hash 保存重复的原生顶层信息，"
-        "materialized_transport_view.native_transport_refs 关联其原快照，引用不是缺失值；"
-        "native_data_field_refs 把与原生 data 完全相同的平铺字段关联到本快照 facts 内的原路径，"
-        "按路径数组读取完整值；类型不同或内容冲突的两份值仍各自保留，引用不是未知值。"
-        "normalized_payload 的 hash 仅标识留存的宿主审计载荷，不是新增研究事实。"
-        "cutoff_at 为 null 时精确截止未提供，不得把当前时刻或日末捏造为截止。"
-        "FROZEN_STOCK_DOCUMENTS 中的同股固定原文允许跨维引用不同事实；维度归属不是文档引用门禁。"
-        "引用的 retrieved_at 使用该原文 archive_bindings 中的 observed_at，"
-        "优先返回 archive_bindings 中明确的 evidence_id；宿主按该唯一冻结绑定填入 url 和 retrieved_at，"
-        "这两个元数据字段可返回 null，不必重抄。不能选择未知 ID；同 URL 存在多个归档绑定时必须指定 ID。"
-        "published_at 是原文发布日期，不能把相邻快照时间或当前时间冒充原文获取时间；"
-        "未提供的时间保持未知，不编造。多个归档绑定分别列明，不混合不同来源的时间与正文。"
-        "其中保留的是全部已冻结材料化文本，不保证归档包含原始文档全文；"
-        "保留原文页码与截断边界，不得把可见片段中的未披露外推为整份文件或历年均无相关事项。"
-        "\n"
-        f"UZI_SOURCE_COMMIT={LATEST_UZI_SOURCE_COMMIT}\n"
-        + (READER_INSTRUCTIONS + "\nFROZEN_CORPUS=" + json.dumps(corpus.identity, sort_keys=True)
-           + _compact_frozen_reader_hints(corpus, evidence_bundle)
-           if corpus is not None else "FROZEN_COMPANY_CONTEXT="
-        + json.dumps(company_context, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        + "\nFROZEN_STOCK_DOCUMENTS="
-        + json.dumps(stock_documents, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        + "\nFROZEN_EVIDENCE_BUNDLE="
-        + json.dumps(evidence_bundle, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+    system_prompt = prompts.TEMPLATES["research_system"].format(
+        attribution=QUALITATIVE_SOURCE_ATTRIBUTION_RULES,
+        commit=LATEST_UZI_SOURCE_COMMIT,
+        evidence=prompts.TEMPLATES["research_reader"].format(
+            instructions=READER_INSTRUCTIONS,
+            identity=json.dumps(corpus.identity, sort_keys=True),
+            hints=_compact_frozen_reader_hints(corpus, evidence_bundle),
+        )
+        if corpus is not None
+        else prompts.TEMPLATES["research_inline"].format(
+            context=json.dumps(
+                company_context,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
+            documents=json.dumps(
+                stock_documents,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
+            evidence=json.dumps(
+                evidence_bundle,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
+        ),
     )
     completed: list[QualitativeGroupResult] = []
     read_audits = {}
@@ -741,11 +721,15 @@ def _compact_frozen_reader_hints(
             break
         inline_rows = candidate_inline
     inline_suffix = (
-        "\nFROZEN_INLINE_SHORT_DOCS=" + json.dumps(inline_rows, ensure_ascii=False, separators=(",", ":"))
+        prompts.TEMPLATES["inline_docs"].format(
+            documents=json.dumps(inline_rows, ensure_ascii=False, separators=(",", ":")),
+        )
         if inline_rows
         else ""
     )
-    return f"\nFROZEN_CATALOG_INDEX={catalog_json}\nFROZEN_ALLOWED_URLS_BY_DIM={urls_json}{inline_suffix}"
+    return prompts.TEMPLATES["catalog"].format(
+        catalog=catalog_json, urls=urls_json, inline=inline_suffix
+    )
 
 
 def _group_user_prompt(
@@ -763,51 +747,41 @@ def _group_user_prompt(
         Path(__file__).resolve().parents[1]
         / "vendor/uzi_3_9_2/skill/references/task2.5-qualitative-deep-dive.md"
     ).read_text(encoding="utf-8")
-    prompts = {
-        "A · Macro-Policy": "分析增长/通胀/利率/流动性向公司与行业的传导，以及政策目标、实施工具、受益与约束。",
-        "B · Industry-Events": "分析行业生命周期、供需和竞争格局，并区分公告/事件的时间、确定性与财务传导。",
-        "C · Cost-Transmission": "从已识别原材料映射到相关期货，分析成本变动、价格传导、毛利率时滞与对冲条件。",
-    }
     repair_instruction = ""
     if repair_feedback:
-        repair_instruction = (
-            "\nUZI_REPAIR_FEEDBACK="
-            + json.dumps(repair_feedback, ensure_ascii=False, separators=(",", ":"))
-            + "\n这是上一轮 suggested_fix 对应的机械校验错误。逐条修正；"
-            "已核实引用的 evidence.url 必须逐字等于本次证据 allowed_urls 中的一个值（包括本股固定原文的跨维复用），"
-            "禁止改造 URL 或把不支持该结论的旧来源替换上去。确需新资料的 URL 仅作为待核实线索，"
-            "标明 source=unknown 并解释补证需求；宿主不会将其计入有效证据，而会交给显式数据中心补证。"
+        repair_instruction = prompts.TEMPLATES["research_repair"].format(
+            feedback=json.dumps(
+                repair_feedback, ensure_ascii=False, separators=(",", ":")
+            ),
         )
-    return (
-        f"负责分组：{group_label}\n"
-        # DC wraps this native research result alongside separately authorized
-        # fact proposals. Restrict that nested result, not the whole response.
-        f"{'research.dimensions ' if workflow == 'data_center' else ''}必须且只能返回维度 {list(dimensions)}。{prompts[group_label]}"
-        "每维 evidence 至少两条，已核实引用的 URL 原样取自本次输入包，不要求两个不同 URL；"
-        "同 URL 可以支持不同 finding，但相同 finding 不得重复。六维总体需要至少三条跨域 associations，"
-        "本组尽量提供至少一条有依据的因果链；缺失事实只能标 source=unknown 并明确说明，"
-        "无 URL 的 unknown 会单列缺口披露，不能算作每维要求的两条有效引用；"
-        "凡是 url 为 null（没有本次冻结归档 http(s):// 链接）的条目，source 必须严格写 \"unknown\"，不可写数据源或机构名；"
-        "必须只输出单个合法纯 JSON 对象，禁止 Markdown 围栏与任何 Schema 未定义的额外字段；"
-        "不虚构 URL、时间或数字；未验证的传导只能写条件分析及无法量化的限制。\n"
-        + repair_instruction
-        + "\n原生方法论全文如下。回答本组每个必答问题；其他组用于跨域关联。"
-        "其中资料发现、浏览和归档由用户显式启动的数据中心任务负责，"
-        "报告阶段禁止执行其中的联网采集动作，只使用本次固定证据；缺源明确请求补采和新输入版本。"
-        "历史研究中的‘当前/近期’均以本次证据截止时间为准，不引用之后事实。\n"
-        "NATIVE_TASK_2_5_PROTOCOL_BEGIN\n"
-        + protocol
-        + "\nNATIVE_TASK_2_5_PROTOCOL_END\n"
-        + "\n" + native_factcheck_protocol() + "\n"
-        # Report requests already carry the complete six-dimensional bundle
-        # in the shared system prefix. Repeating two dimensions here consumed
-        # the input budget without supplying another fact. Standalone/DC
-        # callers still carry their scoped evidence inline.
-        + ("\n本组证据引用=" + json.dumps({
-            "container": "FROZEN_EVIDENCE_BUNDLE", "dimensions": list(dimensions),
-        }, ensure_ascii=False, sort_keys=True) if shared_evidence else
-           "\n本组证据=" + json.dumps({key: evidence_bundle[key] for key in dimensions},
-                                    ensure_ascii=False, sort_keys=True))
+    return prompts.TEMPLATES["research_user"].format(
+        group=group_label,
+        # Data-center responses nest research alongside separate fact proposals.
+        scope="research.dimensions " if workflow == "data_center" else "",
+        dimensions=list(dimensions),
+        question=prompts.GROUP_QUESTIONS[group_label],
+        repair=repair_instruction,
+        protocol=protocol,
+        facts=native_factcheck_protocol(),
+        # Report groups already have the six dimensions in their system prefix.
+        evidence=prompts.TEMPLATES["shared_evidence"].format(
+            reference=json.dumps(
+                {
+                    "container": "FROZEN_EVIDENCE_BUNDLE",
+                    "dimensions": list(dimensions),
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+            ),
+        )
+        if shared_evidence
+        else prompts.TEMPLATES["group_evidence"].format(
+            evidence=json.dumps(
+                {key: evidence_bundle[key] for key in dimensions},
+                ensure_ascii=False,
+                sort_keys=True,
+            ),
+        ),
     )
 
 
