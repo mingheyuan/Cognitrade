@@ -20,6 +20,9 @@ venv/
 node_modules/
 frontend/dist/
 frontend/.vite/
+frontend-v2/dist/
+frontend-v2/.vite/
+frontend-v2/*.tsbuildinfo
 
 workspace/
 workspace/qdrant_local/

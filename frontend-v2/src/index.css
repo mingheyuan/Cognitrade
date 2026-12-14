@@ -1,0 +1,256 @@
+@import "tailwindcss";
+
+@property --beam-angle {
+  syntax: "<angle>";
+  initial-value: 0deg;
+  inherits: false;
+}
+
+:root,
+html.dark {
+  color-scheme: dark;
+  --bg: #08090c;
+  --surface: #0d1016;
+  --sidebar: #0a0c11;
+  --card: #11151d;
+  --border: rgba(255, 255, 255, 0.085);
+  --card-border: rgba(255, 255, 255, 0.11);
+  --fg: #eef1f7;
+  --muted: #8b95a7;
+  --placeholder: #5c667a;
+  --primary: #5e6ad2;
+  --primary-fg: #ffffff;
+  --chart-2: #22d3ee;
+  --success: #34d399;
+  --warning: #f59e0b;
+  --error: #f43f5e;
+  --spotlight-alpha: 0.14;
+  --specular-top: rgba(255, 255, 255, 0.09);
+  --elevated-shadow: 0 10px 30px -12px rgba(0, 0, 0, 0.65);
+}
+
+html.light {
+  color-scheme: light;
+  --bg: #f6f7fb;
+  --surface: #ffffff;
+  --sidebar: #eef1f7;
+  --card: #ffffff;
+  --border: rgba(15, 23, 42, 0.09);
+  --card-border: rgba(15, 23, 42, 0.11);
+  --fg: #0f172a;
+  --muted: #526075;
+  --placeholder: #8a97ab;
+  --primary: #4f46e5;
+  --primary-fg: #ffffff;
+  --chart-2: #0891b2;
+  --success: #059669;
+  --warning: #d97706;
+  --error: #e11d48;
+  --spotlight-alpha: 0.11;
+  --specular-top: rgba(255, 255, 255, 0.85);
+  --elevated-shadow: 0 10px 28px -12px rgba(15, 23, 42, 0.14);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  min-height: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg);
+  color: var(--fg);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  overflow-x: hidden;
+}
+
+.tabular-mono {
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.linear-surface {
+  background-color: var(--card);
+  border: 1px solid var(--card-border);
+  box-shadow:
+    inset 0 1px 0 0 var(--specular-top),
+    var(--elevated-shadow);
+}
+
+/* Smooth perimeter conic-gradient border beam */
+@keyframes beam-rotate {
+  to {
+    --beam-angle: 360deg;
+  }
+}
+
+.border-beam-ring {
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  padding: 1.25px;
+  pointer-events: none;
+  z-index: 4;
+  background: conic-gradient(
+    from var(--beam-angle),
+    transparent 0deg,
+    transparent 265deg,
+    var(--primary) 305deg,
+    var(--chart-2) 338deg,
+    transparent 360deg
+  );
+  -webkit-mask:
+    linear-gradient(#fff 0 0) content-box,
+    linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(#fff 0 0) content-box,
+    linear-gradient(#fff 0 0);
+  mask-composite: exclude;
+  animation: beam-rotate 3.8s linear infinite;
+}
+
+/* Flowing SVG packet stroke */
+@keyframes flow-dash {
+  from {
+    stroke-dashoffset: 36;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.flow-dash {
+  stroke-dasharray: 6 6;
+  animation: flow-dash 1.35s linear infinite;
+}
+
+/* Hover sheen sweep for TactileButton */
+.btn-sheen {
+  position: relative;
+  overflow: hidden;
+}
+
+.btn-sheen::after {
+  content: "";
+  position: absolute;
+  top: -55%;
+  left: -65%;
+  width: 45%;
+  height: 210%;
+  transform: rotate(22deg);
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.2), transparent);
+  transition: left 480ms cubic-bezier(0.22, 1, 0.36, 1);
+  pointer-events: none;
+}
+
+.btn-sheen:hover:not(:disabled)::after {
+  left: 128%;
+}
+
+@keyframes ripple-ring {
+  from {
+    transform: scale(0);
+    opacity: 0.42;
+  }
+  to {
+    transform: scale(3.2);
+    opacity: 0;
+  }
+}
+
+.ripple-circle {
+  position: absolute;
+  border-radius: 9999px;
+  background-color: rgba(255, 255, 255, 0.28);
+  pointer-events: none;
+  animation: ripple-ring 520ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes flash-positive {
+  0% {
+    background-color: color-mix(in srgb, var(--success) 26%, transparent);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+
+@keyframes flash-negative {
+  0% {
+    background-color: color-mix(in srgb, var(--error) 26%, transparent);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+
+.flash-up {
+  border-radius: 6px;
+  animation: flash-positive 720ms ease-out;
+}
+
+.flash-down {
+  border-radius: 6px;
+  animation: flash-negative 720ms ease-out;
+}
+
+@keyframes pulse-live {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.42;
+    transform: scale(1.36);
+  }
+}
+
+.live-dot {
+  animation: pulse-live 1.9s ease-in-out infinite;
+}
+
+/* Reduced motion override */
+html.reduced-motion *,
+html.reduced-motion *::before,
+html.reduced-motion *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* Subtle scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--muted) 28%, transparent);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--muted) 48%, transparent);
+}
