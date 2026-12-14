@@ -1,0 +1,10 @@
+{
+  "swallowed_broad_except": 77,
+  "broad_except": 399,
+  "or_empty_lines": 2363,
+  "isinstance_guards": 445,
+  "dict_str_any": 2609,
+  "duplicate_helpers": 62,
+  "functions_ge_200": 73,
+  "private_cross_imports": 163
+}
