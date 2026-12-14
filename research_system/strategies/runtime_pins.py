@@ -14,6 +14,9 @@ from research_system.market_data.native_projection import PROJECTION_VERSION
 from research_system.market_data.quant_auxiliary import REPLAY_POLICY
 from research_system.runtime.providers.codex_transport import execution_identity
 
+# Bump when model inputs or outputs change outside the declared templates and schemas.
+BEHAVIOR_VERSION = 1
+
 
 @lru_cache(maxsize=1)
 def deployed_prompt_hash() -> str:
