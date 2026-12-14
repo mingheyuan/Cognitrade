@@ -104,6 +104,10 @@ export function useMarketDataCenter(
   const [selectedSnapshot, setSelectedSnapshot] = useState<SnapshotDetail | null>(null)
   const [jobs, setJobs] = useState<PageResult<CollectionJob>>(emptyPage)
   const [jobDetails, setJobDetails] = useState<Record<string, CollectionJob>>({})
+  const jobDetailsRef = useRef<Record<string, CollectionJob>>({})
+  useEffect(() => {
+    jobDetailsRef.current = jobDetails
+  }, [jobDetails])
   const [bundles, setBundles] = useState<PageResult<MarketDataBundle>>(emptyPage)
   const [selectedBundle, setSelectedBundle] = useState<MarketDataBundle | null>(null)
   const [providers, setProviders] = useState<PageResult<MarketDataProvider>>(emptyPage)
@@ -268,6 +272,8 @@ export function useMarketDataCenter(
         offset: 0,
       }, signal)
       setJobs(page)
+      const currentDetails = jobDetailsRef.current
+      const staleDetailIds: string[] = []
       setJobDetails((current) => {
         let changed = false
         const next = { ...current }
@@ -283,6 +289,40 @@ export function useMarketDataCenter(
         }
         return changed ? next : current
       })
+      for (const summary of page.items) {
+        const detail = currentDetails[summary.job_id]
+        if (!detail) continue
+        const hasStaleActiveTask = (detail.tasks || []).some((task) => isActiveCollectionJob(task.status))
+        const summaryChanged = (
+          summary.status !== detail.status
+          || summary.completed_at !== detail.completed_at
+          || summary.freeze_status !== detail.freeze_status
+          || summary.progress.completed !== detail.progress.completed
+          || summary.task_summary?.active !== detail.task_summary?.active
+          || summary.task_summary?.retryable_failed !== detail.task_summary?.retryable_failed
+        )
+        if (!silent || isActiveCollectionJob(summary.status) || isActiveCollectionJob(detail.status) || summaryChanged || hasStaleActiveTask) {
+          staleDetailIds.push(summary.job_id)
+        }
+      }
+      if (staleDetailIds.length && !signal?.aborted) {
+        const settled = await Promise.allSettled(
+          staleDetailIds.map((jobId) => api.getJob(jobId, signal)),
+        )
+        if (!signal?.aborted) {
+          setJobDetails((current) => {
+            let changed = false
+            const next = { ...current }
+            settled.forEach((outcome, idx) => {
+              if (outcome.status === 'fulfilled') {
+                next[staleDetailIds[idx]] = outcome.value
+                changed = true
+              }
+            })
+            return changed ? next : current
+          })
+        }
+      }
     } catch (loadError) {
       if (!signal?.aborted) setError(displayError(loadError))
     } finally {
@@ -438,26 +478,39 @@ export function useMarketDataCenter(
       && job.end_date >= urlState.as_of_date) || null
   }, [jobs.items, resolvedAssetFamily, resolvedInstrument, urlState.as_of_date])
 
+  const hasPublishedBundle = Boolean(
+    coverage?.latest_bundle
+    && coverage.latest_bundle.status === 'published'
+    && !coverage.counts.conflict,
+  )
   const coverageCanGenerate = Boolean(
     coverage?.report_ready || coverage?.report_generatable,
   )
+  const fundFrozenReady = Boolean(
+    hasPublishedBundle
+    && latestFundJob?.freeze_status === 'frozen'
+    && latestFundJob?.parent_bundle_id
+    && latestFundJob.expanded_holdings.length === 10,
+  )
   const canFreezeReport = Boolean((resolvedAssetFamily === 'equity'
-    ? coverageCanGenerate && coverage?.latest_bundle
-    : coverage?.report_ready && (latestFundJob?.freeze_status === 'frozen' && latestFundJob?.parent_bundle_id
-      && latestFundJob.expanded_holdings.length === 10
-    )))
+    ? (coverageCanGenerate || hasPublishedBundle) && coverage?.latest_bundle
+    : (coverage?.report_ready || fundFrozenReady) && fundFrozenReady
+  ))
 
   const freezeBlockReason = useMemo(() => {
     if (!resolvedInstrument || !resolvedAssetFamily) return '请先解析一个受支持的股票或基金'
-    if (!(coverage?.report_ready || (resolvedAssetFamily === 'equity' && coverage?.report_generatable))) return resolvedAssetFamily === 'fund'
-      ? '基金持仓披露槽尚未完成'
-      : '仍有动态契约槽未就绪、过期或存在冲突'
-    if (resolvedAssetFamily === 'equity') return coverage?.latest_bundle ? '' : '采集数据仍是草稿，请在采集任务中确认冻结 Bundle'
+    if (resolvedAssetFamily === 'equity') {
+      if (hasPublishedBundle) return ''
+      if (!coverageCanGenerate) return '仍有动态契约槽未就绪、过期或存在冲突'
+      return coverage?.latest_bundle ? '' : '采集数据仍是草稿，请在采集任务中确认冻结 Bundle'
+    }
+    if (fundFrozenReady) return ''
+    if (!coverage?.report_ready) return '基金持仓披露槽尚未完成'
     if (!latestFundJob) return '尚未创建该日期的基金前十大持仓采集任务'
     if (latestFundJob.freeze_status !== 'frozen' || !latestFundJob.parent_bundle_id) return '组合数据仍是草稿，请在采集任务中确认冻结 Bundle'
     if (latestFundJob.expanded_holdings.length !== 10) return `持仓只落库了 ${latestFundJob.expanded_holdings.length}/10 只股票`
     return ''
-  }, [coverage?.latest_bundle, coverage?.report_generatable, coverage?.report_ready, latestFundJob, resolvedAssetFamily, resolvedInstrument])
+  }, [coverage?.latest_bundle, coverage?.report_ready, coverageCanGenerate, fundFrozenReady, hasPublishedBundle, latestFundJob, resolvedAssetFamily, resolvedInstrument])
 
   const refreshAfterCollectionAction = useCallback(async (jobId: string) => {
     await Promise.all([
@@ -594,11 +647,22 @@ export function useMarketDataCenter(
         if (resolvedAssetFamily === 'fund' && !latestFundJob?.parent_bundle_id) {
           throw new Error('基金持仓父 Bundle 尚未冻结，不能创建前十大股票组合报告输入。')
         }
+        const rawCutoff = urlState.cutoff === 'eod'
+          ? coverage?.cutoff_at
+          : urlState.cutoff === 'now'
+            ? undefined
+            : urlState.cutoff
+        const cutoffMs = rawCutoff ? Date.parse(rawCutoff) : Number.NaN
+        const evaluationAt = (
+          urlState.cutoff === 'eod' && Number.isFinite(cutoffMs) && cutoffMs > Date.now()
+            ? undefined
+            : rawCutoff || undefined
+        )
         return api.createReportManifest({
           symbol: resolvedAssetFamily === 'fund' ? resolvedInstrument.code : resolvedInstrument.symbol,
           market: resolvedInstrument.market,
           as_of_date: urlState.as_of_date,
-          evaluation_at: coverage?.cutoff_at,
+          evaluation_at: evaluationAt,
           profile,
           asset_family: resolvedAssetFamily,
           fund_bundle_id: latestFundJob?.parent_bundle_id || undefined,

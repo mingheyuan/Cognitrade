@@ -42,31 +42,31 @@ const emptyHolding = (): HoldingDraft => ({
 })
 
 const stockMethods = [
-  { id: 'analyze_stock', intent: 'uzi_analyze_stock', label: '完整个股分析', description: 'UZI 原生 Stage 1–4、机械自审与严格报告门。', icon: BrainCircuit },
-  { id: 'quick_scan', intent: 'quick_scan', label: '股票速判', description: '独立执行 1/2/10/18 四维、10 席评审，只产出 Markdown。', icon: Gauge },
-  { id: 'panel_only', intent: 'uzi_panel_only', label: '独立评审团', description: '单独运行 UZI 原生规则评审团，不生成完整报告。', icon: Bot },
-  { id: 'scan_trap', intent: 'uzi_scan_trap', label: '杀猪盘扫描', description: '独立核验 UZI 八类推广、操纵与舆情风险信号。', icon: AlertCircle },
-  { id: 'dcf', intent: 'uzi_dcf', label: 'DCF 估值', description: 'UZI 原生两阶段现金流折现与敏感性表。', icon: TrendingUp },
-  { id: 'comps', intent: 'uzi_comps', label: '可比公司', description: 'UZI 原生同行倍数、分位与隐含价格。', icon: Scale },
-  { id: 'ai_readiness', intent: 'uzi_ai_readiness', label: 'AI 就绪度', description: '核验产业链、真实需求与不可替代性三道证据门。', icon: Bot },
-  { id: 'earnings_preview', intent: 'uzi_earnings_preview', label: '财报前瞻', description: '调用 UZI 原生财报前瞻方法。', icon: TrendingUp },
-  { id: 'model_update', intent: 'uzi_model_update', label: '模型更新', description: '只接受显式新假设，不执行上游演示模式。', icon: BrainCircuit },
-  { id: 'three_statement', intent: 'uzi_three_statement_method', label: '三表联动', description: '完整填写 UZI 原生 11 项预测参数后计算。', icon: BrainCircuit },
-  { id: 'quick_lbo', intent: 'uzi_lbo', label: '快速 LBO', description: '要求真实 EBITDA 与完整原生交易参数。', icon: Scale },
-  { id: 'accretion_dilution', intent: 'uzi_accretion_dilution_method', label: '并购增厚摊薄', description: '基于显式标的与交易参数计算备考 EPS。', icon: ArrowRightLeft },
-  { id: 'segmental', intent: 'uzi_segmental_model', label: '分部模型', description: '先发现真实披露骨架，再补充假设并校验。', icon: Gauge },
-  { id: 'initiation_report', intent: 'uzi_initiate', label: '首次覆盖', description: '调用 UZI 原生首次覆盖产物。', icon: Database },
-  { id: 'earnings_review', intent: 'uzi_earnings', label: '财报解读', description: '调用 UZI 原生财报解读产物。', icon: TrendingUp },
-  { id: 'catalyst_calendar', intent: 'uzi_catalysts', label: '催化剂日历', description: '仅将有明确日期的事件纳入可执行日历。', icon: Play },
-  { id: 'thesis_tracker', intent: 'uzi_thesis', label: '投资逻辑追踪', description: '追踪增长、现金生成与估值证据柱。', icon: BrainCircuit },
-  { id: 'quantitative_screen', intent: 'uzi_screen', label: '量化筛选', description: '运行 UZI 原生五类选股标准。', icon: Gauge },
-  { id: 'morning_note', intent: 'uzi_morning_note_method', label: '晨报', description: '调用 UZI 原生研究晨报。', icon: TrendingUp },
-  { id: 'sector_review', intent: 'uzi_sector_review_method', label: '行业综述', description: '调用 UZI 原生行业综述方法。', icon: Database },
-  { id: 'ic_memo', intent: 'uzi_ic_memo', label: '投委会备忘录', description: '汇总证据与风险，最终决策保留人工复核。', icon: Database },
-  { id: 'porter_bcg', intent: 'uzi_porter_bcg_method', label: '竞争格局', description: '调用 UZI 原生 Porter / BCG 分析。', icon: Scale },
-  { id: 'dd_checklist', intent: 'uzi_dd', label: '尽调清单', description: '调用 UZI 原生尽调清单。', icon: CheckCircle2 },
-  { id: 'unit_economics', intent: 'uzi_unit_economics_method', label: '单位经济', description: '需显式接受 UZI 原生代理假设。', icon: Gauge },
-  { id: 'value_creation_plan', intent: 'uzi_value_creation_plan_method', label: '价值创造计划', description: '需显式接受 UZI 原生代理假设。', icon: TrendingUp },
+  { id: 'analyze_stock', intent: 'uzi_analyze_stock', label: '完整个股分析', description: 'Stage 1–4 深度研报与严格审核', icon: BrainCircuit },
+  { id: 'quick_scan', intent: 'quick_scan', label: '股票速判', description: '四维快检与 10 席快速评审', icon: Gauge },
+  { id: 'panel_only', intent: 'uzi_panel_only', label: '独立评审团', description: '多角色规则评审，不产出长报告', icon: Bot },
+  { id: 'scan_trap', intent: 'uzi_scan_trap', label: '杀猪盘扫描', description: '核验推广、操纵与舆情风险', icon: AlertCircle },
+  { id: 'dcf', intent: 'uzi_dcf', label: 'DCF 估值', description: '两阶段现金流折现与敏感性表', icon: TrendingUp },
+  { id: 'comps', intent: 'uzi_comps', label: '可比公司', description: '同行倍数、分位与隐含估值', icon: Scale },
+  { id: 'ai_readiness', intent: 'uzi_ai_readiness', label: 'AI 就绪度', description: '产业链、需求与壁垒三道核验', icon: Bot },
+  { id: 'earnings_preview', intent: 'uzi_earnings_preview', label: '财报前瞻', description: '业绩预期与关键观察指标', icon: TrendingUp },
+  { id: 'model_update', intent: 'uzi_model_update', label: '模型更新', description: '按显式新假设更新盈利模型', icon: BrainCircuit },
+  { id: 'three_statement', intent: 'uzi_three_statement_method', label: '三表联动', description: '填写 11 项预测参数驱动三表', icon: BrainCircuit },
+  { id: 'quick_lbo', intent: 'uzi_lbo', label: '快速 LBO', description: '杠杆收购回报与债务测算', icon: Scale },
+  { id: 'accretion_dilution', intent: 'uzi_accretion_dilution_method', label: '并购增厚摊薄', description: '交易结构与备考 EPS 测算', icon: ArrowRightLeft },
+  { id: 'segmental', intent: 'uzi_segmental_model', label: '分部模型', description: '按业务分部拆解收入与利润', icon: Gauge },
+  { id: 'initiation_report', intent: 'uzi_initiate', label: '首次覆盖', description: '生成首次覆盖研究报告', icon: Database },
+  { id: 'earnings_review', intent: 'uzi_earnings', label: '财报解读', description: '拆解财报超预期与边际变化', icon: TrendingUp },
+  { id: 'catalyst_calendar', intent: 'uzi_catalysts', label: '催化剂日历', description: '梳理明确日期的关键事件节点', icon: Play },
+  { id: 'thesis_tracker', intent: 'uzi_thesis', label: '投资逻辑追踪', description: '追踪增长、现金流与估值证据', icon: BrainCircuit },
+  { id: 'quantitative_screen', intent: 'uzi_screen', label: '量化筛选', description: '按五类因子标准执行筛选', icon: Gauge },
+  { id: 'morning_note', intent: 'uzi_morning_note_method', label: '晨报', description: '生成盘前核心要点晨报', icon: TrendingUp },
+  { id: 'sector_review', intent: 'uzi_sector_review_method', label: '行业综述', description: '行业景气度与格局全景梳理', icon: Database },
+  { id: 'ic_memo', intent: 'uzi_ic_memo', label: '投委会备忘录', description: '汇总核心证据与风险供复核', icon: Database },
+  { id: 'porter_bcg', intent: 'uzi_porter_bcg_method', label: '竞争格局', description: 'Porter 五力与 BCG 矩阵分析', icon: Scale },
+  { id: 'dd_checklist', intent: 'uzi_dd', label: '尽调清单', description: '生成核心尽职调查核验项', icon: CheckCircle2 },
+  { id: 'unit_economics', intent: 'uzi_unit_economics_method', label: '单位经济', description: '单客 / 单品盈利模型拆解', icon: Gauge },
+  { id: 'value_creation_plan', intent: 'uzi_value_creation_plan_method', label: '价值创造计划', description: '投后运营与价值提升路线图', icon: TrendingUp },
 ] as const
 
 const methodArtifactTypes = [
@@ -195,9 +195,9 @@ export function UziMethods({ onOpenRun }: UziMethodsProps) {
     <main className="finance-page uzi-methods-page">
       <section className="finance-hero uzi-methods-hero">
         <div>
-          <span className="section-kicker">UZI 3.9.2 · COMPLETE METHODS · PACK NATIVE</span>
+          <span className="section-kicker">UZI 3.9.4 · COMPLETE METHODS · PACK NATIVE</span>
           <h1>专项研究与组合方法</h1>
-          <p>方法运行在 Agent OS / DomainPack 内；缺失观测只形成数据缺口，模型情景和策略目标单独标记为假设。</p>
+          <p>按个股或组合运行 UZI 原生估值与诊断方法。</p>
         </div>
         {selectedRunId && <button className="secondary-button" onClick={() => onOpenRun(selectedRunId)}><Database size={15} />打开当前证据链</button>}
       </section>
@@ -268,7 +268,7 @@ export function UziMethods({ onOpenRun }: UziMethodsProps) {
 
         <section className="uzi-result-card">
           <header><div><span className="section-kicker">ACTIVE ARTIFACT</span><h2>专项结果</h2></div>{result && <span className={`quality-pill quality-pill--${String(asRecord(result.content).quality_status || 'data_gap')}`}>{qualityLabel(String(asRecord(result.content).quality_status || 'data_gap'))}</span>}</header>
-          {result ? <Tier1Result artifact={result} /> : <div className="uzi-empty"><Gauge size={24} /><strong>暂无专项 Artifact</strong><p>运行上方方法后，这里会展示结构化证据、覆盖率、贡献或漂移，不直接展示原始 JSON。</p></div>}
+          {result ? <Tier1Result artifact={result} /> : <div className="uzi-empty"><Gauge size={24} /><strong>暂无专项结果</strong><p>在左侧选择方法并运行后，在此查看结构化输出。</p></div>}
         </section>
       </div>
       <MethodDeliveryDossier artifacts={selectedRun?.replay.artifacts || []} />

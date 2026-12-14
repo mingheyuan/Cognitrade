@@ -1,5 +1,6 @@
 import { Ban, Bot, CalendarRange, CheckCircle2, ChevronDown, CircleDashed, Database, LockKeyhole, Play, RefreshCw, RotateCcw } from 'lucide-react'
 import { useState, type FormEvent, type ReactNode } from 'react'
+import { AppSelect } from '../AppSelect'
 import { collectionJobDurations, collectionOutcomeMeta, formatDateTime, isActiveCollectionJob, jobStatusMeta } from './status'
 import { EmptyState, LoadingState, StatusBadge } from './shared'
 import { CollectionJobProgress } from './CollectionJobProgress'
@@ -127,13 +128,12 @@ export function CollectionJobsPanel({ contract, urlState, jobs, jobDetails, load
           <div><span className="mdc-eyebrow">EXPLICIT COLLECTION</span><h2>新建采集任务</h2></div>
           <CalendarRange size={20} />
         </header>
-        <p className="mdc-form-note">{isFund ? '基金只作为前十大股票入口：持仓披露与 10 只股票先采集落库，缺口可由 Agent 补采；只有你确认后才冻结 Bundle。' : '只有提交此表单才会调用外部数据源。采集结果先落库为草稿，缺口可由 Agent 补采；不会自动冻结 Bundle。'}</p>
         <label>{isFund ? '基金代码（一次一只）' : '股票代码（逗号或空格分隔；不可混入基金）'}<textarea value={symbols} onChange={(event) => setSymbols(event.target.value)} rows={3} required /></label>
         <div className="mdc-form-grid">
-          <label>{isFund ? '数据日期' : '开始日期'}<input type="date" value={startDate} onChange={(event) => { setStartDate(event.target.value); if (isFund) setEndDate(event.target.value) }} required /></label>
-          <label>结束日期<input type="date" value={endDate} min={startDate} disabled={isFund} onChange={(event) => setEndDate(event.target.value)} required /></label>
-          <label>采集模式<select value={mode} onChange={(event) => setMode(event.target.value as CollectionJobInput['mode'])}><option value="missing_or_stale">仅补缺 / 过期</option><option value="force_all">强制重新查询</option></select></label>
-          <label>维度范围<select value={scope} disabled={isFund} onChange={(event) => setScope(event.target.value as 'all' | 'current')}><option value="all">{isFund ? `基金持仓入口 ${contract.expected_dimension_count} 槽` : `契约全部 ${contract.expected_dimension_count} 槽`}</option>{!isFund && <option value="current">当前槽位</option>}</select></label>
+          <label>开始日期<input type="date" value={startDate} onChange={(event) => { setStartDate(event.target.value); if (endDate < event.target.value) setEndDate(event.target.value) }} required /></label>
+          <label>结束日期<input type="date" value={endDate} min={startDate} onChange={(event) => setEndDate(event.target.value)} required /></label>
+          <label><span>采集模式</span><AppSelect aria-label="采集模式" value={mode} onChange={(event) => setMode(event.target.value as CollectionJobInput['mode'])}><option value="missing_or_stale">仅补缺 / 过期</option><option value="force_all">强制重新查询</option></AppSelect></label>
+          <label><span>维度范围</span><AppSelect aria-label="维度范围" value={scope} disabled={isFund} onChange={(event) => setScope(event.target.value as 'all' | 'current')}><option value="all">{isFund ? `基金持仓入口 ${contract.expected_dimension_count} 槽` : `契约全部 ${contract.expected_dimension_count} 槽`}</option>{!isFund && <option value="current">当前槽位</option>}</AppSelect></label>
           <label>采集并发<input type="number" min={1} max={5} value={concurrency} onChange={(event) => setConcurrency(Math.max(1, Math.min(5, Number(event.target.value) || 1)))} /></label>
           {isFund ? <label>展开股票数<input type="number" value={10} readOnly aria-label="固定展开前十大股票" /></label> : null}
         </div>
@@ -146,7 +146,7 @@ export function CollectionJobsPanel({ contract, urlState, jobs, jobDetails, load
           <div>
             <span className="mdc-eyebrow">CHECKPOINT &amp; RETRY</span>
             <h2 id="mdc-jobs-title">任务与槽位进度</h2>
-            <p>{hasActiveJobs ? '运行中任务每 3 秒静默刷新；切换到后台后暂停。' : '没有运行中任务；可手动刷新最新状态。'}</p>
+            <p>{hasActiveJobs ? '运行中任务每 3 秒静默刷新' : '没有运行中任务'}</p>
           </div>
           <button className="secondary-button" type="button" onClick={() => void onRefresh()} disabled={loading}><RefreshCw className={loading ? 'is-spinning' : ''} size={14} />刷新</button>
         </header>

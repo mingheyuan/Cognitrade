@@ -25,6 +25,7 @@ from research_system.adapters.vendors.tushare_fundamental_adapter import (
 from research_system.adapters.vendors.yfinance_fundamental_adapter import (
     YFinanceFundamentalAdapter,
 )
+from research_system.adapters.vendors.tushare_adapter_config import configured_tushare_adapters
 from research_system.schemas.snapshots import SnapshotSource, VerifiedSnapshot
 
 
@@ -45,9 +46,8 @@ class FundamentalSnapshotSkill:
             self.adapters["mx_api_fundamental"] = MxApiAdapter(
                 provider_registry.settings.mx_api_key
             )
-        token = provider_registry.settings.tushare_token if provider_registry else None
-        if token:
-            self.adapters["tushare_fundamental"] = TuShareFundamentalAdapter(token)
+        if provider_registry:
+            self.adapters.update(configured_tushare_adapters(provider_registry.settings, "fundamental", TuShareFundamentalAdapter))
         self.adapters["baostock_fundamental"] = BaoStockFundamentalAdapter()
         if provider_registry and provider_registry.get_provider_chain(
             "fundamental", "global_equity"
@@ -62,9 +62,10 @@ class FundamentalSnapshotSkill:
         as_of_date: date | None = None,
         cutoff_at: datetime | None = None,
     ) -> dict[str, Any]:
-        del cutoff_at
         snapshot_date = (as_of_date or date.today()).isoformat()
-        route = self.market_router.classify(symbol=symbol, query=query)
+        from research_system.adapters.vendors.tushare_foreign_equity_adapter import classify_foreign_ticker
+        foreign = classify_foreign_ticker(symbol) if symbol else None
+        route = self.market_router.classify(symbol=foreign[1] if foreign else symbol, query=query)
         providers = self._providers(route.market or "cn_equity")
         if not symbol:
             source = self._source(providers[0], 0)
@@ -82,24 +83,26 @@ class FundamentalSnapshotSkill:
             ).model_dump(mode="json")
 
         resolved_symbol = route.normalized_symbol or symbol
-        execution = execute_provider_chain(
-            providers=providers,
-            loaders={
-                provider_id: (
-                    lambda current=adapter: current.get_fundamental_snapshot(
-                        symbol=resolved_symbol,
-                        as_of_date=as_of_date,
+        loaders = {
+            provider_id: (lambda current=adapter: current.get_fundamental_snapshot(symbol=resolved_symbol, as_of_date=as_of_date))
+            for provider_id, adapter in self.adapters.items()
+        }
+        if self.provider_registry and route.market in {"hk_equity", "us_equity"}:
+            from research_system.adapters.vendors.tushare_foreign_equity_adapter import load_foreign_snapshot
+            for provider in providers:
+                if provider.source_id in {"tushare_proxy", "tushare"}:
+                    loaders[provider.provider_id] = lambda current=provider: load_foreign_snapshot(
+                        settings=self.provider_registry.settings, source_id=current.source_id,
+                        symbol=resolved_symbol, snapshot_type="fundamental", target_date=as_of_date or date.today(),
+                        historical=as_of_date is not None, cutoff_at=cutoff_at,
                     )
-                )
-                for provider_id, adapter in self.adapters.items()
-            },
-        )
+        execution = execute_provider_chain(merge_preferred=True, providers=providers, loaders=loaders)
         execution.facts.update(
             {
                 "market": route.market_code or route.market,
                 "provider_market": route.market,
                 "exchange": route.exchange,
-                "currency": route.currency or execution.facts.get("currency"),
+                "currency": execution.facts.get("currency") or route.currency,
                 "country": route.country or None,
             }
         )
@@ -108,7 +111,7 @@ class FundamentalSnapshotSkill:
             execution.chain_position if execution.chain_position is not None else 0
         )
         source = self._source(selected, position)
-        field_sources = {
+        field_sources = execution.field_sources or {
             key: selected.provider_id
             for key in execution.facts
             if not key.startswith("_")
@@ -122,7 +125,9 @@ class FundamentalSnapshotSkill:
             facts=execution.facts,
             source=source,
             primary_source=source,
-            fallback_sources=[source] if execution.fallback_applied else [],
+            fallback_sources=[self._source(p, i) for i, p in enumerate(providers)
+                             if i > 0 and p.provider_id in execution.contributing_provider_ids]
+            or ([source] if execution.fallback_applied else []),
             field_sources=field_sources,
             fallback_applied=execution.fallback_applied,
             missing_fields=list(execution.facts.get("data_gap") or []),

@@ -18,9 +18,11 @@ import {
   Workflow,
   type LucideIcon,
 } from 'lucide-react'
+import { motion } from 'motion/react'
 import { useCognitrade } from '../CognitradeContext'
 import { type ViewId } from '../data'
 import { isActiveStatus, runListItem } from '../live-data'
+import { SPRING_SMOOTH } from './motion/motion-config'
 
 type SidebarProps = {
   activeView: ViewId
@@ -77,11 +79,31 @@ export function Sidebar({ activeView, collapsed, onToggleCollapsed, onNavigate, 
 
       <nav className="primary-nav" aria-label="主导航">
         <p className="nav-section-label">工作区</p>
-        {navigation.map(({ id, label, icon: Icon }) => (
-          <button key={id} className={`nav-item ${activeView === id ? 'is-active' : ''}`} onClick={() => onNavigate(id)} aria-current={activeView === id ? 'page' : undefined}>
-            <Icon size={17} /><span>{label}</span>
-          </button>
-        ))}
+        {navigation.map(({ id, label, icon: Icon }) => {
+          const isActive = activeView === id
+          return (
+            <motion.button
+              key={id}
+              type="button"
+              whileTap={{ scale: 0.985 }}
+              transition={SPRING_SMOOTH}
+              className={`nav-item ${isActive ? 'is-active' : ''}`}
+              onClick={() => onNavigate(id)}
+              aria-current={isActive ? 'page' : undefined}
+            >
+              {isActive && (
+                <motion.span
+                  layoutId="sidebar-active-pill"
+                  className="ct-nav-active-pill"
+                  transition={SPRING_SMOOTH}
+                  aria-hidden="true"
+                />
+              )}
+              <Icon size={17} />
+              <span>{label}</span>
+            </motion.button>
+          )
+        })}
       </nav>
 
       <section className="thread-section" aria-labelledby="recent-runs-title">
@@ -91,13 +113,21 @@ export function Sidebar({ activeView, collapsed, onToggleCollapsed, onNavigate, 
         </div>
         <div className="thread-list">
           {recentRuns.map((run) => (
-            <button key={run.id} className={`thread-item ${activeView === 'workbench' && selectedRunId === run.id ? 'is-current' : ''}`} onClick={() => onOpenRun(run.id)}>
+            <motion.button
+              key={run.id}
+              type="button"
+              whileHover={{ x: 2 }}
+              whileTap={{ scale: 0.985 }}
+              transition={SPRING_SMOOTH}
+              className={`thread-item ${activeView === 'workbench' && selectedRunId === run.id ? 'is-current' : ''}`}
+              onClick={() => onOpenRun(run.id)}
+            >
               <span className="thread-title-row">
                 <span className={`thread-status thread-status--${isActiveStatus(run.status) ? 'running' : run.status === 'completed' ? 'completed' : 'needs_review'}`} aria-label={run.statusLabel} />
                 <strong>{run.title}</strong><time>{run.time}</time>
               </span>
               <span className="thread-subtitle">{run.intentLabel} · {run.id}</span>
-            </button>
+            </motion.button>
           ))}
           {!recentRuns.length && <div className="sidebar-empty-state">连接 API 后显示真实运行记录</div>}
         </div>

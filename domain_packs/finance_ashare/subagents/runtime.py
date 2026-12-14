@@ -878,12 +878,24 @@ def _assert_frozen_workflow_identity(context) -> None:
         commodity_fact_date_errors,
     )
 
+    top_snapshots = [
+        row for row in (request.get("snapshots") or inputs.get("snapshots") or [])
+        if isinstance(row, dict)
+    ]
     for item in manifest.get("items", []) if isinstance(manifest, dict) else []:
         try:
             as_of = date.fromisoformat(str((item.get("bundle") or {}).get("as_of_date") or manifest.get("as_of_date")))
         except (TypeError, ValueError):
             continue  # Structural manifest validation owns missing dates.
-        for row in item.get("snapshots") or []:
+        item_rows = item.get("snapshots") or []
+        if not item_rows and top_snapshots:
+            item_symbol = str(item.get("symbol") or "").strip().upper()
+            item_code = item_symbol.split(".")[0]
+            item_rows = [
+                row for row in top_snapshots
+                if str(row.get("symbol") or "").strip().upper().split(".")[0] == item_code
+            ]
+        for row in item_rows:
             errors = commodity_fact_date_errors(
                 row.get("facts") or {},
                 dimension=str(row.get("dimension_id") or row.get("snapshot_type") or ""),

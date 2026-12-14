@@ -63,17 +63,58 @@ class UziWebSearchAdapter:
         max_results: int = 8,
         trusted: bool = True,
         timeout_seconds: float | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
     ) -> dict[str, Any]:
-        from ddgs import DDGS
+        from research_system.adapters.vendors.unified_web_search import (
+            configured_compliant_providers,
+            unified_search,
+        )
 
         domains = TRUSTED_DOMAINS_BY_DIM.get(dimension, ()) if trusted else ()
-        scoped_query = query
-        if domains:
-            scoped_query = f"({' OR '.join(f'site:{domain}' for domain in domains[:10])}) {query}"
         configured_timeout = max(int(os.environ.get("UZI_DDG_TIMEOUT", "10")), 1)
         timeout_seconds = configured_timeout if timeout_seconds is None else min(configured_timeout, timeout_seconds)
         if timeout_seconds <= 0:
-            raise TimeoutError("DDGS request deadline exceeded")
+            raise TimeoutError("web search request deadline exceeded")
+
+        # Prefer configured compliant search APIs (Tavily / Exa / Serper) with
+        # full-query SHA-256 cache & no-error caching before legacy DDGS.
+        if configured_compliant_providers():
+            reply = unified_search(
+                query,
+                domains=domains,
+                start_date=start_date,
+                end_date=end_date,
+                max_results=max_results,
+                timeout=timeout_seconds,
+                allow_ddgs_fallback=False,
+            )
+            if reply["status"] == "ok" and reply["results"]:
+                rows = [
+                    {**r, "source_id": self._source_id(r.get("url", ""))}
+                    for r in reply["results"]
+                ]
+                return {
+                    "query": query,
+                    "dimension": dimension,
+                    "trusted_domains": list(domains),
+                    "results": rows,
+                    "result_count": len(rows),
+                    "search_provider": reply["provider"],
+                    "from_cache": reply["from_cache"],
+                    "source_trace": [
+                        {**row, "transport": reply["provider"]}
+                        for row in self._trace(rows)
+                    ],
+                }
+            if reply["status"] in ("blocked", "rate_limited"):
+                raise RuntimeError(f"search_{reply['status']}:{reply['provider']}")
+
+        from ddgs import DDGS
+
+        scoped_query = query
+        if domains:
+            scoped_query = f"({' OR '.join(f'site:{domain}' for domain in domains[:10])}) {query}"
 
         def load():
             with DDGS(timeout=timeout_seconds) as client:

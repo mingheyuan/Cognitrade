@@ -66,9 +66,12 @@ QUALITATIVE_SOURCE_ATTRIBUTION_RULES = (
     "有原文支持的事实可以转述，不要求逐字引用；推断应写明依据、条件与无法量化的限制，不能冒充原文事实。"
     '事实本身缺少可核实依据时，source="unknown"，把缺口解释放在 finding，'
     "不在 source 中追加缺口说明，不附无关 URL，不编造抓取日期；没有来源时 url/retrieved_at 用 null。"
+    "凡是没有本次冻结归档 http(s):// 原文链接（url 为 null）的条目，source 必须严格填 \"unknown\"，"
+    "严禁把 Tushare/AkShare/东方财富/券商或接口名称填进无 URL 条目的 source。"
     "提供者未知但文档确有支持的事实，仍可使用 source=unknown 并引用该文档的真实绑定 URL 和归档日期。"
     "无 URL 的 unknown 只披露缺口，不能充当有效事实引用或无风险结论。"
-    "同一 URL 可以支持不同事实，不得为满足证据数量要求补造关联或重复同一 finding。\n"
+    "同一 URL 可以支持不同事实，不得为满足证据数量要求补造关联或重复同一 finding。"
+    "严格按 JSON Schema 返回单个纯 JSON 对象，禁止 Markdown 代码块围栏、额外说明文字或任何 Schema 未定义字段（严禁输出 *_omitted 等额外键）。\n"
 )
 
 _DIMENSION_TYPES: dict[str, tuple[str, ...]] = {
@@ -180,6 +183,50 @@ class QualitativeGroupResult(BaseModel):
     dimensions: list[QualitativeDimension] = Field(min_length=2, max_length=2)
 
 
+def _telemetry_digest(value: Any) -> str:
+    if isinstance(value, str):
+        raw = value.encode("utf-8")
+    else:
+        raw = json.dumps(
+            value, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+    return sha256(raw).hexdigest()
+
+
+def _log_qualitative_cache_telemetry(
+    *,
+    symbol: Any,
+    as_of_date: Any,
+    group_label: str,
+    cache_hit: bool,
+    cache_path: Path | None,
+    system_prompt: str,
+    user_prompt: str,
+    system_prompt_hash: str,
+    company_context_hash: str,
+    dim_hashes: dict[str, str],
+) -> None:
+    payload = {
+        "symbol": str(symbol or ""),
+        "as_of_date": str(as_of_date or ""),
+        "group_label": group_label,
+        "cache_hit": bool(cache_hit),
+        "full_prompt_hash": (
+            cache_path.stem
+            if cache_path is not None
+            else _telemetry_digest({"system_prompt": system_prompt, "user_prompt": user_prompt})
+        ),
+        "system_prompt_hash": system_prompt_hash,
+        "user_prompt_hash": _telemetry_digest(user_prompt),
+        "company_context_hash": company_context_hash,
+        "dim_hashes": dim_hashes,
+    }
+    _LOGGER.info(
+        "UZI_QUALITATIVE_CACHE_TELEMETRY %s",
+        json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+    )
+
+
 def apply_qualitative_deep_dive(
     deep_analysis: dict[str, Any],
     *,
@@ -244,6 +291,7 @@ def apply_qualitative_deep_dive(
         "\n"
         f"UZI_SOURCE_COMMIT={LATEST_UZI_SOURCE_COMMIT}\n"
         + (READER_INSTRUCTIONS + "\nFROZEN_CORPUS=" + json.dumps(corpus.identity, sort_keys=True)
+           + _compact_frozen_reader_hints(corpus, evidence_bundle)
            if corpus is not None else "FROZEN_COMPANY_CONTEXT="
         + json.dumps(company_context, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         + "\nFROZEN_STOCK_DOCUMENTS="
@@ -258,6 +306,14 @@ def apply_qualitative_deep_dive(
     errors: list[str] = []
     failure_records: list[dict[str, Any]] = []
     pending_groups: list[tuple[str, tuple[str, str], str, Path | None]] = []
+    telemetry_symbol = company_context.get("symbol") or deep_analysis.get("symbol") or deep_analysis.get("ticker")
+    telemetry_as_of = company_context.get("as_of_date") or deep_analysis.get("as_of_date")
+    telemetry_sys_hash = _telemetry_digest(system_prompt)
+    telemetry_ctx_hash = _telemetry_digest(company_context)
+    telemetry_dim_hashes = {
+        dim: _telemetry_digest(evidence_bundle.get(dim))
+        for dim in ("3_macro", "13_policy", "7_industry", "15_events", "8_materials", "9_futures")
+    }
     for label, dimensions in _GROUPS:
         prior = [row for row in previous_failures or [] if row.get("stage") == f"qualitative_{label}"]
         blocked = next((row for row in prior if row.get("kind") in {*EXHAUSTED_MODEL_FAILURES, "source_gap"}), None)
@@ -293,6 +349,18 @@ def apply_qualitative_deep_dive(
         )
         cached = _load_qualitative_stage_cache(cache_path)
         if cached is None:
+            _log_qualitative_cache_telemetry(
+                symbol=telemetry_symbol,
+                as_of_date=telemetry_as_of,
+                group_label=label,
+                cache_hit=False,
+                cache_path=cache_path,
+                system_prompt=system_prompt,
+                user_prompt=canonical_user_prompt,
+                system_prompt_hash=telemetry_sys_hash,
+                company_context_hash=telemetry_ctx_hash,
+                dim_hashes=telemetry_dim_hashes,
+            )
             pending_groups.append((
                 label,
                 dimensions,
@@ -306,6 +374,18 @@ def apply_qualitative_deep_dive(
                 raise ValueError("cached qualitative output has incomplete citations")
         except Exception as exc:
             _discard_qualitative_stage_cache(cache_path, exc)
+            _log_qualitative_cache_telemetry(
+                symbol=telemetry_symbol,
+                as_of_date=telemetry_as_of,
+                group_label=label,
+                cache_hit=False,
+                cache_path=cache_path,
+                system_prompt=system_prompt,
+                user_prompt=canonical_user_prompt,
+                system_prompt_hash=telemetry_sys_hash,
+                company_context_hash=telemetry_ctx_hash,
+                dim_hashes=telemetry_dim_hashes,
+            )
             pending_groups.append((
                 label,
                 dimensions,
@@ -313,6 +393,18 @@ def apply_qualitative_deep_dive(
                 cache_path,
             ))
             continue
+        _log_qualitative_cache_telemetry(
+            symbol=telemetry_symbol,
+            as_of_date=telemetry_as_of,
+            group_label=label,
+            cache_hit=True,
+            cache_path=cache_path,
+            system_prompt=system_prompt,
+            user_prompt=canonical_user_prompt,
+            system_prompt_hash=telemetry_sys_hash,
+            company_context_hash=telemetry_ctx_hash,
+            dim_hashes=telemetry_dim_hashes,
+        )
         completed.append(cached)
         binding_audits[label] = cached._citation_binding_audit
         if cached._frozen_read_audit:
@@ -380,10 +472,16 @@ def apply_qualitative_deep_dive(
                     read_audits[label] = audit
                 failure = model_failure_record(exc, stage=f"qualitative_{label}")
                 failure_records.append(failure)
+                detail_suffix = (
+                    f" detail={exc.detail}"
+                    if getattr(exc, "detail", None)
+                    else ""
+                )
                 error = (
                     f"{label}:{failure['error_type']}:{failure['kind']} "
                     f"fields={failure.get('validation_fields', [])} "
                     f"reasons={failure.get('validation_reasons', [])}"
+                    f"{detail_suffix}"
                 )
                 errors.append(error)
                 _LOGGER.warning(
@@ -564,6 +662,92 @@ def _evaluate_group(
     return result
 
 
+def _catalog_priority(labels: list[str]) -> tuple[int, str]:
+    primary = labels[0] if labels else ""
+    if primary.startswith("company_context"):
+        return (0, primary)
+    if primary.startswith("evidence."):
+        return (1, primary)
+    if primary.startswith("stock_document["):
+        return (2, primary)
+    return (3, primary)
+
+
+def _compact_frozen_reader_hints(
+    corpus: Any,
+    evidence_bundle: dict[str, dict[str, Any]],
+    *,
+    max_catalog_chars: int = 16000,
+    max_urls_chars: int = 4000,
+    max_inline_docs_chars: int = 3200,
+) -> str:
+    """Build bounded prioritized catalog, allowed-URL, and inline short-doc hints."""
+
+    catalog_rows: list[dict[str, Any]] = []
+    raw_catalog = list(getattr(corpus, "_catalog", []) or [])
+    prioritized_catalog = sorted(
+        raw_catalog,
+        key=lambda doc: (
+            *_catalog_priority([str(item) for item in list(doc.get("labels") or []) if str(item)]),
+            str(doc.get("id") or ""),
+        ),
+    )
+    for index, doc in enumerate(prioritized_catalog):
+        labels = [str(item) for item in list(doc.get("labels") or []) if str(item)]
+        entry = {
+            "id": str(doc.get("id") or ""),
+            "chars": int(doc.get("characters") or 0),
+            "label": (labels[0] if labels else "")[:80],
+        }
+        candidate = catalog_rows + [entry]
+        if len(json.dumps(candidate, ensure_ascii=False, separators=(",", ":"))) > max_catalog_chars:
+            remaining = len(prioritized_catalog) - index
+            if remaining > 0:
+                catalog_rows.append({"truncated": remaining})
+            break
+        catalog_rows = candidate
+    catalog_json = json.dumps(catalog_rows, ensure_ascii=False, separators=(",", ":"))
+
+    allowed_by_dim: dict[str, list[str]] = {}
+    for dim, bundle in evidence_bundle.items():
+        urls = [str(u) for u in list((bundle or {}).get("allowed_urls") or []) if isinstance(u, str) and u.strip()][:25]
+        if not urls:
+            continue
+        candidate_urls = {**allowed_by_dim, dim: urls}
+        if len(json.dumps(candidate_urls, ensure_ascii=False, separators=(",", ":"))) > max_urls_chars:
+            shrunk = urls[:5]
+            if shrunk:
+                candidate_shrunk = {**allowed_by_dim, dim: shrunk}
+                if len(json.dumps(candidate_shrunk, ensure_ascii=False, separators=(",", ":"))) <= max_urls_chars:
+                    allowed_by_dim = candidate_shrunk
+            break
+        allowed_by_dim = candidate_urls
+    urls_json = json.dumps(allowed_by_dim, ensure_ascii=False, separators=(",", ":"))
+
+    bodies = getattr(corpus, "_bodies", None) or {}
+    inline_rows: list[dict[str, Any]] = []
+    for doc in prioritized_catalog:
+        labels = [str(item) for item in list(doc.get("labels") or []) if str(item)]
+        primary = labels[0] if labels else ""
+        if not (primary.startswith("company_context") or primary.startswith("evidence.")):
+            continue
+        doc_id = str(doc.get("id") or "")
+        body = bodies.get(doc_id)
+        if not isinstance(body, str) or len(body) > 2500:
+            continue
+        entry = {"id": doc_id, "label": primary[:80], "text": body}
+        candidate_inline = inline_rows + [entry]
+        if len(json.dumps(candidate_inline, ensure_ascii=False, separators=(",", ":"))) > max_inline_docs_chars:
+            break
+        inline_rows = candidate_inline
+    inline_suffix = (
+        "\nFROZEN_INLINE_SHORT_DOCS=" + json.dumps(inline_rows, ensure_ascii=False, separators=(",", ":"))
+        if inline_rows
+        else ""
+    )
+    return f"\nFROZEN_CATALOG_INDEX={catalog_json}\nFROZEN_ALLOWED_URLS_BY_DIM={urls_json}{inline_suffix}"
+
+
 def _group_user_prompt(
     *,
     group_label: str,
@@ -603,6 +787,8 @@ def _group_user_prompt(
         "同 URL 可以支持不同 finding，但相同 finding 不得重复。六维总体需要至少三条跨域 associations，"
         "本组尽量提供至少一条有依据的因果链；缺失事实只能标 source=unknown 并明确说明，"
         "无 URL 的 unknown 会单列缺口披露，不能算作每维要求的两条有效引用；"
+        "凡是 url 为 null（没有本次冻结归档 http(s):// 链接）的条目，source 必须严格写 \"unknown\"，不可写数据源或机构名；"
+        "必须只输出单个合法纯 JSON 对象，禁止 Markdown 围栏与任何 Schema 未定义的额外字段；"
         "不虚构 URL、时间或数字；未验证的传导只能写条件分析及无法量化的限制。\n"
         + repair_instruction
         + "\n原生方法论全文如下。回答本组每个必答问题；其他组用于跨域关联。"
@@ -634,7 +820,7 @@ def _group_repair_feedback(
     if not repair_feedback:
         return []
     scoped = [
-        str(error)[:500]
+        str(error)[:900]
         for error in repair_feedback
         if str(error).startswith(f"{group_label}:")
     ]
@@ -1252,8 +1438,16 @@ def _validate_group(
         cited = [evidence.url for evidence in dimension.evidence if evidence.url is not None]
         ungrounded = sorted(set(cited) - allowed)
         if ungrounded:
+            bad_sample = [str(url)[:160] for url in ungrounded[:4]]
+            ok_sample = [str(url)[:160] for url in sorted(allowed)[:6]]
             raise UziQualitativeValidationError(
-                field=f"dimensions.{dimension_index}.evidence", code="qualitative_ungrounded_url",
+                field=f"dimensions.{dimension_index}.evidence",
+                code="qualitative_ungrounded_url",
+                detail=(
+                    f"dim={dimension.dimension_id}; "
+                    f"invalid_urls={json.dumps(bad_sample, ensure_ascii=False)}; "
+                    f"allowed_urls_sample={json.dumps(ok_sample, ensure_ascii=False)}"
+                ),
             )
 
 

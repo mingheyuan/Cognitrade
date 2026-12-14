@@ -1,5 +1,6 @@
 import { CalendarDays, Database, FilePlus2, Play, RefreshCw, Search, Sparkles } from 'lucide-react'
 import type { FormEvent } from 'react'
+import { AppSelect } from '../AppSelect'
 import type { MarketDataCenterController } from './useMarketDataCenter'
 
 export function MarketDataToolbar({ controller, onManual, onReport }: {
@@ -33,16 +34,16 @@ export function MarketDataToolbar({ controller, onManual, onReport }: {
           <Search size={16} aria-hidden="true" />
           <input id="mdc-symbol" value={symbolDraft} onChange={(event) => controller.setSymbolDraft(event.target.value)} placeholder="600519.SH / 020464" autoComplete="off" />
         </div></label>
-        <label htmlFor="mdc-asset-family"><span>资产类型</span><select id="mdc-asset-family" value={urlState.asset_family} onChange={(event) => controller.setUrlState({ asset_family: event.target.value as typeof urlState.asset_family })}>
+        <label htmlFor="mdc-asset-family"><span>资产类型</span><AppSelect id="mdc-asset-family" aria-label="资产类型" value={urlState.asset_family} onChange={(event) => controller.setUrlState({ asset_family: event.target.value as typeof urlState.asset_family })}>
           <option value="auto">自动识别</option><option value="equity">股票</option><option value="fund">基金</option>
-        </select></label>
+        </AppSelect></label>
         <label htmlFor="mdc-date"><span>可见日期</span><div className="mdc-input-with-icon">
           <CalendarDays size={16} aria-hidden="true" />
           <input id="mdc-date" type="date" value={urlState.as_of_date} onChange={(event) => controller.setUrlState({ as_of_date: event.target.value })} />
         </div></label>
-        <label htmlFor="mdc-cutoff"><span>截止时点</span><select id="mdc-cutoff" value={urlState.cutoff} onChange={(event) => controller.setUrlState({ cutoff: event.target.value })}>
+        <label htmlFor="mdc-cutoff"><span>截止时点</span><AppSelect id="mdc-cutoff" aria-label="截止时点" value={urlState.cutoff} onChange={(event) => controller.setUrlState({ cutoff: event.target.value })}>
           <option value="eod">市场本地日终</option><option value="now">当前时点</option>
-        </select></label>
+        </AppSelect></label>
         <button className="primary-button mdc-toolbar-submit" type="submit" disabled={loading.identity || loading.coverage || !symbolDraft.trim()}>
           {loading.identity || loading.coverage ? <RefreshCw className="is-spinning" size={15} aria-hidden="true" /> : <Database size={15} aria-hidden="true" />}
           <span className="mdc-toolbar-submit-label">解析并读取</span>

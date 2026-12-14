@@ -62,7 +62,8 @@ export function ResearchComposer({ onSubmit, running, compact = false }: Researc
   }
 
   return (
-    <form className={`research-composer ${compact ? 'is-compact' : ''}`} onSubmit={submit}>
+    <div className={`ct-composer-beam ${compact ? 'is-compact' : ''}`}>
+      <form className={`research-composer ${compact ? 'is-compact' : ''}`} onSubmit={submit}>
       <div className="composer-main">
         <Sparkles size={17} className="composer-spark" />
         <textarea
@@ -76,7 +77,7 @@ export function ResearchComposer({ onSubmit, running, compact = false }: Researc
               event.currentTarget.form?.requestSubmit()
             }
           }}
-          placeholder="输入股票、基金、板块或研究问题，例如：从混合型基金中筛选风险收益更均衡的候选…"
+          placeholder="输入股票、基金、板块或研究问题，例如：筛选均衡型混合基金…"
           aria-label="研究问题"
         />
         <button
@@ -132,16 +133,17 @@ export function ResearchComposer({ onSubmit, running, compact = false }: Researc
           onClick={() => materialInputRef.current?.click()}
         >
           <Paperclip size={14} />
-          添加材料 <em>本地预览</em>
+          添加材料
         </button>
         {localMaterials.length > 0 && (
           <span className="local-materials-preview" title={localMaterials.map((file) => `${file.name} · ${Math.ceil(file.size / 1024)} KB`).join('\n')}>
-            已选择 {localMaterials.length} 个文件 · 未上传
+            已选 {localMaterials.length} 个文件
             <button type="button" onClick={() => setLocalMaterials([])} aria-label="清除本地材料预览">清除</button>
           </span>
         )}
-        <span className="composer-hint">Enter 发送 · Shift + Enter 换行</span>
+        <span className="composer-hint">Enter 发送</span>
       </div>
     </form>
+    </div>
   )
 }

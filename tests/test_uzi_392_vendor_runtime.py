@@ -36,7 +36,7 @@ class Uzi392VendorRuntimeTests(unittest.TestCase):
         report = verify_vendored_uzi_integrity()
         self.assertTrue(report["valid"], report)
         self.assertEqual(report["fetcher_count"], 22)
-        self.assertEqual(report["python_file_count"], 135)
+        self.assertEqual(report["python_file_count"], 167)
         self.assertEqual(report["command_count"], 20)
         self.assertTrue(report["python_tree_matches"])
         self.assertTrue(report["command_tree_matches"])

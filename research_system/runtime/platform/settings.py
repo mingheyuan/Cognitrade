@@ -15,11 +15,15 @@ class Settings(BaseModel):
 
     provider_name: str = "codex"
     codex_enabled: bool = True
+    codex_model_provider: str = "openai"
     default_model: str = "gpt-5.6-luna"
     codex_reasoning_effort: str | None = "low"
     embedding_model: str = "text-embedding-3-small"
     embedding_dimensions: int = 1536
     tushare_token: str | None = Field(default=None, repr=False)
+    tushare_proxy_token: str | None = Field(default=None, repr=False)
+    tushare_proxy_url: str = "https://tuaremax.top"
+    tushare_request_timeout_seconds: float = 15.0
     mx_api_key: str | None = Field(default=None, repr=False)
     qdrant_url: str | None = None
     qdrant_api_key: str | None = Field(default=None, repr=False)
@@ -56,6 +60,8 @@ class Settings(BaseModel):
     uzi_llm_deep_request_timeout_seconds: int = 900
     uzi_llm_buy_zone_request_timeout_seconds: int = 300
     uzi_llm_max_concurrency: int = 2
+    uzi_portfolio_stock_concurrency: int = 1
+    uzi_medium_analysis_reasoning_effort: str = "high"
     uzi_llm_transient_retries: int = 2
     uzi_llm_retry_base_seconds: float = 2.0
     uzi_llm_retry_max_seconds: float = 60.0
@@ -82,8 +88,25 @@ class Settings(BaseModel):
         return build_settings_from_env(cls, repo_root)
 
     def validate(self) -> None:
+        from math import isfinite
+        from urllib.parse import urlsplit
+
+        proxy_url = urlsplit(self.tushare_proxy_url)
+        if (
+            proxy_url.scheme != "https"
+            or not proxy_url.hostname
+            or proxy_url.username is not None
+            or proxy_url.password is not None
+            or proxy_url.query
+            or proxy_url.fragment
+        ):
+            raise ValueError("tushare_proxy_url must be an HTTPS URL without credentials, query or fragment")
+        if not isfinite(self.tushare_request_timeout_seconds) or self.tushare_request_timeout_seconds <= 0:
+            raise ValueError("tushare_request_timeout_seconds must be positive and finite")
         if self.provider_name != "codex":
             raise ValueError("Only provider_name='codex' is supported; API-key providers were removed")
+        if not self.codex_model_provider:
+            raise ValueError("codex_model_provider must be configured")
         if not self.default_model:
             raise ValueError("default_model must be configured")
         if self.codex_reasoning_effort not in {None, "minimal", "low", "medium", "high", "xhigh", "max"}:
@@ -110,6 +133,12 @@ class Settings(BaseModel):
             raise ValueError("profile-specific UZI request timeouts must be positive")
         if self.uzi_llm_max_concurrency <= 0:
             raise ValueError("uzi_llm_max_concurrency must be positive")
+        if not 1 <= self.uzi_portfolio_stock_concurrency <= 10:
+            raise ValueError("uzi_portfolio_stock_concurrency must be between 1 and 10")
+        if self.uzi_medium_analysis_reasoning_effort not in {
+            "minimal", "low", "medium", "high", "xhigh", "max",
+        }:
+            raise ValueError("Unsupported uzi_medium_analysis_reasoning_effort")
         if self.uzi_llm_transient_retries < 0:
             raise ValueError("uzi_llm_transient_retries must not be negative")
         if (

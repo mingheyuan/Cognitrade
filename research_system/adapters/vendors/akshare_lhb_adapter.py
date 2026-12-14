@@ -10,6 +10,7 @@ from research_system.adapters.vendors.akshare_utils import (
     call_with_retry,
     normalize_value,
 )
+from research_system.adapters.vendors.lhb_semantics import classify_lhb
 
 _LHB_STATISTICS_PERIOD = "\u8fd1\u4e00\u6708"
 _LHB_SYMBOL_COLUMNS = {
@@ -29,29 +30,33 @@ class AkShareLHBAdapter:
     ) -> dict[str, Any]:
         provider_symbol = self._provider_symbol(symbol)
         target = as_of_date or date.today()
-        window_start = target - timedelta(days=30)
+        window_start = target - timedelta(days=29)
         date_df = call_with_retry(
             lambda: ak.stock_lhb_stock_detail_date_em(symbol=provider_symbol),
             retries=2,
             delay_seconds=0.5,
         )
-        historical_dates = (
-            sorted(
-                {
-                    parsed
-                    for row in date_df.to_dict("records")
-                    for value in row.values()
-                    if date.min < (parsed := self._date_value(value)) <= target
-                }
-            )
-            if not date_df.empty
-            else []
-        )
-        dates = [value for value in historical_dates if value >= window_start]
+        if date_df is None or (not date_df.empty and "交易日" not in date_df.columns):
+            raise ValueError("LHB listing dates could not be parsed")
+        parsed_dates = [self._date_value(value) for value in date_df.get("交易日", [])]
+        if date.min in parsed_dates:
+            raise ValueError("LHB listing dates contain an invalid date")
+        historical_dates = sorted({value for value in parsed_dates if value <= target})
+        dates = sorted((value for value in historical_dates if value >= window_start), reverse=True)
         latest_historical_date = (
             historical_dates[-1].strftime("%Y%m%d") if historical_dates else None
         )
+        coverage = {
+            "start": window_start.isoformat(), "end": target.isoformat(),
+            "date_query_complete": True, "listing_queries_complete": True,
+            "expected_listing_dates": [value.strftime("%Y%m%d") for value in dates],
+            "completed_listing_dates": [], "failed_listing_dates": [],
+            "seat_queries_complete": not dates, "result_count": 0,
+            "seat_selection": "buy_and_sell", "completed_side_queries": [],
+        }
         if not dates:
+            if target >= date.today():
+                raise ValueError("Current LHB publication window has not been verified")
             # A successful empty date list is a verified zero-event result,
             # not a transport/data-source failure.  Preserve the observation
             # window so report completeness can distinguish it from the
@@ -64,66 +69,98 @@ class AkShareLHBAdapter:
                 "sell_detail": [],
                 "lhb_statistics": [],
                 "lhb_count_30d": 0,
+                "lhb_records": [],
+                "lhb_listing_days_30d": 0,
+                **classify_lhb([], complete=True),
+                "lhb_count_basis": "distinct_listing_dates",
                 "buy_top_total": None,
                 "sell_top_total": None,
                 "observation_status": "verified_empty",
                 "observation_window_days": 30,
+                "lhb_query_coverage": coverage,
             }
 
-        latest_date = dates[-1].strftime("%Y%m%d")
-        buy_df = call_with_retry(
-            lambda: ak.stock_lhb_stock_detail_em(
-                symbol=provider_symbol, date=latest_date, flag="买入"
-            ),
-            retries=2,
-            delay_seconds=0.5,
-        )
-        sell_df = call_with_retry(
-            lambda: ak.stock_lhb_stock_detail_em(
-                symbol=provider_symbol, date=latest_date, flag="卖出"
-            ),
-            retries=2,
-            delay_seconds=0.5,
-        )
+        records: list[dict[str, Any]] = []
+        last_error = None
+        for listing_date in dates:
+            day = listing_date.strftime("%Y%m%d")
+            for side, flag in (("0", "买入"), ("1", "卖出")):
+                try:
+                    frame = call_with_retry(
+                        lambda day=day, flag=flag: ak.stock_lhb_stock_detail_em(symbol=provider_symbol, date=day, flag=flag),
+                        retries=2, delay_seconds=0.5,
+                    )
+                    if frame is None or frame.empty:
+                        raise ValueError("Listed date returned no seat records")
+                    rows = [self._normalize_row(row) for row in frame.to_dict("records")]
+                    for row in rows:
+                        if "营业部名称" not in row:
+                            for legacy in ("交易营业部名称", "交易营业部"):
+                                if legacy in row:
+                                    row["营业部名称"] = row.pop(legacy)
+                                    break
+                        if not row.get("营业部名称"):
+                            raise ValueError("LHB seat name is missing")
+                        row.update(上榜日=day, side=side, 榜单类型=flag, amount_unit="CNY")
+                    records.extend(rows)
+                    coverage["completed_side_queries"].append({"date": day, "side": side})
+                except Exception as exc:
+                    coverage["failed_listing_dates"].append({"date": day, "side": side, "error_type": type(exc).__name__})
+                    last_error = exc
+            if not any(row["date"] == day for row in coverage["failed_listing_dates"]):
+                coverage["completed_listing_dates"].append(day)
+        coverage["seat_queries_complete"] = not coverage["failed_listing_dates"]
+        coverage["result_count"] = len(records)
+        if not records:
+            raise last_error or ValueError("LHB seat queries did not produce a verified observation")
+        latest_date = records[0]["上榜日"]
         statistics: list[dict[str, Any]] = []
         if as_of_date is None:
-            stats_df = call_with_retry(
-                lambda: ak.stock_lhb_stock_statistic_em(symbol=_LHB_STATISTICS_PERIOD),
-                retries=2,
-                delay_seconds=0.5,
-            )
-            statistics = [
-                self._normalize_row(row)
-                for row in stats_df.to_dict("records")
-                if self._matches_symbol(row, symbol)
-            ]
+            try:
+                stats_df = call_with_retry(
+                    lambda: ak.stock_lhb_stock_statistic_em(symbol=_LHB_STATISTICS_PERIOD),
+                    retries=2, delay_seconds=0.5,
+                )
+                statistics = [self._normalize_row(row) for row in stats_df.to_dict("records")
+                              if self._matches_symbol(row, symbol)]
+            except Exception as exc:
+                coverage["statistics_error_type"] = type(exc).__name__
 
-        return {
+        result = {
             "symbol": symbol,
             "latest_lhb_date": latest_date,
             "latest_historical_lhb_date": latest_historical_date,
-            "buy_detail": [
-                self._normalize_row(item) for item in buy_df.head(10).to_dict("records")
-            ]
-            if not buy_df.empty
-            else [],
-            "sell_detail": [
-                self._normalize_row(item)
-                for item in sell_df.head(10).to_dict("records")
-            ]
-            if not sell_df.empty
-            else [],
+            "buy_detail": [row for row in records if row["side"] == "0"],
+            "sell_detail": [row for row in records if row["side"] == "1"],
+            "lhb_records": records,
+            "lhb_count_30d": len(dates),
+            "lhb_count_basis": "distinct_listing_dates",
+            "lhb_listing_days_30d": len(dates),
             "lhb_statistics": statistics[:5],
-            "lhb_count_30d": (
-                len(dates)
-                if as_of_date is not None
-                else self._event_count(statistics, default=1)
-            ),
-            "buy_top_total": self._sum_numeric_column(buy_df),
-            "sell_top_total": self._sum_numeric_column(sell_df),
-            "observation_status": "verified_non_empty",
+            "observation_status": "verified_non_empty" if coverage["seat_queries_complete"] else "partial_non_empty",
             "observation_window_days": 30,
+            "lhb_query_coverage": coverage,
+            "_field_provenance": {
+                "lhb_records": {"origin": "direct", "source_interface": "stock_lhb_stock_detail_em"},
+            },
         }
+        result.update(classify_lhb(records, complete=coverage["seat_queries_complete"]))
+        result["_field_provenance"].update({
+                key: {"origin": "derived", "source_interface": "stock_lhb_stock_detail_em",
+                      "method": method, "source_fields": ["营业部名称", "买入金额", "卖出金额", "上榜日"]}
+                for key, method in (("lhb_count_30d", "count_distinct_listing_dates"),
+                                    ("matched_youzi", "native_uzi_seat_keywords"),
+                                    ("inst_vs_youzi", "institutional_and_matched_youzi_only"),
+                                    ("unclassified_funds", "stock_connect_and_unmatched_seats"))
+                if key in result
+        })
+        result["_field_provenance"]["lhb_count_30d"]["source_interface"] = "stock_lhb_stock_detail_date_em"
+        result["_field_provenance"]["lhb_count_30d"]["source_fields"] = ["交易日"]
+        return result
+
+    @staticmethod
+    def _split_inst_vs_youzi(records: list[dict[str, Any]]) -> dict[str, float]:
+        return classify_lhb(records, complete=True).get("inst_vs_youzi", {})
 
     @staticmethod
     def _provider_symbol(symbol: str) -> str:

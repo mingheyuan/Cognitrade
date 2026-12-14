@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
+from research_system.strategies.backtesting.instruments import AssetType, InstrumentResolver
 from research_system.strategies.contracts import (
     BacktestMode,
     GovernanceState,
@@ -119,7 +120,22 @@ class StrategyPaperExecutionService:
                     "active_account_id": account["account_id"],
                 },
             )
-        if normalized_side == "buy":
+        if context.get("asset_type") == "otc_fund" and normalized_side == "buy":
+            requested_value = float(normalized_quantity)
+            portfolio = self.paper_trading.get_portfolio(tenant_id=scope.tenant_id, user_id=scope.user_id)
+            equity = float(portfolio.get("summary", {}).get("equity") or 0.0)
+            if equity <= 0:
+                raise StrategyConflict("paper_account_equity_unavailable", "模拟账户净值不可用")
+            pos = next((row for row in portfolio.get("positions") or [] if str(row.get("symbol")) == context["signal"].subject_code), None)
+            current_value = float((pos or {}).get("market_value") or 0.0)
+            maximum_value = equity * float(context["target_weight"])
+            if current_value + requested_value > maximum_value + 0.01:
+                raise StrategyConflict(
+                    "paper_target_weight_exceeded",
+                    "策略模拟申购将超过单基金仓位上限",
+                    details={"target_weight": float(context["target_weight"]), "maximum_value": round(maximum_value, 2), "current_value": round(current_value, 2), "requested_value": round(requested_value, 2)},
+                )
+        elif normalized_side == "buy":
             self._enforce_position_cap(
                 scope,
                 symbol=context["signal"].subject_code,
@@ -127,17 +143,25 @@ class StrategyPaperExecutionService:
                 target_weight=float(context["target_weight"]),
             )
 
-        paper_order = self.paper_trading.place_order(
-            tenant_id=scope.tenant_id,
-            user_id=scope.user_id,
-            symbol=context["signal"].subject_code,
-            side=normalized_side,
-            quantity=normalized_quantity,
-            client_order_id=normalized_client_order_id,
-            order_type=order_type,
-            limit_price=limit_price,
-            execution_profile=context["execution_profile"],
-        )
+        place_kwargs: dict[str, Any] = {
+            "tenant_id": scope.tenant_id,
+            "user_id": scope.user_id,
+            "symbol": context["signal"].subject_code,
+            "side": normalized_side,
+            "quantity": normalized_quantity,
+            "client_order_id": normalized_client_order_id,
+            "order_type": context.get("order_type") or order_type,
+            "limit_price": limit_price,
+            "execution_profile": context["execution_profile"],
+        }
+        if context.get("asset_type") is not None:
+            place_kwargs["asset_type"] = context["asset_type"]
+        if context.get("asset_type") == "otc_fund":
+            if normalized_side == "buy":
+                place_kwargs["amount"] = float(normalized_quantity)
+            else:
+                place_kwargs["shares"] = float(normalized_quantity)
+        paper_order = self.paper_trading.place_order(**place_kwargs)
 
         try:
             with self.database.session() as session:
@@ -262,10 +286,13 @@ class StrategyPaperExecutionService:
         )
         if confirmed is None:
             raise StrategyConflict("strategy_version_not_verified", "Promoted 版本缺少有效人工确认记录")
-        if binding.mode != BacktestMode.HOLDINGS_PORTFOLIO.value:
+        if binding.mode not in {
+            BacktestMode.HOLDINGS_PORTFOLIO.value,
+            BacktestMode.FUND_ONLY.value,
+        }:
             raise StrategyConflict(
                 "paper_mode_not_supported",
-                "当前模拟盘执行适配器仅接收 holdings_portfolio 的 A 股持仓委托",
+                "当前模拟盘执行适配器仅支持 fund_only 或 holdings_portfolio 模式",
             )
         signal = session.scalar(
             select(TradeSignal).where(
@@ -287,8 +314,9 @@ class StrategyPaperExecutionService:
                 StrategyAssignment.mode == binding.mode,
             )
         )
-        if assignment is None or signal.kind != "holding_stock":
-            raise StrategyConflict("paper_signal_binding_mismatch", "信号不属于当前 Promoted 基金持仓绑定")
+        expected_kind = "fund" if binding.mode == BacktestMode.FUND_ONLY.value else "holding_stock"
+        if assignment is None or signal.kind != expected_kind:
+            raise StrategyConflict("paper_signal_binding_mismatch", "信号不属于当前 Promoted 策略绑定")
         latest_signal = session.scalar(
             select(TradeSignal)
             .where(
@@ -347,6 +375,61 @@ class StrategyPaperExecutionService:
             raise StrategyConflict("paper_sell_reason_invalid", "卖出必须由已登记的技术、风险或报告退出事件触发")
         elif signal.state != SignalState.AVOID.value and technical_reason == "report_gate_avoid":
             raise StrategyConflict("paper_sell_reason_invalid", "非 AVOID 信号不能使用报告门禁退出原因")
+        if binding.mode == BacktestMode.FUND_ONLY.value:
+            fund_node = session.scalar(
+                select(DailyReportNode).where(
+                    DailyReportNode.report_set_id == signal.source_report_set_id,
+                    DailyReportNode.node_type == "fund_report",
+                )
+            )
+            fund_payload = dict(fund_node.source_json) if fund_node is not None else {}
+            instrument = InstrumentResolver.resolve_fund(
+                fund_payload,
+                code=binding.fund_code,
+                name=assignment.fund_name or binding.fund_code,
+            )
+            if instrument.asset_type == AssetType.EXCHANGE_FUND:
+                return {
+                    "binding": binding,
+                    "version": version,
+                    "signal": signal,
+                    "asset_type": "exchange_fund",
+                    "order_type": None,
+                    "target_weight": 1.0,
+                    "execution_profile": {
+                        "model_id": f"strategy-etf:{version.id}",
+                        "asset_type": "exchange_fund",
+                        "board_lot": document.asset_execution.exchange_fund.board_lot,
+                        "commission_rate": document.asset_execution.exchange_fund.commission_rate,
+                        "minimum_commission": document.asset_execution.exchange_fund.minimum_commission,
+                        "transfer_fee_rate": 0.0,
+                        "stamp_duty_rate": 0.0,
+                        "settlement": document.asset_execution.exchange_fund.settlement,
+                    },
+                }
+            otc_rules = document.asset_execution.otc_fund
+            return {
+                "binding": binding,
+                "version": version,
+                "signal": signal,
+                "asset_type": "otc_fund",
+                "order_type": "nav_subscribe" if side == "buy" else "nav_redeem",
+                "target_weight": float(otc_rules.max_position_pct) / 100.0,
+                "execution_profile": {
+                    "model_id": f"strategy-otc:{version.id}",
+                    "asset_type": "otc_fund",
+                    "board_lot": 1,
+                    "commission_rate": otc_rules.subscription_fee_rate_fallback,
+                    "redemption_fee_rate": otc_rules.redemption_fee_rate_fallback,
+                    "minimum_commission": 0.0,
+                    "transfer_fee_rate": 0.0,
+                    "stamp_duty_rate": 0.0,
+                    "subscription_confirmation_days": otc_rules.subscription_confirmation_days,
+                    "redemption_confirmation_days": otc_rules.redemption_confirmation_days,
+                    "settlement": "NAV",
+                },
+            }
+
         node = session.scalar(
             select(DailyReportNode).where(
                 DailyReportNode.report_set_id == signal.source_report_set_id,
@@ -364,6 +447,8 @@ class StrategyPaperExecutionService:
             "binding": binding,
             "version": version,
             "signal": signal,
+            "asset_type": "stock",
+            "order_type": None,
             "target_weight": target_weight,
             "execution_profile": {
                 "model_id": f"strategy-stock:{version.id}",

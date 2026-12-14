@@ -37,6 +37,7 @@ from research_system.market_data.contracts import (
 )
 from research_system.market_data.dimension_contracts import DimensionRegistry
 from research_system.market_data.ingestion import SnapshotIngestionService
+from research_system.runtime.event_store import trace_collection
 from research_system.market_data.job_diagnostics import (
     fund_gap_dimensions,
     fund_retryable_scope,
@@ -2197,6 +2198,7 @@ class FundHoldingCollectionCoordinator:
             "complete": len(holdings) == 10 and completed_count == 10,
         }
 
+    @trace_collection
     def _run_job(self, job_id: str, cancellation: Event) -> None:
         claimed: dict[str, Any] | None = None
         heartbeat_stop = Event()

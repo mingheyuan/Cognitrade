@@ -64,9 +64,10 @@ class UziSourceParityTests(unittest.TestCase):
         self.assertEqual(result["observation_status"], "verified_empty")
         self.assertEqual(
             result["source_coverage"],
-            {"pledge": "available", "insider_trades_1y": "available"},
+            {"company_pledge_statistics": "available", "insider_trades_1y": "available"},
         )
-        self.assertEqual(result["pledge"], [])
+        self.assertNotIn("pledge", result)
+        self.assertEqual(result["company_pledge_statistics"], [])
         self.assertEqual(result["insider_trades_1y"], [])
 
     def test_capital_flow_snapshot_invokes_uzi_without_provider_substitution(self) -> None:
@@ -256,7 +257,7 @@ class UziSourceParityTests(unittest.TestCase):
         self.assertEqual(config["catalog"]["source_count"], 73)
         self.assertEqual(
             config["catalog"]["commit"],
-            "b3665e85b8666477038e11157d8e8feb0e006b76",
+            "1306528f989987a79547d550f206ad93e48c5772",
         )
         self.assertEqual(config["catalog"]["version"], "3.9.4")
         self.assertEqual(set(config["sources"]), EXPECTED_UZI_SOURCE_IDS)

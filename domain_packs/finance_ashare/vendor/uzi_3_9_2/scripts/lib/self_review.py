@@ -144,6 +144,13 @@ def check_empty_dims(ctx: dict) -> list[Issue]:
             except ValueError:
                 pass
         data = v.get("data")
+        if k == "12_capital_flow" and isinstance(data, dict) and data.get("main_flow_error"):
+            issues.append(Issue(
+                severity="warning", category="data", dim=k,
+                issue="东财主力资金数据暂缺；新浪观察不作为评分依据",
+                evidence=str(data["main_flow_error"])[:100],
+                suggested_fix="检查东财资金流数据源，不要用跨源观测替代评分输入",
+            ))
         if data in (None, {}, []):
             # 区分是 timeout 还是真空
             is_timeout = bool(v.get("_timeout"))
@@ -504,7 +511,7 @@ def check_consensus_formula_sanity(ctx: dict) -> list[Issue]:
     panel = ctx.get("panel") or {}
     cf = panel.get("consensus_formula") or {}
     cons = panel.get("panel_consensus", -1)
-    if cons < 0: return issues
+    if cons is None or cons < 0: return issues
     # 支持 v2.9.1 / v2.11 / v2.15.5 · 更早版本才警告
     version = cf.get("version", "")
     is_current = any(tag in version for tag in ("v2.15.5", "v2.11", "v2.9.1", "bullish + 0.5", "polarize"))
@@ -534,6 +541,13 @@ def check_panel_hollow_verdicts(ctx: dict) -> list[Issue]:
     panel = ctx.get("panel") or {}
     if panel.get("consensus_valid", True):
         return []
+    if panel.get("long_active") == 0:
+        return [Issue(
+            severity="warning", category="panel", dim="panel",
+            issue="没有有效评委投票，共识不可用",
+            evidence=panel.get("consensus_warning") or "全员弃权",
+            suggested_fix="展示弃权原因与证据缺口，不将缺失共识当成看空或买入信号。",
+        )]
     return [Issue(
         severity="critical",
         category="panel",

@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react'
 import { type FormEvent, useEffect, useMemo, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { CognitradeApiClient, CognitradeApiError } from '../api-client'
 import { BusinessDataView } from '../artifacts/BusinessDataView'
 import { useCognitrade } from '../CognitradeContext'
@@ -23,7 +24,7 @@ import { estimateOrder } from '../utils/paper-order'
 import { errorMessageWithRequestId, localizeErrorMessage } from '../utils/error-message'
 
 export function PaperTrading({ onOpenMarketData }: { onOpenMarketData: () => void }) {
-  const { settings } = useCognitrade()
+  const { settings, error: globalError } = useCognitrade()
   const client = useMemo(() => new CognitradeApiClient(settings), [settings])
   const [portfolio, setPortfolio] = useState<PaperPortfolio | null>(null)
   const [orders, setOrders] = useState<PaperOrder[]>([])
@@ -192,7 +193,7 @@ export function PaperTrading({ onOpenMarketData }: { onOpenMarketData: () => voi
         <div>
           <span className="section-kicker">PAPER LEDGER · SERVER-SIDE EXECUTION</span>
           <h1>模拟交易</h1>
-          <p>用 Finance Pack 服务端行情进行虚拟撮合，真实记录现金、持仓、费用与盈亏。订单不会发送至券商。</p>
+          <p>基于服务端行情的虚拟撮合与持仓账本，不连接实盘券商。</p>
         </div>
         <div className="paper-hero-actions">
           <button className="secondary-button" onClick={onOpenMarketData}><Search size={14} />查看行情数据</button>
@@ -202,12 +203,25 @@ export function PaperTrading({ onOpenMarketData }: { onOpenMarketData: () => voi
         </div>
       </section>
 
-      <div className="paper-safety-banner"><ShieldCheck size={17} /><div><strong>仅限模拟交易 · {engine?.engine || '正在检测撮合引擎'}</strong><span>VeighNa 负责订单与 Tick 到价撮合，Cognitrade 账本负责资金、费用、T+1 和审计；不会向券商发送请求。</span></div></div>
-      {error && <div className="finance-alert" role="alert"><AlertCircle size={17} /><span>{error}</span><button onClick={() => setError('')}>关闭</button></div>}
+      <div className="paper-safety-banner"><ShieldCheck size={17} /><div><strong>仅限模拟盘 · {engine?.engine || '撮合引擎'}</strong><span>VeighNa 虚拟撮合与服务端账本，不会向券商发送真实委托。</span></div></div>
+      {error && !(globalError && error.includes('Bearer') && globalError.includes('Bearer')) && (
+        <div className="finance-alert" role="alert"><AlertCircle size={17} /><span>{error}</span><button onClick={() => setError('')}>关闭</button></div>
+      )}
       {success && <div className="finance-success" role="status"><ShieldCheck size={17} /><span>{success}</span><button onClick={() => setSuccess('')} aria-label="关闭提示"><X size={14} /></button></div>}
       {matchResult && <PaperMatchDisclosure result={matchResult} onClose={() => setMatchResult(null)} />}
 
       {loading && <PaperSkeleton />}
+      {!loading && !portfolio && (
+        <section className="dashboard-panel ct-paper-empty-shell" aria-label="模拟账户未就绪">
+          <WalletCards size={24} />
+          <strong>模拟账户数据尚未加载</strong>
+          <p>请在顶栏配置后端地址与 Bearer Token 后重试。</p>
+          <div className="paper-hero-actions">
+            <button type="button" className="primary-button" onClick={() => void refresh()}><RefreshCw size={14} />重试加载账户</button>
+            <button type="button" className="secondary-button" onClick={onOpenMarketData}><Search size={14} />前往行情数据中心</button>
+          </div>
+        </section>
+      )}
       {!loading && portfolio && (
         <>
           <section className="paper-account-grid">
@@ -252,7 +266,7 @@ export function PaperTrading({ onOpenMarketData }: { onOpenMarketData: () => voi
                 {submitting ? <RefreshCw className="is-spinning" size={15} /> : side === 'buy' ? <ArrowDownToLine size={15} /> : <ArrowUpFromLine size={15} />}
                 {submitting ? '服务端撮合中' : `确认${side === 'buy' ? '买入' : '卖出'} ${quantity || 0} 股`}
               </button>
-              <p id="paper-order-rule" className="order-rule-note"><Clock3 size={13} />市价单按买一/卖一模拟成交；限价单未触价时冻结资金或可卖数量，可在下方撤单。</p>
+              <p id="paper-order-rule" className="order-rule-note"><Clock3 size={13} />市价按盘口撮合；限价挂单自动冻结资金，可随时撤单。</p>
             </form>
 
             <section className="paper-positions-card">
@@ -270,7 +284,7 @@ export function PaperTrading({ onOpenMarketData }: { onOpenMarketData: () => voi
         </>
       )}
 
-      {resetOpen && (
+      {resetOpen && createPortal(
         <div className="api-dialog-backdrop" role="presentation" onMouseDown={() => setResetOpen(false)}>
           <form className="api-dialog paper-reset-dialog" onSubmit={resetAccount} onMouseDown={(event) => event.stopPropagation()}>
             <div className="api-dialog-heading"><span className="stat-icon stat-icon--warning"><RotateCcw size={18} /></span><div><span className="section-kicker">RESET PAPER ACCOUNT</span><h2>重置模拟账户</h2></div><button type="button" className="icon-button" onClick={() => setResetOpen(false)} aria-label="关闭"><X size={16} /></button></div>
@@ -278,7 +292,8 @@ export function PaperTrading({ onOpenMarketData }: { onOpenMarketData: () => voi
             <label><span>新账户初始资金</span><input type="number" min="10000" max="1000000000" step="10000" value={initialCash} onChange={(event) => setInitialCash(Number(event.target.value))} required /></label>
             <div className="api-dialog-actions"><button type="button" className="secondary-button" onClick={() => setResetOpen(false)}>取消</button><button className="danger-button" disabled={submitting}>确认重置</button></div>
           </form>
-        </div>
+        </div>,
+        document.body,
       )}
     </main>
   )

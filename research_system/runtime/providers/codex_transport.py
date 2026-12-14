@@ -57,11 +57,14 @@ def execution_identity() -> dict[str, Any]:
             "isolation_hash": hashlib.sha256(json.dumps(ISOLATION, sort_keys=True).encode()).hexdigest()}
 
 
-def runtime_config(cwd: str) -> CodexConfig:
+def runtime_config(cwd: str, model_provider: str = "openai") -> CodexConfig:
     # The SDK merges env into its parent environment. Explicitly blank legacy
     # transport variables without changing the host's global environment.
     environment = {key: "" for key in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY")}
     overrides = dict(ISOLATION)
+    if model_provider != "openai":
+        overrides["model_provider"] = model_provider
+        overrides.pop("forced_login_method", None)
     # Disable explicitly configured MCP servers too: an empty TOML table would
     # merge with user config and leave its children enabled. Do not inspect auth.
     config_root = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex")))
@@ -106,13 +109,20 @@ async def close_owned_runtime(client) -> None:
             raise CodexTurnError("codex_runtime_exit_unconfirmed") from None
 
 
-async def health() -> dict[str, Any]:
+async def health(model_provider: str = "openai") -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="cognitrade-codex-health-") as cwd:
-        async with AsyncCodex(runtime_config(cwd)) as client:
+        cfg = runtime_config(cwd) if model_provider == "openai" else runtime_config(cwd, model_provider=model_provider)
+        async with AsyncCodex(cfg) as client:
             account = await client.account()
             auth = account_type(account)
-            models = await client.models(include_hidden=True) if auth == "chatgpt" else None
-            return {**execution_identity(), "auth_type": auth, "authenticated": auth == "chatgpt",
+            if model_provider == "openai":
+                models = await client.models(include_hidden=True) if auth == "chatgpt" else None
+                authenticated = auth == "chatgpt"
+            else:
+                models = await client.models(include_hidden=True)
+                authenticated = True
+            return {**execution_identity(), "model_provider": model_provider,
+                    "auth_type": auth, "authenticated": authenticated,
                     "models": [row.model for row in models.data] if models else []}
 
 
@@ -156,7 +166,29 @@ def turn_error(error: dict[str, Any]) -> CodexTurnError:
 async def execute(*, model: str, instructions: str, prompt: str,
                   output_schema: dict | None, effort: str | None, timeout: float,
                   deadline_at: float | None = None, cancellation: Event | None = None,
-                  frozen_session=None) -> dict[str, Any]:
+                  frozen_session=None, model_provider: str = "openai") -> dict[str, Any]:
+    from research_system.runtime.event_store import record_codex_usage, telemetry_span
+
+    metadata = {}
+    with telemetry_span("codex.generate", model=model, operation="model") as observation:
+        try:
+            result = await _execute(model=model, instructions=instructions, prompt=prompt,
+                output_schema=output_schema, effort=effort, timeout=timeout,
+                deadline_at=deadline_at, cancellation=cancellation,
+                frozen_session=frozen_session, model_provider=model_provider)
+            metadata = result.get("metadata") or {}
+            return result
+        except BaseException as exc:
+            metadata = getattr(exc, "codex_metadata", {}) or {}
+            raise
+        finally:
+            record_codex_usage(metadata, observation)
+
+
+async def _execute(*, model: str, instructions: str, prompt: str,
+                   output_schema: dict | None, effort: str | None, timeout: float,
+                   deadline_at: float | None = None, cancellation: Event | None = None,
+                   frozen_session=None, model_provider: str = "openai") -> dict[str, Any]:
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("timeout_seconds must be finite and positive")
     started = monotonic()
@@ -215,7 +247,8 @@ async def execute(*, model: str, instructions: str, prompt: str,
 
     check()
     with tempfile.TemporaryDirectory(prefix="cognitrade-codex-stage-") as cwd:
-        client = AsyncCodex(runtime_config(cwd))
+        cfg = runtime_config(cwd) if model_provider == "openai" else runtime_config(cwd, model_provider=model_provider)
+        client = AsyncCodex(cfg)
         if frozen_session is not None:
             from .codex_frozen_tools import FrozenToolBridge, install_handler
             bridge = FrozenToolBridge(frozen_session, check)
@@ -228,14 +261,14 @@ async def execute(*, model: str, instructions: str, prompt: str,
             await client.__aenter__()
             trace["phase"] = "account_check"
             account = await client.account()
-            if account_type(account) != "chatgpt":
+            if model_provider == "openai" and account_type(account) != "chatgpt":
                 raise LLMUnavailableError("llm_provider_unavailable: codex_chatgpt_login_required")
             trace["phase"] = "thread_start"
             if bridge is not None:
                 from .codex_frozen_tools import start_thread
-                thread = await start_thread(client, bridge, model=model, instructions=instructions, cwd=cwd)
+                thread = await start_thread(client, bridge, model=model, instructions=instructions, cwd=cwd, model_provider=model_provider)
             else:
-                thread = await client.thread_start(model=model, model_provider="openai",
+                thread = await client.thread_start(model=model, model_provider=model_provider,
                     base_instructions=instructions, developer_instructions="",
                     cwd=cwd, ephemeral=True, sandbox=Sandbox.read_only,
                     approval_mode=ApprovalMode.deny_all)

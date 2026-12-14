@@ -135,7 +135,7 @@ def install_baostock_socket_safety(
         original_connect = socketutil.SocketUtil.connect
         original_send_msg = socketutil.send_msg
 
-        def safe_connect(_self) -> None:
+        def safe_connect(_self, api_key: str = "0") -> None:
             with _IO_LOCK:
                 previous = getattr(context, "default_socket", None)
                 if previous is not None:
@@ -143,8 +143,14 @@ def install_baostock_socket_safety(
                 current = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 current.settimeout(float(state["timeout_seconds"]))
                 try:
+                    # SDK 0.9.4 passes api_key; older releases call without it.
+                    server = (
+                        constants.BAOSTOCK_VIP_SERVER_IP
+                        if api_key.startswith("bs-")
+                        else constants.BAOSTOCK_SERVER_IP
+                    )
                     current.connect(
-                        (constants.BAOSTOCK_SERVER_IP, constants.BAOSTOCK_SERVER_PORT)
+                        (server, constants.BAOSTOCK_SERVER_PORT)
                     )
                 except OSError as exc:
                     _close_socket(current)

@@ -1,8 +1,10 @@
 """Replay the pinned macro main over bounded, already-validated PIT text.
 
-Only source leaves and the historical clock are replaced in a fresh process.
+Native source leaves and the historical clock are replaced in a fresh process.
+The host adds growth_momentum summaries and reuses the pinned sentiment rule.
 This is not a historical search-engine reconstruction. Native sentiment is a
-heuristic output, never a verified fact, including its empty-input defaults.
+heuristic output, never a verified fact. Empty-material neutral defaults are
+replaced by the host's insufficient-evidence label and remain gaps.
 """
 
 from __future__ import annotations
@@ -11,19 +13,24 @@ import importlib
 import multiprocessing as mp
 import sys
 from copy import deepcopy
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
 from time import monotonic
 from urllib.parse import urlsplit
 
+from research_system.adapters.vendors.tushare_native_rules import (
+    MACRO_GROWTH_QUERY, MACRO_GROWTH_TERMS, MACRO_GROWTH_VERSION,
+    macro_growth_provenance, macro_growth_signal, macro_growth_snippets, macro_evidence_status,
+)
 from research_system.market_data.contracts import canonical_hash
 
-VERSION = "uzi-pit-macro-archive-v1"
+VERSION = "uzi-pit-macro-archive-v2"
 NATIVE_SOURCE_SHA256 = "213ed66a2141d7040c2e5157ab8d763f39d034124b877d3fd65e11eb2e82f55b"
 NATIVE_SEARCH_SOURCE_SHA256 = "a541c5f93eb251417b3420eab128a63f1f5fc2d4368e40f362079e18f9809289"
 SCRIPTS = Path(__file__).resolve().parents[2] / "domain_packs/finance_ashare/vendor/uzi_3_9_2/scripts"
 ARCHIVE_BASIS = "bounded_pit_archive_search_not_historical_web_search"
+SEARCH_VERSION = "uzi-historical-macro-search-v1"
 # Transport contracts and disclosed retrieval terms only, not sentiment logic.
 QUERIES = {
     "rate_cycle": "{year} 中国 利率 货币政策 降息 最新",
@@ -32,8 +39,9 @@ QUERIES = {
     "geo_risk": "{year} 中美关系 贸易 制裁 {industry}",
     "commodity": "{year} 大宗商品 周期 CRB指数",
     "industry_macro": "{year} {industry} 宏观 政策 利好 利空",
+    "growth_momentum": MACRO_GROWTH_QUERY,
 }
-TRUSTED_KEYS = frozenset(("rate_cycle", "us_rate", "fx_trend"))
+TRUSTED_KEYS = frozenset(("rate_cycle", "us_rate", "fx_trend", "growth_momentum"))
 TRUSTED_DOMAINS = ("stats.gov.cn", "pbc.gov.cn", "safe.gov.cn", "gov.cn",
                    "chinamoney.com.cn", "chinabond.com.cn")
 ARCHIVE_TERMS = {
@@ -43,7 +51,213 @@ ARCHIVE_TERMS = {
     "geo_risk": ("中美", "贸易摩擦", "贸易政策", "贸易限制", "贸易壁垒", "贸易战", "制裁", "出口管制", "地缘"),
     "commodity": ("大宗商品", "CRB", "大宗原料"),
     "industry_macro": ("宏观政策", "产业政策", "政策支持", "国家政策", "政策环境"),
+    "growth_momentum": MACRO_GROWTH_TERMS,
 }
+
+
+def _native_topic_search(native_search, query, *, trusted, max_results):
+    """Keep native transport/filtering while isolating its truncated cache key.
+
+    Native search_trusted prepends over 100 characters of site restrictions;
+    search then truncates the query to 100 characters in its cache key. Without
+    a full-query prefix, topics and historical dates share the same entry.
+    """
+    domains = native_search.trusted_domains_for("3_macro")[:6] if trusted else ()
+    combined = f"({' OR '.join(f'site:{domain}' for domain in domains)}) {query}" if domains else query
+    digest = sha256(combined.encode()).hexdigest()
+    prefix = f"macro_topic_v1_{digest}"
+    return native_search.search(combined, max_results=max_results, cache_key_prefix=prefix)
+
+
+def _search_publication(http, url, *, cutoff, lower, deadline_at, cancellation):
+    """Check publisher dates, without substituting article text for DDGS text.
+
+    A search retrieved today is not a historical search-index replay. Keep its
+    capture time and version uncertainty explicit even for an older article.
+    """
+    import json
+    import re
+    from bs4 import BeautifulSoup
+    from research_system.market_data.research_archive import _parse_time
+
+    if not _url_ok(url):
+        raise ValueError("invalid_source_url")
+    remaining = deadline_at - monotonic()
+    if remaining <= 0 or cancellation.is_set():
+        raise TimeoutError("collection_stopped")
+    response = http.get(url, timeout=(min(5, remaining), min(8, remaining)),
+                        stream=True, allow_redirects=False)
+    try:
+        response.raise_for_status()
+        if 300 <= response.status_code < 400:
+            raise ValueError("source_redirect_unverified")
+        chunks, size = [], 0
+        for chunk in response.iter_content(chunk_size=65536):
+            if monotonic() >= deadline_at or cancellation.is_set():
+                raise TimeoutError("collection_stopped")
+            size += len(chunk)
+            if size > 2 * 1024 * 1024:
+                raise ValueError("source_metadata_too_large")
+            chunks.append(chunk)
+        content = b"".join(chunks)
+    finally:
+        response.close()
+    soup = BeautifulSoup(content, "html.parser")
+    metadata = {str(row.get("name") or row.get("property") or "").lower():
+                str(row.get("content") or "") for row in soup.find_all("meta")}
+    for script in soup.find_all("script", type="application/ld+json"):
+        try:
+            payload = json.loads(script.string or script.get_text())
+        except (ValueError, TypeError):
+            continue
+        pending = [payload]
+        while pending:
+            value = pending.pop()
+            if isinstance(value, dict):
+                for key in ("datePublished", "dateModified"):
+                    if isinstance(value.get(key), str):
+                        metadata.setdefault(key.lower(), value[key])
+                pending.extend(item for item in value.values() if isinstance(item, (dict, list)))
+            elif isinstance(value, list):
+                pending.extend(value)
+    def stamp(keys):
+        return next((parsed for key in keys if (parsed := _parse_time(metadata.get(key)))), None)
+    published = stamp(("article:published_time", "pubdate", "publishdate", "publication_date",
+                       "firstpublishedtime", "datepublished", "publish_time", "date", "createdate"))
+    if published is None:
+        match = re.search(r"(?:发布时间|发布日期|发表时间|更新时间)\s*[:：]?\s*(\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?)",
+                          soup.get_text(" ", strip=True))
+        published = _parse_time(match.group(1).replace("/", "-")) if match else None
+    modified = stamp(("article:modified_time", "lastmodifiedtime", "last-modified", "modified_date", "datemodified"))
+    if published is None:
+        raise ValueError("source_publication_unknown")
+    if published > cutoff or (modified is not None and modified > cutoff):
+        raise ValueError("source_after_cutoff")
+    if published < lower:
+        raise ValueError("source_outside_window")
+    return {"published_at": published.isoformat(),
+            "modified_at": modified.isoformat() if modified else None,
+            "publication_basis": "publisher_page_metadata",
+            "publisher_page_hash": sha256(content).hexdigest(),
+            "historical_search_index_replayed": False,
+            "historical_summary_version_proven": False}
+
+
+def acquire_search_macro(*, symbol, basic, as_of_date, cutoff_at, workspace_root,
+                         deadline_at, cancellation, search=None, http=None):
+    """Run the native topic/search lanes for historical collection as well.
+
+    The original queries, trusted domains and three-result/200-character limits
+    stay intact. Date predicates and publisher metadata constrain the material;
+    they do not claim a historical version of today's search summaries.
+    """
+    import requests
+    import os
+    from domain_packs.finance_ashare.vendor.uzi_3_9_2.source_priority import _bounded_enrichment
+    from research_system.adapters.vendors.tushare_native_rules import native_macro_signals
+
+    if sha256((SCRIPTS / "fetch_macro.py").read_bytes()).hexdigest() != NATIVE_SOURCE_SHA256:
+        raise ValueError("native_macro_source_changed")
+    if search is None:
+        from domain_packs.finance_ashare.vendor.uzi_3_9_2.runtime import Uzi392FetcherRuntime
+        Uzi392FetcherRuntime(workspace_root=Path(workspace_root))
+        native_search = importlib.import_module("lib.web_search")
+        def search(query, *, trusted, max_results):
+            return _native_topic_search(native_search, query, trusted=trusted, max_results=max_results)
+    as_of = date.fromisoformat(str(as_of_date))
+    industry = str((basic or {}).get("industry") or "综合")
+    lower = cutoff_at - timedelta(days=365)
+    snippets, trace, proofs, verified = {}, [], {}, {}
+    owned_http = http is None
+    if owned_http:
+        http = requests.Session()
+        http.headers.update({
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        })
+    try:
+        for key, template in QUERIES.items():
+            if cancellation.is_set() or monotonic() >= deadline_at:
+                break
+            original = template.format(year=as_of.year, industry=industry)
+            query = f"{original} after:{(as_of - timedelta(days=365)).isoformat()} before:{(as_of + timedelta(days=1)).isoformat()}"
+            attempt = {"source_id": "ddgs", "provider_id": SEARCH_VERSION, "topic": key,
+                       "original_query": original, "query": query, "publication_cutoff": cutoff_at.isoformat(),
+                       "cache_basis": "complete_query_sha256",
+                       "transport": "ddgs", "status": "no_data", "result_count": 0, "accepted_count": 0, "rejections": []}
+            trace.append(attempt)
+            rows = []
+            try:
+                timeout = min(max(float(os.environ.get("UZI_DDG_TIMEOUT", "10")), 1),
+                              max(0, deadline_at - monotonic() - 0.2))
+                reply = _bounded_enrichment(lambda query=query, key=key: {"rows": search(query, trusted=key in TRUSTED_KEYS, max_results=4)},
+                                            timeout=timeout)
+                if reply.get("_timeout"):
+                    raise TimeoutError("native_search_timeout")
+                if reply.get("error"):
+                    raise RuntimeError("native_search_failed")
+                results = reply["rows"]
+                attempt["result_count"] = len(results)
+                for item in results[:4]:
+                    if cancellation.is_set() or monotonic() >= deadline_at:
+                        break
+                    if not isinstance(item, dict):
+                        continue
+                    if item.get("error"):
+                        attempt["status"] = "provider_unavailable"
+                        attempt["error_type"] = "NativeSearchError"
+                        continue
+                    url = str(item.get("url") or item.get("href") or "")
+                    body = str(item.get("body") or item.get("snippet") or "")[:200]
+                    if not body.strip():
+                        continue
+                    try:
+                        if not _url_ok(url, trusted=key in TRUSTED_KEYS):
+                            raise ValueError("source_outside_native_scope")
+                        if url not in verified:
+                            try:
+                                verified[url] = _search_publication(http, url, cutoff=cutoff_at, lower=lower,
+                                    deadline_at=deadline_at, cancellation=cancellation)
+                            except Exception as exc:
+                                verified[url] = exc
+                        proof = verified[url]
+                        if isinstance(proof, Exception):
+                            raise proof
+                    except Exception as exc:
+                        attempt["rejections"].append({"url": url, "reason": str(exc) if type(exc) is ValueError else type(exc).__name__})
+                        continue
+                    row = {"title": str(item.get("title") or "")[:80], "body": body, "url": url,
+                           "date": proof["published_at"]}
+                    rows.append(row)
+                    digest = canonical_hash(row)
+                    proofs[digest] = {**row, "content_hash": digest, "observed_at": datetime.now(timezone.utc).isoformat(),
+                                      "metadata": proof}
+                    if len(rows) == 3:
+                        break
+                attempt["accepted_count"] = len(rows)
+                if rows:
+                    attempt["status"] = "available"
+            except Exception as exc:
+                attempt.update(status="provider_unavailable", error_type=type(exc).__name__)
+            snippets[key] = rows
+    finally:
+        if owned_http:
+            http.close()
+    signals = native_macro_signals(snippets, industry, as_of)
+    source = {"provider_id": SEARCH_VERSION, "source_id": "ddgs", "vendor": "ddgs"}
+    fields = {key: {"provider": SEARCH_VERSION, "origin": "derived", "source_interface": "native_ddgs_search",
+              "source_fields": [f"web_search_snippets.{'industry_macro' if key == 'industry_macro_impact' else key}"], "hypothesis": True,
+              "historical_summary_version_proven": False} for key in signals}
+    if "growth_momentum" in fields:
+        fields["growth_momentum"].update(macro_growth_provenance(source_interface="native_ddgs_search"))
+    result = {"ticker": symbol, "data": {**signals, "web_search_snippets": snippets, "year": as_of.year, "industry": industry},
+              "source": "web_search:ddgs + heuristic sentiment", "fallback": False, "_source": source,
+              "_source_trace": trace, "field_sources": fields,
+              "_pipeline": {"dim_key": "3_macro", "quality": "partial"}} if signals else None
+    result = macro_evidence_status(result)
+    return {"version": SEARCH_VERSION, "result": result, "trace": trace, "evidence": list(proofs.values()),
+            "status": "cancelled" if cancellation.is_set() else "timed_out" if monotonic() >= deadline_at else "completed",
+            "historical_search_index_replayed": False, "historical_summary_version_proven": False}
 
 
 def _url_ok(url, *, trusted=False):
@@ -207,9 +421,23 @@ def _native_worker(connection, recording):
         module.search_trusted = search
         module.search = search
         native = module.main(recording["industry"])
+        # The pinned main has six queries and no growth_momentum assignment.
+        # The host adds one evidence group and reuses its nested keyword rule.
+        growth_rows = macro_growth_snippets(search(
+            MACRO_GROWTH_QUERY.format(year=as_of.year, industry=recording["industry"]),
+            dim_key="3_macro", max_results=4))
+        native["data"]["web_search_snippets"]["growth_momentum"] = growth_rows
+        growth = macro_growth_signal(growth_rows)
+        if growth is not None:
+            native["data"]["growth_momentum"] = growth
+            native["field_sources"] = {"growth_momentum": {
+                "provider": VERSION,
+                **macro_growth_provenance(source_interface=ARCHIVE_BASIS),
+                "evidence_ids": sorted({row["evidence_id"] for row in growth_rows})}}
         if failures or calls != [{"leaf": "trusted" if key in TRUSTED_KEYS else "untrusted", "key": key}
                                  for key in QUERIES]:
             raise ValueError("native_macro_incomplete_execution")
+        native = macro_evidence_status(native)
         snippets = native["data"]["web_search_snippets"]
         coverage = {key: {"status": "archive_evidence_present" if snippets[key] else "unassessed",
                           "evidence_count": len(snippets[key]), "verified_neutral_fact": False,
@@ -218,6 +446,7 @@ def _native_worker(connection, recording):
             "native_result": native, "coverage": coverage, "recording_hash": canonical_hash(recording),
             "native_output_hash": canonical_hash(native),
             "source_sha256": source_hash, "source_path": str(source), "actual_source": ARCHIVE_BASIS,
+            "host_extensions": {"growth_momentum": MACRO_GROWTH_VERSION},
             "calls": calls, "isolation_events": events, "contract_failures": failures}
     except BaseException as exc:  # noqa: BLE001 - never expose document bodies or credentials
         result = {"status": "isolation_failed" if events else "failed", "error_type": type(exc).__name__,

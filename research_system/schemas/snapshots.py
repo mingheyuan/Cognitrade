@@ -63,7 +63,7 @@ class VerifiedSnapshot(BaseModel):
     source: SnapshotSource
     primary_source: SnapshotSource | None = None
     fallback_sources: list[SnapshotSource] = Field(default_factory=list)
-    field_sources: dict[str, str] = Field(default_factory=dict)
+    field_sources: dict[str, str | dict[str, Any]] = Field(default_factory=dict)
     fallback_applied: bool = False
     missing_fields: list[str] = Field(default_factory=list)
     source_confidence: str = "medium"

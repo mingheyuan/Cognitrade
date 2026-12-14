@@ -13,7 +13,16 @@ from typing import Any
 import akshare as ak
 import pandas as pd
 import requests
-from akshare.utils import demjson
+try:
+    from akshare.utils import demjson as _demjson
+
+    def _decode_jsonish(raw: str) -> Any:
+        return _demjson.decode(raw)
+except ImportError:
+    from akshare.utils import jsonish as _jsonish
+
+    def _decode_jsonish(raw: str) -> Any:
+        return _jsonish.loads(raw)
 from bs4 import BeautifulSoup
 from pypdf import PdfReader
 
@@ -1346,7 +1355,7 @@ class FundSnapshotSkill:
                 raise ValueError(
                     "EastMoney holdings response did not contain a data object"
                 ) from None
-            payload = demjson.decode(text[start:-1])
+            payload = _decode_jsonish(text[start:-1])
             content = str(payload.get("content") or "")
             if not content:
                 return []
@@ -1600,7 +1609,7 @@ class FundSnapshotSkill:
         start = text.find("{")
         if start < 0:
             return []
-        payload = demjson.decode(text[start:-1])
+        payload = _decode_jsonish(text[start:-1])
         rows = payload.get("data") if isinstance(payload, dict) else None
         return [dict(row) for row in rows] if isinstance(rows, list) else []
 

@@ -16,6 +16,11 @@ _UZI_REQUEST_BUDGET: ContextVar[tuple[float, float | None] | None] = ContextVar(
 _INSTALLED = False
 
 
+def remaining_request_budget() -> float | None:
+    budget = _UZI_REQUEST_BUDGET.get()
+    return None if budget is None or budget[1] is None else max(0.0, budget[1] - monotonic())
+
+
 def _install_scoped_guard() -> None:
     """Install UZI's default requests timeout without changing peer traffic."""
 
@@ -85,6 +90,13 @@ def uzi_request_timeout_scope(
         if total_timeout_seconds is not None
         else None
     )
+    # Nested adapters may impose a shorter limit, but must not reset the
+    # collector's deadline (for example 45s outside a 150s financial adapter).
+    parent = _UZI_REQUEST_BUDGET.get()
+    if parent is not None:
+        request_timeout = min(request_timeout, parent[0])
+        if parent[1] is not None:
+            deadline = parent[1] if deadline is None else min(deadline, parent[1])
     token = _UZI_REQUEST_BUDGET.set((request_timeout, deadline))
     try:
         yield

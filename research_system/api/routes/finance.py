@@ -33,9 +33,12 @@ class PaperOrderRequest(BaseModel):
 
     symbol: str = Field(min_length=1, max_length=64)
     side: Literal["buy", "sell"]
-    quantity: int = Field(gt=0, le=100_000_000)
+    quantity: int | None = Field(default=None, gt=0, le=100_000_000)
+    amount: float | None = Field(default=None, gt=0, le=1_000_000_000)
+    shares: float | None = Field(default=None, gt=0, le=100_000_000_000)
+    asset_type: Literal["stock", "exchange_fund", "otc_fund"] | None = None
     client_order_id: str = Field(min_length=1, max_length=128)
-    order_type: Literal["market", "limit"] = "market"
+    order_type: Literal["market", "limit", "nav_subscribe", "nav_redeem"] = "market"
     limit_price: float | None = Field(default=None, gt=0)
 
 
@@ -116,13 +119,37 @@ async def reset_paper_account(
         raise _paper_error(exc) from exc
 
 
+@router.get("/paper/quote/{symbol}")
+async def paper_realtime_quote(
+    symbol: str,
+    asset_type: Literal["stock", "exchange_fund", "otc_fund"] | None = None,
+    refresh: bool = True,
+    service: FinanceMarketDataService = Depends(get_finance_market_data),
+) -> dict:
+    try:
+        return _public(await run_in_threadpool(
+            service.get_realtime_quote,
+            symbol,
+            asset_type=asset_type,
+            refresh=refresh,
+        ))
+    except FinanceMarketDataError as exc:
+        raise _market_error(exc) from exc
+
+
 @router.get("/paper/portfolio")
 async def paper_portfolio(
+    refresh: bool = False,
     principal: ApiPrincipal = Depends(require_principal),
     service: PaperTradingService = Depends(get_paper_trading),
 ) -> dict:
     tenant_id, user_id = _owner(principal)
-    return _public(await run_in_threadpool(service.get_portfolio, tenant_id=tenant_id, user_id=user_id))
+    return _public(await run_in_threadpool(
+        service.get_portfolio,
+        tenant_id=tenant_id,
+        user_id=user_id,
+        refresh_quotes=refresh,
+    ))
 
 
 @router.get("/paper/orders")
@@ -166,6 +193,9 @@ async def place_paper_order(
             client_order_id=request.client_order_id,
             order_type=request.order_type,
             limit_price=request.limit_price,
+            asset_type=request.asset_type,
+            amount=request.amount,
+            shares=request.shares,
         ))
     except FinanceMarketDataError as exc:
         raise _market_error(exc) from exc
@@ -176,6 +206,7 @@ async def place_paper_order(
 @router.post("/paper/orders/match")
 async def match_paper_orders(
     refresh: bool = True,
+    force_confirm_otc: bool = False,
     principal: ApiPrincipal = Depends(require_principal),
     service: PaperTradingService = Depends(get_paper_trading),
 ) -> dict:
@@ -186,6 +217,7 @@ async def match_paper_orders(
             tenant_id=tenant_id,
             user_id=user_id,
             refresh=refresh,
+            force_confirm_otc=force_confirm_otc,
         ))
     except PaperTradingError as exc:
         raise _paper_error(exc) from exc

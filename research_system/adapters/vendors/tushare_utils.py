@@ -6,6 +6,11 @@ from research_system.adapters.vendors.akshare_utils import normalize_value
 
 
 def tushare_code(symbol: str) -> str:
+    explicit = str(symbol or "").strip().upper()
+    if "." in explicit:
+        code, exchange = explicit.rsplit(".", 1)
+        if code.isdigit() and len(code) == 6 and exchange in {"SH", "SZ", "BJ"}:
+            return f"{code}.{exchange}"
     raw = (
         str(symbol)
         .lower()
@@ -16,7 +21,7 @@ def tushare_code(symbol: str) -> str:
     )
     exchange = (
         "BJ"
-        if raw.startswith(("4", "8"))
+        if raw.startswith(("4", "8", "920"))
         else "SH"
         if raw.startswith(("5", "6", "9"))
         else "SZ"

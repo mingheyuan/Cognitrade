@@ -1,5 +1,7 @@
 import { AlertTriangle, FileLock2, ShieldAlert, X } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
+import { AppSelect } from '../AppSelect'
 import type { CollectionJob, DimensionDefinition, ExpandedFundHolding, ManualSnapshotInput, MarketDataConflict, ReportManifestResult, ResolvedAssetFamily, SnapshotDetail } from './types'
 
 function DialogFrame({ title, description, children, onClose, danger = false }: {
@@ -18,7 +20,7 @@ function DialogFrame({ title, description, children, onClose, danger = false }: 
     window.addEventListener('keydown', closeOnEscape)
     return () => window.removeEventListener('keydown', closeOnEscape)
   }, [onClose])
-  return (
+  return createPortal(
     <div className="mdc-dialog-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose() }}>
       <section className={`mdc-dialog ${danger ? 'is-danger' : ''}`} role="dialog" aria-modal="true" aria-labelledby="mdc-dialog-title" aria-describedby="mdc-dialog-description">
         <header>
@@ -28,7 +30,8 @@ function DialogFrame({ title, description, children, onClose, danger = false }: 
         </header>
         {children}
       </section>
-    </div>
+    </div>,
+    document.body,
   )
 }
 
@@ -117,8 +120,8 @@ export function ManualSnapshotDialog({ symbol, market, asOfDate, cutoffAt, dimen
     <DialogFrame title="录入带证据的不可变快照" description="人工数据最高为 B 级，不能绕过时间、来源、字段或 verified_empty 证明门槛。" onClose={onClose}>
       <form className="mdc-dialog-form" onSubmit={submit}>
         <div className="mdc-form-grid">
-          <label>采集槽<select value={dimensionId} onChange={(event) => setDimensionId(event.target.value)}>{dimensions.map((dimension) => <option key={dimension.id} value={dimension.id}>{dimension.label} · {dimension.id}</option>)}</select></label>
-          <label>数据状态<select value={status} onChange={(event) => setStatus(event.target.value as 'available' | 'verified_empty')}><option value="available">available · 有结构化数据</option><option value="verified_empty">verified_empty · 已证明为空</option></select></label>
+          <label><span>采集槽</span><AppSelect aria-label="采集槽" value={dimensionId} onChange={(event) => setDimensionId(event.target.value)}>{dimensions.map((dimension) => <option key={dimension.id} value={dimension.id}>{dimension.label} · {dimension.id}</option>)}</AppSelect></label>
+          <label><span>数据状态</span><AppSelect aria-label="数据状态" value={status} onChange={(event) => setStatus(event.target.value as 'available' | 'verified_empty')}><option value="available">available · 有结构化数据</option><option value="verified_empty">verified_empty · 已证明为空</option></AppSelect></label>
           <label>证据等级<input value="B · 人工数据最高等级" readOnly /></label>
           <label>Provider<input value={provider} onChange={(event) => setProvider(event.target.value)} required /></label>
           <label>经济生效时间<input type="datetime-local" value={effectiveAt} onChange={(event) => setEffectiveAt(event.target.value)} required /></label>

@@ -36,11 +36,12 @@ from tests.market_data.test_pit_core import AS_OF, _input, _payload
 SYMBOL = "600519.SH"
 COMPANY = "纯虚构宏观测试甲公司"
 INDUSTRY = "虚构测试行业"
-GROUPS = ("rate_cycle", "us_rate", "fx_trend", "geo_risk", "commodity", "industry_macro")
+GROUPS = ("rate_cycle", "us_rate", "fx_trend", "geo_risk", "commodity", "industry_macro", "growth_momentum")
 PUBLIC_TEXT = "\n".join([
     "纯虚构离线材料：2026 中国利率货币政策，降息宽松。",
     "纯虚构离线材料：2026 美国美联储利率周期，政策讨论。",
     "纯虚构离线材料：2026 人民币汇率走势，相关说明。",
+    "纯虚构离线材料：2026 PMI与M2需求回暖、稳定、利好。",
 ])
 GENERIC_TEXT = "\n".join([
     f"纯虚构离线材料：2026 中美关系贸易制裁，涉及{INDUSTRY}。",
@@ -316,6 +317,8 @@ def test_public_macro_archive_replays_native_and_creates_new_immutable_revision(
         original, revision = repo.require_snapshot(old["id"]), repo.require_snapshot(new_id)
         assert original.content_hash == old["hash"] and original.payload_json == old["payload"]
         assert revision.origin == "derived"
+        assert revision.payload_json["raw"]["growth_momentum"] == "利好"
+        assert revision.field_sources_json["raw.growth_momentum"]["origin"] == "derived"
         assert revision.payload_json["_uzi_raw_result"] == expected
         assert revision.payload_json["_uzi_collector_original_result"] == old["payload"]["_uzi_raw_result"]
         projected = project_native_result(revision)
@@ -325,6 +328,7 @@ def test_public_macro_archive_replays_native_and_creates_new_immutable_revision(
         receipt = revision.query_manifest_json["macro_derivation"]
         assert receipt["status"] == "completed"
         assert receipt["actual_source"] == native_macro.ARCHIVE_BASIS
+        assert receipt["host_extensions"]["growth_momentum"] == "macro-growth-keywords-v1"
         assert receipt["isolation_events"] == []
         assert receipt["document_selection"]["complete_archive_coverage_claimed"] is False
         assert any(row["dimension"] == "7_industry" for row in receipt["inputs"])
@@ -381,17 +385,14 @@ def test_missing_or_invalid_dependencies_do_not_call_native(harness, monkeypatch
 
 
 @pytest.mark.parametrize("public_text", ["纯虚构材料只描述办公地址。", PUBLIC_TEXT.split("\n")[1]])
-def test_native_neutral_defaults_remain_unassessed_not_observed_macro_facts(harness, public_text):
+def test_empty_material_displays_insufficient_evidence_and_remains_unassessed(harness, public_text):
     seed(harness, public_text=public_text, generic_text="纯虚构材料只描述办公地址。")
     packet = prepare(harness)
     assert packet["status"] == "completed", packet
     native = packet["replay"]["native_result"]
     data = native["data"]
-    assert data["rate_cycle"] == f"中性（{AS_OF.year} 货币政策）"
-    assert data["fx_trend"] == "中性（人民币走势）"
-    assert data["geo_risk"] == "中性（地缘风险）"
-    assert data["commodity"] == "中性（大宗周期）"
-    assert data["industry_macro_impact"] == "中性"
+    assert all(data[field] == "证据不足" for field in (
+        "rate_cycle", "fx_trend", "geo_risk", "commodity", "growth_momentum", "industry_macro_impact"))
     snapshot_id = persist(harness, packet)
     with harness.database.session() as session:
         snapshot = MarketDataRepository(session).require_snapshot(snapshot_id)
@@ -416,8 +417,8 @@ def test_non_authority_archive_cannot_populate_trusted_macro_groups(harness, url
     packet = prepare(harness)
     assert packet["status"] == "completed"
     snippets = packet["replay"]["native_result"]["data"]["web_search_snippets"]
-    assert all(snippets[group] == [] for group in GROUPS[:3])
-    assert all(snippets[group] for group in GROUPS[3:])
+    assert all(snippets[group] == [] for group in GROUPS if group in native_macro.TRUSTED_KEYS)
+    assert all(snippets[group] for group in GROUPS if group not in native_macro.TRUSTED_KEYS)
 
 
 @pytest.mark.parametrize("mutation", [

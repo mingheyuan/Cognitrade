@@ -313,3 +313,93 @@ def test_explicit_missing_or_stale_collection_repairs_old_missing_proof_and_then
     finally:
         coordinator.close()
         database.engine.dispose()
+
+
+def test_qfq_preferred_kline_preserves_unadjusted_ohlcv_and_survives_recovery_provenance(tmp_path):
+    from zoneinfo import ZoneInfo
+    from research_system.market_data.agent_recovery import (
+        _native_snapshot,
+        _preserve_recovery_input_provenance,
+    )
+
+    today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    database = StrategyDatabase(f"sqlite:///{tmp_path / 'kline_postfetch.sqlite3'}")
+    database.create_schema()
+    client = _client()
+    collector = BaoStockPriceEvidenceCollector(client=client)
+    qfq_bars = [
+        {"date": "2026-08-19", "open": 100.0, "high": 102.0, "low": 99.0, "close": 101.0, "volume": 1000},
+        {"date": today.isoformat(), "open": 101.0, "high": 105.0, "low": 100.0, "close": 104.0, "volume": 1200},
+    ]
+    unadjusted_bars = [
+        {"date": "2026-08-19", "open": 200.0, "high": 204.0, "low": 198.0, "close": 202.0, "volume": 1000},
+        {"date": today.isoformat(), "open": 101.0, "high": 105.0, "low": 100.0, "close": 104.0, "volume": 1200},
+    ]
+    raw_qfq = {
+        **_payload("2_kline")["raw"],
+        "ohlcv": qfq_bars,
+        "kline_daily": qfq_bars,
+        "ohlcv_adjustment": "qfq",
+        "indicators": {"ma20": 102.5},
+        "candles_60d": qfq_bars,
+    }
+    snap = {
+        "symbol": "600519.SH",
+        "snapshot_type": "kline",
+        "quality_status": "available",
+        "retrieved_at": datetime.now(timezone.utc).isoformat(),
+        "snapshot_date": today.isoformat(),
+        "facts": {
+            "availability": "available",
+            "_uzi_raw_result": {
+                "data": raw_qfq,
+                "source": "tushare_proxy:kline",
+                "_unadjusted_ohlcv": unadjusted_bars,
+            },
+        },
+        "source": {"provider_id": "tushare_proxy_kline"},
+        "source_trace": [{"provider_id": "tushare_proxy_kline", "status": "available"}],
+    }
+    enriched = enrich_kline_snapshot(snap, as_of_date=today, collector=collector)
+    adapter = UziSnapshotAdapter()
+    try:
+        with database.session() as session:
+            repo = MarketDataRepository(session)
+            ingest1 = adapter.adapt(
+                enriched,
+                symbol="600519.SH",
+                market="CN_EQUITY",
+                exchange_timezone="Asia/Shanghai",
+                as_of_date=today,
+            )
+            assert ingest1.query_manifest["coverage"]["ohlcv_adjustment"] == "unadjusted"
+            assert ingest1.payload["ohlcv"] == unadjusted_bars
+            assert ingest1.payload["_uzi_raw_result"]["data"]["ohlcv_adjustment"] == "qfq"
+            assert "_unadjusted_ohlcv" not in ingest1.payload["_uzi_raw_result"]
+            row1 = SnapshotIngestionService(repo).ingest(ingest1)
+            assert has_complete_price_evidence(row1, today)
+
+            # Simulate native_postfetch round-trip through _native_snapshot + adapt + provenance preservation
+            projected = _native_snapshot(
+                row=row1,
+                snapshot_type="kline",
+                symbol="600519.SH",
+                as_of_date=today,
+                evidence=repo.list_snapshot_evidence(row1.id),
+            )
+            ingest2 = adapter.adapt(
+                projected,
+                symbol="600519.SH",
+                market="CN_EQUITY",
+                exchange_timezone="Asia/Shanghai",
+                as_of_date=today,
+            )
+            ingest2.query_manifest["agent_recovery"] = {"job_id": "job-1"}
+            _preserve_recovery_input_provenance(repo, projected, ingest2)
+            row2 = SnapshotIngestionService(repo).ingest(ingest2)
+            assert has_complete_price_evidence(row2, today)
+            assert row2.payload_json["ohlcv"] == unadjusted_bars
+            assert row2.query_manifest_json["coverage"]["ohlcv_adjustment"] == "unadjusted"
+            assert "price_evidence" in row2.query_manifest_json
+    finally:
+        database.engine.dispose()

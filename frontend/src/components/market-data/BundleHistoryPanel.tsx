@@ -22,9 +22,9 @@ export function BundleHistoryPanel({ bundles, selected, loading, onRefresh, onSe
             <button className="secondary-button" type="button" disabled={loading} onClick={() => void onRefresh()}><RefreshCw className={loading ? 'is-spinning' : ''} size={14} />刷新</button>
           </div>
         </header>
-        <p className="mdc-form-note">这里仅展示已经确认冻结的不可变版本。新 Bundle 请在对应采集任务中完成 Agent 补采与候选核对后，由用户显式确认发布。</p>
+        <p className="mdc-form-note">仅展示已确认冻结的版本，发布后不可修改。</p>
         {loading && !bundles.items.length ? <LoadingState label="正在读取 Bundle 历史…" /> : null}
-        {!loading && !bundles.items.length ? <EmptyState title="尚未冻结 Bundle" detail="完成采集与补采后，请回到采集任务确认候选；已发布内容永不修改。" /> : null}
+        {!loading && !bundles.items.length ? <EmptyState title="尚未冻结 Bundle" detail="在采集任务中确认候选后，冻结版本会显示在这里。" /> : null}
         <div className="mdc-bundle-list">
           {bundles.items.map((bundle) => {
             const status = jobStatusMeta(bundle.status)

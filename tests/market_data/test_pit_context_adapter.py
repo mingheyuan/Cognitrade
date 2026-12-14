@@ -138,9 +138,36 @@ def test_industry_archive_filters_future_classification_and_uses_cutoff_metrics(
         for row in result["classification"]["standards"]
     )
     assert result["valuation"]["data_date"] == "2026-09-01"
-    assert result["growth"]["value_pct"] == 20.0
+    assert result["cninfo_metrics"] == {
+        "industry_name_match": "专用设备制造业",
+        "company_count": 400,
+        "total_mcap_yi": 50_000.0,
+        "net_profit_yi": 120.0,
+        "industry_pe_weighted": 45.0,
+        "industry_pe_median": 50.0,
+        "data_date": "20260901",
+    }
+    assert "growth" not in result
+    assert result["industry_profit_growth"]["value_pct"] == 20.0
     assert result["cycle"]["stage"] == "expansion"
     assert result["availability"] == "available"
+
+
+def test_cninfo_alias_rejects_future_or_unproven_rows_and_keeps_zero_profit() -> None:
+    target = date(2026, 9, 1)
+    metrics = {"industry_name": "专用设备制造业", "data_date": "2026-09-01",
+               "market_cap_yi": 50_000.0, "net_profit_yi": 0.0,
+               "pe_weighted": 45.0, "industry_pe": 105.6}
+    alias = AkSharePitContextAdapter._native_cninfo_metrics(metrics, as_of_date=target)
+    assert alias["net_profit_yi"] == 0.0
+    assert alias["industry_pe_weighted"] == 45.0
+    assert alias["total_mcap_yi"] == 50_000.0
+    assert AkSharePitContextAdapter._native_cninfo_metrics(
+        {**metrics, "data_date": "2026-09-02"}, as_of_date=target,
+    ) == {}
+    assert AkSharePitContextAdapter._native_cninfo_metrics(
+        {**metrics, "data_date": None}, as_of_date=target,
+    ) == {}
 
 
 def test_chain_uses_only_report_visible_before_cutoff() -> None:
@@ -219,7 +246,11 @@ def test_historical_chain_and_industry_enter_real_pit_path() -> None:
         "industry": "半导体设备",
         "classification": {"name": "半导体设备", "effective_date": "2021-07-30"},
         "valuation": {"pe_weighted": 45, "data_date": "2026-09-01"},
-        "growth": {"value_pct": 20, "current_date": "2026-09-01"},
+        "industry_profit_growth": {"value_pct": 20, "current_date": "2026-09-01"},
+        "industry_pe": 45,
+        "industry_pb": 3,
+        "cninfo_metrics": {"industry_name_match": "专用设备制造业", "company_count": 400,
+                           "industry_pe_weighted": 45, "data_date": "20260901"},
         "cycle": {"stage": "expansion", "as_of_date": "2026-09-01"},
         "availability": "available",
         "data_gap": [],
@@ -265,6 +296,8 @@ def test_historical_chain_and_industry_enter_real_pit_path() -> None:
             "get_chain_snapshot",
             return_value=chain_facts,
         ),
+        patch("research_system.adapters.vendors.tushare_dimension_router.collect_preferred_dimension", return_value=None),
+        patch("research_system.adapters.vendors.uzi_industry_evidence.collect_materials", return_value=({}, [], [])),
     ):
         industry = _run_snapshot_skill(
             "样本公司", "688012.SH", "industry", None, {}, None, target, cutoff
@@ -273,8 +306,10 @@ def test_historical_chain_and_industry_enter_real_pit_path() -> None:
             "样本公司", "688012.SH", "chain", None, {}, None, target, cutoff
         )
 
+    assert industry["quality_status"] == "available"
+    assert "原生估计" in industry["facts"]["growth"]
+    assert industry["facts"]["industry_profit_growth"]["value_pct"] == 20
     for snapshot in (industry, chain):
-        assert snapshot["quality_status"] == "available"
         assert snapshot["historical_reconstruction"]["safe"] is True
         assert snapshot["historical_reconstruction"]["requested_as_of_date"] == (
             "2026-09-01"
@@ -295,9 +330,11 @@ def test_historical_chain_and_industry_enter_real_pit_path() -> None:
         exchange_timezone="Asia/Shanghai",
         as_of_date=target,
     )
-    assert adapted_industry.query_manifest["collection_outcome"] == "partial"
+    assert adapted_industry.query_manifest["collection_outcome"] == "available"
     assert adapted_industry.query_manifest["field_coverage"][
         "current_only_fields"
-    ] == ["tam", "penetration"]
-    assert adapted_chain.query_manifest["collection_outcome"] == "available"
+    ] == []
+    # This fixture supplies segments and taxonomy, but no customer evidence.
+    assert adapted_chain.query_manifest["collection_outcome"] == "partial"
+    assert "client_concentration" in adapted_chain.query_manifest["field_coverage"]["missing_optional"]
     assert adapted_chain.payload["segments"][0]["主营构成"] == "半导体设备"

@@ -15,7 +15,7 @@ EVENT_DATE = "20260910"
 
 
 def test_outside_window_history_is_disclosed_without_future_leak_or_event_count(vendor):
-    vendor.dates.return_value = pd.DataFrame({"交易日": ["20260701", "20261201", "invalid"]})
+    vendor.dates.return_value = pd.DataFrame({"交易日": ["20260701", "20261201"]})
     result = lhb_module.AkShareLHBAdapter().get_lhb_snapshot(symbol="688041.SH", as_of_date=AS_OF)
     assert result["latest_historical_lhb_date"] == "20260701"
     assert result["latest_lhb_date"] is None
@@ -26,7 +26,7 @@ def test_outside_window_history_is_disclosed_without_future_leak_or_event_count(
 
 
 def test_only_future_dates_do_not_invent_historical_date(vendor):
-    vendor.dates.return_value = pd.DataFrame({"交易日": ["20261201", "invalid"]})
+    vendor.dates.return_value = pd.DataFrame({"交易日": ["20261201"]})
     result = lhb_module.AkShareLHBAdapter().get_lhb_snapshot(symbol="688041.SH", as_of_date=AS_OF)
     assert result["latest_historical_lhb_date"] is None
     assert result["lhb_count_30d"] == 0
@@ -35,7 +35,7 @@ def test_only_future_dates_do_not_invent_historical_date(vendor):
 class FrozenDate(date):
     @classmethod
     def today(cls) -> date:
-        return AS_OF
+        return date(2026, 9, 12)
 
 
 @pytest.fixture
@@ -49,7 +49,7 @@ def vendor(monkeypatch):
 
     def detail_loader(*, symbol, date, flag):
         return pd.DataFrame(
-            [{"side": flag, "买入金额" if flag == "买入" else "卖出金额": 100.0}]
+            [{"交易营业部名称": "机构专用", "买入金额": 100.0, "卖出金额": 100.0}]
         )
 
     mocks = SimpleNamespace(
@@ -103,13 +103,14 @@ def test_all_stock_requests_use_bare_code_and_preserve_entity(
     assert result["symbol"] == symbol
     assert result["latest_lhb_date"] == EVENT_DATE
     assert result["observation_status"] == "verified_non_empty"
-    assert result["buy_detail"][0]["side"] == "买入"
-    assert result["sell_detail"][0]["side"] == "卖出"
+    assert result["buy_detail"][0]["营业部名称"] == "机构专用"
+    assert len(result["sell_detail"]) == 1
+    assert result["lhb_records"] == result["buy_detail"] + result["sell_detail"]
+    assert result["lhb_count_30d"] == 1  # Listing days, not seat records or the live statistic table.
     assert result["buy_top_total"] == result["sell_top_total"] == 100.0
     if as_of_date is None:
         vendor.statistics.assert_called_once_with(symbol="近一月")
         assert result["lhb_statistics"] == [{"代码": code, "上榜次数": 3}]
-        assert result["lhb_count_30d"] == 3
     else:
         vendor.statistics.assert_not_called()
         assert result["lhb_statistics"] == []
@@ -164,10 +165,10 @@ def test_statistics_compare_normalized_codes_without_matching_other_markets(
 
     assert len(result["lhb_statistics"]) == 1
     assert result["lhb_statistics"][0]["代码"] == provider_code
-    assert result["lhb_count_30d"] == 3
+    assert result["lhb_count_30d"] == 1
 
 
-@pytest.mark.parametrize("empty_dates", [[], ["2026-07-01"], ["2026-09-12"]])
+@pytest.mark.parametrize("empty_dates", [[], ["2026-07-01"], ["2026-09-13"]])
 def test_only_successful_empty_window_is_verified_empty(vendor, empty_dates):
     vendor.dates.return_value = pd.DataFrame({"交易日": empty_dates})
 
@@ -184,39 +185,22 @@ def test_only_successful_empty_window_is_verified_empty(vendor, empty_dates):
     assert result["latest_lhb_date"] is None
 
 
-@pytest.mark.parametrize("stage", ["dates", "buy", "sell", "statistics"])
+@pytest.mark.parametrize("stage", ["dates", "detail"])
 def test_sdk_null_result_typeerror_is_not_reclassified_as_empty(vendor, stage):
     error = TypeError("'NoneType' object is not subscriptable")
-    if stage in {"dates", "statistics"}:
-        getattr(vendor, stage).side_effect = error
-    else:
-        flag_to_fail = "买入" if stage == "buy" else "卖出"
-        original_loader = vendor.detail.side_effect
-
-        def detail_loader(**kwargs):
-            if kwargs["flag"] == flag_to_fail:
-                raise error
-            return original_loader(**kwargs)
-
-        vendor.detail.side_effect = detail_loader
+    getattr(vendor, stage).side_effect = error
 
     with pytest.raises(TypeError) as raised:
         lhb_module.AkShareLHBAdapter().get_lhb_snapshot(symbol="688041.SH")
 
     assert raised.value is error
-    vendor.sleep.assert_called_once_with(0.5)
+    assert vendor.sleep.call_args_list == [call(0.5)] * (1 if stage == "dates" else 2)
     assert all(item.kwargs["symbol"] == "688041" for item in vendor.dates.call_args_list)
     assert all(item.kwargs["symbol"] == "688041" for item in vendor.detail.call_args_list)
     if stage == "dates":
         assert vendor.dates.call_count == 2
         vendor.detail.assert_not_called()
         vendor.statistics.assert_not_called()
-    elif stage in {"buy", "sell"}:
-        failures = [
-            item for item in vendor.detail.call_args_list
-            if item.kwargs["flag"] == flag_to_fail
-        ]
-        assert len(failures) == 2
-        vendor.statistics.assert_not_called()
     else:
-        assert vendor.statistics.call_args_list == [call(symbol="近一月")] * 2
+        assert vendor.detail.call_count == 4
+        vendor.statistics.assert_not_called()

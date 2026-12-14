@@ -119,7 +119,7 @@ def sample_uzi_artifacts() -> list[dict]:
         },
     }
     native = {
-        "source_commit": "b3665e85b8666477038e11157d8e8feb0e006b76",
+        "source_commit": "1306528f989987a79547d550f206ad93e48c5772",
         "methodology_version": "3.9.4-source-parity", "profile": "deep",
         "critical_count": 0, "warning_count": 1, "report_allowed": True, "quality_status": "available",
         "recovery_history": [],
@@ -664,6 +664,56 @@ class UziNativeReportTests(unittest.TestCase):
         self.assertTrue(all(options["media"] == "print" for options in state["media_options"]))
         self.assertTrue(all(options["color_scheme"] == "light" for options in state["media_options"]))
         self.assertTrue(all(options["reduced_motion"] == "reduce" for options in state["media_options"]))
+
+    def test_portfolio_single_symbol_export_renders_full_stock_report(self) -> None:
+        artifacts = sample_uzi_artifacts()
+        source = artifacts[0]["content"]["results"][0]
+        artifacts[0]["content"]["results"] = [
+            _native_result(source, ticker="600519", name="贵州茅台", report_allowed=True),
+            _native_result(source, ticker="000858", name="五粮液", report_allowed=True),
+        ]
+        artifacts[1]["content"].update({
+            "delivery_type": "uzi_portfolio_3_9_4",
+            "portfolio_name": "白酒组合",
+            "portfolio_holdings": [
+                {"ticker": "600519", "weight": 0.6},
+                {"ticker": "000858", "weight": 0.4},
+            ],
+        })
+
+        rendered = render_uzi_native_html(artifacts, run_id=RUN_ID, symbol="000858")
+
+        self.assertEqual(rendered.symbol, "000858")
+        self.assertEqual(rendered.filename_stem, f"uzi-report-000858-{RUN_ID}")
+        self.assertIn("五粮液", rendered.html)
+        self.assertIn("50 INVESTORS", rendered.html)
+
+        with self.assertRaises(ReportArtifactMissingError):
+            render_uzi_native_html(artifacts, run_id=RUN_ID, symbol="300750")
+
+    def test_portfolio_normalizes_score_and_discloses_partial_coverage(self) -> None:
+        artifacts = sample_uzi_artifacts()
+        source = artifacts[0]["content"]["results"][0]
+        artifacts[0]["content"]["results"] = [
+            _native_result(source, ticker="600519", name="贵州茅台", report_allowed=True),
+            _native_result(source, ticker="000858", name="五粮液", report_allowed=False),
+        ]
+        artifacts[0]["content"]["results"][0]["synthesis"]["overall_score"] = 60.0
+        artifacts[1]["content"].update({
+            "delivery_type": "uzi_portfolio_3_9_4",
+            "portfolio_name": "部分覆盖组合",
+            "portfolio_holdings": [
+                {"ticker": "600519", "weight": 0.4},
+                {"ticker": "000858", "weight": 0.6},
+            ],
+        })
+
+        rendered = render_uzi_native_html(artifacts, run_id=RUN_ID)
+
+        self.assertIn("cognitrade-portfolio-coverage-disclosure", rendered.html)
+        self.assertIn("1/2 只", rendered.html)
+        self.assertIn("40.0%", rendered.html)
+        self.assertIn("60.0", rendered.html)
 
 
 if __name__ == "__main__":

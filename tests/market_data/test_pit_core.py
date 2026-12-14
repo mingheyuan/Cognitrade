@@ -32,7 +32,9 @@ from research_system.market_data import (
     registry,
 )
 from research_system.market_data.bundles import bundle_manifest_hash
+from research_system.market_data.dimension_contracts import registry_for_contract_version
 from research_system.market_data.ingestion import snapshot_content_hash
+from research_system.market_data.native_field_contracts import native_field_contracts
 from research_system.market_data.models import (
     MarketDataBundle,
     MarketDataBundleItem,
@@ -47,6 +49,7 @@ AS_OF = date(2026, 8, 20)
 NOW = datetime(2026, 8, 20, 3, 0, tzinfo=timezone.utc)
 PUBLISHED = datetime(2026, 8, 20, 2, 0, tzinfo=timezone.utc)
 OBSERVED = datetime(2026, 8, 20, 2, 55, tzinfo=timezone.utc)
+LEGACY_REGISTRY = registry_for_contract_version("uzi-3.9.4-b3665e8-v1")
 
 
 @pytest.fixture()
@@ -76,8 +79,8 @@ def _get_path(payload: dict, path: str):
     return current
 
 
-def _payload(dimension: str) -> dict:
-    contract = registry.get(dimension)
+def _payload(dimension: str, *, contract_registry=registry) -> dict:
+    contract = contract_registry.get(dimension)
     payload: dict = {}
     for path in contract.required_fields:
         _put_path(
@@ -218,6 +221,9 @@ def _payload(dimension: str) -> dict:
             for index in range(4)
         ]
     native_raw = {"content": dimension}
+    # Native validation reads retained raw data, not the normalized envelope.
+    for key in registry.get(dimension).required_fields:
+        native_raw[key] = payload.get(key, 1)
     if dimension == "0_basic":
         native_raw.update(
             name="贵州茅台",
@@ -260,8 +266,8 @@ def _query_proof(path: str, count: int, *, window_days: int = 365) -> dict:
     }
 
 
-def _query_manifest(dimension: str, payload: dict) -> dict:
-    contract = registry.get(dimension)
+def _query_manifest(dimension: str, payload: dict, *, contract_registry=registry) -> dict:
+    contract = contract_registry.get(dimension)
     manifest: dict = {}
     if dimension == "2_kline":
         manifest["coverage"] = {"ohlcv_adjustment": "unadjusted"}
@@ -290,9 +296,10 @@ def _evidence(
     published_at: datetime = PUBLISHED,
     observed_at: datetime = OBSERVED,
     manual: bool = False,
+    contract_registry=registry,
 ) -> list[EvidenceInput]:
     required = (
-        count if count is not None else registry.get(dimension).min_evidence_count
+        count if count is not None else contract_registry.get(dimension).min_evidence_count
     )
     return [
         EvidenceInput(
@@ -321,13 +328,18 @@ def _input(
     query_manifest: dict | None = None,
     origin: str = "provider",
     series_points: list[SeriesPointInput] | None = None,
+    contract_registry=registry,
 ) -> SnapshotIngestInput:
-    resolved_payload = _payload(dimension) if payload is None else payload
+    resolved_payload = (
+        _payload(dimension, contract_registry=contract_registry)
+        if payload is None else payload
+    )
     return SnapshotIngestInput(
         symbol="600519.SH",
         market="CN_EQUITY",
         exchange_timezone="Asia/Shanghai",
         dimension=dimension,
+        contract_version=contract_registry.contract_version,
         as_of_date=AS_OF,
         status=status,
         payload=resolved_payload,
@@ -339,16 +351,29 @@ def _input(
         source_priority=10,
         origin=origin,
         query_manifest=(
-            _query_manifest(dimension, resolved_payload)
+            _query_manifest(dimension, resolved_payload, contract_registry=contract_registry)
             if query_manifest is None
             else query_manifest
         ),
         field_sources={"$": "fixture evidence"},
         evidence=evidence
         if evidence is not None
-        else _evidence(dimension, published_at=published_at, observed_at=observed_at),
+        else _evidence(dimension, published_at=published_at, observed_at=observed_at,
+                       contract_registry=contract_registry),
         series_points=series_points or [],
     )
+
+
+def _legacy_payload(dimension: str) -> dict:
+    return _payload(dimension, contract_registry=LEGACY_REGISTRY)
+
+
+def _legacy_input(dimension: str, **kwargs) -> SnapshotIngestInput:
+    return _input(dimension, contract_registry=LEGACY_REGISTRY, **kwargs)
+
+
+def _legacy_ingestion(repository: MarketDataRepository) -> SnapshotIngestionService:
+    return SnapshotIngestionService(repository, registry=LEGACY_REGISTRY)
 
 
 def _ingest_complete_set(
@@ -404,12 +429,29 @@ def test_backend_registry_owns_exact_uzi_22_slot_order() -> None:
     contracts = {
         item["dimension"]: item for item in registry.contract_payload()["dimensions"]
     }
+    native = native_field_contracts()[0]
+    for dimension, contract in contracts.items():
+        assert contract["field_contract_basis"] == "native_uzi"
+        assert contract["required_fields"] == list(native[dimension]["required"])
+        assert contract["optional_fields"] == list(native[dimension]["optional"])
+        for rule in (
+            "item_count_requirements", "item_status_requirements",
+            "field_query_requirements", "history_span_requirements",
+            "coverage_value_requirements", "field_value_requirements",
+        ):
+            assert contract[rule] == []
+
+
+def test_legacy_registry_keeps_frozen_shape_and_cardinality_rules() -> None:
+    contracts = {
+        item["dimension"]: item for item in LEGACY_REGISTRY.contract_payload()["dimensions"]
+    }
     assert contracts["2_kline"]["item_count_requirements"][0]["minimum"] == 260
     assert contracts["18_trap"]["item_status_requirements"][0]["allowed_values"] == [
         "hit",
         "not_hit",
     ]
-    for contract in registry:
+    for contract in LEGACY_REGISTRY:
         assert {rule.path for rule in contract.field_value_requirements} == set(
             contract.required_fields
         )
@@ -428,11 +470,11 @@ def test_backend_registry_owns_exact_uzi_22_slot_order() -> None:
         "19_contests",
     ],
 )
-def test_nonempty_bounded_collectors_still_require_complete_source_query_proof(
+def test_legacy_nonempty_bounded_collectors_still_require_complete_source_query_proof(
     session: Session, dimension: str
 ) -> None:
-    row = SnapshotIngestionService(MarketDataRepository(session)).ingest(
-        _input(dimension, query_manifest={})
+    row = _legacy_ingestion(MarketDataRepository(session)).ingest(
+        _legacy_input(dimension, query_manifest={})
     )
 
     assert row.status == SnapshotStatus.DATA_GAP.value
@@ -451,14 +493,14 @@ def test_nonempty_bounded_collectors_still_require_complete_source_query_proof(
         ("similar_stocks", "stocks.0.price", True, "stocks[0].price"),
     ],
 )
-def test_field_type_and_critical_row_rules_reject_truthy_placeholders(
+def test_legacy_field_type_and_critical_row_rules_reject_truthy_placeholders(
     session: Session,
     dimension: str,
     mutate_path: str,
     invalid_value,
     message: str,
 ) -> None:
-    payload = _payload(dimension)
+    payload = _legacy_payload(dimension)
     target = payload
     tokens = mutate_path.split(".")
     for token in tokens[:-1]:
@@ -467,8 +509,8 @@ def test_field_type_and_critical_row_rules_reject_truthy_placeholders(
         target[int(tokens[-1])] = invalid_value
     else:
         target[tokens[-1]] = invalid_value
-    row = SnapshotIngestionService(MarketDataRepository(session)).ingest(
-        _input(dimension, payload=payload)
+    row = _legacy_ingestion(MarketDataRepository(session)).ingest(
+        _legacy_input(dimension, payload=payload)
     )
 
     assert row.status == SnapshotStatus.DATA_GAP.value
@@ -501,27 +543,27 @@ def test_field_type_and_critical_row_rules_reject_truthy_placeholders(
         ("similar_stocks", "stocks", list(range(3)), "exactly 4"),
     ],
 )
-def test_strict_cardinality_rules_reject_placeholder_collections(
+def test_legacy_strict_cardinality_rules_reject_placeholder_collections(
     session: Session,
     dimension: str,
     path: str,
     replacement,
     message: str,
 ) -> None:
-    payload = _payload(dimension)
+    payload = _legacy_payload(dimension)
     _put_path(payload, path, replacement)
-    row = SnapshotIngestionService(MarketDataRepository(session)).ingest(
-        _input(dimension, payload=payload)
+    row = _legacy_ingestion(MarketDataRepository(session)).ingest(
+        _legacy_input(dimension, payload=payload)
     )
 
     assert row.status == SnapshotStatus.DATA_GAP.value
     assert any(message in error for error in row.validation_json["errors"])
 
 
-def test_financials_accept_short_listing_history_only_with_explicit_complete_claim(
+def test_legacy_financials_accept_short_listing_history_only_with_explicit_complete_claim(
     session: Session,
 ) -> None:
-    payload = _payload("1_financials")
+    payload = _legacy_payload("1_financials")
     payload["periods"] = payload["periods"][:3]
     valid_claim = {
         "coverage": {
@@ -532,15 +574,15 @@ def test_financials_accept_short_listing_history_only_with_explicit_complete_cla
             }
         }
     }
-    service = SnapshotIngestionService(MarketDataRepository(session))
+    service = _legacy_ingestion(MarketDataRepository(session))
 
     accepted = service.ingest(
-        _input("1_financials", payload=payload, query_manifest=valid_claim)
+        _legacy_input("1_financials", payload=payload, query_manifest=valid_claim)
     )
     assert accepted.status == SnapshotStatus.AVAILABLE.value
 
     rejected = service.ingest(
-        _input(
+        _legacy_input(
             "1_financials",
             payload=payload,
             query_manifest={
@@ -556,10 +598,10 @@ def test_financials_accept_short_listing_history_only_with_explicit_complete_cla
     assert rejected.status == SnapshotStatus.DATA_GAP.value
 
 
-def test_kline_requires_unadjusted_claim_and_independent_query_proofs(
+def test_legacy_kline_requires_unadjusted_claim_and_independent_query_proofs(
     session: Session,
 ) -> None:
-    payload = _payload("2_kline")
+    payload = _legacy_payload("2_kline")
     payload["corporate_actions"] = []
     payload["adjustment_factors"] = []
     proven_empty = {
@@ -569,15 +611,15 @@ def test_kline_requires_unadjusted_claim_and_independent_query_proofs(
             "adjustment_factors": _query_proof("adjustment-factors", 0),
         },
     }
-    service = SnapshotIngestionService(MarketDataRepository(session))
+    service = _legacy_ingestion(MarketDataRepository(session))
 
     accepted = service.ingest(
-        _input("2_kline", payload=payload, query_manifest=proven_empty)
+        _legacy_input("2_kline", payload=payload, query_manifest=proven_empty)
     )
     assert accepted.status == SnapshotStatus.AVAILABLE.value
 
     missing_proof = service.ingest(
-        _input(
+        _legacy_input(
             "2_kline",
             payload=payload,
             query_manifest={"coverage": {"ohlcv_adjustment": "qfq"}},
@@ -590,10 +632,10 @@ def test_kline_requires_unadjusted_claim_and_independent_query_proofs(
     )
 
 
-def test_capital_flow_allows_zero_subfield_only_with_bounded_success_proof(
+def test_legacy_capital_flow_allows_zero_subfield_only_with_bounded_success_proof(
     session: Session,
 ) -> None:
-    payload = _payload("12_capital_flow")
+    payload = _legacy_payload("12_capital_flow")
     payload["northbound"] = []
     payload["events"] = []
     manifest = {
@@ -602,16 +644,16 @@ def test_capital_flow_allows_zero_subfield_only_with_bounded_success_proof(
             "events": _query_proof("events", 0, window_days=365),
         }
     }
-    service = SnapshotIngestionService(MarketDataRepository(session))
+    service = _legacy_ingestion(MarketDataRepository(session))
 
     accepted = service.ingest(
-        _input("12_capital_flow", payload=payload, query_manifest=manifest)
+        _legacy_input("12_capital_flow", payload=payload, query_manifest=manifest)
     )
     assert accepted.status == SnapshotStatus.AVAILABLE.value
 
     manifest["field_queries"]["northbound"]["sources"][0]["status"] = "timeout"
     rejected = service.ingest(
-        _input("12_capital_flow", payload=payload, query_manifest=manifest)
+        _legacy_input("12_capital_flow", payload=payload, query_manifest=manifest)
     )
     assert rejected.status == SnapshotStatus.DATA_GAP.value
     assert any(
@@ -619,13 +661,13 @@ def test_capital_flow_allows_zero_subfield_only_with_bounded_success_proof(
     )
 
 
-def test_trap_requires_exactly_eight_resolved_unique_signals(session: Session) -> None:
-    payload = _payload("18_trap")
+def test_legacy_trap_requires_exactly_eight_resolved_unique_signals(session: Session) -> None:
+    payload = _legacy_payload("18_trap")
     payload["signals"][3]["status"] = "insufficient"
     payload["signals"][7]["id"] = 1
 
-    row = SnapshotIngestionService(MarketDataRepository(session)).ingest(
-        _input("18_trap", payload=payload)
+    row = _legacy_ingestion(MarketDataRepository(session)).ingest(
+        _legacy_input("18_trap", payload=payload)
     )
 
     assert row.status == SnapshotStatus.DATA_GAP.value
@@ -634,14 +676,14 @@ def test_trap_requires_exactly_eight_resolved_unique_signals(session: Session) -
     assert "duplicate signal IDs" in errors
 
 
-def test_fund_holder_nav_history_must_cover_five_years(session: Session) -> None:
-    payload = _payload("6_fund_holders")
+def test_legacy_fund_holder_nav_history_must_cover_five_years(session: Session) -> None:
+    payload = _legacy_payload("6_fund_holders")
     payload["nav_history"] = [
         {"date": f"{year}-08-20", "return": year - 2023} for year in range(2023, 2027)
     ]
 
-    row = SnapshotIngestionService(MarketDataRepository(session)).ingest(
-        _input("6_fund_holders", payload=payload)
+    row = _legacy_ingestion(MarketDataRepository(session)).ingest(
+        _legacy_input("6_fund_holders", payload=payload)
     )
 
     assert row.status == SnapshotStatus.DATA_GAP.value
@@ -1176,17 +1218,27 @@ def test_verified_empty_requires_bounded_success_not_timeout(session: Session) -
             query_manifest=too_short,
         )
     )
-    assert short_window.status == SnapshotStatus.DATA_GAP.value
+    # The native registry has no application-added 30-day minimum. Successful
+    # bounded zero proof remains mandatory, as exercised by the timeout above.
+    assert short_window.status == SnapshotStatus.VERIFIED_EMPTY.value
+
+    legacy_short_window = _legacy_ingestion(repository).ingest(
+        _legacy_input(
+            "16_lhb", payload={}, status=SnapshotStatus.VERIFIED_EMPTY,
+            query_manifest=too_short,
+        )
+    )
+    assert legacy_short_window.status == SnapshotStatus.DATA_GAP.value
     assert any(
-        "at least 30" in error for error in short_window.validation_json["errors"]
+        "at least 30" in error for error in legacy_short_window.validation_json["errors"]
     )
 
 
-def test_bounded_zero_collector_must_use_verified_empty_status(
+def test_legacy_bounded_zero_collector_must_use_verified_empty_status(
     session: Session,
 ) -> None:
     repository = MarketDataRepository(session)
-    ingestion = SnapshotIngestionService(repository)
+    ingestion = _legacy_ingestion(repository)
     manifest = {
         "query_window": {"start": "2025-08-20", "end": "2026-08-20"},
         "required_sources": ["fixed-research-source"],
@@ -1199,10 +1251,10 @@ def test_bounded_zero_collector_must_use_verified_empty_status(
         ],
         "result_count": 0,
     }
-    available_payload = _payload("6_research")
+    available_payload = _legacy_payload("6_research")
     available_payload["reports"] = []
     disguised_empty = ingestion.ingest(
-        _input(
+        _legacy_input(
             "6_research",
             payload=available_payload,
             status=SnapshotStatus.AVAILABLE,
@@ -1216,7 +1268,7 @@ def test_bounded_zero_collector_must_use_verified_empty_status(
     )
 
     explicit_empty = ingestion.ingest(
-        _input(
+        _legacy_input(
             "6_research",
             payload={},
             status=SnapshotStatus.VERIFIED_EMPTY,
@@ -1464,7 +1516,7 @@ def test_missing_blocks_while_conflict_is_audit_only_and_revocation_invalidates_
         BundleMaterializer(repository).materialize(bundle.id)
 
 
-def test_extended_contract_validation_is_audit_only_for_uzi_bundle_publish(
+def test_native_bundle_publish_does_not_apply_legacy_normalized_shape_rules(
     session: Session,
 ) -> None:
     repository = MarketDataRepository(session)
@@ -1542,8 +1594,10 @@ def test_extended_contract_validation_is_audit_only_for_uzi_bundle_publish(
     basic = coverage.dimensions[0]
     assert basic.snapshot_id == snapshot.id
     assert basic.eligible is True
-    assert basic.audit_eligible is False
-    assert basic.audit_reason and "field price must be" in basic.audit_reason
+    # The authoritative native raw price remains 100.0. An unrelated
+    # normalized-envelope type must not revive the retired ingestion contract.
+    assert basic.audit_eligible is True
+    assert basic.audit_reason is None
     bundle = publisher.publish(
         symbol="600519.SH", market="CN_EQUITY", as_of_date=AS_OF, now=NOW
     )

@@ -3,7 +3,6 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Any
 
-from domain_packs.finance_ashare.subagents.uzi_panel_context import match_youzi_seats
 from research_system.adapters.vendors.akshare_lhb_adapter import AkShareLHBAdapter
 from research_system.adapters.vendors.market_router import MarketRouter
 from research_system.adapters.vendors.provider_execution import (
@@ -16,6 +15,7 @@ from research_system.adapters.vendors.provider_registry import (
 )
 from research_system.adapters.vendors.tushare_signal_adapter import TuShareLHBAdapter
 from research_system.adapters.vendors.uzi_browser_adapter import UziBrowserAdapter
+from research_system.adapters.vendors.tushare_adapter_config import configured_tushare_adapters
 from research_system.schemas.snapshots import SnapshotSource, VerifiedSnapshot
 
 
@@ -31,10 +31,8 @@ class LHBSnapshotSkill:
         self.market_router = market_router or MarketRouter()
         self.adapter = AkShareLHBAdapter()
         self.adapters: dict[str, Any] = {"akshare_lhb": self.adapter}
-        if provider_registry and provider_registry.settings.tushare_token:
-            self.adapters["tushare_lhb"] = TuShareLHBAdapter(
-                provider_registry.settings.tushare_token
-            )
+        if provider_registry:
+            self.adapters.update(configured_tushare_adapters(provider_registry.settings, "lhb", TuShareLHBAdapter))
 
     def run(
         self,
@@ -102,10 +100,14 @@ class LHBSnapshotSkill:
                 degrade_reason="symbol_missing",
             ).model_dump(mode="json")
         execution = execute_provider_chain(
+            # The seats, count, split and coverage describe one observation.
+            # Field-by-field enrichment could combine different seat sets
+            # and amounts from unrelated source observations.
+            merge_preferred=False,
             providers=provider_chain,
             loaders={
                 provider_id: (
-                    lambda current=adapter: current.get_lhb_snapshot(
+                    lambda current=adapter: self._verified_lhb_observation(current,
                         symbol=symbol,
                         as_of_date=as_of_date,
                     )
@@ -154,17 +156,6 @@ class LHBSnapshotSkill:
         available = execution.availability == "available" or browser_available
         if execution.availability == "available":
             facts = dict(execution.facts)
-            records = [
-                row
-                for row in [
-                    *list(facts.get("buy_detail") or []),
-                    *list(facts.get("sell_detail") or []),
-                ]
-                if isinstance(row, dict)
-            ]
-            matches = match_youzi_seats(records)
-            facts["matched_youzi"] = list(matches)
-            facts["youzi_matches"] = matches
         else:
             facts = {
                 **execution.facts,
@@ -199,8 +190,20 @@ class LHBSnapshotSkill:
             facts=facts,
             source=primary_source,
             primary_source=primary_source,
-            fallback_sources=[primary_source] if execution.fallback_applied else [],
+            fallback_sources=[primary_source.model_copy(update={"vendor": p.vendor_name, "provider_id": p.provider_id,
+                "source_id": p.source_id, "chain_position": i}) for i, p in enumerate(provider_chain)
+                if i > 0 and p.provider_id in execution.contributing_provider_ids]
+            or ([primary_source] if execution.fallback_applied else []),
             fallback_applied=execution.fallback_applied,
+            field_sources={**(execution.field_sources or {
+                key: {"provider": selected.provider_id, "origin": "direct" if key == "lhb_records" else "derived",
+                      "method": "buy_and_sell_seat_records"}
+                for key in ("lhb_count_30d", "lhb_records", "inst_vs_youzi") if key in facts
+            }), **({
+                key: {"provider": selected.provider_id, "origin": "derived",
+                      "method": "native_uzi_seat_keywords", "source_fields": ["lhb_records.营业部名称"]}
+                for key in ("matched_youzi", "matched_youzi_detail")
+            } if execution.availability == "available" else {})},
             source_confidence=self.provider_registry.source_confidence(selected)
             if self.provider_registry
             else "medium",
@@ -212,3 +215,16 @@ class LHBSnapshotSkill:
             degraded=not available,
             degrade_reason=None if available else execution.availability,
         ).model_dump(mode="json")
+
+    @staticmethod
+    def _verified_lhb_observation(adapter, *, symbol, as_of_date):
+        facts = adapter.get_lhb_snapshot(symbol=symbol, as_of_date=as_of_date)
+        coverage = facts.get("lhb_query_coverage") or {}
+        if (facts.get("observation_status") not in {"verified_empty", "verified_non_empty"}
+                or coverage.get("listing_queries_complete") is not True
+                or coverage.get("seat_queries_complete") is not True
+                or any(key not in facts for key in ("lhb_count_30d", "lhb_records", "inst_vs_youzi"))):
+            # Keep provider priority, but incomplete windows must fall through
+            # as a whole, rather than laundering a partial source into 'full'.
+            raise ValueError("LHB observation coverage is incomplete")
+        return facts

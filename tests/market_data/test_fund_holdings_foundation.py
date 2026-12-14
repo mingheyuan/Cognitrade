@@ -564,6 +564,96 @@ class FundTopHoldingsContractTests(unittest.TestCase):
                 observed_at=OBSERVED,
             )
 
+    def test_equal_priority_conflict_ignores_observed_current_day_timestamps(self) -> None:
+        from research_system.market_data.ingestion import _conflict_values_differ
+
+        first = {
+            "fund_code": "020464",
+            "cutoff_at": "2026-11-28T19:24:40Z",
+            "availability_at": "2026-11-28T19:24:40Z",
+            "lineage": [
+                {
+                    "role": "target_holdings",
+                    "instrument_code": "561980",
+                    "period_end": "2026-09-30",
+                    "provider": "eastmoney",
+                    "source_id": "eastmoney.fund_archives:561980:2026Q3",
+                    "publication_time_basis": "observed_at_current_day",
+                    "published_at": "2026-11-28T19:24:40Z",
+                }
+            ],
+            "holdings": [{"symbol": "002371.SZ", "fund_weight_pct": 10.5}],
+        }
+        second = {
+            **first,
+            "cutoff_at": "2026-11-28T20:14:44Z",
+            "availability_at": "2026-11-28T20:14:44Z",
+            "lineage": [
+                {
+                    **first["lineage"][0],
+                    "published_at": "2026-11-28T20:14:44Z",
+                }
+            ],
+        }
+        for field in ("cutoff_at", "availability_at", "lineage"):
+            self.assertFalse(
+                _conflict_values_differ(
+                    dimension="fund_top_holdings",
+                    field_path=field,
+                    left=second[field],
+                    right=first[field],
+                    left_payload=second,
+                    right_payload=first,
+                ),
+                f"unexpected conflict for {field}",
+            )
+        # Real differences in holdings or immutable provider_published_at still conflict.
+        changed_holdings = {**second, "holdings": [{"symbol": "688981.SH", "fund_weight_pct": 9.1}]}
+        self.assertTrue(
+            _conflict_values_differ(
+                dimension="fund_top_holdings",
+                field_path="holdings",
+                left=changed_holdings["holdings"],
+                right=first["holdings"],
+                left_payload=changed_holdings,
+                right_payload=first,
+            )
+        )
+        immutable_first = {
+            **first,
+            "availability_at": "2026-10-27T08:00:00Z",
+            "lineage": [
+                {
+                    **first["lineage"][0],
+                    "publication_time_basis": "provider_published_at",
+                    "published_at": "2026-10-27T08:00:00Z",
+                }
+            ],
+        }
+        immutable_second = {
+            **first,
+            "availability_at": "2026-10-28T08:00:00Z",
+            "lineage": [
+                {
+                    **first["lineage"][0],
+                    "publication_time_basis": "provider_published_at",
+                    "published_at": "2026-10-28T08:00:00Z",
+                }
+            ],
+        }
+        for field in ("availability_at", "lineage"):
+            self.assertTrue(
+                _conflict_values_differ(
+                    dimension="fund_top_holdings",
+                    field_path=field,
+                    left=immutable_second[field],
+                    right=immutable_first[field],
+                    left_payload=immutable_second,
+                    right_payload=immutable_first,
+                ),
+                f"expected conflict for immutable {field}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

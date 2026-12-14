@@ -21,7 +21,7 @@ from research_system.adapters.vendors.market_router import MarketRouter
 
 
 UZI_METHOD_VERSION = "3.9.4-adapted"
-UZI_SOURCE_COMMIT = "b3665e85b8666477038e11157d8e8feb0e006b76"
+UZI_SOURCE_COMMIT = "1306528f989987a79547d550f206ad93e48c5772"
 
 _PROFILES: dict[str, dict[str, Any]] = {
     "lite": {
@@ -1065,12 +1065,10 @@ def build_features(snapshot_rows: list[dict[str, Any]], symbol: str) -> dict[str
         else None
     )
 
-    recent_flows = [row for row in list(capital.get("recent_flows") or []) if isinstance(row, dict)]
-    main_flow_values = [
-        value
-        for row in recent_flows[:5]
-        if (value := _metric_amount_yi(row, ("主力净流入-净额", "main_net_inflow", "net_mf_amount"))) is not None
-    ]
+    from research_system.adapters.vendors.main_fund_flow import AMOUNT, normalize_main_fund_flow
+    flow_view = normalize_main_fund_flow(capital, as_of_date=(grouped.get("capital_flow") or {}).get("snapshot_date"))
+    recent_flows = flow_view.get("recent_flows") or []
+    main_flow_values = [row[AMOUNT] / 100_000_000 for row in recent_flows[:5]]
     main_fund_5d_net_yi = sum(main_flow_values) if main_flow_values else None
 
     technical_values, technical_sources, technical_derivations = _kline_rule_features(

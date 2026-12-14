@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
+from contextvars import copy_context
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -652,7 +653,7 @@ class CoreToolRegistry:
                     max_workers=1,
                     thread_name_prefix="cognitrade-tool",
                 )
-                future = executor.submit(registered.handler, payload, context)
+                future = executor.submit(copy_context().run, registered.handler, payload, context)
                 try:
                     return future.result(timeout=definition.timeout_seconds)
                 except FutureTimeoutError as exc:

@@ -17,6 +17,7 @@ from fastapi.security import HTTPAuthorizationCredentials
 from starlette.concurrency import run_in_threadpool
 
 from research_system.api.agent_os_run_service import AgentOSRunService
+from research_system.runtime.event_store import configure_telemetry, shutdown_telemetry
 from research_system.api.chat_service import ChatService
 from research_system.api.config import ApiConfig
 from research_system.api.dependencies import (
@@ -310,6 +311,7 @@ def create_app(
         effective_settings.validate()
         resolved_api_config.validate()
         ensure_workspace_layout(effective_settings)
+        configure_telemetry()
 
         agent_os = build_agent_os(effective_settings)
         memory_scheduler = MemoryExpirationScheduler(
@@ -427,6 +429,7 @@ def create_app(
             close_strategies = getattr(strategy_service, "close", None)
             if callable(close_strategies):
                 close_strategies()
+            shutdown_telemetry()
 
     application = FastAPI(
         title="Cognitrade API",

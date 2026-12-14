@@ -19,20 +19,24 @@ from . import skill_schedule
 from .search_budget import CURRENT_BUDGET_PATH, bind_native_counter
 from .skill_envelope import CONTRACT_VERSION as SKILL_ENVELOPE_VERSION
 from .skill_envelope import load_skill_previous, skill_envelope_scope
+from .source_priority import (
+    legacy_collection_with_priority, prefer_dimension, run_pipeline_dimension,
+    source_policy_cache_key, install_native_provider_priority, install_native_industry_priority, source_deadline_scope, SourceDeadline,
+)
 
-UZI_SOURCE_COMMIT = "b3665e85b8666477038e11157d8e8feb0e006b76"
-UZI_REPORT_SOURCE_COMMIT = "b3665e85b8666477038e11157d8e8feb0e006b76"
+UZI_SOURCE_COMMIT = "1306528f989987a79547d550f206ad93e48c5772"
+UZI_REPORT_SOURCE_COMMIT = "1306528f989987a79547d550f206ad93e48c5772"
 UZI_REPORT_VERSION = "3.9.4"
 UZI_REPORT_TEMPLATE_SHA256 = "1984dbf7a5c07dc35e0bd553082c7fe2ab7dffa4c5eb2e23c942fcd4c98ad7c8"
 UZI_REPORT_RENDERER_SHA256 = {
-    "lib/report/dim_viz.py": "032dd9e0429f8d5e4ffd030dcc33c6360817b4ac81f6983479b4f82adef29304",
-    "lib/report/institutional.py": "899a02316dcc110a2f8ce20cfd6de59579ec51f3e3b160861e98fd5651f59525",
-    "lib/report/panel_cards.py": "28dfdb0b9ba226cc92236b0f31e7032c22fe624c2069b140410429923c82e828",
+    "lib/report/dim_viz.py": "57471b7890aafb05815414eb82c14a79b0e5e2d3f10627c48ce31f74c921b7ec",
+    "lib/report/institutional.py": "bdd8a8feb7485a99c33f9424d1cfffba468b685fec21a35d71d9b1756f5b6799",
+    "lib/report/panel_cards.py": "aa2c4148138f2c2ff30b772acac9fc7bded99287719086ae2b786b02d1b2818d",
     "lib/report/svg_primitives.py": "2b13c6fdc9bfc1a5182a39c74d75d8c14ce1d52c26b7e88ae32975d1b547f93e",
 }
-UZI_PURE_PYTHON_TREE_SHA256 = "073720a1ffca0c67bcd105fe2d745b0bf9aa4ee4c61f7aa7eeaa82f2992595f2"
+UZI_PURE_PYTHON_TREE_SHA256 = "3ba349ff38ce5d60a5e7518f1acbdb9021fbe87c287fc70bbf7d03cd8dee5b30"
 UZI_COMMAND_TREE_SHA256 = "e4bedf13fae4dbe429ed1816a235b61a96a179a2b6aa4588421a17d34c2c33e6"
-UZI_ANALYST_ASSET_TREE_SHA256 = "40109cdf8ab556e6cbbdc1cbf8b425372a19d7611a80f8b8037a95185b5c1043"
+UZI_ANALYST_ASSET_TREE_SHA256 = "616191f27b7d336241d113a80bfb22e3b9635451d26a875a2b5f4a79cbb38b67"
 UZI_STANDALONE_SKILL_TREE_SHA256 = "8bc93074f001fa97154629dcd33cf5a6dfed653cf79d954fa883570be0a4f1ca"
 
 UZI_FETCHER_IDS: tuple[str, ...] = (
@@ -355,6 +359,7 @@ def _run_pipeline_cache_bound_job(
     kwargs: dict[str, Any],
     *,
     search_budget_path: str | None = None,
+    source_deadline: float | None = None,
 ) -> Any:
     """Initialize the explicit cache path inside a freshly spawned worker.
 
@@ -369,8 +374,13 @@ def _run_pipeline_cache_bound_job(
     previous = cache.CACHE_ROOT
     cache.CACHE_ROOT = root
     try:
-        with bind_native_counter(search_budget_path) if search_budget_path else nullcontext():
-            return target(*args, **kwargs)
+        from research_system.adapters.vendors.uzi_search_cache import install_native_search_cache_identity
+        install_native_search_cache_identity()
+        install_native_provider_priority()
+        deadline = float(source_deadline) if source_deadline is not None else None
+        with source_deadline_scope(deadline):
+            with bind_native_counter(search_budget_path) if search_budget_path else nullcontext():
+                return target(*args, **kwargs)
     finally:
         cache.CACHE_ROOT = previous
 
@@ -389,10 +399,12 @@ def _pipeline_process_cache_scope(module: Any, *, cache_root: Path, cancellation
 
         def cache_bound_runner(jobs, *, max_workers, overall_timeout):
             budget_path = CURRENT_BUDGET_PATH.get()
+            dispatched_at = time.monotonic()
             bound_jobs = [replace(
                 job, target=_run_pipeline_cache_bound_job,
                 args=(root, job.target, job.args, job.kwargs),
-                kwargs={"search_budget_path": budget_path} if budget_path else {},
+                kwargs={"source_deadline": SourceDeadline(job.timeout_sec, dispatched_at + overall_timeout),
+                        **({"search_budget_path": budget_path} if budget_path else {})},
             ) for job in jobs]
             if cancellation is not None:
                 return skill_schedule.run_cancellable_source(
@@ -459,6 +471,10 @@ class Uzi392FetcherRuntime:
         self.workspace_root = Path(workspace_root).resolve()
         self.vendor_root = Path(__file__).resolve().parent
         self.scripts_root = self.vendor_root / "scripts"
+        self.source_policy_key = source_policy_cache_key()
+        self.cache_root = self.workspace_root / "cache" / "uzi_3_9_2"
+        if self.source_policy_key:
+            self.cache_root /= self.source_policy_key
         self._initialize_import_boundary()
 
     def collect(
@@ -476,20 +492,23 @@ class Uzi392FetcherRuntime:
             raise ValueError(f"Unsupported UZI 3.9.4 fetcher: {fetcher_id}") from exc
         module = importlib.import_module(spec.module)
         normalized_options = dict(options or {})
-        if fetcher_id == "19_contests" and "cognitrade_xueqiu_policy" in normalized_options:
-            result = _collect_contests_with_policy(
-                module,
-                ticker=str(ticker or "").strip(),
-                policy=dict(normalized_options["cognitrade_xueqiu_policy"] or {}),
-            )
-        else:
-            result = spec.invoke(
-                module.main,
-                str(ticker or "").strip(),
+        def native_fallback():
+            if fetcher_id == "19_contests" and "cognitrade_xueqiu_policy" in normalized_options:
+                return _collect_contests_with_policy(
+                    module,
+                    ticker=str(ticker or "").strip(),
+                    policy=dict(normalized_options["cognitrade_xueqiu_policy"] or {}),
+                )
+            return spec.invoke(
+                module.main, str(ticker or "").strip(),
                 str(industry or "综合").strip() or "综合",
-                dict(dependencies or {}),
-                normalized_options,
+                dict(dependencies or {}), normalized_options,
             )
+
+        result = prefer_dimension(
+            fetcher_id, str(ticker or "").strip(), native_fallback,
+            dependencies=dict(dependencies or {}),
+        )
         if not isinstance(result, dict):
             raise TypeError(f"UZI fetcher {fetcher_id} returned {type(result).__name__}, expected dict")
         return result
@@ -522,6 +541,9 @@ class Uzi392FetcherRuntime:
         if not normalized_ticker:
             raise ValueError("UZI symbol collection requires a ticker")
         normalized_options = dict(options or {})
+        if self.source_policy_key and isinstance(raw_previous, dict):
+            if raw_previous.get("_uzi_source_policy") != self.source_policy_key:
+                raw_previous = {}
         parallel_scope_active = (
             normalized_options.pop(_PARALLEL_SYMBOL_SCOPE_OPTION, None)
             is _PARALLEL_SYMBOL_SCOPE_TOKEN
@@ -579,7 +601,7 @@ class Uzi392FetcherRuntime:
                 if parallel_scope_active
                 else _pipeline_symbol_collection_scope(
                     pipeline_collect,
-                    cache_root=self.workspace_root / "cache" / "uzi_3_9_2",
+                    cache_root=self.cache_root,
                     policy=contest_policy,
                     timeout_overrides=process_timeout_overrides,
                     native_skill_inputs=route_mode == "skill",
@@ -591,7 +613,9 @@ class Uzi392FetcherRuntime:
                     raw = skill_schedule.collect(
                         normalized_ticker, previous=previous,
                         max_workers=max(int(max_workers), 1),
-                        call_source=skill_schedule.ProcessSourceBoundary(cancellation=cancellation),
+                        call_source=skill_schedule.ProcessSourceBoundary(
+                            cancellation=cancellation, ticker=normalized_ticker,
+                        ),
                     )
                 else:
                     collected = pipeline_collect.collect(
@@ -680,7 +704,7 @@ class Uzi392FetcherRuntime:
         contests = importlib.import_module("fetch_contests")
         with (
             _pipeline_process_cache_scope(
-                pipeline_collect, cache_root=self.workspace_root / "cache" / "uzi_3_9_2",
+                pipeline_collect, cache_root=self.cache_root,
                 cancellation=cancellation if native_skill_inputs else None,
             ),
             _pipeline_process_job_timeout_scope(
@@ -698,6 +722,7 @@ class Uzi392FetcherRuntime:
             ),
             _contests_policy_scope(contests, policy=contest_policy),
             skill_envelope_scope(pipeline_collect, enabled=native_skill_inputs),
+            _pipeline_source_priority_scope(pipeline_collect, enabled=not native_skill_inputs),
         ):
             yield {
                 **normalized_options,
@@ -796,6 +821,8 @@ class Uzi392FetcherRuntime:
         return raw
 
     def _write_native_raw(self, raw: dict[str, Any]) -> None:
+        if self.source_policy_key:
+            raw["_uzi_source_policy"] = self.source_policy_key
         cache = importlib.import_module("lib.cache")
         cache_ticker = str(raw.get("full") or raw.get("ticker") or "").strip()
         if cache_ticker:
@@ -824,8 +851,8 @@ class Uzi392FetcherRuntime:
             else _contests_policy_scope(contests, policy=contest_policy)
         )
         with policy_scope:
-            raw = run_real_test.collect_raw_data(
-                resolved_ticker,
+            raw = legacy_collection_with_priority(
+                run_real_test, resolved_ticker,
                 max_workers=max(int(max_workers), 1),
                 resume=resume,
             )
@@ -834,6 +861,8 @@ class Uzi392FetcherRuntime:
                 "UZI legacy collect_raw_data returned "
                 f"{type(raw).__name__}, expected dict"
             )
+        if self.source_policy_key:
+            self._write_native_raw(raw)
         return raw
 
     def _resolve_legacy_equity_ticker(self, ticker: str) -> str:
@@ -870,7 +899,11 @@ class Uzi392FetcherRuntime:
                     sys.path.insert(0, scripts_path)
                 _INITIALIZED_ROOTS.add(self.scripts_root)
             cache = importlib.import_module("lib.cache")
-            cache.CACHE_ROOT = self.workspace_root / "cache" / "uzi_3_9_2"
+            cache.CACHE_ROOT = self.cache_root
+            from research_system.adapters.vendors.uzi_search_cache import install_native_search_cache_identity
+            install_native_search_cache_identity()
+            install_native_provider_priority()
+            install_native_industry_priority()
 
 
 @contextmanager
@@ -927,7 +960,9 @@ def _run_pipeline_contest_job(
             from .skill_envelope import run_skill_fetcher_job
 
             return run_skill_fetcher_job(dim_key, ticker, raw_context)
-        return pipeline_collect._run_fetcher_job(dim_key, ticker, raw_context)
+        return run_pipeline_dimension(
+            pipeline_collect._run_fetcher_job, dim_key, ticker, raw_context,
+        )
 
 
 def _mini_racer_sentinel_path() -> Path:
@@ -1036,8 +1071,58 @@ def _pipeline_symbol_collection_scope(
         _pipeline_contests_policy_scope(module, policy=policy, native_skill_inputs=native_skill_inputs),
         _pipeline_mini_racer_serial_scope(module, cancellation=cancellation),
         skill_envelope_scope(module, enabled=native_skill_inputs),
+        _pipeline_source_priority_scope(module, enabled=not native_skill_inputs),
     ):
         yield
+
+
+@contextmanager
+def _pipeline_source_priority_scope(module: Any, *, enabled: bool = True):
+    """Wrap native process leaves before cache, policy and timeout transport."""
+    if not enabled:
+        yield
+        return
+    original_runner = module.run_process_jobs
+    cached_basic_by_ticker: dict[str, dict[str, Any]] = {}
+
+    def runner(jobs, *, max_workers, overall_timeout):
+        wrapped_jobs = []
+        for job in jobs:
+            if job.target is module._run_fetcher_job and job.key != "19_contests":
+                # Wave 2 jobs invoke _run_fetcher_job(dim_key, ticker) without raw_context.
+                # Forward Wave 1's 0_basic so Wave 2 enrichers and native fallbacks (such as
+                # 18_trap, 15_events, 8_materials, similar_stocks) reuse 0_basic instead of
+                # triggering a 59-page (~160s) full-market spot scan.
+                ticker_key = str(job.args[1]) if len(job.args) >= 2 else ""
+                cached_basic = cached_basic_by_ticker.get(ticker_key) if len(job.args) == 2 else None
+                wrapped_kwargs = dict(job.kwargs)
+                if cached_basic is not None:
+                    wrapped_kwargs["cached_basic"] = cached_basic
+                wrapped_jobs.append(replace(
+                    job, target=run_pipeline_dimension,
+                    args=(job.target, *job.args), kwargs=wrapped_kwargs,
+                ))
+            else:
+                wrapped_jobs.append(job)
+        outcomes = original_runner(wrapped_jobs, max_workers=max_workers, overall_timeout=overall_timeout)
+        for outcome in outcomes:
+            if getattr(outcome, "key", None) == "0_basic" and not getattr(outcome, "error", None):
+                val = getattr(outcome, "value", None)
+                if isinstance(val, tuple) and len(val) >= 2 and isinstance(val[1], dict):
+                    basic_dict = val[1]
+                    for job in jobs:
+                        if job.key == "0_basic" and len(job.args) >= 2:
+                            cached_basic_by_ticker[str(job.args[1])] = basic_dict
+                    t_key = str(basic_dict.get("ticker") or "")
+                    if t_key:
+                        cached_basic_by_ticker[t_key] = basic_dict
+        return outcomes
+
+    module.run_process_jobs = runner
+    try:
+        yield
+    finally:
+        module.run_process_jobs = original_runner
 
 
 @contextmanager

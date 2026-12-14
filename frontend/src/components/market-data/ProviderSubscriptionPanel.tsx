@@ -1,5 +1,6 @@
 import { ArchiveRestore, CheckCircle2, PlugZap, RefreshCw, ServerOff, ShieldCheck } from 'lucide-react'
 import { useMemo, useRef, useState } from 'react'
+import { AppSelect } from '../AppSelect'
 import { formatDateTime } from './status'
 import { EmptyState, LoadingState, StatusBadge } from './shared'
 import type { MarketDataProvider, MarketDataSubscription, PageResult } from './types'
@@ -61,7 +62,7 @@ export function ProviderSubscriptionPanel({ symbol, market, providers, subscript
           <div><span className="mdc-eyebrow">OPT-IN DAILY ARCHIVE</span><h2>日级归档订阅</h2></div>
           <ArchiveRestore size={20} />
         </header>
-        <p className="mdc-form-note">默认关闭。只有你在此显式开启后，调度器才会按日创建采集任务；失败时仅重试失败槽。</p>
+        <p className="mdc-form-note">默认关闭，开启后按日自动采集。</p>
         <div className="mdc-subscription-state">
           <span className={`mdc-toggle-indicator ${current?.enabled ? 'is-enabled' : ''}`} aria-hidden="true" />
           <div><strong>{symbol}</strong><span>{current?.enabled ? (current.scheduler_enabled === false ? '订阅已保存；全局调度关闭' : '归档已开启') : '归档未开启'}</span></div>
@@ -89,7 +90,7 @@ export function ProviderSubscriptionPanel({ symbol, market, providers, subscript
           <div><span className="mdc-eyebrow">CAPABILITY, NOT SECRETS</span><h2>数据源能力</h2></div>
           <button className="secondary-button" type="button" disabled={loading} onClick={() => void onRefresh()}><RefreshCw className={loading ? 'is-spinning' : ''} size={14} />刷新状态</button>
         </header>
-        <p className="mdc-form-note">这里只展示是否安装/配置，不返回 Cookie、密钥或凭据内容。配置检查不联网；实际可用性只由显式采集任务证明。</p>
+        <p className="mdc-form-note">仅展示安装与配置状态，不包含敏感凭据。</p>
         <div className="mdc-provider-summary" aria-label="数据源配置摘要">
           <span><strong>{providers.total_count}</strong> 已登记</span>
           <span><strong>{readyProviderCount}</strong> 配置就绪</span>
@@ -98,8 +99,8 @@ export function ProviderSubscriptionPanel({ symbol, market, providers, subscript
         </div>
         <div className="mdc-provider-filters">
           <label>搜索数据源<input type="search" value={providerSearch} onChange={(event) => setProviderSearch(event.target.value)} placeholder="名称、ID 或能力" /></label>
-          <label>配置状态<select value={providerState} onChange={(event) => setProviderState(event.target.value as typeof providerState)}><option value="all">全部状态</option><option value="gap">仅能力缺口</option><option value="ready">仅配置就绪</option></select></label>
-          <label>能力<select value={providerCapability} onChange={(event) => setProviderCapability(event.target.value)}><option value="all">全部能力</option>{providerCapabilities.map((capability) => <option key={capability} value={capability}>{capability}</option>)}</select></label>
+          <label><span>配置状态</span><AppSelect aria-label="配置状态" value={providerState} onChange={(event) => setProviderState(event.target.value as typeof providerState)}><option value="all">全部状态</option><option value="gap">仅能力缺口</option><option value="ready">仅配置就绪</option></AppSelect></label>
+          <label><span>能力</span><AppSelect aria-label="能力" value={providerCapability} onChange={(event) => setProviderCapability(event.target.value)}><option value="all">全部能力</option>{providerCapabilities.map((capability) => <option key={capability} value={capability}>{capability}</option>)}</AppSelect></label>
           <span>显示 {visibleProviders.length} / {providers.total_count}</span>
         </div>
         {loading && !providers.items.length ? <LoadingState label="正在读取 Provider 能力…" /> : null}

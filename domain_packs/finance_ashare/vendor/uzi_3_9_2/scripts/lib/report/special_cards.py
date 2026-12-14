@@ -27,6 +27,7 @@ from lib.report.svg_primitives import (
     svg_sparkline, svg_progress_row, svg_donut,
 )
 from lib.report.institutional import trap_color_emoji
+from lib.report.security import escape_payload, safe_asset_id, safe_url
 
 
 def _safe(v, default="—"):
@@ -42,6 +43,8 @@ def render_friendly_layer(syn: dict, raw: dict) -> str:
     2. 最像的另外 3 只票 (可比)
     3. 离场触发条件 (3-5 条)
     """
+    syn = escape_payload(syn)
+    raw = escape_payload(raw)
     friendly = syn.get("friendly") or {}
 
     # ── Scenario simulator ──
@@ -69,13 +72,21 @@ def render_friendly_layer(syn: dict, raw: dict) -> str:
 
     # ── Similar stocks ──
     similar = friendly.get("similar_stocks") or []
+    # v3.9.x · 渲染层防御：该字段在 pipeline 路径下可能是 dict —— fetcher 失败时
+    # DimResult 结构会占住顶层字段位置（见 collect._ensure_top_level_field）。
+    # 渲染层不该因数据形状把整份报告 KeyError 掉。
+    if isinstance(similar, dict):
+        similar = similar.get("similar_stocks") or similar.get("data") or []
+    if not isinstance(similar, list):
+        similar = []
+    similar = [s for s in similar if isinstance(s, dict)]
     similar_pills = ""
     for s in similar[:4]:
         name = s.get("name", "")
         code = s.get("code", "")
         similarity = s.get("similarity", "")
         reason = s.get("reason", "")
-        url = s.get("url", f"https://xueqiu.com/S/{code}" if code else "#")
+        url = safe_url(s.get("url", f"https://xueqiu.com/S/{code}" if code else "#"))
         similar_pills += f'''<a href="{url}" target="_blank" rel="noopener" class="similar-stock-pill">
   <div style="display:flex;justify-content:space-between;align-items:baseline">
     <span class="ss-name">{name}</span>
@@ -107,7 +118,7 @@ def render_friendly_layer(syn: dict, raw: dict) -> str:
 
 ## ─── 基金经理抄作业面板 ───
 
-def render_fund_managers(managers: list) -> str:
+def render_fund_managers(managers: list, quant_signal: dict | None = None) -> str:
     """For each fund manager holding this stock, render a performance card.
     managers = [
       {
@@ -129,6 +140,16 @@ def render_fund_managers(managers: list) -> str:
       },
     ]
     """
+    if quant_signal is not None:
+        sig = escape_payload(quant_signal)
+        status = {"available": "样本可用", "partial": "部分缺失", "unavailable": "证据不足",
+                  "not_scanned": "未扫描", "not_applicable": "不适用"}.get(sig.get("evidence_status"), "未知")
+        periods = "、".join(sig.get("report_periods") or []) or "未取得"
+        note = (f'<p class="fund-evidence">分散持仓启发式：{status}；报告期：{periods}；'
+                f'可用样本 {sig.get("verified_funds_total", 0)}/{sig.get("active_funds_total", 0)}。'
+                '仅限已扫描基金；不代表确认的量化策略，未核验公告时间，不用于历史时点回测。</p>')
+        return note + render_fund_managers(managers)
+    managers = escape_payload(managers)
     if not managers:
         return '<div style="padding:24px;text-align:center;color:#94a3b8;font-size:12px">暂无公募基金持仓数据</div>'
 
@@ -153,7 +174,7 @@ def render_fund_managers(managers: list) -> str:
 
         name = m.get("name", "—")
         fund_name = m.get("fund_name", "—")
-        avatar = m.get("avatar", "")
+        avatar = safe_asset_id(m.get("avatar"), default="")
         position = m.get("position_pct", 0)
         rank = m.get("rank_in_fund", 0)
         quarters = m.get("holding_quarters", 0)
@@ -185,7 +206,7 @@ def render_fund_managers(managers: list) -> str:
         # Performance stars based on peer rank
         stars = "⭐" * max(1, min(5, int((100 - peer_rank) / 20) + 1))
 
-        fund_url = m.get("fund_url", f'https://fund.eastmoney.com/{m.get("fund_code", "")}.html')
+        fund_url = safe_url(m.get("fund_url", f'https://fund.eastmoney.com/{m.get("fund_code", "")}.html'))
 
         card = f'''<div class="fund-card">
   <div class="fund-header">
@@ -304,11 +325,12 @@ def _render_fund_compact_row(m: dict, rank: int) -> str:
     v2.10.1: lite 行（return_5y is None）显示持仓占比 + "点击看详情"，
     不再硬编码 "前 50%" 同类排名这种假数据。
     """
+    m = escape_payload(m)
     is_lite = m.get("_row_type") == "lite" or m.get("return_5y") is None
     name = m.get("name", "—")
     fund_name = m.get("fund_name", "—")
     fund_code = m.get("fund_code", "")
-    avatar = m.get("avatar", "")
+    avatar = safe_asset_id(m.get("avatar"), default="")
     position_pct = m.get("position_pct") or 0
 
     # rank badge
@@ -324,7 +346,7 @@ def _render_fund_compact_row(m: dict, rank: int) -> str:
     else:
         avatar_html = f'<div class="fc-avatar fc-avatar-ph">{(name[0] if name and name != "—" else "?")}</div>'
 
-    fund_url = m.get("fund_url", f"https://fund.eastmoney.com/{fund_code}.html")
+    fund_url = safe_url(m.get("fund_url", f"https://fund.eastmoney.com/{fund_code}.html"))
 
     if is_lite:
         # Lite 行：不展示 5Y 业绩，给一个"点进去看"的提示
@@ -366,6 +388,8 @@ def render_panel_insights(syn: dict, panel: dict) -> str:
       1. agent 在 agent_analysis.json 写的 panel_insights (最完整的分析)
       2. 若 agent 没写，用 panel 真实数据聚合生成一段（consensus + 流派倾向）
     """
+    syn = escape_payload(syn)
+    panel = escape_payload(panel)
     insights = (syn or {}).get("panel_insights") or ""
 
     # 没有 agent 内容也要给摘要，不能让这个位置完全空白（那就是"缺失"）
@@ -398,10 +422,11 @@ def render_panel_insights(syn: dict, panel: dict) -> str:
                 dominant[0], dominant[0]
             )
             grp_summary.append(f"{label} {c['bullish']}✓ / {c['bearish']}✗（主流 {tag}）")
+        consensus_text = f"{cons:.0f}%" if cons is not None and panel.get("consensus_valid", True) else "不可用"
         insights = (
-            f"<strong>51 位评委投票聚合</strong>："
-            f"{bull} 看多 · {neu} 中性 · {bear} 看空 · {skip} 不适合该市场。"
-            f"共识度 <strong>{cons:.0f}%</strong>（neutral 半权计入）。"
+            f"<strong>{bull + neu + bear + skip} 位多头评委投票聚合</strong>："
+            f"{bull} 看多 · {neu} 中性 · {bear} 看空 · {skip} 弃权。"
+            f"共识度 <strong>{consensus_text}</strong>（弃权不计入有效票）。"
             f"<br><br><strong>按流派分布</strong>："
             + "；".join(grp_summary) + "。"
         )
@@ -434,6 +459,8 @@ def render_panel_insights(syn: dict, panel: dict) -> str:
 
 
 def render_school_scores(syn: dict, panel: dict) -> str:
+    syn = escape_payload(syn)
+    panel = escape_payload(panel)
     """v2.15.4 · 按流派打分卡片.
 
     7 个流派 (A-G) 各自给出 consensus / avg_score / verdict ·
@@ -537,6 +564,7 @@ def render_school_scores(syn: dict, panel: dict) -> str:
 
 
 def render_debate_rounds(debate: dict) -> str:
+    debate = escape_payload(debate)
     """3 rounds bull vs bear transcript."""
     rounds = debate.get("rounds") or []
     if not rounds:

@@ -197,24 +197,24 @@ async def run_artifacts(
 async def export_run_report(
     run_id: str,
     format: Literal["html", "pdf", "share-card", "war-report", "one-liner"] = "html",
+    symbol: str | None = None,
     run_service=Depends(get_run_service),
     principal: ApiPrincipal = Depends(require_principal),
 ) -> Response:
     """Render one immutable UZI report without invoking the legacy runtime."""
     resolved = safe_identifier(run_id, field_name="run_id")
-    artifact_payload = await _call_run_resource(
-        run_service.artifacts,
+    report_artifact_rows = await _call_run_resource(
+        run_service.report_artifacts,
         resolved,
-        artifact_type=None,
-        status="active",
         principal=principal,
     )
     render_started_at = monotonic()
     try:
         rendered = await run_in_threadpool(
             render_uzi_native_html,
-            list(artifact_payload.get("artifacts") or []),
+            list(report_artifact_rows),
             run_id=resolved,
+            symbol=symbol,
         )
     except ReportArtifactMissingError as exc:
         raise ApiError(
@@ -246,7 +246,7 @@ async def export_run_report(
         try:
             one_liner, filename = await run_in_threadpool(
                 render_uzi_native_one_liner,
-                list(artifact_payload.get("artifacts") or []),
+                list(report_artifact_rows),
                 report_locator=f"/api/v1/runs/{resolved}/report?format=html",
             )
         except ReportArtifactMissingError as exc:

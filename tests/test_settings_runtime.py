@@ -3,6 +3,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from research_system.runtime.platform.settings import Settings, ensure_workspace_layout
 
@@ -11,6 +12,7 @@ class SettingsRuntimeTests(unittest.TestCase):
     def test_credentials_are_not_in_settings_repr(self) -> None:
         secrets = {
             "tushare_token": "test-only-tushare-secret",
+            "tushare_proxy_token": "test-only-proxy-secret",
             "mx_api_key": "test-only-mx-secret",
             "qdrant_api_key": "test-only-vector-secret",
             "xueqiu_cookie": "test-only-cookie-secret",
@@ -25,6 +27,39 @@ class SettingsRuntimeTests(unittest.TestCase):
                 self.assertNotIn(value, representation)
         for key, value in secrets.items():
             self.assertEqual(getattr(settings, key), value)
+
+    def test_tushare_endpoints_use_separate_environment_credentials(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir, patch.dict("os.environ", {}, clear=True):
+            root = Path(temp_dir)
+            (root / ".env").write_text(
+                "TUSHARE_TOKEN=official-only\n"
+                "TUSHARE_PROXY_TOKEN=proxy-only\n"
+                "TUSHARE_PROXY_URL=https://provider.example\n"
+                "TUSHARE_REQUEST_TIMEOUT_SECONDS=6.5\n",
+                encoding="utf-8",
+            )
+            settings = Settings.from_env(root)
+            settings.validate()
+        self.assertEqual(settings.tushare_token, "official-only")
+        self.assertEqual(settings.tushare_proxy_token, "proxy-only")
+        self.assertEqual(settings.tushare_proxy_url, "https://provider.example")
+        self.assertEqual(settings.tushare_request_timeout_seconds, 6.5)
+
+    def test_proxy_credential_never_falls_back_to_official_credential(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir, patch.dict("os.environ", {"TUSHARE_TOKEN": "official-only"}, clear=True):
+            settings = Settings.from_env(Path(temp_dir))
+        self.assertIsNone(settings.tushare_proxy_token)
+        self.assertEqual(settings.tushare_proxy_url, "https://tuaremax.top")
+
+    def test_tushare_endpoint_and_timeout_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir, patch.dict("os.environ", {}, clear=True):
+            settings = Settings.from_env(Path(temp_dir))
+            for url in ("http://provider.example", "https://user:secret@provider.example", "https://provider.example?token=secret"):
+                with self.subTest(url=url), self.assertRaisesRegex(ValueError, "tushare_proxy_url"):
+                    settings.model_copy(update={"tushare_proxy_url": url}).validate()
+            for timeout in (0, float("inf"), float("nan")):
+                with self.subTest(timeout=timeout), self.assertRaisesRegex(ValueError, "tushare_request_timeout_seconds"):
+                    settings.model_copy(update={"tushare_request_timeout_seconds": timeout}).validate()
 
     def test_ensure_workspace_layout_seeds_templates_from_explicit_root(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -48,7 +83,7 @@ class SettingsRuntimeTests(unittest.TestCase):
             self.assertEqual(settings.mcp_servers_path.read_text(encoding="utf-8"), "servers: seeded\n")
 
     def test_settings_from_env_preserves_workspace_defaults(self) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
+        with tempfile.TemporaryDirectory() as temp_dir, patch.dict("os.environ", {}, clear=True):
             root = Path(temp_dir)
             (root / ".env").write_text(
                 "CODEX_MODEL=test-model\n"

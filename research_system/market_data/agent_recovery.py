@@ -752,6 +752,39 @@ def _preserve_recovery_input_provenance(repository, recovered, ingest):
         working_result="project_native_result", original_collector_result="payload._uzi_collector_original_result",
     )
     ingest.field_sources = {**deepcopy(original.field_sources_json or {}), **ingest.field_sources}
+    if ingest.dimension == "2_kline":
+        orig_manifest = original.query_manifest_json or {}
+        if isinstance(orig_manifest.get("price_evidence"), Mapping) and not ingest.query_manifest.get("price_evidence"):
+            ingest.query_manifest["price_evidence"] = deepcopy(dict(orig_manifest["price_evidence"]))
+        orig_queries = orig_manifest.get("field_queries")
+        for field in ("corporate_actions", "adjustment_factors"):
+            if not ingest.payload.get(field) and isinstance(payload.get(field), list):
+                ingest.payload[field] = deepcopy(payload[field])
+            if (
+                isinstance(orig_queries, Mapping)
+                and isinstance(orig_queries.get(field), Mapping)
+                and field not in (ingest.query_manifest.get("field_queries") or {})
+            ):
+                ingest.query_manifest.setdefault("field_queries", {})[field] = deepcopy(
+                    dict(orig_queries[field])
+                )
+        orig_adj = str(
+            (orig_manifest.get("coverage") or {}).get("ohlcv_adjustment") or ""
+        ).strip().lower()
+        new_adj = str(
+            (ingest.query_manifest.get("coverage") or {}).get("ohlcv_adjustment") or ""
+        ).strip().lower()
+        if (
+            orig_adj in {"none", "unadjusted", "raw"}
+            and new_adj not in {"none", "unadjusted", "raw"}
+            and isinstance(payload.get("ohlcv"), list)
+            and payload.get("ohlcv")
+        ):
+            ingest.payload["ohlcv"] = deepcopy(payload["ohlcv"])
+            ingest.query_manifest["coverage"] = {
+                **dict(ingest.query_manifest.get("coverage") or {}),
+                "ohlcv_adjustment": orig_adj,
+            }
     evidence = repository.list_snapshot_evidence(original.id)
     transported = native_transport_facts(original, evidence=evidence, cutoff_at=cutoff_at_for_date(original.as_of_date, original.exchange_timezone))
     transport_keys = ("_uzi_root_fields", "_uzi_top_level_fields")

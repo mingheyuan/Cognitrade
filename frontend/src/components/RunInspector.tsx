@@ -16,7 +16,9 @@ import {
   Square,
   Waypoints,
 } from 'lucide-react'
+import { motion } from 'motion/react'
 import { useCognitrade } from '../CognitradeContext'
+import { SPRING_SMOOTH } from './motion/motion-config'
 import {
   asNumber,
   asRecord,
@@ -81,7 +83,13 @@ export function RunInspector({ selectedEvidence, onSelectEvidence }: RunInspecto
         </div>
 
         <div className="run-progress-copy"><span>{submitting ? '同步研究请求执行中' : currentEvent ? eventSummary(currentEvent) : '等待运行事件'}</span><strong>{progress}%</strong></div>
-        <div className={`progress-track progress-track--large ${submitting ? 'is-indeterminate' : ''}`} role="progressbar" aria-valuenow={progress} aria-valuemin={0} aria-valuemax={100}><span style={{ width: submitting ? '30%' : `${progress}%` }} /></div>
+        <div className={`progress-track progress-track--large ${submitting ? 'is-indeterminate' : ''}`} role="progressbar" aria-valuenow={progress} aria-valuemin={0} aria-valuemax={100}>
+          <motion.span
+            initial={false}
+            animate={{ width: submitting ? '30%' : `${progress}%` }}
+            transition={SPRING_SMOOTH}
+          />
+        </div>
 
         <div className="run-meta-grid">
           <span><Clock3 size={13} /><small>最后事件</small><strong>{currentEvent?.created_at ? formatDate(currentEvent.created_at) : '—'}</strong></span>
@@ -110,15 +118,21 @@ export function RunInspector({ selectedEvidence, onSelectEvidence }: RunInspecto
               const complete = ['completed', 'skipped'].includes(stepStatus)
               const active = ['active', 'running'].includes(stepStatus)
               return (
-                <li key={asString(step.node_id || step.action_id, `step-${index}`)} className={active ? 'is-active' : complete ? 'is-complete' : ''}>
+                <motion.li
+                  key={asString(step.node_id || step.action_id, `step-${index}`)}
+                  className={active ? 'is-active' : complete ? 'is-complete' : ''}
+                  initial={{ opacity: 0, x: -6 }}
+                  animate={{ opacity: 1, x: 0 }}
+                  transition={{ ...SPRING_SMOOTH, delay: Math.min(index * 0.035, 0.25) }}
+                >
                   <span className="timeline-marker">{complete ? <Check size={11} /> : active ? <Activity size={11} /> : <Circle size={8} />}</span>
                   <span className="timeline-copy"><strong>{asString(step.objective || step.node_id, `步骤 ${index + 1}`)}</strong><small>{asString(step.agent || step.executor || step.capability || step.phase, '未指定 Agent')}</small></span>
                   <time>{stepStatus}</time>
-                </li>
+                </motion.li>
               )
             })}
           </ol>
-        ) : <div className="inline-empty-state"><Waypoints size={16} />后端未返回步骤。</div>}
+        ) : <div className="inline-empty-state"><Waypoints size={16} />暂无执行步骤</div>}
       </section>
 
       <section className="inspector-section">
@@ -133,7 +147,7 @@ export function RunInspector({ selectedEvidence, onSelectEvidence }: RunInspecto
             <div className="quality-row" key={label}><span>{label}</span><div className="progress-track"><i style={{ width: `${Math.min(100, Number(value) * 10)}%` }} /></div><strong>{value}</strong></div>
           ))}
         </div>
-        <div className="quality-note"><ShieldCheck size={14} /><span>{fallbackRate === null ? '后端未计算 fallback_rate' : `fallback rate ${(fallbackRate * 100).toFixed(1)}%`}</span></div>
+        <div className="quality-note"><ShieldCheck size={14} /><span>{fallbackRate === null ? '暂无降级统计' : `fallback rate ${(fallbackRate * 100).toFixed(1)}%`}</span></div>
       </section>
 
       <section className="inspector-section evidence-section">

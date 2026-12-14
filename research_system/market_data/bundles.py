@@ -21,11 +21,13 @@ from research_system.market_data.contracts import (
 )
 from research_system.market_data.dimension_contracts import (
     DEFAULT_DIMENSION_REGISTRY,
+    registry_for_contract_version,
     DimensionRegistry,
 )
 from research_system.market_data.evidence_bindings import load_bound_evidence
 from research_system.market_data.historical import is_safe_degradation_manifest
 from research_system.market_data.ingestion import (
+    observe_snapshot,
     snapshot_content_hash,
     validate_persisted_snapshot_contract,
 )
@@ -532,14 +534,9 @@ class BundleMaterializer:
                     f"{bundle.contract_version} != "
                     f"{materialization_registry.contract_version}"
                 )
-            # The b3665e8 upgrade did not change UZI's immutable 22-slot
-            # shape.  Bind the same contracts to the Bundle's stored version
-            # so old Bundles remain read-only materializable; new publications
-            # still always use the current registry version.
-            materialization_registry = DimensionRegistry(
-                tuple(materialization_registry),
-                contract_version=bundle.contract_version,
-            )
+            # Read frozen bundles with the rules that were current when they
+            # were created. A new native-only registry must not rewrite them.
+            materialization_registry = registry_for_contract_version(bundle.contract_version)
         items = self.repository.list_bundle_items(bundle.id)
         if len(items) != len(materialization_registry):
             raise BundleIntegrityError(
@@ -780,20 +777,29 @@ class BundleMaterializer:
                     seen_evidence.add(proof.id)
                     all_source_refs.append(ref)
 
+            observe_snapshot(snapshot, registry=materialization_registry, evidence=evidence,
+                             series=series, usage="bundle_materialized")
             stored_payload = dict(snapshot.payload_json or {})
             if uses_uzi_gate:
                 raw = native_payload(snapshot, version=projection_version)
                 quality = native_quality(snapshot)
                 native_result = project_native_result(snapshot, version=projection_version)
+                audit_payload: dict[str, Any] = {
+                    "evidence_grade": snapshot.evidence_grade,
+                    "validation": dict(snapshot.validation_json or {}),
+                    "normalized_payload_hash": snapshot.content_hash,
+                }
+                if contract.dimension == "0_basic":
+                    audit_payload["normalized_payload"] = {
+                        key: value
+                        for key, value in stored_payload.items()
+                        if key not in {"_uzi_top_level_fields", "_uzi_raw_result"}
+                    }
                 facts = {
                     **raw,
                     "availability": quality,
                     "_uzi_raw_result": native_result,
-                    "_market_data_audit": {
-                        "normalized_payload": stored_payload,
-                        "evidence_grade": snapshot.evidence_grade,
-                        "validation": dict(snapshot.validation_json or {}),
-                    },
+                    "_market_data_audit": audit_payload,
                 }
                 facts.update(native_transport_facts(
                     snapshot, evidence=evidence, cutoff_at=_database_utc(bundle.cutoff_at),
@@ -867,6 +873,38 @@ class BundleMaterializer:
         if calculated_hash != bundle.manifest_hash:
             raise BundleIntegrityError("bundle manifest hash verification failed")
         _require_company_profile_dependencies(resolved_snapshots)
+        if uses_uzi_gate and projection_version in {
+            V5_PROJECTION_VERSION,
+            V6_PROJECTION_VERSION,
+            V7_PROJECTION_VERSION,
+            PROJECTION_VERSION,
+        }:
+            from domain_packs.finance_ashare.subagents.uzi_bonus_inputs import (
+                BONUS_OWNERS,
+                _owner_observation,
+            )
+
+            for bonus_key, owner_kind in BONUS_OWNERS.items():
+                has_owner_obs = any(
+                    _owner_observation(row, bonus_key) is not None
+                    for row in snapshots
+                    if row.get("snapshot_type") == owner_kind
+                )
+                if not has_owner_obs:
+                    continue
+                for row in snapshots:
+                    if row.get("snapshot_type") == owner_kind:
+                        continue
+                    facts = row.get("facts")
+                    if not isinstance(facts, dict):
+                        continue
+                    spill = facts.get("_uzi_top_level_fields")
+                    if isinstance(spill, dict) and bonus_key in spill:
+                        trimmed = {k: v for k, v in spill.items() if k != bonus_key}
+                        if trimmed:
+                            facts["_uzi_top_level_fields"] = trimmed
+                        else:
+                            facts.pop("_uzi_top_level_fields", None)
         return MaterializedBundle(
             bundle_id=bundle.id,
             symbol=bundle.symbol,

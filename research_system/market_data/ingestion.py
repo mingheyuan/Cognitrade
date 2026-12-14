@@ -32,10 +32,108 @@ from research_system.market_data.models import (
     MarketDataSnapshot,
 )
 from research_system.market_data.repository import MarketDataRepository
+from research_system.runtime.event_store import observe_data_fields, telemetry_enabled, telemetry_event
 
 
 class SnapshotIngestionError(ValueError):
     pass
+
+
+def observe_snapshot(snapshot, *, registry=DEFAULT_DIMENSION_REGISTRY, evidence=(), series=(), usage="stored") -> None:
+    """Project provenance for telemetry only; never mutate snapshots or hashes."""
+    if not telemetry_enabled():
+        return
+    try:
+        contract = registry.get(snapshot.dimension)
+        manifest = snapshot.query_manifest_json or {}
+        payload = snapshot.payload_json or {}
+        retained_native_empty = False
+        if (
+            snapshot.status == "verified_empty"
+            and not payload
+            and manifest.get("native_empty_input") is not None
+        ):
+            from research_system.market_data.native_projection import stored_native_payload
+
+            # Native bytes are hash-bound in this marker because the ingestion
+            # contract stores a strictly empty verified-empty payload.
+            payload = stored_native_payload(snapshot)
+            retained_native_empty = True
+        query_paths = {
+            requirement.path
+            for requirement in getattr(contract, "field_query_requirements", ())
+        }
+        allowed_empty_fields = {}
+        for path in set(contract.required_fields) | query_paths:
+            found, value = _path_value(payload, path)
+            if (
+                found
+                and not retained_native_empty
+                and isinstance(value, (list, tuple, dict))
+                and not value
+                and path in query_paths
+                and _empty_field_is_proven(contract, manifest, path, value)
+            ):
+                proof = _field_query(manifest, path)
+                allowed_empty_fields[path] = (
+                    "ingestion_not_applicable_proof"
+                    if proof.get("not_applicable") is True
+                    else "ingestion_query_proof"
+                )
+        disclosure = manifest.get("degradation") or manifest.get("partial_disclosure") or {}
+        attrs = {
+            "snapshot_id": snapshot.id, "snapshot_hash": snapshot.content_hash,
+            "symbol": snapshot.symbol, "dimension": snapshot.dimension,
+            "as_of_date": str(snapshot.as_of_date), "availability": snapshot.status,
+            "origin": snapshot.origin, "task_id": snapshot.collection_task_id,
+            "usage": usage, "source_version": snapshot.source_version,
+            "ingestion_contract_version": (
+                getattr(snapshot, "contract_version", None)
+                or getattr(registry, "contract_version", None)
+            ),
+            "quality": (snapshot.validation_json or {}).get("native_quality_status"),
+            "gap_reason": disclosure.get("reason_code") if isinstance(disclosure, dict) else None,
+            "record_kind": "gap_disclosure" if snapshot.status == "data_gap" and (
+                not snapshot.payload_json or manifest.get("pit_mode") == "historical_unavailable_disclosure"
+            ) else "data",
+        }
+        if retained_native_empty:
+            attrs["observation_payload"] = "retained_native_empty"
+        if usage == "bundle_materialized":
+            # Snapshots already emit full per-field observations on ingestion
+            # and report consumption; emitting tens of thousands of duplicate
+            # data.field records during multi-stock bundle materialization
+            # overflows the OTel log batch queue and stalls HTTP requests.
+            telemetry_event("data.snapshot_usage", attributes=attrs)
+        else:
+            observe_data_fields(payload=payload, field_sources=snapshot.field_sources_json or {},
+                attributes=attrs, required_fields=() if retained_native_empty else contract.required_fields,
+                row_requirements=() if retained_native_empty else contract.field_value_requirements,
+                allowed_empty_fields=allowed_empty_fields,
+                evidence=[{"id": row.id, "provider": row.provider, "source_url": row.source_url,
+                           "source_kind": row.source_kind, "content_hash": row.content_hash} for row in evidence])
+            by_series: dict[str, list] = {}
+            for point in series:
+                by_series.setdefault(point.series_key, []).append(
+                    point.value if hasattr(point, "value") else point.value_json)
+            for key, values in by_series.items():
+                observe_data_fields(payload={"_series_points": values}, field_sources=snapshot.field_sources_json or {},
+                                    attributes={**attrs, "series_key": key})
+        for kind in ("macro_derivation", "moat_derivation", "company_profile_revision"):
+            derivation = manifest.get(kind) or {}
+            inputs = [*(derivation.get("inputs") or []), *(derivation.get("source_snapshot_inputs") or [])]
+            if derivation.get("input_snapshot_id"):
+                inputs.append({"snapshot_id": derivation["input_snapshot_id"],
+                               "content_hash": derivation.get("input_snapshot_hash")})
+            for source in inputs:
+                if isinstance(source, dict):
+                    telemetry_event("data.lineage", attributes={**attrs, "derivation": kind,
+                        "derivation_version": derivation.get("version"),
+                        "input_snapshot_id": source.get("snapshot_id"),
+                        "input_snapshot_hash": source.get("content_hash") or source.get("snapshot_hash")})
+    except Exception:
+        # Metadata projection is deliberately outside the ingestion contract.
+        pass
 
 
 def _evidence_insert_if_absent(dialect_name: str, values: dict[str, Any]):
@@ -995,6 +1093,8 @@ class SnapshotIngestionService:
                 },
             )
         )
+        observe_snapshot(snapshot, registry=self.registry, evidence=evidence_rows,
+                         series=ingest.series_points, usage="ingestion_validated")
         return snapshot
 
     def _record_equal_priority_conflicts(
@@ -1035,15 +1135,26 @@ class SnapshotIngestionService:
                 or _utc(other.effective_at) != _utc(snapshot.effective_at)
             ):
                 continue
+            left_payload, right_payload = snapshot.payload_json, other.payload_json
+            if contract.field_contract_basis == "native_uzi":
+                _, left_payload = native_contract_data(left_payload)
+                _, right_payload = native_contract_data(right_payload)
             for field_path in contract.required_fields:
                 if field_path in conflicted_paths:
                     continue
-                left_found, left = _path_value(snapshot.payload_json, field_path)
-                right_found, right = _path_value(other.payload_json, field_path)
+                left_found, left = _path_value(left_payload, field_path)
+                right_found, right = _path_value(right_payload, field_path)
                 if (
                     not left_found
                     or not right_found
-                    or canonical_hash(left) == canonical_hash(right)
+                    or not _conflict_values_differ(
+                        dimension=snapshot.dimension,
+                        field_path=field_path,
+                        left=left,
+                        right=right,
+                        left_payload=left_payload,
+                        right_payload=right_payload,
+                    )
                 ):
                     continue
                 self.repository.add_conflict(
@@ -1280,6 +1391,76 @@ class SnapshotIngestionService:
                 "metadata": point.metadata,
             }
         )
+
+
+def _is_observed_current_day_availability(
+    payload: Mapping[str, Any] | None,
+    availability_at: Any,
+) -> bool:
+    if not isinstance(payload, Mapping) or availability_at is None:
+        return False
+    lineage = payload.get("lineage")
+    if not isinstance(lineage, list) or not lineage:
+        return False
+    target = str(availability_at)
+    matched = False
+    for item in lineage:
+        if not isinstance(item, Mapping):
+            continue
+        if str(item.get("published_at") or "") == target:
+            if item.get("publication_time_basis") != "observed_at_current_day":
+                return False
+            matched = True
+    return matched
+
+
+def _normalize_fund_lineage_for_conflict(value: Any) -> Any:
+    if not isinstance(value, list):
+        return value
+    normalized = []
+    for item in value:
+        if (
+            isinstance(item, Mapping)
+            and item.get("publication_time_basis") == "observed_at_current_day"
+        ):
+            normalized.append(
+                {k: v for k, v in item.items() if k != "published_at"}
+            )
+        else:
+            normalized.append(item)
+    return normalized
+
+
+def _conflict_values_differ(
+    *,
+    dimension: str,
+    field_path: str,
+    left: Any,
+    right: Any,
+    left_payload: Mapping[str, Any] | None,
+    right_payload: Mapping[str, Any] | None,
+) -> bool:
+    """Compare two equal-priority claims while ignoring wall-clock run metadata.
+
+    For ``fund_top_holdings``, re-collecting the same current-day disclosure
+    advances ``cutoff_at`` and ``observed_at_current_day`` timestamps even when
+    the holdings and disclosure sources are identical. Real factual differences
+    (holdings, weights, disclosure dates, sources, or immutable filing times)
+    still raise conflicts.
+    """
+    if dimension == "fund_top_holdings":
+        if field_path == "cutoff_at":
+            return False
+        if (
+            field_path == "availability_at"
+            and _is_observed_current_day_availability(left_payload, left)
+            and _is_observed_current_day_availability(right_payload, right)
+        ):
+            return False
+        if field_path == "lineage":
+            left = _normalize_fund_lineage_for_conflict(left)
+            right = _normalize_fund_lineage_for_conflict(right)
+    return canonical_hash(left) != canonical_hash(right)
 
 
 __all__ = [

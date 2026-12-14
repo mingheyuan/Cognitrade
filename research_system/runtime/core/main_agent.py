@@ -239,6 +239,122 @@ class MainAgent:
             return None
         return {"current": current[:500], "next": next_action[:500]}
 
+    @staticmethod
+    def _compact_synthesis_facts(
+        report: dict[str, Any],
+        artifacts: list[dict[str, Any]] | None,
+    ) -> dict[str, Any]:
+        """Keep all constituent verdicts and report facts within the synthesis prompt budget."""
+        compact_report = dict(report or {})
+        evidence = compact_report.get("evidence")
+        if isinstance(evidence, list):
+            slim_evidence = []
+            for item in evidence[:12]:
+                if isinstance(item, dict):
+                    slim_evidence.append({
+                        key: (str(item[key])[:200] if isinstance(item[key], str) else item[key])
+                        for key in ("title", "dimension", "source", "status", "summary", "symbol")
+                        if key in item
+                    })
+                else:
+                    slim_evidence.append(str(item)[:200])
+            if len(evidence) > 12:
+                slim_evidence.append({"omitted_evidence_count": len(evidence) - 12})
+            compact_report["evidence"] = slim_evidence
+        assessment = compact_report.get("assessment")
+        if isinstance(assessment, dict):
+            compact_assessment = {
+                key: value
+                for key, value in assessment.items()
+                if key not in {"factors", "failed"}
+            }
+            factors = assessment.get("factors")
+            if isinstance(factors, list):
+                slim_factors = []
+                for factor in factors[:15]:
+                    if isinstance(factor, dict):
+                        slim_factors.append({
+                            key: (str(factor[key])[:250] if isinstance(factor[key], str) else factor[key])
+                            for key in ("name", "title", "dimension", "symbol", "score", "signal", "status", "summary", "conclusion")
+                            if key in factor
+                        })
+                    else:
+                        slim_factors.append(str(factor)[:250])
+                if len(factors) > 15:
+                    slim_factors.append({"omitted_factors_count": len(factors) - 15})
+                compact_assessment["factors"] = slim_factors
+            failed = assessment.get("failed")
+            if isinstance(failed, list):
+                slim_failed = []
+                for row in failed[:15]:
+                    if isinstance(row, dict):
+                        slim_failed.append({
+                            key: (str(row[key])[:200] if isinstance(row[key], str) else row[key])
+                            for key in ("ticker", "symbol", "name", "weight", "status", "reason", "critical_count", "quality_status")
+                            if key in row
+                        })
+                    else:
+                        slim_failed.append(str(row)[:200])
+                if len(failed) > 15:
+                    slim_failed.append({"omitted_failed_count": len(failed) - 15})
+                compact_assessment["failed"] = slim_failed
+            compact_report["assessment"] = compact_assessment
+        portfolio_constituent_results: list[dict[str, Any]] = []
+        compact_artifacts: list[dict[str, Any]] = []
+        for artifact in list(artifacts or []):
+            if not isinstance(artifact, dict):
+                continue
+            artifact_type = str(artifact.get("artifact_type") or "")
+            if artifact_type in {"snapshot", "stock_snapshot_bundle"}:
+                continue
+            content = artifact.get("content")
+            if artifact_type == "uzi_native_analysis" and isinstance(content, dict):
+                results_summary = []
+                for row in list(content.get("results") or []):
+                    if not isinstance(row, dict):
+                        continue
+                    raw = row.get("raw") if isinstance(row.get("raw"), dict) else {}
+                    basic = ((raw.get("dimensions") or {}).get("0_basic") or {}).get("data") or {}
+                    syn = row.get("synthesis") if isinstance(row.get("synthesis"), dict) else {}
+                    review = row.get("self_review") if isinstance(row.get("self_review"), dict) else {}
+                    results_summary.append({
+                        "symbol": row.get("symbol") or raw.get("ticker"),
+                        "name": syn.get("name") or basic.get("name"),
+                        "industry": basic.get("industry"),
+                        "report_allowed": row.get("report_allowed"),
+                        "quality_status": row.get("quality_status"),
+                        "critical_count": review.get("critical_count"),
+                        "overall_score": syn.get("overall_score"),
+                        "verdict_label": syn.get("verdict_label"),
+                        "verdict_detail": syn.get("verdict_detail"),
+                    })
+                portfolio_constituent_results = results_summary
+                compact_artifacts.append({
+                    "artifact_id": artifact.get("artifact_id"),
+                    "artifact_type": artifact_type,
+                    "content": {
+                        "profile": content.get("profile"),
+                        "school": content.get("school"),
+                        "report_allowed": content.get("report_allowed"),
+                        "quality_status": content.get("quality_status"),
+                        "critical_count": content.get("critical_count"),
+                        "warning_count": content.get("warning_count"),
+                        "results": results_summary,
+                    },
+                })
+                continue
+            compact_entry = {
+                key: value
+                for key, value in artifact.items()
+                if key not in {"source_refs", "raw"}
+            }
+            compact_artifacts.append(compact_entry)
+        return {
+            "portfolio_constituent_results": portfolio_constituent_results,
+            "report": compact_report,
+            "active_board_artifacts": compact_artifacts,
+        }
+
     def compose_research_synthesis(
         self,
         *,
@@ -262,10 +378,7 @@ class MainAgent:
                 raise RuntimeError("research_synthesis_provider_missing_complete")
             return None
         facts = json.dumps(
-            {
-                "report": report,
-                "active_board_artifacts": list(artifacts or []),
-            },
+            self._compact_synthesis_facts(report, artifacts),
             ensure_ascii=False,
             default=str,
         )[:48_000]

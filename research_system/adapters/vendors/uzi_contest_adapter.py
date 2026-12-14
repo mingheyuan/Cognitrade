@@ -32,7 +32,10 @@ class UziContestAdapter:
             try:
                 xueqiu = self._xueqiu_http(symbol)
                 if not xueqiu and self.settings.browser_sources_enabled:
-                    xueqiu = self._xueqiu_playwright(symbol)
+                    try:
+                        xueqiu = self._xueqiu_playwright(symbol)
+                    except ImportError:
+                        trace.append({"source_id": "xueqiu_playwright", "status": "provider_unavailable", "error_type": "PlaywrightNotInstalled"})
                 trace.append({"source_id": "xueqiu_f10", "status": "available" if xueqiu else "no_data", "count": len(xueqiu)})
                 if not xueqiu:
                     xueqiu_gap = "xueqiu_contests_empty"
@@ -59,12 +62,15 @@ class UziContestAdapter:
         gaps = [] if available else [xueqiu_gap or "contest_sources_empty"]
         return {
             "xueqiu_cubes": xueqiu,
+            "tgb_mentions": public["taoguba"],
             "taoguba_mentions": public["taoguba"],
+            "ths_simu": public["ths_simulator"],
             "ths_simulator": public["ths_simulator"],
             "dpswang": public["dpswang"],
             "summary": {
                 "cube_count": len(xueqiu),
                 "high_return_cube_count": sum(1 for row in xueqiu if (self._number(row.get("total_gain")) or float("-inf")) > 50),
+                "tgb_mentions_count": len(public["taoguba"]),
                 "taoguba_mentions_count": len(public["taoguba"]),
                 "ths_evidence_count": len(public["ths_simulator"]),
             },
@@ -170,6 +176,9 @@ class UziContestAdapter:
         normalized = str(symbol or "").strip().upper()
         if normalized.endswith(".HK"):
             return f"HK{normalized.removesuffix('.HK').zfill(5)}"
+        for suffix in (".SZ", ".SH", ".BJ"):
+            if normalized.endswith(suffix):
+                return f"{suffix[1:]}{normalized.removesuffix(suffix)}"
         if any(char.isalpha() for char in normalized) and not normalized.startswith(("SH", "SZ", "BJ")):
             return normalized
         if normalized.startswith(("SH", "SZ", "BJ")):

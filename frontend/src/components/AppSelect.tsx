@@ -1,4 +1,5 @@
 import { Check, ChevronDown } from 'lucide-react'
+import { motion } from 'motion/react'
 import {
   Children,
   isValidElement,
@@ -274,7 +275,17 @@ export function AppSelect({
       </button>
       {name && <input type="hidden" name={name} value={normalizedValue} />}
       {open && createPortal(
-        <div ref={menuRef} id={menuId} className="app-select-menu" role="listbox" aria-labelledby={ariaLabelledBy || controlId} style={menuStyle}>
+        <motion.div
+          ref={menuRef}
+          id={menuId}
+          className="app-select-menu"
+          role="listbox"
+          aria-labelledby={ariaLabelledBy || controlId}
+          style={menuStyle}
+          initial={{ opacity: 0, y: -5, scale: 0.98 }}
+          animate={{ opacity: 1, y: 0, scale: 1 }}
+          transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+        >
           {options.map((option, index) => (
             <button
               id={`${menuId}-option-${index}`}
@@ -295,7 +306,7 @@ export function AppSelect({
               <span>{option.label}</span>
             </button>
           ))}
-        </div>,
+        </motion.div>,
         document.body,
       )}
     </div>

@@ -1,6 +1,8 @@
 """Pinned SDK 0.154 dynamic-tool bridge; never grants general tool authority."""
 from __future__ import annotations
 
+from contextvars import copy_context
+
 from openai_codex import AsyncThread
 
 from .errors import CodexTurnError
@@ -59,13 +61,18 @@ class FrozenToolBridge:
 def install_handler(client, bridge):
     # 0.154 exposes the handler on CodexClient, but not AsyncCodex. Keep this
     # narrow compatibility shim here until the high-level SDK exposes it.
-    client._client._sync._approval_handler = bridge.handle
+    context = copy_context()
+    # The SDK dispatches callbacks on its own reader thread. A fresh copy per
+    # invocation also permits concurrent/reentrant tool callbacks safely.
+    client._client._sync._approval_handler = lambda method, params: context.copy().run(
+        bridge.handle, method, params
+    )
 
 
-async def start_thread(client, bridge, *, model, instructions, cwd):
+async def start_thread(client, bridge, *, model, instructions, cwd, model_provider="openai"):
     # Use SDK generated/protocol support rather than hand-rolled RPC/HTTP.
     started = await client._client.thread_start({
-        "model": model, "modelProvider": "openai", "baseInstructions": instructions,
+        "model": model, "modelProvider": model_provider, "baseInstructions": instructions,
         "developerInstructions": "", "cwd": cwd, "ephemeral": True,
         "sandbox": "read-only", "approvalPolicy": "never", "dynamicTools": bridge.session.tools,
     })

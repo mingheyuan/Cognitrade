@@ -11,6 +11,7 @@ Usage:
 from __future__ import annotations
 
 import re
+import math
 from typing import Any
 
 
@@ -22,7 +23,8 @@ def _f(v, default=0.0) -> float:
         s = str(v).strip().replace(",", "").replace("%", "").replace("+", "").replace("¥", "").replace("亿", "")
         if not s or s in ("-", "—", "None", "nan", "N/A"):
             return default
-        return float(s)
+        value = float(s)
+        return value if math.isfinite(value) else default
     except (ValueError, TypeError):
         return default
 
@@ -55,9 +57,7 @@ def _pct_change(values: list, n: int = 1) -> float:
 
 
 def _avg(values: list, default: float = 0.0) -> float:
-    # v3.9.4 · 与 _min 对齐：保留 0 值（!= 0），此前只对正值取平均会把亏损年份剔除，
-    # 让 ROE 均值虚高（[-3,-5,15,18,20] 真实均值 9.0 被算成 17.7）
-    vals = [_f(v) for v in values if _f(v) != 0]
+    vals = [n for v in values if (n := _f(v, None)) is not None]
     return sum(vals) / len(vals) if vals else default
 
 
@@ -68,7 +68,7 @@ def _last(values: list, default: float = 0.0) -> float:
 
 
 def _min(values: list, default: float = 0.0) -> float:
-    vals = [_f(v) for v in values if _f(v) != 0]
+    vals = [n for v in values if (n := _f(v, None)) is not None]
     return min(vals) if vals else default
 
 
@@ -88,6 +88,14 @@ def extract_features(raw: dict, dims: dict) -> dict:
     Every feature has a STABLE key name. Never rename without updating
     investor_criteria.py.
     """
+    from lib.event_integrity import sanitize_hk_events
+    if raw:
+        sanitize_hk_events(raw)
+    raw = raw or {}
+    raw = {**raw, "dimensions": {
+        key: entry for key, entry in (raw.get("dimensions") or {}).items()
+        if isinstance(entry, dict) and entry.get("status") not in {"error", "failed", "timeout", "unavailable"}
+    }}
     f: dict[str, Any] = {}
     dim_data = raw.get("dimensions", {}) if raw else {}
 
@@ -142,7 +150,12 @@ def extract_features(raw: dict, dims: dict) -> dict:
     f["roe_5y_above_10"] = sum(1 for v in roe_hist[-5:] if _f(v) > 10)
     f["roe_trend_up"] = _last(roe_hist) > _avg(roe_hist[:-1]) if len(roe_hist) >= 3 else False
 
-    f["revenue_latest_yi"] = _last(rev_hist)
+    revenue_ttm = _f(fin.get("revenue_ttm"), None)
+    profit_ttm = _f(fin.get("net_profit_ttm"), None)
+    revenue_ttm = revenue_ttm if revenue_ttm is not None and math.isfinite(revenue_ttm) else None
+    profit_ttm = profit_ttm if profit_ttm is not None and math.isfinite(profit_ttm) else None
+    f["revenue_latest_yi"] = revenue_ttm if revenue_ttm is not None else _last(rev_hist)
+    f["revenue_latest_basis"] = "ttm" if revenue_ttm is not None else "annual"
     explicit_revenue_yoy = fin.get("revenue_growth_yoy")
     f["revenue_growth_latest"] = (
         _f(explicit_revenue_yoy)
@@ -152,20 +165,36 @@ def extract_features(raw: dict, dims: dict) -> dict:
     f["revenue_growth_period"] = fin.get("revenue_growth_period")
     f["revenue_growth_basis"] = fin.get("revenue_growth_basis")
     f["revenue_growth_source"] = fin.get("revenue_growth_source")
-    f["revenue_growth_3y_cagr"] = ((_last(rev_hist) / _f(rev_hist[-4])) ** (1/3) - 1) * 100 if len(rev_hist) >= 4 and _f(rev_hist[-4]) > 0 else 0
+    f["revenue_growth_3y_cagr"] = ((_last(rev_hist) / _f(rev_hist[-4])) ** (1/3) - 1) * 100 if len(rev_hist) >= 4 and _f(rev_hist[-4]) > 0 and _last(rev_hist) >= 0 else 0
 
-    f["net_profit_latest_yi"] = _last(np_hist)
-    f["net_profit_growth_latest"] = _pct_change(np_hist, 1)
+    f["net_profit_latest_yi"] = profit_ttm if profit_ttm is not None else _last(np_hist)
+    f["net_profit_latest_basis"] = "ttm" if profit_ttm is not None else "annual"
+    explicit_profit_yoy = fin.get("net_profit_growth_yoy")
+    f["net_profit_growth_latest"] = (
+        _f(explicit_profit_yoy)
+        if explicit_profit_yoy is not None
+        else _pct_change(np_hist, 1)
+    )
+    f["net_profit_growth_period"] = fin.get("net_profit_growth_period")
+    f["net_profit_growth_basis"] = fin.get("net_profit_growth_basis")
+    f["net_profit_growth_source"] = fin.get("net_profit_growth_source")
     f["net_profit_5y_positive"] = sum(1 for v in np_hist[-5:] if _f(v) > 0)
     f["consecutive_profit_years"] = len([v for v in np_hist if _f(v) > 0])
 
-    # Net margin (derived: np / revenue)
-    if _last(rev_hist) > 0 and _last(np_hist) > 0:
-        f["net_margin"] = round(_last(np_hist) / _last(rev_hist) * 100, 1)
+    # Ratios require a matching period; zero and losses are valid observations.
+    if revenue_ttm is not None and profit_ttm is not None:
+        margin_rev, margin_profit, margin_basis = revenue_ttm, profit_ttm, "ttm"
+    elif rev_hist and np_hist and len(rev_hist) == len(np_hist):
+        margin_rev, margin_profit = _last(rev_hist, None), _last(np_hist, None)
+        margin_basis = "annual"
     else:
-        # Try from raw
-        nm_raw = fin.get("net_margin")
-        f["net_margin"] = _f(nm_raw) if nm_raw else 0
+        margin_rev, margin_profit, margin_basis = None, None, "unavailable"
+    if margin_rev is not None and margin_rev > 0 and margin_profit is not None:
+        f["net_margin"] = round(margin_profit / margin_rev * 100, 1)
+        f["net_margin_basis"] = margin_basis
+    else:
+        f["net_margin"] = _f(fin.get("net_margin"), None)
+        f["net_margin_basis"] = "reported" if f["net_margin"] is not None else "unavailable"
 
     # Financial health
     health = fin.get("financial_health") or {}
@@ -237,10 +266,8 @@ def extract_features(raw: dict, dims: dict) -> dict:
     f["pe"] = _f(basic.get("pe_ttm")) or _f(valuation.get("pe"))
     f["pb"] = _f(basic.get("pb")) or _f(valuation.get("pb"))
     f["pe_x_pb"] = f["pe"] * f["pb"]
-    # Parse "5 年 80 分位" → 80
-    q_str = str(valuation.get("pe_quantile", ""))
-    m = re.search(r"(\d+)", q_str)
-    f["pe_quantile_5y"] = int(m.group(1)) if m else 50
+    from lib.valuation_fields import parse_percentile
+    f["pe_quantile_5y"] = parse_percentile(valuation.get("pe_quantile"))
     f["industry_pe"] = _f(valuation.get("industry_pe"))
     f["pe_vs_industry"] = (f["pe"] - f["industry_pe"]) / f["industry_pe"] * 100 if f["industry_pe"] > 0 else 0
     f["dcf_intrinsic_yi"] = 0
@@ -287,20 +314,7 @@ def extract_features(raw: dict, dims: dict) -> dict:
     f["industry_in_decline"] = "衰退" in f["industry_lifecycle"]
 
     # ─────────────── CAPITAL FLOW ───────────────
-    # v2.2: 主力资金替代北向（北向已关停）
-    _main_flow = capital.get("main_fund_flow_20d") or []
-    _main_5d_net = 0
-    if _main_flow:
-        for _rec in _main_flow[:5]:
-            try:
-                _main_5d_net += float((_rec.get("主力净流入-净额", 0) if isinstance(_rec, dict) else 0) or 0)
-            except (ValueError, TypeError):
-                pass
-    f["main_fund_5d_net_yi"] = round(_main_5d_net / 1e8, 2)
-    f["main_fund_net_positive"] = _main_5d_net > 0
-    # 保留兼容旧名 (一些 investor_criteria 规则可能引用)
-    f["northbound_20d_yi"] = f["main_fund_5d_net_yi"]
-    f["northbound_net_positive"] = f["main_fund_net_positive"]
+    # Main-flow features are assigned once in apply_feature_evidence.
     f["margin_trend"] = str(capital.get("margin_trend", "—"))
     f["holders_trend"] = str(capital.get("holders_trend", "—"))
     f["holders_concentrating"] = "降" in f["holders_trend"]  # 户数下降 = 筹码集中
@@ -334,12 +348,14 @@ def extract_features(raw: dict, dims: dict) -> dict:
     f["has_negative_catalyst"] = any(kw in text for kw in ["亏损", "下修", "处罚", "诉讼", "风险"])
 
     # ─────────────── LHB ───────────────
-    f["lhb_30d_count"] = _f(lhb.get("lhb_count_30d"))
-    f["matched_youzi"] = lhb.get("matched_youzi") or []
-    f["matched_youzi_count"] = len(f["matched_youzi"])
-    inst_vs = lhb.get("inst_vs_youzi") or {}
-    f["inst_net_buy_lhb"] = _f(inst_vs.get("institutional_net"))
-    f["youzi_net_buy_lhb"] = _f(inst_vs.get("youzi_net"))
+    lhb_usable = lhb.get("verified") is True
+    f["lhb_verified"] = lhb_usable
+    f["lhb_30d_count"] = _f(lhb.get("lhb_count_30d")) if lhb_usable else None
+    f["matched_youzi"] = (lhb.get("matched_youzi") or []) if lhb_usable else []
+    f["matched_youzi_count"] = len(f["matched_youzi"]) if lhb_usable else None
+    inst_vs = (lhb.get("inst_vs_youzi") or {}) if lhb_usable else {}
+    f["inst_net_buy_lhb"] = _f(inst_vs.get("institutional_net"), None)
+    f["youzi_net_buy_lhb"] = _f(inst_vs.get("youzi_net"), None)
 
     # ─────────────── SENTIMENT ───────────────
     f["sentiment_heat"] = _f(sentiment.get("thermometer_value"))
@@ -641,7 +657,8 @@ def extract_features(raw: dict, dims: dict) -> dict:
     for _k in _NO_DATA_KEYS:
         f[_k] = None
 
-    return f
+    from lib.feature_evidence import apply_feature_evidence
+    return apply_feature_evidence(f, raw)
 
 
 def summary(features: dict) -> str:
@@ -650,10 +667,10 @@ def summary(features: dict) -> str:
     lines.append(f"{features.get('name')} ({features.get('code')})")
     lines.append(f"  价格 ¥{features.get('price')} · 市值 {features.get('market_cap_yi')}亿 · 行业 {features.get('industry')}")
     lines.append(f"  PE {features.get('pe')} · PB {features.get('pb')} · PE 5Y分位 {features.get('pe_quantile_5y')}")
-    lines.append(f"  ROE 最新 {features.get('roe_latest')}% · 5Y均 {features.get('roe_5y_avg'):.1f}% · 5Y>=15%: {features.get('roe_5y_above_15')}/5")
-    lines.append(f"  营收增速 {features.get('revenue_growth_latest'):.1f}% · 净利率 {features.get('net_margin')}% · 负债率 {features.get('debt_ratio')}%")
+    lines.append(f"  ROE 最新 {features.get('roe_latest')}% · 5Y均 {features.get('roe_5y_avg')}% · 5Y>=15%: {features.get('roe_5y_above_15')}/5")
+    lines.append(f"  营收增速 {features.get('revenue_growth_latest')}% · 净利率 {features.get('net_margin')}% · 负债率 {features.get('debt_ratio')}%")
     lines.append(f"  Stage {features.get('stage')} · MA多头 {features.get('ma_bull_aligned')} · RSI {features.get('rsi')}")
-    lines.append(f"  研报覆盖 {features.get('research_coverage')} · 买入率 {features.get('buy_rating_pct')}% · 目标涨幅 {features.get('upside_to_target'):.1f}%")
+    lines.append(f"  研报覆盖 {features.get('research_coverage')} · 买入率 {features.get('buy_rating_pct')}% · 目标涨幅 {features.get('upside_to_target')}%")
     lines.append(f"  护城河 {features.get('moat_total')}/40 · 基金经理 {features.get('fund_manager_count')} · 杀猪盘 {features.get('trap_level')}")
     return "\n".join(lines)
 

@@ -1,6 +1,6 @@
 """Exact investor metadata vendored from UZI 3.9.4.
 
-Source commit: b3665e85b8666477038e11157d8e8feb0e006b76
+Source commit: 1306528f989987a79547d550f206ad93e48c5772
 The metadata is descriptive methodology lineage, not live investor advice.
 """
 

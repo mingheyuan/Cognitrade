@@ -10,7 +10,7 @@ only explicitly FX-normalized ``*_base`` fields.
 from __future__ import annotations
 
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, time as day_time, timedelta, timezone
 import math
 import os
 import re
@@ -24,7 +24,7 @@ import requests
 from research_system.adapters.vendors.market_router import MarketRouter
 
 
-UZI_GLOBAL_PEER_SOURCE_COMMIT = "b3665e85b8666477038e11157d8e8feb0e006b76"
+UZI_GLOBAL_PEER_SOURCE_COMMIT = "1306528f989987a79547d550f206ad93e48c5772"
 
 _YAHOO_FACTS = {
     "annualTotalRevenue": "revenue",
@@ -136,11 +136,16 @@ def apply_yearly_fx(
     result = dict(financials)
     result["base_currency"] = base_currency
     periods: dict[str, dict[str, Any]] = {}
+    provenance = getattr(yearly_rates, "metadata", {})
+    used_provenance = {}
     for period, raw_facts in (financials.get("periods") or {}).items():
         facts = dict(raw_facts or {})
         rate = _number(yearly_rates.get(str(period)[:4]))
         if rate is not None and rate > 0:
             facts["fx_rate_to_base"] = rate
+            if provenance.get(str(period)[:4]):
+                facts["fx_rate_metadata"] = deepcopy(provenance[str(period)[:4]])
+                used_provenance[str(period)[:4]] = deepcopy(provenance[str(period)[:4]])
             for metric in (
                 "revenue", "gross_profit", "operating_income", "net_income", "equity",
                 "operating_cash_flow", "capital_expenditure", "free_cash_flow",
@@ -150,6 +155,8 @@ def apply_yearly_fx(
                     facts[f"{metric}_base"] = round(value * rate, 4)
         periods[str(period)] = facts
     result["periods"] = periods
+    if used_provenance:
+        result["fx_provenance"] = used_provenance
     return result
 
 
@@ -228,8 +235,10 @@ class YahooGlobalPeerProvider:
     _SYMBOL = re.compile(r"^[A-Z0-9.\-^=]{1,32}$", re.IGNORECASE)
     _FACT_TYPES = ",".join(_YAHOO_FACTS)
 
-    def __init__(self, session=None, yf_module=None, timeout: float = 12.0) -> None:
+    def __init__(self, session=None, yf_module=None, timeout: float = 12.0, *, settings=None, as_of_date=None, trace=None, deadline=None) -> None:
         self.session = session or requests.Session()
+        self.settings, self.as_of_date, self.deadline = settings, as_of_date, deadline
+        self.source_trace = trace if trace is not None else []
         if yf_module is None:
             try:
                 import yfinance as yf_module  # type: ignore
@@ -318,6 +327,32 @@ class YahooGlobalPeerProvider:
 
     def financials(self, symbol: str, years: int = 6) -> dict[str, Any]:
         symbol = self.validate_symbol(symbol)
+        from .tushare_global_financials import collect_preferred_global_financials, merge_annual_facts
+        preferred = collect_preferred_global_financials(symbol, years, settings=self.settings,
+            as_of_date=self.as_of_date, trace=self.source_trace, deadline=self.deadline)
+        if self.as_of_date is not None:
+            self.source_trace.append({"source_id": "yahoo", "symbol": symbol, "status": "not_queried",
+                                      "reason": "timeseries_has_no_historical_publication_proof"})
+            return {**preferred, "source_trace": list(self.source_trace)}
+        try:
+            other = self._yahoo_financials(symbol, years)
+        except Exception as exc:
+            self.source_trace.append({"source_id": "yahoo", "symbol": symbol, "status": "provider_unavailable", "error_type": type(exc).__name__})
+            if preferred.get("periods"):
+                return preferred
+            raise
+        result = merge_annual_facts(preferred, other, provider="yahoo")
+        self.source_trace.append({"source_id": "yahoo", "symbol": symbol,
+                                  "status": "available" if other.get("periods") else "data_gap"})
+        result["source_trace"] = list(self.source_trace)
+        return result
+
+    def _yahoo_financials(self, symbol: str, years: int = 6) -> dict[str, Any]:
+        timeout = self.timeout
+        if self.deadline is not None:
+            timeout = min(timeout, float(self.deadline) - time.monotonic())
+            if timeout <= 0:
+                raise TimeoutError("global_financial_source_deadline_exhausted")
         now = int(time.time())
         response = self.session.get(
             f"{self._BASE}/ws/fundamentals-timeseries/v1/finance/timeseries/{symbol}",
@@ -328,62 +363,130 @@ class YahooGlobalPeerProvider:
                 "period2": now,
             },
             headers={"User-Agent": "Cognitrade/UZI-3.9.4 global-peer-comparison"},
-            timeout=self.timeout,
+            timeout=timeout,
         )
         response.raise_for_status()
         return normalize_yahoo_timeseries(symbol, response.json())
 
 
 class YahooFxProvider:
+    """Host bridge: preferred TuShare annual FX, then bounded Yahoo fallback.
+
+    The public name/signature remains compatible with native UZI. Original
+    financial-currency amounts are retained by apply_yearly_fx in every case.
+    """
     _BASE = "https://query1.finance.yahoo.com"
     _CURRENCY = re.compile(r"^[A-Z]{3}$")
 
-    def __init__(self, session=None, timeout: float = 12.0) -> None:
+    def __init__(self, session=None, timeout: float = 12.0, *, settings=None,
+                 as_of_date=None, trace=None, deadline=None) -> None:
         self.session = session or requests.Session()
         self.timeout = max(1.0, min(float(timeout), 15.0))
+        self.settings, self.as_of_date = settings, as_of_date
+        self.source_trace = trace if trace is not None else []
+        self.deadline = deadline
+        self.last_rates = None
 
     def _chart(self, symbol: str, years: int) -> dict[str, float]:
-        now = int(time.time())
+        from .tushare_fx_adapter import FxRates, fx_window
+
+        if not re.fullmatch(r"[A-Z]{6}=X", symbol):
+            raise ValueError("unsupported FX chart symbol")
+        start, end = fx_window(years, self.as_of_date)
+        timeout = self.timeout
+        if self.deadline is not None:
+            timeout = min(timeout, float(self.deadline) - time.monotonic())
+            if timeout <= 0:
+                raise TimeoutError("FX source budget exceeded")
         response = self.session.get(
             f"{self._BASE}/v8/finance/chart/{symbol}",
             params={
-                "period1": now - max(2, min(years, 10)) * 366 * 86400,
-                "period2": now,
-                "interval": "1d",
-                "events": "history",
+                "period1": int(datetime.combine(start, day_time.min, tzinfo=timezone.utc).timestamp()),
+                "period2": int(datetime.combine(end + timedelta(days=1), day_time.min, tzinfo=timezone.utc).timestamp()),
+                "interval": "1d", "events": "history",
             },
             headers={"User-Agent": "Cognitrade/UZI-3.9.4 global-peer-comparison"},
-            timeout=self.timeout,
+            timeout=timeout,
         )
         response.raise_for_status()
-        result = (((response.json() or {}).get("chart") or {}).get("result") or [])
-        if not result:
-            return {}
-        series = result[0]
+        results = (((response.json() or {}).get("chart") or {}).get("result") or [])
+        if not results:
+            return FxRates()
+        series = results[0]
         timestamps = series.get("timestamp") or []
         closes = ((((series.get("indicators") or {}).get("quote") or [{}])[0]).get("close") or [])
-        grouped: dict[str, list[float]] = {}
+        points, conflicts = {}, set()
         for timestamp, close in zip(timestamps, closes):
             value = _number(close)
-            if value is None or value <= 0:
+            if value is None or value <= 0 or isinstance(timestamp, bool):
                 continue
-            year = str(datetime.fromtimestamp(timestamp, tz=timezone.utc).year)
-            grouped.setdefault(year, []).append(value)
-        return {year: round(sum(values) / len(values), 8) for year, values in grouped.items()}
+            try:
+                day = datetime.fromtimestamp(float(timestamp), tz=timezone.utc).date()
+            except (TypeError, ValueError, OverflowError, OSError):
+                continue
+            if not start <= day <= end:
+                continue
+            if day in points and points[day] != value:
+                conflicts.add(str(day.year))
+            points[day] = value
+        grouped = {}
+        for day, value in points.items():
+            if str(day.year) not in conflicts:
+                grouped.setdefault(str(day.year), []).append((day, value))
+        values, metadata = {}, {}
+        for year, rows in grouped.items():
+            mean = math.fsum(value for _, value in rows) / len(rows)
+            if not math.isfinite(mean) or round(mean, 8) <= 0:
+                continue
+            values[year] = round(mean, 8)
+            metadata[year] = {"provider": "yahoo", "origin": "derived", "source_interface": "yahoo_chart_fx",
+                "source_fields": ["timestamp", "close"], "method": "yearly_mean_daily_close",
+                "pair": symbol, "direction": "direct", "observation_count": len(rows),
+                "observed_start": min(day for day, _ in rows).isoformat(),
+                "observed_date": max(day for day, _ in rows).isoformat(),
+                "latest_complete_gmt_date": end.isoformat(),
+                "coverage_scope": "observed_completed_GMT_daily_quotes_in_calendar_year",
+                "price_basis": "Yahoo_close"}
+        return FxRates(values, metadata=metadata)
 
     def rates(self, source_currency: str, base_currency: str = "USD", years: int = 6) -> dict[str, float]:
-        source = str(source_currency or "").upper()
-        base = str(base_currency or "").upper()
-        if not self._CURRENCY.fullmatch(source) or not self._CURRENCY.fullmatch(base):
-            raise ValueError("currency must be a three-letter ISO-like code")
-        if source == base:
-            year = datetime.now(tz=timezone.utc).year
-            return {str(item): 1.0 for item in range(year - years, year + 1)}
-        direct = self._chart(f"{source}{base}=X", years)
-        if direct:
-            return direct
-        inverse = self._chart(f"{base}{source}=X", years)
-        return {year: round(1 / value, 8) for year, value in inverse.items() if value > 0}
+        from .tushare_fx_adapter import FxRates, collect_preferred_fx_rates, currencies, fx_window
+
+        source, base = currencies(source_currency, base_currency)
+        start, end = fx_window(years, self.as_of_date)
+        needed = {str(year) for year in range(start.year, end.year + 1)}
+        preferred = collect_preferred_fx_rates(source, base, years, settings=self.settings,
+            as_of_date=self.as_of_date, trace=self.source_trace, deadline=self.deadline)
+        result = FxRates(preferred, metadata=preferred.metadata)
+        for inverse in (False, True):
+            if needed <= result.keys():
+                break
+            symbol = f"{base}{source}=X" if inverse else f"{source}{base}=X"
+            try:
+                observed = self._chart(symbol, years)
+            except Exception as exc:
+                self.source_trace.append({"source_id": "yahoo", "source_interface": "yahoo_chart_fx",
+                    "pair": symbol, "status": "provider_unavailable", "error_type": type(exc).__name__})
+                continue
+            filled = []
+            for year in sorted(needed - result.keys()):
+                rate = _number(observed.get(year))
+                if rate is None or rate <= 0:
+                    continue
+                rate = round(1 / rate, 8) if inverse else rate
+                if not math.isfinite(rate) or rate <= 0:
+                    continue
+                result[year] = rate
+                meta = dict(getattr(observed, "metadata", {}).get(year) or {})
+                result.metadata[year] = {**meta, "provider": "yahoo", "origin": "derived", "pair": symbol,
+                    "direction": "inverse" if inverse else "direct",
+                    "method": "reciprocal_of_yearly_mean_daily_close" if inverse else "yearly_mean_daily_close"}
+                filled.append(year)
+            self.source_trace.append({"source_id": "yahoo", "source_interface": "yahoo_chart_fx", "pair": symbol,
+                "status": "available" if filled else "data_gap", "years": filled})
+        result.trace = list(self.source_trace)
+        self.last_rates = result
+        return result
 
 
 def _latest_facts(financials: dict[str, Any]) -> tuple[str | None, dict[str, Any]]:
@@ -530,10 +633,12 @@ def apply_comparison_fx(
     out["benchmarks"] = _benchmarks(peers)
     out["target_percentile"] = _target_percentile(target["financials"], peers)
     out["fx_currencies"] = sorted(currency for currency, rates in rates_by_currency.items() if rates)
+    out["fx_sources"] = {currency: deepcopy(getattr(rates, "metadata", {}))
+                         for currency, rates in rates_by_currency.items() if rates}
     return out
 
 
-_CACHE: dict[tuple[str, int], tuple[float, dict[str, Any]]] = {}
+_CACHE: dict[tuple[str, int, str], tuple[float, dict[str, Any]]] = {}
 _CACHE_LOCK = Lock()
 _CACHE_TTL_SECONDS = 90 * 86400
 
@@ -549,7 +654,10 @@ def fetch_global_peer_comparison(
 ) -> dict[str, Any]:
     yahoo_symbol = to_yahoo_symbol(symbol)
     bounded_limit = max(3, min(int(limit), 12))
-    cache_key = (yahoo_symbol, bounded_limit)
+    # Existing cached Yahoo-only conversions must not bypass a newly enabled
+    # preferred FX source. The policy fingerprint contains no credentials.
+    from domain_packs.finance_ashare.vendor.uzi_3_9_2.source_priority import source_policy_cache_key
+    cache_key = (yahoo_symbol, bounded_limit, f"fx-priority-v1:{source_policy_cache_key() or 'yahoo'}")
     if provider is None and fx_provider is None and use_cache:
         with _CACHE_LOCK:
             hit = _CACHE.get(cache_key)

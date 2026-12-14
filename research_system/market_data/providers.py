@@ -59,6 +59,9 @@ class MarketDataProviderCatalog:
         elif not public["policy_enabled"]:
             status = "policy_disabled"
             message = "敏感或浏览器数据源未获显式授权"
+        elif provider.data_support == "no_equivalent_api":
+            status = "no_equivalent_api"
+            message = "来源配置已就绪，但本维度没有同口径接口；采集时继续使用后续数据源"
         else:
             status = "configuration_ready"
             message = "配置检查通过；实际可用性以显式采集任务为准"
@@ -91,11 +94,15 @@ class MarketDataProviderCatalog:
         }
         return {
             **raw,
+            "priority_tier": VendorProviderRegistry.priority_tier(provider),
+            "selection_policy": "tushare_proxy_then_official_then_fallback",
             "dependency_installed": dependency_installed,
             "credential_configured": credential_configured,
             "policy_enabled": policy_enabled,
             "configured": configured,
-            "supports_historical_reconstruction": any(
+            "routing_candidate": True,
+            "provides_dimension_data": provider.data_support != "no_equivalent_api",
+            "supports_historical_reconstruction": provider.data_support != "no_equivalent_api" and any(
                 strategy != "current_only"
                 for strategy in historical_capabilities.values()
             ),
@@ -107,7 +114,9 @@ class MarketDataProviderCatalog:
             if provider.source_id == "xueqiu":
                 return bool(self.settings.xueqiu_cookie)
             return True
-        if provider.provider_id.startswith("tushare_"):
+        if provider.source_id == "tushare_proxy":
+            return bool(self.settings.tushare_proxy_token and self.settings.tushare_proxy_url)
+        if provider.source_id == "tushare":
             return bool(self.settings.tushare_token)
         if provider.provider_id.startswith("mx_api_"):
             return bool(self.settings.mx_api_key)

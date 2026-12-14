@@ -31,6 +31,7 @@ metadata:
 
 1. **必须按 Task 1 → 1.5 → 2 → 3 → 4 → 5 顺序**。前一 Task 的产物 JSON 不存在时禁止开始下一步。
 2. **数据必须来自脚本或真实 web search**，禁止编造数字。任何推断都要标注来源。
+   `12_capital_flow.data.sina_flow_observation` 只用于标明来源和日期的补充观察，不能替代东财主力资金，也不得用于打分、评委投票或交易结论。
 3. **每个 Task 完成后打进度条**（20 字符宽度），让用户看到节奏。
 4. **Task 5 报告组装禁止空泛话术**（"基本面良好" / "前景广阔" / "值得关注" — 这三个词组出现即失败）。必须用有冲突感的定量金句，例：
    - ✅ "DCF 说高估 28%，但 LBO 说 PE 买方仍赚 21% IRR — 这个分歧值得琢磨"
@@ -301,6 +302,7 @@ stage2 自动识别股票 style（白马 / 高成长 / 周期 / 小盘投机 / �
 ```json
 {
   "agent_reviewed": true,
+  "analysis_input_hash": "从 _agent_review_context.json 原样复制",
   "detected_style_override": "growth_tech",
   "style_override_reason": "市值虽大但属于科技成长轨道，不是传统白马"
 }
@@ -1002,7 +1004,19 @@ echo "${CODEX:-${OPENAI_API_KEY:+codex_via_openai}}"
 | `/catalysts` | 完整 Task + 重点展示催化剂日历 |
 | `/thesis` | 只跑 thesis_tracker 单独输出 |
 | `/screen` | 跑 5 套量化筛选 |
+| `python3 screen.py --mode noon --markets A,H` | 全市场每日猎物榜 · 24 位 F 组独立战法 + Serenity · 最多 10 只 |
+| 用户问行业资金流轮动 / W20–24 周频行业选择 | 仓库根目录 `python3 rotate.py --input-csv <CSV> --as-of <YYYY-MM-DD>`，独立研究工具 |
 | `/dd` | 跑 DD 清单 |
+
+### 行业资金流轮动
+
+用户明确询问行业资金流轮动时，先读取 [数据契约与方法](../../docs/industry-rotation.md)，获取用户有权使用的本地 CSV 和明确截止日，再调用根目录 `rotate.py`。无需执行个股22维采集或66评委流程。
+
+- 缺少主动买卖额源文件时说明缺口，不用行情涨跌或资金榜冒充正式输入。此入口不绑定数据商、不登录外部平台、不下载授权数据。
+- 真实轮动输入、原始资金流、排名、持仓目标、报告、截图及其压缩包不得上传 GitHub、Issue/PR 附件、Release、网页托管或技能分发包。仅本地使用，测试用合成数据；发布前运行轮动数据索引检查。不得通过改名或打包绕过检查。
+- 分开报告正式数据日期、截止日、周频信号日期。周内排名不是已调仓持仓；目标权重不是实际账户仓位。
+- 可选 `--proxy-json` 只导入 `public_proxy_observation` 契约的申万30代理排名，不参与中信40计算。代理算法为价格位置乘成交额，不是直接读取主力净流入榜。
+- 因子规则和近似资金图不是评委本人判断，也不是胜率。返回 HTML 路径、基础/综合 Top 5、W20–24共同核心和数据限制，始终作为研究观察；不得绕过既有消息、行业和成交验证门禁。
 
 ### 全球同行执行规则
 
@@ -1027,6 +1041,7 @@ echo "${CODEX:-${OPENAI_API_KEY:+codex_via_openai}}"
 | `.cache/{ticker}/dimensions.json` | Task 2 脚本 | Task 4-5 | 评分 |
 | `.cache/{ticker}/panel.json` | Task 3 规则引擎 → **你覆盖** | stage2 | 骨架→真实判断 |
 | **`.cache/{ticker}/agent_analysis.json`** | **🧠 你写** | **stage2 自动合并** | **闭环关键** |
+| `.cache/{ticker}/_agent_review_context.json` | stage1 | Agent + stage2 | 当前 raw 快照指纹 · 防止复用旧 role-play |
 | `.cache/{ticker}/synthesis.json` | stage2 (合并 agent_analysis) | Task 5 | 最终研判 |
 | `reports/{ticker}_{date}/full-report.html` | Task 5 脚本 | 用户 | 报告 |
 | `reports/{ticker}_{date}/full-report-standalone.html` | inline_assets.py | 用户分享 | 独立报告 |
@@ -1034,7 +1049,7 @@ echo "${CODEX:-${OPENAI_API_KEY:+codex_via_openai}}"
 | `reports/{ticker}_{date}/war-report.png` | render_war_report | 战报 | 战报 |
 | `reports/{ticker}_{date}/one-liner.txt` | assemble 副产 | 快速摘要 | 一句话 |
 
-> ⚠️ **agent_analysis.json 是 v2.2 新增的闭环文件。** stage2() 会自动读取并合并到 synthesis 中。如果你不写这个文件，stage2 退化为纯脚本模式（会打印警告）。
+> ⚠️ **agent_analysis.json 是 v2.2 新增的闭环文件。** lite/medium 缺失时可退化为规则报告；deep 档必须把 `_agent_review_context.json` 的 `analysis_input_hash` 原样写入，缺失或过期会被 Stage 2 拒绝。
 
 详细 schema 见 `assets/data-contracts.md`。
 

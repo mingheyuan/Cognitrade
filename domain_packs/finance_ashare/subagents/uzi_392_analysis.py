@@ -18,12 +18,13 @@ import re
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
+from contextvars import copy_context
 from copy import deepcopy
 from datetime import datetime, timezone
 from difflib import get_close_matches
 from hashlib import sha256
 from pathlib import Path
-from threading import Event, get_ident
+from threading import Event, Lock, get_ident
 from time import monotonic
 from typing import Any, Literal
 
@@ -128,6 +129,22 @@ _BUY_ZONE_MISSING_PRICE_INSTRUCTION = (
 )
 _NATIVE_COMPUTATION_VERSION = "uzi-3.9.4-native-computation-v1"
 _UZI_SCHOOLS = frozenset("ABCDEFGHI")
+
+
+def _resolve_analysis_reasoning_effort(provider: Any, profile: str) -> str:
+    default_effort = _PROFILE_REASONING_EFFORT[profile]
+    if profile == "medium":
+        configured = str(
+            getattr(
+                getattr(provider, "settings", None),
+                "uzi_medium_analysis_reasoning_effort",
+                default_effort,
+            )
+            or ""
+        ).strip().lower()
+        if configured in {"minimal", "low", "medium", "high", "xhigh", "max"}:
+            return configured
+    return default_effort
 
 
 @contextmanager
@@ -481,7 +498,7 @@ def _profile_native_panel(
     active = [
         row
         for row in consensus_investors
-        if row.get("signal") not in {"skip", "insufficient_evidence"}
+        if row.get("signal") != "skip"
     ]
     bullish = signal_distribution["bullish"]
     neutral = signal_distribution["neutral"]
@@ -519,7 +536,7 @@ def _profile_native_panel(
         active_members = [
             row
             for row in members
-            if row.get("signal") not in {"skip", "insufficient_evidence"}
+            if row.get("signal") != "skip"
         ]
         counts = Counter(str(row.get("signal") or "skip") for row in members)
         if active_members:
@@ -568,7 +585,7 @@ def _profile_native_panel(
         row
         for row in investors
         if row.get("mandate") != "short"
-        and row.get("signal") not in {"skip", "insufficient_evidence"}
+        and row.get("signal") != "skip"
     ]
     hollow_ids = [
         str(row.get("investor_id") or "")
@@ -711,12 +728,43 @@ def _native_panel_with_overrides(
         row = by_id.get(investor_id)
         if not isinstance(row, dict) or not isinstance(override, dict):
             continue
-        for field in ("signal", "score", "headline", "reasoning", "comment", "verdict"):
+        for field in (
+            "signal",
+            "score",
+            "headline",
+            "reasoning",
+            "comment",
+            "verdict",
+            "abstention_category",
+            "skip_reason",
+            "required_evidence",
+        ):
             if field in override and override[field] is not None:
                 row[field] = override[field]
+        if row.get("signal") == "skip":
+            row["score"] = None
         if not row.get("comment") and row.get("headline"):
             row["comment"] = row["headline"]
     return result
+
+
+def _validate_native_panel_overrides(
+    panel: dict[str, Any],
+    overrides: dict[str, Any],
+    *,
+    profile: str,
+    school: str | None,
+) -> None:
+    """Validate overrides against the pinned native merge contract before analysis."""
+
+    investors = deepcopy(panel.get("investors") or [])
+    if not investors or not overrides:
+        return
+    with _uzi_native_environment(profile=profile, school=school):
+        importlib.import_module("lib.panel_evidence").merge_investor_overrides(
+            investors,
+            overrides,
+        )
 
 
 def _prepare_native_computation(
@@ -916,11 +964,21 @@ def execute_native_analysis(
             continue
         seen_symbols.add(canonical)
         unique_symbols.append(normalized)
-    results = []
-    for symbol_index, symbol in enumerate(unique_symbols, start=1):
+    stock_workers = _resolve_portfolio_stock_concurrency(llm_provider, len(unique_symbols))
+    symbol_progress_callback = progress_callback
+    if stock_workers > 1 and callable(progress_callback):
+        progress_lock = Lock()
+
+        def _locked_progress(payload: dict[str, Any]) -> None:
+            with progress_lock:
+                progress_callback(payload)
+
+        symbol_progress_callback = _locked_progress
+
+    def _analyze_one_symbol(symbol_index: int, symbol: str) -> dict[str, Any]:
         check_uzi_request_control(cancellation, deadline_at)
         _notify_progress(
-            progress_callback,
+            symbol_progress_callback,
             current_action=f"正在准备第 {symbol_index}/{len(unique_symbols)} 只股票的 UZI 证据",
             next_action="执行分段结构化分析",
             progress_percent=2,
@@ -929,38 +987,71 @@ def execute_native_analysis(
             stage_total=len(unique_symbols),
         )
         if root_collection_failed(symbol):
-            result = _failed_symbol_analysis(
+            return _failed_symbol_analysis(
                 symbol,
                 profile=selected_profile,
                 failure_type="RootCollectionError",
                 recovery_history=recovery_for_symbol(symbol),
             )
-        else:
-            try:
-                with uzi_request_timeout_scope():
-                    result = _execute_symbol(
-                        snapshot_rows,
-                        symbol,
-                        profile=selected_profile,
-                        school=selected_school,
-                        llm_provider=llm_provider,
-                        cancellation=cancellation,
-                        deadline_at=deadline_at,
-                        recovery_history=recovery_for_symbol(symbol),
-                        progress_callback=progress_callback,
-                        full_agent_workflow=full_agent_workflow,
-                        auxiliary_input=auxiliary_for_symbol(symbol),
-                    )
-            except Exception as exc:
-                if cancellation is not None and cancellation.is_set():
-                    raise
-                result = _failed_symbol_analysis(
+        try:
+            with uzi_request_timeout_scope():
+                return _execute_symbol(
+                    snapshot_rows,
                     symbol,
                     profile=selected_profile,
-                    exc=exc,
+                    school=selected_school,
+                    llm_provider=llm_provider,
+                    cancellation=cancellation,
+                    deadline_at=deadline_at,
                     recovery_history=recovery_for_symbol(symbol),
+                    progress_callback=symbol_progress_callback,
+                    full_agent_workflow=full_agent_workflow,
+                    auxiliary_input=auxiliary_for_symbol(symbol),
                 )
-        results.append(result)
+        except Exception as exc:
+            if cancellation is not None and cancellation.is_set():
+                raise
+            _LOGGER.exception(
+                "UZI symbol pipeline failed: symbol=%s profile=%s",
+                symbol,
+                selected_profile,
+            )
+            return _failed_symbol_analysis(
+                symbol,
+                profile=selected_profile,
+                exc=exc,
+                recovery_history=recovery_for_symbol(symbol),
+            )
+
+    if stock_workers <= 1:
+        results = [
+            _analyze_one_symbol(symbol_index, symbol)
+            for symbol_index, symbol in enumerate(unique_symbols, start=1)
+        ]
+    else:
+        _initialize_native_imports()
+        ordered_results: list[dict[str, Any] | None] = [None] * len(unique_symbols)
+        with ThreadPoolExecutor(
+            max_workers=stock_workers,
+            thread_name_prefix="uzi-stock",
+        ) as stock_pool:
+            future_to_pos = {
+                stock_pool.submit(
+                    copy_context().run,
+                    _analyze_one_symbol,
+                    symbol_index,
+                    symbol,
+                ): symbol_index - 1
+                for symbol_index, symbol in enumerate(unique_symbols, start=1)
+            }
+            for future in as_completed(future_to_pos):
+                if cancellation is not None and cancellation.is_set():
+                    for pending in future_to_pos:
+                        pending.cancel()
+                    raise RuntimeError("uzi_portfolio_cancelled")
+                pos = future_to_pos[future]
+                ordered_results[pos] = future.result()
+        results = [row for row in ordered_results if row is not None]
     critical = sum(int((row.get("self_review") or {}).get("critical_count") or 0) for row in results)
     warnings = sum(int((row.get("self_review") or {}).get("warning_count") or 0) for row in results)
     combined_recovery_history: list[dict[str, Any]] = []
@@ -1072,7 +1163,11 @@ def _failed_symbol_analysis(
         },
         "report_allowed": False,
         "quality_status": "data_gap",
-        "computation_error": f"{error_type}: analysis_unavailable",
+        "computation_error": (
+            f"{error_type}: {_safe_error_detail(exc) or 'analysis_unavailable'}"
+            if exc is not None
+            else f"{error_type}: analysis_unavailable"
+        ),
         "recovery_history": recovery_history,
     }
 
@@ -1391,6 +1486,24 @@ def _execute_symbol(
                 )):
                     raise UziStageFailures(prerequisite_failures)
 
+                if panel_overrides:
+                    try:
+                        _validate_native_panel_overrides(
+                            rule_panel,
+                            panel_overrides,
+                            profile=profile,
+                            school=school,
+                        )
+                    except ValueError as exc:
+                        reusable_roleplay = None
+                        reusable_panel_overrides = None
+                        failure = model_failure_record(exc, stage="roleplay")
+                        failure["kind"] = "agent_content_invalid"
+                        roleplay["status"] = "incomplete"
+                        roleplay["agent_reviewed"] = False
+                        roleplay["failure_records"] = [failure]
+                        raise UziStageFailures([failure]) from exc
+
                 analysis_panel = _native_panel_with_overrides(
                     rule_panel,
                     panel_overrides,
@@ -1629,6 +1742,8 @@ def _execute_symbol(
         review_feedback = critical_rows
 
     _merge_self_review_warnings(synthesis, review)
+    from research_system.runtime.event_store import observe_report_gaps
+    observe_report_gaps(symbol, synthesis.get("data_gaps") or {})
     computation_diagnostics["host_disclosure_extensions"] = [{
         "path": "synthesis.data_gaps",
         "purpose": "采集缺口、冻结证据和自审 warning 的兼容披露；不是原生评分或交易信号",
@@ -1791,7 +1906,7 @@ def _generate_agent_analysis(
         row.pop("fail_rule_ids", None)
         panel_methodology.append(method)
     frozen = {
-        "raw": _compact(without_native_demo_holdings(raw), path="raw", truncations=view_truncations),
+        "raw": _compact_raw_for_agent(without_native_demo_holdings(raw), truncations=view_truncations),
         "dimension_scores": _compact(dimensions, path="dimension_scores", truncations=view_truncations),
         "panel": panel_view,
         "recovery_tasks": _compact(recovery_tasks, path="recovery_tasks", truncations=view_truncations),
@@ -1816,7 +1931,10 @@ def _generate_agent_analysis(
         "只分析固定输入，不在报告阶段联网补采；最终可交付性由原生结构与事实质量门判定。"
         f"UZI_SOURCE_COMMIT={UZI_SOURCE_COMMIT}\n"
         "HOST_PROMPT_VIEW 是宿主输入视图说明，不是业务证据：序列保留首尾样本且保持原数组下标；"
-        "__uzi_prompt_omitted__ 仅表示未放入本次上下文，不表示原始数据缺失，禁止引用该标记。"
+        "__uzi_prompt_omitted__ 与 __uzi_indexed_sequence__ 仅表示未放入本次上下文的索引采样视图，"
+        "其中 __uzi_indexed_sequence__.items 的键为原数组下标、original_length 为原长度，"
+        "引用 evidence_paths 时直接使用原数组下标路径（如 raw.dimensions.10_valuation.data.pe_history[1202]），"
+        "不表示原始数据缺失，禁止引用视图标记本身。"
         "text_prefix 是有出处的节选，不代表已经阅读全文；不得从省略段推导事实或完整序列统计。"
         f"HOST_PROMPT_VIEW={_compact_json({'version': PROMPT_EVIDENCE_VIEW_VERSION, 'truncations': view_truncations})}\n"
     )
@@ -1932,7 +2050,7 @@ def _generate_agent_analysis(
                     user_prompt=f"{stage_retry_feedback}{dimension_prompt}",
                     schema=AgentDimensionPayload,
                     temperature=0.1,
-                    reasoning_effort=_PROFILE_REASONING_EFFORT[profile],
+                    reasoning_effort=_resolve_analysis_reasoning_effort(llm_provider, profile),
                     progress_callback=progress_callback,
                     stage_index=batch_stage_index,
                     stage_total=stage_total,
@@ -2149,7 +2267,7 @@ def _generate_agent_analysis(
                 user_prompt=f"{narrative_retry_feedback}{narrative_core_prompt}",
                 schema=AgentNarrativeCorePayload,
                 temperature=0.1,
-                reasoning_effort=_PROFILE_REASONING_EFFORT[profile],
+                reasoning_effort=_resolve_analysis_reasoning_effort(llm_provider, profile),
                 progress_callback=progress_callback,
                 stage_index=stage_index,
                 stage_total=stage_total,
@@ -2309,7 +2427,7 @@ def _generate_agent_analysis(
                     user_prompt=f"{stage_retry_feedback}{buy_zone_prompt}",
                     schema=AgentBuyZonePayload,
                     temperature=0.1,
-                    reasoning_effort=_PROFILE_REASONING_EFFORT[profile],
+                    reasoning_effort=_resolve_analysis_reasoning_effort(llm_provider, profile),
                     progress_callback=progress_callback,
                     stage_index=zone_stage_index,
                     stage_total=stage_total,
@@ -2491,7 +2609,7 @@ def _acknowledge_native_warnings(
                     provider, stage="native_warning_review", symbol=symbol, profile=profile,
                     system_prompt=system_prompt, user_prompt=user_prompt,
                     schema=NativeWarningAcknowledgements, temperature=0.1,
-                    reasoning_effort=_PROFILE_REASONING_EFFORT[profile],
+                    reasoning_effort=_resolve_analysis_reasoning_effort(provider, profile),
                     progress_callback=progress_callback, analysis_cycle=analysis_cycle,
                 )
             parsed = payload if isinstance(payload, NativeWarningAcknowledgements) else NativeWarningAcknowledgements.model_validate(payload)
@@ -2820,6 +2938,21 @@ def _configured_agent_workers(
     except (TypeError, ValueError):
         limit = ceiling
     return max(1, min(task_count or 1, ceiling, max(limit, 1)))
+
+
+def _resolve_portfolio_stock_concurrency(
+    provider: Any,
+    symbol_count: int,
+) -> int:
+    """Resolve bounded symbol-level concurrency for multi-stock UZI runs."""
+
+    settings = getattr(provider, "settings", None)
+    configured = getattr(settings, "uzi_portfolio_stock_concurrency", 1)
+    try:
+        limit = int(configured)
+    except (TypeError, ValueError):
+        limit = 1
+    return max(1, min(symbol_count or 1, max(limit, 1), 5))
 
 
 def _normalize_narrative_core_paths(
@@ -3888,14 +4021,60 @@ def _merge_self_review_warnings(
     synthesis["data_gaps"] = data_gaps
 
 
-def _compact(value: Any, *, depth: int = 0, path: str = "",
-             truncations: list[dict[str, Any]] | None = None) -> Any:
+def _compact(
+    value: Any,
+    *,
+    depth: int = 0,
+    path: str = "",
+    truncations: list[dict[str, Any]] | None = None,
+    indexed_sequences: bool = False,
+    max_sequence_items: int | None = 30,
+    max_text_chars: int = 1200,
+) -> Any:
     from domain_packs.finance_ashare.subagents.uzi_input_views import (
         compact_evidence_view,
     )
 
-    return compact_evidence_view(value, path=path, truncations=truncations,
-                                 excluded_keys=frozenset({"_uzi_raw_result"}))
+    return compact_evidence_view(
+        value,
+        path=path,
+        truncations=truncations,
+        excluded_keys=frozenset({"_uzi_raw_result"}),
+        indexed_sequences=indexed_sequences,
+        max_sequence_items=max_sequence_items,
+        max_text_chars=max_text_chars,
+    )
+
+
+def _compact_raw_for_agent(
+    raw: dict[str, Any],
+    *,
+    truncations: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Project raw UZI dimensions with index-preserving sequence sampling so large arrays never inflate past the 500k budget."""
+    from domain_packs.finance_ashare.subagents.uzi_input_views import (
+        UziInputBudgetExceeded,
+    )
+
+    last_exc: UziInputBudgetExceeded | None = None
+    for max_seq, max_txt in ((16, 800), (10, 600), (6, 400)):
+        attempt_notices: list[dict[str, Any]] = []
+        try:
+            view = _compact(
+                raw,
+                path="raw",
+                truncations=attempt_notices,
+                indexed_sequences=True,
+                max_sequence_items=max_seq,
+                max_text_chars=max_txt,
+            )
+            if truncations is not None:
+                truncations.extend(attempt_notices)
+            return view
+        except UziInputBudgetExceeded as exc:
+            last_exc = exc
+    assert last_exc is not None
+    raise last_exc
 
 
 def _compact_panel_for_agent(panel: dict[str, Any], *, school: str | None = None,
@@ -3967,11 +4146,26 @@ def _compact_panel_for_agent(panel: dict[str, Any], *, school: str | None = None
     return compact
 
 
+def _indexed_sequence_items(value: Any) -> dict[str, Any] | None:
+    if isinstance(value, dict) and len(value) == 1 and "__uzi_indexed_sequence__" in value:
+        seq = value["__uzi_indexed_sequence__"]
+        if isinstance(seq, dict) and isinstance(seq.get("items"), dict):
+            return seq["items"]
+    return None
+
+
 def _leaf_paths(value: Any, prefix: str = "") -> list[str]:
     from domain_packs.finance_ashare.subagents.uzi_input_views import is_prompt_omission
 
     if is_prompt_omission(value):
         return []
+    indexed_items = _indexed_sequence_items(value)
+    if indexed_items is not None:
+        paths: list[str] = []
+        for index_key, item in indexed_items.items():
+            child = f"{prefix}[{index_key}]"
+            paths.extend(_leaf_paths(item, child))
+        return paths or ([prefix] if prefix else [])
     if isinstance(value, dict):
         paths: list[str] = []
         for key, item in value.items():
@@ -3992,7 +4186,12 @@ def _path_value(root: Any, path: str) -> Any:
     for token in path.replace("]", "").replace("[", ".").split("."):
         if token == "":
             continue
-        if isinstance(current, list):
+        indexed_items = _indexed_sequence_items(current)
+        if indexed_items is not None:
+            if token not in indexed_items:
+                raise KeyError(path)
+            current = indexed_items[token]
+        elif isinstance(current, list):
             try:
                 current = current[int(token)]
             except (ValueError, IndexError):

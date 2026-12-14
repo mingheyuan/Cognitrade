@@ -62,7 +62,7 @@ def test_publication_resolves_v2_pins_but_preserves_v1():
     assert resolved.pins.model_id == "configured-model"
     assert resolved.pins.model_parameters["reasoning_effort"] == "high"
     assert len(resolved.pins.prompt_hash) == 64
-    assert resolved.pins.uzi_source_commit == "b3665e85b8666477038e11157d8e8feb0e006b76"
+    assert resolved.pins.uzi_source_commit == "1306528f989987a79547d550f206ad93e48c5772"
 
 
 def test_bundle_only_batch_does_not_read_a_legacy_fund_run(tmp_path: Path):

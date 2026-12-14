@@ -16,6 +16,8 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from .source_priority import prefer_dimension
+
 CONTRACT_VERSION = "native-skill-main-envelope-v5"
 BONUS_FIELDS = {"6_fund_holders": "fund_managers", "similar_stocks": "similar_stocks"}
 BONUS_RESULT_PREFIX = "_uzi_bonus_result__"
@@ -117,15 +119,19 @@ def run_skill_fetcher_job(
     """Spawn entry: use the actual SKILL argument map and run_fetcher function."""
     native = importlib.import_module("run_real_test")
     if dim_key == "6_fund_holders":
-        result = importlib.import_module("fetch_fund_holders").main(ticker, limit=None)
+        result = prefer_dimension(dim_key, str(ticker), lambda: importlib.import_module("fetch_fund_holders").main(ticker, limit=None))
         return _bonus_outcome(dim_key, result)
     if dim_key == "similar_stocks":
-        result = importlib.import_module("fetch_similar_stocks").main(ticker, top_n=4)
+        result = prefer_dimension(dim_key, str(ticker), lambda: importlib.import_module("fetch_similar_stocks").main(ticker, top_n=4))
         return _bonus_outcome(dim_key, result)
     for module_name, key, args_fn in native.FETCHER_MAP:
         if key == dim_key:
             args = args_fn(ticker, raw_context or {})
-            return dim_key, native.run_fetcher(module_name, args), {}
+            result = prefer_dimension(
+                dim_key, str(ticker), lambda: native.run_fetcher(module_name, args),
+                dependencies=raw_context,
+            )
+            return dim_key, result, {}
 
     raise ValueError(f"No pinned SKILL core fetcher for {dim_key}")
 

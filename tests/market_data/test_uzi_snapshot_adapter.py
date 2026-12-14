@@ -145,7 +145,7 @@ class UziSnapshotAdapterTests(unittest.TestCase):
 
         self.assertEqual(result.status, SnapshotStatus.AVAILABLE)
         self.assertTrue(result.validation["native_available"])
-        self.assertEqual(result.query_manifest["native_quality_status"], "degraded")
+        self.assertEqual(result.query_manifest["native_quality_status"], "partial")
 
     def test_partial_native_result_is_usable_with_nonblocking_audit_gap(self) -> None:
         snapshot = self._snapshot(
@@ -170,7 +170,7 @@ class UziSnapshotAdapterTests(unittest.TestCase):
         self.assertTrue(result.validation["native_available"])
         self.assertFalse(result.validation["audit_passed"])
         self.assertIn(
-            "missing normalized field: industry",
+            "native required field missing: name",
             result.validation["semantic_errors"],
         )
 
@@ -197,7 +197,7 @@ class UziSnapshotAdapterTests(unittest.TestCase):
         self.assertEqual(result.status, SnapshotStatus.DATA_GAP)
         self.assertFalse(result.validation["native_available"])
 
-    def test_uzi_display_kline_keeps_native_availability_and_audits_history(self) -> None:
+    def test_uzi_display_kline_has_no_added_minimum_history_gate(self) -> None:
         snapshot = self._snapshot(
             "kline",
             {"candles_60d": [{"date": "2026-08-20", "close": 100.0}] * 60},
@@ -212,8 +212,9 @@ class UziSnapshotAdapterTests(unittest.TestCase):
         )
 
         self.assertEqual(result.status, SnapshotStatus.AVAILABLE)
-        self.assertFalse(result.validation["audit_passed"])
-        self.assertIn("fewer than 260", " ".join(result.validation["semantic_errors"]))
+        self.assertTrue(result.validation["audit_passed"])
+        self.assertEqual(result.validation["semantic_errors"], [])
+        self.assertEqual(result.query_manifest["native_quality_status"], "partial")
 
     def test_recovered_facts_fill_only_empty_native_fields(self) -> None:
         snapshot = self._snapshot(
@@ -260,7 +261,7 @@ class UziSnapshotAdapterTests(unittest.TestCase):
 
         self.assertEqual(result.payload["prices"], list(range(60)))
 
-    def test_live_nonempty_event_query_gets_bounded_query_proof(self) -> None:
+    def test_live_native_event_keeps_source_proof_without_host_query_requirement(self) -> None:
         snapshot = self._snapshot(
             "events",
             {
@@ -278,12 +279,10 @@ class UziSnapshotAdapterTests(unittest.TestCase):
             as_of_date=date(2026, 8, 20),
         )
 
-        proof = result.query_manifest["field_queries"]["events"]
-        self.assertEqual(proof["result_count"], 1)
-        self.assertEqual(
-            proof["query_window"],
-            {"start": "2026-02-21", "end": "2026-08-20"},
-        )
+        self.assertNotIn("field_queries", result.query_manifest)
+        self.assertEqual(result.payload["raw"]["query_status"], {"status": "success"})
+        self.assertEqual(result.payload["raw"]["events"], [{"date": "2026-08-01", "title": "公告"}])
+        self.assertFalse(any("query-proof" in error for error in result.validation["semantic_errors"]))
 
     def test_naive_publication_time_uses_exchange_timezone(self) -> None:
         snapshot = self._snapshot(

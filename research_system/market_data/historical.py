@@ -109,8 +109,7 @@ _CAPABILITIES: tuple[HistoricalCapability, ...] = (
         "industry",
         "derived_from_pit",
         550,
-        ("classification", "valuation", "growth", "cycle"),
-        ("tam", "penetration"),
+        ("classification", "valuation", "industry_profit_growth", "cycle", "growth", "tam", "penetration"),
     ),
     HistoricalCapability(
         "8_materials", "materials", "dated_series", 550, ("exposure", "prices")
@@ -206,8 +205,13 @@ HISTORICAL_CAPABILITIES = {item.dimension: item for item in _CAPABILITIES}
 # capability avoids turning every old ``historical_unavailable`` result into a
 # permanent manual-retry loop after a provider upgrade.
 _HISTORICAL_PROVIDER_REVISIONS = {
+    "13_policy": "native-policy-topics-pit-v1+full-query-cache-v2",
+    "12_capital_flow": "capital-main-flow-columns-v7",
+    "11_governance": "chairman-tushare-cninfo-native-v2",
     "5_chain": "cninfo-zygc-pit-v1",
-    "7_industry": "cninfo-industry-pit-v1",
+    "7_industry": "cninfo-industry-pit-v5-ddgs-cninfo-fallback",
+    "8_materials": "material-cost-disclosure-pit-v1",
+    "9_futures": "candidate-material-inventory-two-day-trend-pit-v4",
     "6_research": "eastmoney-bounded-research-v1",
     "6_fund_holders": "sina-holder-publication-v1",
 }
@@ -218,6 +222,7 @@ _DATE_FIELDS = (
     "publish_time",
     "date",
     "trade_date",
+    "上榜日",
     "point_at",
     "report_date",
     "period",
@@ -470,12 +475,14 @@ def _project_dimension(
             ),
         }
     elif dimension == "16_lhb":
+        start = as_of_date - timedelta(days=max(window_days - 1, 0))
         rows = _bounded_items(
             _items(raw.get("lhb_records"), raw.get("records")),
             start=start,
             end=as_of_date,
         )
-        projected = {"lhb_records": rows, "lhb_count_30d": len(rows)}
+        projected = {"lhb_records": rows, "lhb_count_30d": len({_record_date(row) for row in rows}),
+                     "lhb_count_basis": "distinct_listing_dates"}
     elif dimension == "17_sentiment":
         rows = _bounded_items(
             _items(

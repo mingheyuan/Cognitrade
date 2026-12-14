@@ -40,7 +40,7 @@ from research_system.market_data.resolver import (
 )
 from research_system.market_data.uzi_adapter import UziSnapshotAdapter
 
-VERSION = "pit-macro-collection-v1"
+VERSION = "pit-macro-collection-v2"
 MAX_DOCUMENTS = 8
 WINDOW_DAYS = 365
 
@@ -186,7 +186,7 @@ def macro_derivation_ingest(repository, *, packet, task, as_of_date, registry):
     if packet["status"] != "completed":
         reason = packet.get("reason_code") or f"macro_native_{packet['status']}"
         ingest = adapter.disclosed_gap(**common, reason_code=reason,
-            message="历史宏观缺少可验证 PIT 原文依赖或原生派生未完成；未发起旧素材查询，基准行情不替代宏观证据。")
+            message="历史宏观来源与归档尚未提供有效材料，或原生派生未完成；基准行情不替代宏观证据。")
         ingest.query_manifest.update(collection_outcome="unavailable", macro_derivation={
             "version": VERSION, "status": packet["status"], "reason_code": reason,
             "missing_dependency": packet["status"] == "missing_dependency", "refresh_on_dependency_change": True,
@@ -299,14 +299,15 @@ def macro_derivation_ingest(repository, *, packet, task, as_of_date, registry):
             "recording_hash": replay["recording_hash"], "source_sha256": replay["source_sha256"],
             "native_output_hash": canonical_hash(native), "actual_source": replay["actual_source"],
             "calls": replay.get("calls", []), "isolation_events": replay.get("isolation_events", []),
+            "host_extensions": deepcopy(replay.get("host_extensions", {})),
             "group_coverage": deepcopy(groups), "unassessed_groups": missing,
             "supporting_document_count": len(supporting_ids), "supporting_evidence_ids": sorted(supporting_ids),
             "refresh_on_dependency_change": bool(missing),
-            "coverage_note": "Native heuristic outputs are unchanged. Missing groups are unassessed; native neutral defaults are not observed neutral facts. Bounded archive matches do not prove complete historical search coverage."}
+            "coverage_note": "Evidenced native heuristic outputs are unchanged; growth_momentum is a host extension using the same keyword rule. Missing groups display 证据不足 and remain unassessed gaps. Bounded archive matches do not prove complete historical search coverage."}
         if missing:
             disclosure = {"reason_code": "macro_archive_groups_unassessed", "missing_groups": missing,
                           "retryable": False, "refresh_on_dependency_change": True,
-                          "message": "有限归档未覆盖宏观组：" + "、".join(missing) + "。原生中性默认值不是已观测中性事实；有正文的情绪也只是原生启发式输出。"}
+                          "message": "有限归档未覆盖宏观组：" + "、".join(missing) + "。缺少材料显示证据不足并保留缺口；有正文的情绪也只是原生启发式输出。"}
             ingest.query_manifest["partial_disclosure" if count else "degradation"] = disclosure
         ingest.field_sources.update({"raw.web_search_snippets": {
             "recording_hash": replay["recording_hash"], "evidence_ids": sorted(supporting_ids)}})
@@ -324,15 +325,17 @@ def macro_derivation_ingest(repository, *, packet, task, as_of_date, registry):
         raise MacroDependencyError("macro_cancelled_before_write")
     if monotonic() >= packet["deadline_at"]:
         raise MacroDependencyError("macro_deadline_exceeded_before_write")
-    return ingest
+    from research_system.market_data.preferred_archive_sources import merge_preferred_archive_ingest
+    return merge_preferred_archive_ingest(ingest, packet=packet, task=task, as_of_date=as_of_date, registry=registry)
 
 
 def validate_persisted_macro(repository, snapshot, packet):
     cutoff = cutoff_at_for_date(snapshot.as_of_date, snapshot.exchange_timezone)
     if _snapshot_pit_visibility_errors(repository, snapshot, cutoff):
         raise MacroDependencyError("macro_output_pit_invalid")
-    if packet["status"] == "completed":
-        expected = packet["replay"]["native_result"]
+    from research_system.market_data.preferred_archive_sources import expected_native_result
+    expected = expected_native_result(packet)
+    if expected is not None:
         if snapshot.payload_json.get("_uzi_raw_result") != expected:
             raise MacroDependencyError("macro_native_envelope_mismatch")
         projected = project_native_result(snapshot)

@@ -8,7 +8,6 @@ from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from research_system.market_data.contracts import (
-    CONTRACT_VERSION,
     EvidenceGrade,
     EvidenceInput,
     SnapshotIngestInput,
@@ -22,6 +21,7 @@ from research_system.market_data.dimension_contracts import (
 )
 from research_system.market_data.historical import capability_for_dimension, historical_provider_revision
 from research_system.market_data.native_projection import EMPTY_INPUT_VERSION
+from research_system.market_data.native_field_contracts import native_empty_value, native_field_quality
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
 _UTC_OFFSET_RE = re.compile(
@@ -35,6 +35,8 @@ _NATIVE_UNAVAILABLE_STATUSES = frozenset(
         "data_gap",
         "failed",
         "missing_result",
+        "missing",
+        "error",
         "no_data",
         "parse_failed",
         "provider_unavailable",
@@ -42,6 +44,18 @@ _NATIVE_UNAVAILABLE_STATUSES = frozenset(
         "timeout",
     }
 )
+def _native_envelope_error(snapshot: Mapping[str, Any]) -> bool:
+    facts = snapshot.get("facts")
+    envelope = facts.get("_uzi_raw_result") if isinstance(facts, Mapping) else None
+    pipeline = envelope.get("_pipeline") if isinstance(envelope, Mapping) else None
+    if isinstance(pipeline, Mapping):
+        if str(pipeline.get("quality") or "").lower() == "error":
+            return True
+        if pipeline.get("error") and not pipeline.get("quality"):
+            return True
+    return bool(isinstance(envelope, Mapping) and (envelope.get("error") or envelope.get("_timeout")))
+
+
 _QUALITATIVE_DIMENSIONS = frozenset(
     {
         "3_macro",
@@ -95,7 +109,30 @@ class UziSnapshotAdapter:
             if isinstance(snapshot.get("facts"), Mapping)
             else {}
         )
-        raw = self._raw_data(facts)
+        if dimension == "11_governance":
+            from research_system.adapters.vendors.controller_pledge import sanitize_governance_pledge
+
+            # Old archive envelopes may contain company-wide statistics while
+            # recovery facts hold a verified controller observation. Sanitize
+            # each before normal precedence handling, leaving original source
+            # bytes intact in the retained audit envelope.
+            raw_facts = sanitize_governance_pledge(facts)
+            envelope = facts.get("_uzi_raw_result")
+            if isinstance(envelope, Mapping) and isinstance(envelope.get("data"), Mapping):
+                envelope_data = sanitize_governance_pledge(dict(envelope["data"]))
+                controller_fields = {"pledge", "pledges", "actual_controller", "controller", "controller_pledge_coverage"}
+                if envelope_data.get("pledge"):
+                    for field in controller_fields:
+                        raw_facts.pop(field, None)
+                elif raw_facts.get("pledge"):
+                    for field in controller_fields:
+                        envelope_data.pop(field, None)
+                raw_facts["_uzi_raw_result"] = {
+                    **envelope, "data": envelope_data,
+                }
+            raw = sanitize_governance_pledge(self._raw_data(raw_facts))
+        else:
+            raw = self._raw_data(facts)
         native_data_present = bool({key: value for key, value in raw.items() if key != "price_evidence"})
         price_evidence = facts.get("price_evidence")
         if dimension == "2_kline" and isinstance(price_evidence, Mapping):
@@ -138,12 +175,28 @@ class UziSnapshotAdapter:
             .strip()
             .lower()
         )
+        native_contract = self.registry.get(dimension).field_contract_basis == "native_uzi"
+        field_quality = native_field_quality(dimension, {"raw": raw}) if native_contract else None
+        if native_contract:
+            envelope = facts.get("_uzi_raw_result")
+            pipeline = envelope.get("_pipeline") if isinstance(envelope, Mapping) else None
+            pipeline_quality = str(pipeline.get("quality") or "").lower() if isinstance(pipeline, Mapping) else ""
+            if _native_envelope_error(snapshot):
+                declared_status = "error"
+            elif declared_status not in {"error", "failed", "provider_unavailable", "rate_limited", "parse_failed", "timeout", "assumption_only"} and (
+                native_data_present or pipeline_quality in {"full", "partial", "missing"}
+                or declared_status not in {"data_gap", "no_data", "missing_result"}
+            ):
+                # A cached host data_gap label may have come from the removed
+                # positive-price/cardinality/normalized-field requirements.
+                declared_status = field_quality["quality"]
         # UZI's ``degraded``/``partial`` describe acquisition quality, not the
         # strict PIT contract.  Preserve raw results as availability candidates
         # and let normalized fields, evidence, and ingestion validation decide;
         # only explicit provider failures are rejected up front.
         native_available = (
-            native_data_present and declared_status not in _NATIVE_UNAVAILABLE_STATUSES
+            (native_contract or native_data_present)
+            and declared_status not in _NATIVE_UNAVAILABLE_STATUSES
         )
         pit_safe = as_of_date == local_observed_date or reconstruction_safe
         if not pit_safe:
@@ -196,8 +249,15 @@ class UziSnapshotAdapter:
                 if isinstance(item, Mapping)
             ],
         }
+        if field_quality is not None:
+            query_manifest["native_field_contract"] = field_quality
         if dimension == "2_kline":
-            adjustment = str(raw.get("ohlcv_adjustment") or "").strip().lower()
+            unadjusted_ohlcv = self._unadjusted_kline_ohlcv(facts, raw)
+            adjustment = (
+                "unadjusted"
+                if unadjusted_ohlcv
+                else str(raw.get("ohlcv_adjustment") or "").strip().lower()
+            )
             if adjustment:
                 query_manifest["coverage"] = {"ohlcv_adjustment": adjustment}
         if reconstruction_safe:
@@ -225,11 +285,12 @@ class UziSnapshotAdapter:
                 payload=payload,
                 raw=raw,
                 reconstruction=reconstruction,
+                native_contract=native_contract,
             )
             query_manifest["field_coverage"] = field_coverage
             outcome = self._historical_outcome(
                 dimension=dimension,
-                snapshot=dict(snapshot),
+                snapshot={**dict(snapshot), "quality_status": declared_status},
                 raw=raw,
                 field_coverage=field_coverage,
             )
@@ -388,7 +449,7 @@ class UziSnapshotAdapter:
                 key: deepcopy(price_evidence.get(key))
                 for key in ("provider_version", "observed_at", "status", "retryable", "error_reason", "field_sources")
             }
-            if price_evidence.get("status") != "available" and native_available:
+            if price_evidence.get("status") != "available" and native_available and not native_contract:
                 query_manifest["collection_outcome"] = "partial"
                 query_manifest["partial_disclosure"] = {
                     "excluded_from_scoring": False,
@@ -440,12 +501,22 @@ class UziSnapshotAdapter:
                 "content_hash": canonical_hash(native_input),
             }
             payload = {}
+        recovery_receipt = snapshot.get("historical_recovery_receipt")
+        if isinstance(recovery_receipt, Mapping):
+            query_manifest["historical_recovery_receipt"] = deepcopy(dict(recovery_receipt))
+        wave_timing = snapshot.get("wave_timing") or facts.get("_wave_timing") or (
+            facts.get("_uzi_raw_result", {}).get("_wave_timing")
+            if isinstance(facts.get("_uzi_raw_result"), Mapping)
+            else None
+        )
+        if isinstance(wave_timing, Mapping):
+            query_manifest["wave_timing"] = deepcopy(dict(wave_timing))
         return SnapshotIngestInput(
             symbol=symbol,
             market=market,
             exchange_timezone=exchange_timezone,
             dimension=dimension,
-            contract_version=CONTRACT_VERSION,
+            contract_version=self.registry.contract_version,
             as_of_date=as_of_date,
             status=status,
             payload=payload,
@@ -467,14 +538,10 @@ class UziSnapshotAdapter:
                 "audit_passed": not semantic_errors and pit_safe,
                 "audit_errors": semantic_errors,
             },
-            field_sources={
-                "$": provider_id,
-                **(
-                    dict(price_evidence.get("field_sources") or {})
-                    if dimension == "2_kline" and isinstance(price_evidence, Mapping)
-                    else {}
-                ),
-            },
+            field_sources=self._field_source_projection(
+                snapshot=snapshot, facts=facts, raw=raw, provider_id=provider_id,
+                price_evidence=price_evidence if dimension == "2_kline" else None,
+            ),
             evidence=evidence,
             observation_metadata={
                 "native_snapshot_date": snapshot.get("snapshot_date"),
@@ -518,7 +585,7 @@ class UziSnapshotAdapter:
             market=market,
             exchange_timezone=exchange_timezone,
             dimension=dimension,
-            contract_version=CONTRACT_VERSION,
+            contract_version=self.registry.contract_version,
             as_of_date=as_of_date,
             status=SnapshotStatus.DATA_GAP,
             payload=payload,
@@ -579,6 +646,79 @@ class UziSnapshotAdapter:
         )
 
     @staticmethod
+    def _field_source_projection(
+        *, snapshot: Mapping[str, Any], facts: dict[str, Any],
+        raw: dict[str, Any], provider_id: str, price_evidence: Any = None,
+    ) -> dict[str, Any]:
+        """Retain field lineage when the facts acquire persisted payload scopes.
+
+        A native value and a recovered fact can share a name but have different
+        providers. Only bind a copied value to another scope when its value is
+        unchanged; explicit scoped bindings always win over generated aliases.
+        """
+        declared = snapshot.get("field_sources")
+        declared = deepcopy(dict(declared)) if isinstance(declared, Mapping) else {}
+        sources = {"$": provider_id, **declared}
+        absent = object()
+
+        def value_at(value: Any, path: str) -> Any:
+            part, _, rest = path.partition(".")
+            if isinstance(value, (list, tuple)):
+                if part == "*":
+                    return [value_at(item, rest) if rest else item for item in value]
+                if not part.isdigit() or int(part) >= len(value):
+                    return absent
+                child = value[int(part)]
+            elif isinstance(value, Mapping) and part in value:
+                child = value[part]
+            else:
+                return absent
+            return value_at(child, rest) if rest else child
+
+        envelope = facts.get("_uzi_raw_result")
+        envelope = envelope if isinstance(envelope, Mapping) else {}
+        native = envelope.get("data")
+        native = native if isinstance(native, Mapping) else {}
+        native_prefix = "_uzi_raw_result.data."
+        for path, source in declared.items():
+            if path == "$" or path.startswith(("raw.", "_uzi_")):
+                continue
+            raw_value, fact_value = value_at(raw, path), value_at(facts, path)
+            if raw_value is not absent and (fact_value is absent or fact_value == raw_value):
+                sources.setdefault("raw." + path, deepcopy(source))
+            native_value = value_at(native, path)
+            if native_value is not absent and (fact_value is absent or fact_value == native_value):
+                sources.setdefault(native_prefix + path, deepcopy(source))
+
+        # Native envelope lineage is more specific than the recovered-fact map.
+        native_sources = envelope.get("field_sources")
+        native_sources = dict(native_sources) if isinstance(native_sources, Mapping) else {}
+        native_sources.update({path[len(native_prefix):]: source for path, source in declared.items()
+                               if path.startswith(native_prefix)})
+        for path, source in native_sources.items():
+            native_path = native_prefix + path
+            if path == "$":
+                sources.setdefault(native_prefix.rstrip("."), deepcopy(source))
+                continue
+            if native_path not in declared:
+                sources[native_path] = deepcopy(source)
+            native_value = value_at(native, path)
+            if (native_value is not absent and value_at(raw, path) == native_value
+                    and "raw." + path not in declared):
+                sources["raw." + path] = deepcopy(source)
+
+        if isinstance(price_evidence, Mapping):
+            evidence_sources = price_evidence.get("field_sources")
+            if isinstance(evidence_sources, Mapping):
+                for path, source in evidence_sources.items():
+                    # Independent replay facts replace the normalized copies,
+                    # while the retained native envelope stays immutable.
+                    sources[path] = deepcopy(source)
+                    if path != "$" and value_at(raw, path) is not absent:
+                        sources["raw." + path] = deepcopy(source)
+        return sources
+
+    @staticmethod
     def _raw_data(facts: dict[str, Any]) -> dict[str, Any]:
         envelope = facts.get("_uzi_raw_result")
         if isinstance(envelope, Mapping) and isinstance(envelope.get("data"), Mapping):
@@ -599,11 +739,7 @@ class UziSnapshotAdapter:
             if str(field).startswith("_") or field in metadata_fields:
                 continue
             current = raw.get(field)
-            current_missing = (
-                current is None
-                or current == ""
-                or (isinstance(current, (list, tuple, dict)) and not current)
-            )
+            current_missing = native_empty_value(current)
             if field not in raw or current_missing:
                 raw[field] = value
         return raw
@@ -643,6 +779,24 @@ class UziSnapshotAdapter:
             resolved = resolved.replace(tzinfo=timezone.utc)
         return resolved.astimezone(timezone.utc)
 
+    @staticmethod
+    def _unadjusted_kline_ohlcv(
+        facts: Mapping[str, Any],
+        raw: Mapping[str, Any],
+    ) -> list[dict[str, Any]]:
+        native_result = facts.get("_uzi_raw_result")
+        candidates = (
+            native_result.get("_unadjusted_ohlcv")
+            if isinstance(native_result, Mapping)
+            else None,
+            facts.get("_unadjusted_ohlcv"),
+            raw.get("_unadjusted_ohlcv"),
+        )
+        for candidate in candidates:
+            if isinstance(candidate, list) and candidate:
+                return deepcopy(candidate)
+        return []
+
     def _normalize_payload(
         self,
         dimension: str,
@@ -660,7 +814,11 @@ class UziSnapshotAdapter:
             # Preserve the exact DimResult envelope (including the distinction
             # between legacy top-level error and pipeline _pipeline.error).
             # UZI self-review reads those locations differently.
-            payload["_uzi_raw_result"] = dict(native_result)
+            payload["_uzi_raw_result"] = {
+                key: value
+                for key, value in native_result.items()
+                if key != "_unadjusted_ohlcv"
+            }
         execution = facts.get("_uzi_execution")
         if isinstance(execution, Mapping) and execution.get("input_contract"):
             # Version the collection boundary in audit metadata, not native data.
@@ -714,9 +872,11 @@ class UziSnapshotAdapter:
                 else {}
             )
             full_history = history.get("bars") if isinstance(history, Mapping) else None
+            unadjusted_ohlcv = self._unadjusted_kline_ohlcv(facts, raw)
             payload.update(
                 ohlcv=list(
-                    raw.get("ohlcv")
+                    unadjusted_ohlcv
+                    or raw.get("ohlcv")
                     or full_history
                     or raw.get("bars")
                     or raw.get("candles_60d")
@@ -948,7 +1108,8 @@ class UziSnapshotAdapter:
                 records=list(raw.get("lhb_records") or raw.get("records") or []),
                 query_status={
                     "status": "success" if "lhb_count_30d" in raw else "unknown",
-                    "result_count": raw.get("lhb_count_30d"),
+                    "result_count": len(raw.get("lhb_records") or raw.get("records") or []),
+                    "listing_days": raw.get("lhb_count_30d"),
                 },
             )
         elif dimension == "17_sentiment":
@@ -1027,6 +1188,12 @@ class UziSnapshotAdapter:
             )
 
         contract = self.registry.get(dimension)
+        if contract.field_contract_basis == "native_uzi":
+            quality = native_field_quality(dimension, {"raw": raw})
+            return payload, [
+                f"native required field missing: {field}"
+                for field in quality["missing_required"]
+            ]
         query_provable_empty_fields = {
             requirement.path
             for requirement in contract.field_query_requirements
@@ -1211,12 +1378,36 @@ class UziSnapshotAdapter:
         ).lower()
         contract = DEFAULT_DIMENSION_REGISTRY.get(dimension)
         price_dimension = dimension in {"8_materials", "9_futures"}
+        if field_coverage.get("field_contract_basis") == "native_uzi" and _native_envelope_error(snapshot):
+            return "retryable_failure"
         if (
             observation_status == "verified_empty"
             and contract.permits_verified_empty
             and not price_dimension
         ):
             return "verified_empty"
+        if field_coverage.get("field_contract_basis") == "native_uzi":
+            declared = str(snapshot.get("quality_status") or snapshot.get("status") or "").lower()
+            executed_statuses = {
+                str(row.get("status") or "").lower()
+                for row in snapshot.get("source_trace") or [] if isinstance(row, Mapping)
+                and row.get("request_executed") is not False
+                and str(row.get("status") or "").lower() not in {"not_queried", "not_configured", "not_supported", "skipped", "disabled"}
+            }
+            if not raw and executed_statuses.intersection({"provider_unavailable", "rate_limited", "timeout", "parse_failed", "failed"}):
+                return "retryable_failure"
+            # Bounded successful zero observations remain execution receipts,
+            # separate from native PARTIAL quality and the retained source bytes.
+            if not raw and not price_dimension and contract.permits_verified_empty and executed_statuses and executed_statuses.issubset({"available", "success", "succeeded", "verified_empty", "no_data"}):
+                return "verified_empty"
+            if declared in {"error", "provider_unavailable", "timeout", "rate_limited", "parse_failed", "failed"}:
+                return "retryable_failure"
+            if declared in {"data_gap", "no_data", "missing_result", "assumption_only"}:
+                return "unavailable"
+            # No row-count, history-span or normalized alias requirement is a
+            # business completeness rule in the native registry.
+            quality = field_coverage.get("native_quality")
+            return "available" if quality == "full" else "partial" if quality == "partial" else "unavailable"
         statuses = {
             str(row.get("status") or "").strip().lower()
             for row in list(snapshot.get("source_trace") or [])
@@ -1308,9 +1499,19 @@ class UziSnapshotAdapter:
         payload: dict[str, Any],
         raw: dict[str, Any],
         reconstruction: dict[str, Any],
+        native_contract: bool = False,
     ) -> dict[str, Any]:
-        """Measure PIT fields after normalization, not provider dict truthiness."""
+        """Measure native declared fields; retain legacy normalization for frozen rules."""
 
+        if native_contract:
+            quality = native_field_quality(dimension, {"raw": raw})
+            return {
+                **quality,
+                "native_quality": quality["quality"],
+                "recoverable_fields": quality["required_fields"] + quality["optional_fields"],
+                "current_only_fields": [],
+                "missing_fields": quality["data_gaps"],
+            }
         capability = capability_for_dimension(dimension)
         recoverable = list(
             reconstruction.get("recoverable_fields") or capability.recoverable_fields
@@ -1467,6 +1668,16 @@ class UziSnapshotAdapter:
             if str(row.get("status") or "").lower()
             not in {"not_queried", "not_configured", "not_supported", "skipped"}
         ]
+        if dimension == "16_lhb":
+            from research_system.market_data.native_field_contracts import native_allowed_empty_fields
+
+            if native_allowed_empty_fields(dimension, payload).get("lhb_records"):
+                # The provider chain is a fallback chain, not a list of sources
+                # that must all succeed. A completed authoritative zero-event
+                # observation proves this window; earlier failures stay in the
+                # original source_trace as diagnostics.
+                required_source_results = [row for row in required_source_results
+                                           if row["source"] == provider and row["status"] == "success"]
         if not source_results:
             source_results = [
                 {"source": provider, "status": "unknown", "result_count": 0}
@@ -1533,6 +1744,9 @@ class UziSnapshotAdapter:
         """
 
         contract = self.registry.get(dimension)
+        if contract.field_contract_basis == "native_uzi":
+            queries = raw.get("field_queries")
+            return {"field_queries": deepcopy(dict(queries))} if isinstance(queries, Mapping) else {}
         if not contract.field_query_requirements:
             return {}
         field_sources = (

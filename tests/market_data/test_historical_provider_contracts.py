@@ -168,7 +168,7 @@ def test_historical_adapter_distinguishes_partial_and_retryable_failure() -> Non
     assert "degradation" not in failed.query_manifest
 
 
-def test_historical_outcome_uses_normalized_fields_instead_of_native_quality_label() -> (
+def test_historical_outcome_requires_native_fields_instead_of_host_normalized_histories() -> (
     None
 ):
     result = UziSnapshotAdapter().adapt(
@@ -204,8 +204,9 @@ def test_historical_outcome_uses_normalized_fields_instead_of_native_quality_lab
         as_of_date=date(2026, 9, 1),
     )
 
-    assert result.query_manifest["collection_outcome"] == "available"
-    assert result.query_manifest["field_coverage"]["missing_fields"] == []
+    assert result.query_manifest["collection_outcome"] == "unavailable"
+    assert result.query_manifest["native_quality_status"] == "missing"
+    assert result.query_manifest["field_coverage"]["missing_required"] == ["roe", "net_margin"]
 
 
 def test_historical_verified_empty_is_a_real_empty_snapshot_with_bounded_proof() -> (

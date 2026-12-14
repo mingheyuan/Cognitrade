@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import unittest
+from importlib import import_module
+from unittest.mock import Mock, patch
 
 from research_system.adapters.vendors.baostock_socket_safety import (
     BaoStockTransportError,
@@ -37,6 +39,36 @@ class BaoStockSocketSafetyTests(unittest.TestCase):
             socketutil._cognitrade_socket_safety["timeout_seconds"],
             7,
         )
+
+    def test_connect_supports_legacy_and_api_key_sdk_calls(self) -> None:
+        self.assertTrue(install_baostock_socket_safety(timeout_seconds=3))
+        socketutil = import_module("baostock.util.socketutil")
+        context = import_module("baostock.common.context")
+        constants = import_module("baostock.common.contants")
+        calls = (
+            ((), {}, "public.test"),
+            (("0",), {}, "public.test"),
+            (("bs-test-key",), {}, "vip.test"),
+            ((), {"api_key": "bs-test-key"}, "vip.test"),
+        )
+        for args, kwargs, expected_host in calls:
+            with self.subTest(args=args, kwargs=kwargs):
+                sock = Mock()
+                with (
+                    patch.object(context, "default_socket", None, create=True),
+                    patch.object(constants, "BAOSTOCK_SERVER_IP", "public.test"),
+                    patch.object(constants, "BAOSTOCK_VIP_SERVER_IP", "vip.test", create=True),
+                    patch(
+                        "research_system.adapters.vendors.baostock_socket_safety.socket.socket",
+                        return_value=sock,
+                    ),
+                ):
+                    socketutil.SocketUtil().connect(*args, **kwargs)
+                    sock.connect.assert_called_once_with(
+                        (expected_host, constants.BAOSTOCK_SERVER_PORT)
+                    )
+                    sock.settimeout.assert_called_once_with(3.0)
+                    self.assertIs(context.default_socket, sock)
 
 
 if __name__ == "__main__":

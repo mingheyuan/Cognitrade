@@ -7,7 +7,7 @@ import logging
 import re
 import socket
 import ssl
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from functools import wraps
@@ -86,9 +86,9 @@ class UziFactualEvidenceValidationError(ValueError):
 
 
 class UziQualitativeValidationError(ValueError):
-    """A post-parse group rejection carrying only a fixed field/reason pair."""
+    """A post-parse group rejection carrying a fixed field/reason pair plus optional diagnostic detail."""
 
-    def __init__(self, *, field: str, code: str) -> None:
+    def __init__(self, *, field: str, code: str, detail: str | None = None) -> None:
         if (
             type(field) is not str or type(code) is not str
             or field not in _QUALITATIVE_GROUP_VALIDATION_FIELDS.get(code, ())
@@ -96,6 +96,7 @@ class UziQualitativeValidationError(ValueError):
             raise ValueError("invalid qualitative validation diagnostic")
         self.field = field
         self.code = code
+        self.detail = str(detail)[:600] if detail else None
         super().__init__(code)
 
 
@@ -278,7 +279,9 @@ def model_failure_kind(exc: Exception) -> str:
     if any(marker in detail for marker in (
         "llm_request_failed", "provider_unavailable", "upstream_error",
         "connectionerror", "connection error", "connection aborted", "connection reset",
-        "remote end closed", "service unavailable", "bad gateway",
+        "remote end closed", "remote disconnected", "server disconnected",
+        "unexpected_eof", "eof occurred", "ssl: unexpected_eof",
+        "service unavailable", "bad gateway",
         "error code: 502", "error code: 503", "error code: 504",
     )):
         return "llm_provider_unavailable"
@@ -292,6 +295,8 @@ _VALIDATION_REASON_ALLOWLIST = {
     )},
     ("value_error", "Value error, override_reason is required when overriding the rule engine"):
         "roleplay_override_reason_missing",
+    ("value_error", "Value error, active signal requires a finite score in [0, 100]"):
+        "roleplay_active_score_missing",
     ("value_error", ("Value error, vote rationale must cite a concrete number, observed fact, explicit "
                      "data gap, or an explicit abstention for skip/insufficient_evidence")):
         "roleplay_rationale_grounding_missing",
@@ -504,7 +509,7 @@ def submit_uzi_stage(executor: Any, function: Any, *args: Any, **kwargs: Any) ->
         finally:
             _STAGE_DISPATCH.reset(token)
 
-    return executor.submit(run, *args, **kwargs)
+    return executor.submit(copy_context().run, run, *args, **kwargs)
 
 
 def resolve_uzi_llm_request_timeout(
@@ -795,6 +800,9 @@ def _is_transient_upstream_failure(exc: Exception) -> bool:
             "connection aborted",
             "remote disconnected",
             "server disconnected",
+            "unexpected_eof",
+            "eof occurred",
+            "ssl: unexpected_eof",
             "bad gateway",
             "service unavailable",
             "upstream_error",

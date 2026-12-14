@@ -23,6 +23,7 @@ from research_system.adapters.vendors.provider_registry import (
     VendorProviderRegistry,
 )
 from research_system.adapters.vendors.tushare_market_adapter import TuShareMarketAdapter
+from research_system.adapters.vendors.tushare_adapter_config import configured_tushare_adapters
 from research_system.schemas.snapshots import SnapshotSource, VerifiedSnapshot
 
 
@@ -46,10 +47,7 @@ class MarketSnapshotSkill:
                 "efinance_market"
             ) in provider_registry.get_provider_chain("market", "cn_equity"):
                 self.adapters["efinance_market"] = EFinanceMarketAdapter()
-            if provider_registry.settings.tushare_token:
-                self.adapters["tushare_market"] = TuShareMarketAdapter(
-                    provider_registry.settings.tushare_token
-                )
+            self.adapters.update(configured_tushare_adapters(provider_registry.settings, "market", TuShareMarketAdapter))
 
     def run(
         self,
@@ -62,7 +60,9 @@ class MarketSnapshotSkill:
     ) -> dict[str, Any]:
         target_date = as_of_date or date.today()
         snapshot_date = target_date.isoformat()
-        route = self.market_router.classify(symbol=symbol, query=query)
+        from research_system.adapters.vendors.tushare_foreign_equity_adapter import classify_foreign_ticker
+        foreign = classify_foreign_ticker(symbol) if symbol else None
+        route = self.market_router.classify(symbol=foreign[1] if foreign else symbol, query=query)
         providers = self._providers(route.market or "cn_equity")
         if not symbol:
             source = self._source(providers[0], 0)
@@ -84,25 +84,26 @@ class MarketSnapshotSkill:
             "%Y%m%d"
         )
         end_date = target_date.strftime("%Y%m%d")
-        execution = execute_provider_chain(
-            providers=providers,
-            loaders={
-                provider_id: self._market_loader(
-                    adapter,
-                    resolved_symbol,
-                    start_date,
-                    end_date,
-                    as_of_date=as_of_date,
-                )
-                for provider_id, adapter in self.adapters.items()
-            },
-        )
+        loaders = {
+            provider_id: self._market_loader(adapter, resolved_symbol, start_date, end_date, as_of_date=as_of_date)
+            for provider_id, adapter in self.adapters.items()
+        }
+        if self.provider_registry and route.market in {"hk_equity", "us_equity"}:
+            from research_system.adapters.vendors.tushare_foreign_equity_adapter import load_foreign_snapshot
+            for provider in providers:
+                if provider.source_id in {"tushare_proxy", "tushare"}:
+                    loaders[provider.provider_id] = lambda current=provider: load_foreign_snapshot(
+                        settings=self.provider_registry.settings, source_id=current.source_id,
+                        symbol=resolved_symbol, snapshot_type="market", target_date=target_date,
+                        historical=as_of_date is not None, cutoff_at=cutoff_at, history_days=history_days,
+                    )
+        execution = execute_provider_chain(merge_preferred=True, providers=providers, loaders=loaders)
         execution.facts.update(
             {
                 "market": route.market_code or route.market,
                 "provider_market": route.market,
                 "exchange": route.exchange,
-                "currency": route.currency or None,
+                "currency": execution.facts.get("currency") or route.currency or None,
                 "country": route.country or None,
             }
         )
@@ -111,7 +112,7 @@ class MarketSnapshotSkill:
             execution.chain_position if execution.chain_position is not None else 0
         )
         source = self._source(selected, position)
-        field_sources = {
+        field_sources = execution.field_sources or {
             key: selected.provider_id
             for key in execution.facts
             if not key.startswith("_")
@@ -125,7 +126,9 @@ class MarketSnapshotSkill:
             facts=execution.facts,
             source=source,
             primary_source=source,
-            fallback_sources=[source] if execution.fallback_applied else [],
+            fallback_sources=[self._source(p, i) for i, p in enumerate(providers)
+                             if i > 0 and p.provider_id in execution.contributing_provider_ids]
+            or ([source] if execution.fallback_applied else []),
             field_sources=field_sources,
             fallback_applied=execution.fallback_applied,
             missing_fields=list(execution.facts.get("data_gap") or []),

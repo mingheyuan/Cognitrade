@@ -32,7 +32,8 @@ RUN --mount=type=cache,target=/root/.cache/pip \
         --retries 10 --resume-retries 20 --timeout 60 -r requirements.txt
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
-    python -m playwright install-deps chromium
+    apt-get update && apt-get install -y --no-install-recommends libatomic1 \
+    && python -m playwright install-deps chromium
 RUN python -m playwright install chromium
 
 COPY research_system ./research_system

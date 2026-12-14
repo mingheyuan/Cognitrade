@@ -31,8 +31,76 @@ class EventsSnapshotSkill:
         symbol: str | None = None,
         as_of_date: date | None = None,
         cutoff_at: datetime | None = None,
+        dependencies: dict[str, dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        del cutoff_at
+        """Route source acquisition before the existing bounded fallback."""
+        from domain_packs.finance_ashare.vendor.uzi_3_9_2.source_priority import run_preferred_dimension
+
+        arguments = dict(query=query, symbol=symbol, as_of_date=as_of_date, cutoff_at=cutoff_at, dependencies=dependencies)
+        if not symbol:
+            return self._run_native(**arguments)
+        preferred_dependencies = dependencies or {}
+        if as_of_date is not None:
+            from research_system.market_data.fixed_pit_inputs import fixed_historical_profile
+
+            basic = fixed_historical_profile(
+                dependencies, symbol=symbol, day=as_of_date, cutoff=cutoff_at,
+            ) or (dependencies or {}).get("0_basic") or {}
+            proof = basic.get("_pit_context") or {}
+            # Context used to match historical text must itself be historical.
+            preferred_dependencies = (
+                {"0_basic": basic} if proof.get("safe") is True
+                and proof.get("requested_as_of_date") == as_of_date.isoformat() else {}
+            )
+        if cutoff_at is not None:
+            preferred_dependencies = {**preferred_dependencies, "_tushare_cutoff_at": cutoff_at.isoformat()}
+        original = {}
+
+        def fallback():
+            original.update(self._run_native(**arguments))
+            facts = original.get("facts") or {}
+            source = original.get("primary_source") or original["source"]
+            return {
+                "data": {key: value for key, value in facts.items()
+                         if not key.startswith("_") and key not in {"availability", "data_gap", "degrade_reason"}},
+                "source": source["provider_id"], "_source": source,
+                "_source_trace": list(original.get("source_trace") or []),
+                "field_sources": dict(original.get("field_sources") or {}),
+            }
+
+        result = run_preferred_dimension(
+            "15_events", symbol, fallback, as_of_date=as_of_date,
+            settings=self.provider_registry.settings if self.provider_registry else None,
+            dependencies=preferred_dependencies,
+        )
+        source_meta = result.get("_source") or {}
+        if source_meta.get("source_id") not in {"tushare_proxy", "tushare"}:
+            return {**original, "source_trace": list(result.get("_source_trace") or [])}
+        source = SnapshotSource(
+            skill=self.skill_name, vendor=source_meta.get("vendor") or source_meta["source_id"],
+            provider_id=source_meta["provider_id"], source_id=source_meta["source_id"],
+            chain_position=0, dim="events",
+        )
+        partial = (result.get("_pipeline") or {}).get("quality") == "partial"
+        return VerifiedSnapshot(
+            snapshot_type="events", symbol=symbol, query=query,
+            snapshot_date=(as_of_date or date.today()).isoformat(),
+            facts={**dict(result.get("data") or {}), "availability": "available", "_uzi_raw_result": result},
+            source=source, primary_source=source,
+            source_trace=list(result.get("_source_trace") or []),
+            field_sources=dict(result.get("field_sources") or {}),
+            degraded=partial, degrade_reason="partial_source_coverage" if partial else None,
+        ).model_dump(mode="json")
+
+    def _run_native(
+        self,
+        *,
+        query: str,
+        symbol: str | None = None,
+        as_of_date: date | None = None,
+        cutoff_at: datetime | None = None,
+        dependencies: dict[str, dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         snapshot_date = (as_of_date or date.today()).isoformat()
         provider_chain = (
             self.provider_registry.get_provider_chain("events", "cn_equity")
@@ -78,10 +146,31 @@ class EventsSnapshotSkill:
             ).model_dump(mode="json")
         facts: dict[str, Any] = {}
         trace: list[dict[str, Any]] = []
+        field_sources: dict[str, Any] = {}
         try:
-            facts.update(
-                self.adapter.get_events_snapshot(symbol=symbol, as_of_date=as_of_date)
+            cninfo_facts = self.adapter.get_events_snapshot(
+                symbol=symbol, as_of_date=as_of_date
             )
+            facts.update(cninfo_facts)
+            for key in (
+                "recent_notices",
+                "disclosures_count",
+                "event_timeline",
+                "events_query_coverage",
+            ):
+                if key in cninfo_facts:
+                    field_sources[key] = "cninfo_events"
+            for key in ("catalyst", "warnings"):
+                if key in cninfo_facts:
+                    field_sources[key] = {
+                        "provider": "cninfo_events",
+                        "origin": "derived",
+                        "source_interface": "cninfo.hisAnnouncement",
+                        "source_fields": ["announcementTitle", "announcementTime"],
+                        "method": "pinned UZI disclosure-title keyword heuristic; first 20 observed notices",
+                        "hypothesis": True,
+                        "absence_scope": "no matching title in top-20 observed disclosures, not proof of no company event/risk",
+                    }
             trace.append(
                 {
                     "provider_id": "cninfo_events",
@@ -203,6 +292,7 @@ class EventsSnapshotSkill:
             if available
             else "low",
             source_trace=trace,
+            field_sources=field_sources,
             degraded=not available,
             degrade_reason=None if available else "no_data",
         ).model_dump(mode="json")

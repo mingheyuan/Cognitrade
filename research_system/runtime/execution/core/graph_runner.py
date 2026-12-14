@@ -5,6 +5,7 @@ import json
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from dataclasses import dataclass
+from contextvars import copy_context
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Event, RLock, Semaphore
@@ -1239,7 +1240,7 @@ class ExecutionGraphRunner:
             thread_name_prefix="cognitrade-graph",
         ) as pool:
             futures: dict[Future[_NodeOutcome], ExecutionNode] = {
-                pool.submit(self._execute_node, snapshot, node): node for node in frontier
+                pool.submit(copy_context().run, self._execute_node, snapshot, node): node for node in frontier
             }
             pending = set(futures)
             while pending:
@@ -1615,7 +1616,7 @@ class ExecutionGraphRunner:
             max_workers=1,
             thread_name_prefix="cognitrade-graph-node-timeout",
         )
-        future = pool.submit(executor, context)
+        future = pool.submit(copy_context().run, executor, context)
         timed_out = False
         try:
             return future.result(timeout=timeout_seconds)
@@ -2240,17 +2241,22 @@ class ExecutionGraphRunner:
         path = self._idempotency_path(snapshot, node)
         if path is None:
             return
+        if (
+            node.capability == "finance.ashare.snapshot.collect"
+            and len(output.artifacts) > 50
+        ):
+            return
         receipt_output = output.model_copy(
             update={
                 "artifacts": [
                     draft.model_copy(
                         update={"parent_artifact_ids": [], "supersedes_artifact_id": None},
-                        deep=True,
+                        deep=False,
                     )
                     for draft in output.artifacts
                 ]
             },
-            deep=True,
+            deep=False,
         )
         write_json(
             path,
@@ -2261,6 +2267,7 @@ class ExecutionGraphRunner:
                 "idempotency_key": node.idempotency_key,
                 "output": receipt_output.model_dump(mode="json"),
             },
+            compact=True,
         )
 
     def _idempotency_path(
@@ -2362,17 +2369,25 @@ class ExecutionGraphRunner:
         ttl = self._node_freshness_ttl(node)
         if ttl == 0:
             return
+        if (
+            node.capability == "finance.ashare.snapshot.collect"
+            and len(output.artifacts) > 50
+        ):
+            # Multi-stock frozen snapshot collector outputs are already durable on
+            # ArtifactBoard and backed by immutable DB Bundles; duplicating 200+ MB
+            # into a separate run cache file adds ~20 min of JSON serialization.
+            return
         cache_output = output.model_copy(
             update={
                 "artifacts": [
                     draft.model_copy(
                         update={"parent_artifact_ids": [], "supersedes_artifact_id": None},
-                        deep=True,
+                        deep=False,
                     )
                     for draft in output.artifacts
                 ]
             },
-            deep=True,
+            deep=False,
         )
         created_at = datetime.now(timezone.utc)
         expires_at = created_at + timedelta(seconds=ttl) if ttl is not None else None
@@ -2390,6 +2405,7 @@ class ExecutionGraphRunner:
                 "cache_context": self._cache_context(snapshot, node, inputs),
                 "output": cache_output.model_dump(mode="json"),
             },
+            compact=True,
         )
 
     @staticmethod
@@ -2512,19 +2528,24 @@ class ExecutionGraphRunner:
             raise GraphExecutionError(
                 f"graph has lazy compounds but no dynamic planner: {expandable[0].node_id}"
             )
+        _planner_omit = frozenset({"user_request", "snapshot", "evidence_set"})
         for compound in expandable:
             planner_method = getattr(self.dynamic_planner, "decide_expand_compound", None)
+            planner_artifacts = self.board.list_artifacts(
+                run_id=snapshot.run_id,
+                omit_content_types=_planner_omit,
+            )
             decision_or_patch = (
                 planner_method(
                     graph=graph.model_copy(deep=True),
                     compound=compound.model_copy(deep=True),
-                    artifacts=self.board.list_artifacts(run_id=snapshot.run_id),
+                    artifacts=planner_artifacts,
                 )
                 if callable(planner_method)
                 else self.dynamic_planner.expand_compound(
                     graph=graph.model_copy(deep=True),
                     compound=compound.model_copy(deep=True),
-                    artifacts=self.board.list_artifacts(run_id=snapshot.run_id),
+                    artifacts=planner_artifacts,
                 )
             )
             decision, patch = self._normalize_planner_decision(
@@ -2629,17 +2650,21 @@ class ExecutionGraphRunner:
                 for request in snapshot.pending_control_requests
             ]
         decision_method = getattr(self.dynamic_planner, "decide_frontier", None)
+        planner_artifacts = self.board.list_artifacts(
+            run_id=snapshot.run_id,
+            omit_content_types=frozenset({"user_request", "snapshot", "evidence_set"}),
+        )
         decision_or_patch = (
             decision_method(
                 graph=planner_graph,
                 frontier=[node.model_copy(deep=True) for node in frontier],
-                artifacts=self.board.list_artifacts(run_id=snapshot.run_id),
+                artifacts=planner_artifacts,
             )
             if callable(decision_method)
             else evaluator(
                 graph=planner_graph,
                 frontier=[node.model_copy(deep=True) for node in frontier],
-                artifacts=self.board.list_artifacts(run_id=snapshot.run_id),
+                artifacts=planner_artifacts,
             )
         )
         if decision_or_patch is None:
@@ -3113,7 +3138,7 @@ class ExecutionGraphRunner:
         # Keep the normalized approval view recoverable even when the caller
         # is returning immediately from an approval safe point.
         write_json(self.snapshot_path, snapshot.model_dump(mode="json"))
-        artifacts = self.board.list_artifacts(run_id=snapshot.run_id)
+        artifacts = self.board.list_artifact_headers(run_id=snapshot.run_id)
         final_types = {
             contract.artifact_type
             for contract in self.registry.get(
@@ -3142,7 +3167,11 @@ class ExecutionGraphRunner:
             ).report_contracts
         }
         gate_rows = [gate.model_dump(mode="json") for gate in snapshot.gate_evaluations]
-        for artifact in self.board.list_artifacts(run_id=snapshot.run_id, status="active"):
+        for artifact in self.board.list_artifacts(
+            run_id=snapshot.run_id,
+            status="active",
+            artifact_types=final_types,
+        ):
             if artifact.artifact_type not in final_types:
                 continue
             self.memory_store.add_episode(

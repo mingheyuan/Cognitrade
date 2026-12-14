@@ -1,10 +1,13 @@
 """Fund acquisition must not confuse native disclosure with a collected slot."""
 
 from copy import deepcopy
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import select
 
+from research_system.adapters.vendors.controller_pledge import POLICY
+from research_system.adapters.vendors.chairman_disclosures import POLICY as CHAIRMAN_POLICY
 from research_system.market_data.collection import MarketDataCollectionCoordinator
 from research_system.market_data.contracts import SnapshotStatus
 from research_system.market_data.fund_holding_collection import (
@@ -60,6 +63,10 @@ def test_first_wave_creates_thirty_slots_and_preserves_the_qualified_snapshots()
                 for dimension in equity.registry.dimension_ids:
                     value = _input(dimension)
                     payload = dict(value.payload)
+                    if dimension == "11_governance":
+                        payload["raw"] = {**payload["raw"], "chairman_source_policy": CHAIRMAN_POLICY, "controller_pledge_coverage": {
+                            "policy": POLICY, "status": "missing",
+                        }}
                     if dimension == "0_basic":
                         payload["symbol"] = symbol
                     gap = dimension in DERIVATION_DIMENSIONS
@@ -185,7 +192,9 @@ def test_fund_schedules_all_thirty_native_eligible_but_missing_slots(outcome):
         database.close()
 
 
-def test_qualified_governance_audit_partial_is_reused_by_both_entrypoints():
+@pytest.mark.parametrize("stored_policy", [POLICY, "controller-pledge-v1", None])
+def test_governance_partial_reuse_requires_controller_policy_in_both_entrypoints(stored_policy):
+    current_policy = stored_policy == POLICY
     database = StrategyDatabase("sqlite://")
     database.create_schema()
     equity = MarketDataCollectionCoordinator(database)
@@ -193,15 +202,28 @@ def test_qualified_governance_audit_partial_is_reused_by_both_entrypoints():
     try:
         with database.session() as session:
             value = _input("11_governance")
+            if stored_policy:
+                value = value.model_copy(update={"payload": {
+                    **value.payload,
+                    "raw": {**value.payload["raw"], "chairman_source_policy": CHAIRMAN_POLICY, "controller_pledge_coverage": {
+                        "policy": stored_policy, "status": "missing",
+                    }},
+                }})
             manifest = {**value.query_manifest, "collection_outcome": "partial"}
             row = SnapshotIngestionService(MarketDataRepository(session)).ingest(
                 value.model_copy(update={"query_manifest": manifest})
             )
             assert row.status == "available"
-        assert (
-            fund._missing_equity_dimensions("600519.SH", AS_OF, ["11_governance"]) == []
+            for historical in (True, False):
+                assert equity._can_reuse_existing(
+                    SimpleNamespace(eligible=True, degraded=False), row,
+                    dimension="11_governance", historical=historical,
+                    as_of_date=AS_OF, mode="missing_or_stale",
+                ) is current_policy
+        assert fund._missing_equity_dimensions("600519.SH", AS_OF, ["11_governance"]) == (
+            [] if current_policy else ["11_governance"]
         )
-        assert not equity._needs_provider(
+        assert equity._needs_provider(
             {
                 "symbol": "600519.SH",
                 "market": "CN_EQUITY",
@@ -210,7 +232,7 @@ def test_qualified_governance_audit_partial_is_reused_by_both_entrypoints():
             },
             mode="missing_or_stale",
             as_of_date=AS_OF,
-        )
+        ) is (not current_policy)
     finally:
         fund.close()
         equity.close()

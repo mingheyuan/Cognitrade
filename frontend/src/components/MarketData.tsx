@@ -84,8 +84,8 @@ export function MarketData({ state, setState, onResearch }: MarketDataProps) {
           <span className="mdc-eyebrow">POINT-IN-TIME · {controller.resolvedAssetFamily === 'fund' ? 'FUND HOLDINGS ENTRY' : 'DATABASE SOURCE OF TRUTH'}</span>
           <h1>行情数据中心</h1>
           <p>{controller.resolvedAssetFamily === 'fund'
-            ? '基金本身只占一个持仓披露槽，用于严格展开前十大股票；持仓与股票数据先落库，缺口由 Agent 补采，只有用户确认后才冻结组合 Bundle。'
-            : '先按 UZI 原生逻辑显式采集，缺口可由 Agent 补采；数据默认只落库为草稿，只有用户确认后才发布不可变 Bundle。'}</p>
+            ? '基金本身只占一个持仓披露槽，展开前十大股票并确认冻结后生成报告。'
+            : '显式采集并冻结时点数据，供研究与回测只读复用。'}</p>
         </div>
         <div className="mdc-hero-principles" aria-label="数据中心原则">
           <span><Database size={15} />数据库唯一事实源</span>

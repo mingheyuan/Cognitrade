@@ -2,7 +2,6 @@ import {
   Database,
   Play,
   RefreshCw,
-  ShieldAlert,
 } from 'lucide-react'
 import { type FormEvent, useEffect, useMemo, useState } from 'react'
 import { CognitradeApiClient } from '../api-client'
@@ -101,9 +100,9 @@ export function Funds({ onOpenRun, onOpenStrategy = () => undefined }: FundsProp
     <main className="finance-page fund-page">
       <section className="finance-hero fund-hero">
         <div>
-          <span className="section-kicker">FUND RESEARCH · UZI 3.9.2 · AGENT OS</span>
+          <span className="section-kicker">FUND RESEARCH · UZI 3.9.4 · AGENT OS</span>
           <h1>基金研究与选择</h1>
-          <p>比较基金本体的真实收益、净值回撤、波动率、费率和定期披露持仓；缺失数据只标记缺口，不做模拟补值。</p>
+          <p>评估基金收益风险、基准表现与披露持仓。</p>
         </div>
         {sourceRunId && (
           <button className="secondary-button" onClick={() => onOpenRun(sourceRunId)}>
@@ -130,13 +129,11 @@ export function Funds({ onOpenRun, onOpenStrategy = () => undefined }: FundsProp
                 <option>指数型</option><option>ETF</option><option>LOF</option>
                 <option>QDII</option><option>FOF</option>
               </AppSelect>
-              <small className="fund-field-help">按所选类别建立真实候选池，不会混排其他大类基金。</small>
             </label>
           ) : (
             <label>
-              <span>基金代码（逗号分隔，最多 20 只）</span>
+              <span>基金代码（最多 20 只）</span>
               <input aria-label="基金代码" value={codes} onChange={(event) => setCodes(event.target.value)} placeholder="例如 110011, 005827" required />
-              <small className="fund-field-help">一只基金执行独立分析；填写多只时才按真实基金类型分组比较。</small>
             </label>
           )}
           <div className="fund-form-grid">
@@ -158,7 +155,6 @@ export function Funds({ onOpenRun, onOpenStrategy = () => undefined }: FundsProp
             {submitting ? <RefreshCw size={15} className="is-spinning" /> : <Play size={15} />}
             {submitting ? 'Agent OS 正在采集' : !cycle ? '请先选择研究周期' : selectionMode === 'category' ? '开始真实选基' : '开始基金分析'}
           </button>
-          <p className="fund-config-note"><ShieldAlert size={14} />单只基金独立评估且不要求对照组；只有多基金或按类别选基时才生成横向排名。</p>
         </form>
 
         <section className="fund-result-shell">
@@ -182,8 +178,8 @@ export function Funds({ onOpenRun, onOpenStrategy = () => undefined }: FundsProp
           ) : (
             <div className="fund-empty">
               <Database size={24} />
-              <strong>暂无基金分析 Artifact</strong>
-              <p>创建 fund_research 任务后，这里会展示真实排行、净值风险与披露持仓。</p>
+              <strong>暂无基金分析</strong>
+              <p>配置左侧条件后发起分析，结果将在此展示。</p>
             </div>
           )}
         </section>

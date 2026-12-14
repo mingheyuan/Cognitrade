@@ -181,8 +181,11 @@ class AkSharePitContextAdapter:
                 f"{primary.get('effective_date')}"
             ),
             "valuation": current,
+            "cninfo_metrics": self._native_cninfo_metrics(current, as_of_date=as_of_date),
             "industry_pe": current.get("pe_weighted") if current else None,
-            "growth": growth,
+            # This is listed-company aggregate profit growth, not the native
+            # industry's market growth estimate. Keep it as separate evidence.
+            "industry_profit_growth": growth,
             "cycle": cycle,
             "historical_evidence": evidence,
             "availability": "available",
@@ -190,7 +193,7 @@ class AkSharePitContextAdapter:
                 name
                 for name, value in (
                     ("industry_valuation_missing", current),
-                    ("industry_growth_missing", growth),
+                    ("industry_profit_growth_missing", growth),
                     ("industry_cycle_missing", cycle),
                 )
                 if not value
@@ -202,6 +205,65 @@ class AkSharePitContextAdapter:
                 *previous_trace,
             ],
         }
+
+    @classmethod
+    def _native_cninfo_metrics(cls, metrics: dict[str, Any], *, as_of_date: date) -> dict[str, Any]:
+        """Expose the native field names for this same dated CSRC/CNInfo row.
+
+        The host's industry_pe can later prefer a Shenwan valuation. Only
+        this endpoint result is valid evidence for native cninfo_metrics.
+        """
+        data_date = cls._calendar_date(metrics.get("data_date"))
+        if data_date is None or data_date > as_of_date or not metrics.get("industry_name"):
+            return {}
+        count = cls._number(metrics.get("company_count"))
+        return {
+            "industry_name_match": metrics["industry_name"],
+            "company_count": int(count) if count is not None else None,
+            "total_mcap_yi": metrics.get("market_cap_yi"),
+            "net_profit_yi": metrics.get("net_profit_yi"),
+            "industry_pe_weighted": metrics.get("pe_weighted"),
+            "industry_pe_median": metrics.get("pe_median"),
+            "data_date": data_date.strftime("%Y%m%d"),
+        }
+
+    def get_company_cninfo_metrics(
+        self, *, symbol: str, as_of_date: date,
+    ) -> dict[str, Any]:
+        """Resolve this issuer's dated CSRC membership before selecting aggregates.
+
+        A missing CSRC record is a failed primary attempt, allowing the caller
+        to use the pinned SW-to-CSRC mapping as an explicitly marked fallback.
+        """
+        code = self._code(symbol)
+        history, trace = self._classification_history(symbol=symbol, as_of_date=as_of_date)
+        history = [row for row in history if self._code(str(row.get("symbol") or "")) == code]
+        selected = self._latest_by_standard(history, as_of_date=as_of_date)
+        csrc = [row for row in selected if "证监会" in str(row.get("classification_standard") or "")]
+        if not csrc:
+            return {"metrics": {}, "source_trace": trace + [{
+                "source_id": "cninfo.company_csrc_classification", "status": "no_data",
+                "reason": "company_csrc_classification_unavailable", "symbol": code,
+                "as_of_date": as_of_date.isoformat()}]}
+        membership = max(csrc, key=lambda row: str(row.get("effective_date") or ""))
+        name = str(membership.get("industry_large") or membership.get("industry_middle")
+                   or membership.get("industry_name") or "").strip()
+        current, metrics_trace = self._industry_metrics(industry_name=name, as_of_date=as_of_date,
+                                                        source_id="cninfo.industry_pe.current")
+        metrics = self._native_cninfo_metrics(current, as_of_date=as_of_date)
+        source = {"provider": "cninfo.industry_pe", "origin": "direct", "hypothesis": False,
+                  "source_interface": "p_sysapi1087", "classification_source_interface": "p_stock2110",
+                  "classification_method": "issuer_csrc_membership", "symbol": code,
+                  "classification_standard": membership.get("classification_standard"),
+                  "classification_code": membership.get("industry_code"),
+                  "classification_effective_date": membership.get("effective_date"),
+                  "industry_name": name, "data_date": metrics.get("data_date"),
+                  "as_of_date": as_of_date.isoformat()}
+        return {"metrics": metrics, "classification": membership, "field_source": source,
+                "source_trace": trace + [{"source_id": "cninfo.company_csrc_classification",
+                    "status": "available", "industry_name": name, "symbol": code,
+                    "effective_date": membership.get("effective_date"),
+                    "query_params": {"scode": code, "sdate": "1990-01-01", "edate": as_of_date.isoformat()}}] + metrics_trace}
 
     def get_fixed_profile_industry_snapshot(
         self, *, symbol: str, as_of_date: date, fixed_profile: dict[str, Any],
@@ -224,15 +286,16 @@ class AkSharePitContextAdapter:
         cycle = self._industry_cycle(growth)
         basis = proof.get("industry_basis") or "bound_profile"
         gaps = [key for key, value in (("historical_industry_identity_missing", industry),
-                ("industry_valuation_missing", current), ("industry_growth_missing", growth),
+                ("industry_valuation_missing", current), ("industry_profit_growth_missing", growth),
                 ("industry_cycle_missing", cycle)) if not value]
         return {"industry": industry or None,
             "classification": {"name": industry or None, "basis": basis,
                 "standard": proof.get("classification_system") if basis == "classification" else None,
                 "as_of_date": as_of_date.isoformat()},
             "profile_input": deepcopy(proof), "valuation": current,
+            "cninfo_metrics": self._native_cninfo_metrics(current, as_of_date=as_of_date),
             "industry_pe": current.get("pe_weighted") if current else None,
-            "growth": growth, "cycle": cycle, "historical_evidence": [],
+            "industry_profit_growth": growth, "cycle": cycle, "historical_evidence": [],
             "availability": "available" if not gaps else "degraded" if industry else "data_gap",
             "data_gap": gaps, "degrade_reason": gaps[0] if gaps else None,
             "_source": self._source("data_center.fixed_profile"),

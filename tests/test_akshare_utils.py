@@ -19,6 +19,12 @@ class AkshareUtilsTests(unittest.TestCase):
         self.assertIsNone(coerce_numeric("False"))
         self.assertIsNone(coerce_numeric("not_a_number"))
 
+    def test_numeric_zero_is_valid_data_not_boolean_false(self) -> None:
+        self.assertEqual(coerce_numeric(0), 0.0)
+        self.assertEqual(coerce_numeric(0.0), 0.0)
+        self.assertEqual(coerce_numeric("0"), 0.0)
+        self.assertIsNone(coerce_numeric(False))
+
 
 if __name__ == "__main__":
     unittest.main()

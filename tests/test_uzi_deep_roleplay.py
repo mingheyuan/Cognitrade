@@ -8,14 +8,19 @@ from types import SimpleNamespace
 import unittest
 
 
+from pydantic import ValidationError
+
+from domain_packs.finance_ashare.subagents import uzi_392_analysis as host
 from domain_packs.finance_ashare.subagents.uzi_agent_roleplay import (
     AgentRoleplayBatch,
     AgentRoleplayVote,
     PERSONAS_DIR,
     _validate_batch_members,
     apply_deep_agent_roleplay,
+    build_native_panel_overrides,
     load_persona,
 )
+from domain_packs.finance_ashare.subagents.uzi_llm_support import model_failure_record
 from domain_packs.finance_ashare.subagents.uzi_methodology import build_features
 from domain_packs.finance_ashare.subagents.uzi_panel_registry import panel_for_profile
 
@@ -133,15 +138,109 @@ class UziDeepRoleplayTests(unittest.TestCase):
     def test_explicit_chinese_evidence_shortfall_is_a_concrete_headline(self) -> None:
         vote = AgentRoleplayVote(
             investor_id="zhang_mz",
-            signal="insufficient_evidence",
-            score=0,
+            signal="skip",
+            score=None,
+            abstention_category="missing_data",
+            skip_reason="冻结快照缺少换手率、封板强度和席位联动数据",
+            required_evidence=["换手率", "封板强度"],
             headline="资金接力强度证据不足",
             reasoning="冻结快照没有换手率、封板强度和席位联动数据，因此不能形成可审计的短线判断。",
             override_rule_engine=True,
             override_reason="规则骨架缺少 A 股资金证据，Agent 明确保留缺口。",
         )
 
-        self.assertEqual(vote.signal, "insufficient_evidence")
+        self.assertEqual(vote.signal, "skip")
+        self.assertEqual(vote.abstention_category, "missing_data")
+        self.assertIsNone(vote.score)
+
+    def test_insufficient_evidence_signal_is_rejected_by_strict_four_signal_schema(self) -> None:
+        with self.assertRaises(ValidationError):
+            AgentRoleplayVote(
+                investor_id="thiel",
+                signal="insufficient_evidence",
+                score=50.0,
+                headline="垄断证据不足",
+                reasoning="市占率量化证据缺失。",
+                override_rule_engine=False,
+            )
+
+    def test_active_signal_without_score_fails_validation_with_diagnostic_code(self) -> None:
+        with self.assertRaises(ValidationError) as caught:
+            AgentRoleplayVote(
+                investor_id="buffett",
+                signal="bullish",
+                score=None,
+                headline="盈利确定性高",
+                reasoning="ROIC 连续三年大于 20%，资产负债率低于 30%。",
+                override_rule_engine=False,
+            )
+        record = model_failure_record(caught.exception, stage="roleplay_A+B · 经典价值与成长")
+        self.assertEqual(
+            record["validation_reasons"],
+            [{"field": "", "code": "roleplay_active_score_missing"}],
+        )
+
+    def test_skip_with_missing_data_survives_native_merge_with_chinese_verdict(self) -> None:
+        host._initialize_native_imports()
+        import importlib
+
+        merge_investor_overrides = importlib.import_module("lib.panel_evidence").merge_investor_overrides
+        panel = {
+            "profile": "medium",
+            "investors": [
+                {
+                    "investor_id": "thiel",
+                    "name": "Peter Thiel",
+                    "school": "B",
+                    "group": "B",
+                    "signal": "neutral",
+                    "score": 50.0,
+                    "headline": "rule",
+                    "reasoning": "rule",
+                    "pass": [],
+                    "fail": [],
+                }
+            ],
+        }
+
+        class _SingleAbstainProvider:
+            settings = None
+
+            @staticmethod
+            def parse(*, system_prompt, user_prompt, schema, **kwargs):
+                group_label = user_prompt.splitlines()[0].split("：", 1)[1]
+                return AgentRoleplayBatch(
+                    agent_reviewed=True,
+                    group_label=group_label,
+                    votes=[
+                        AgentRoleplayVote(
+                            investor_id="thiel",
+                            signal="skip",
+                            score=None,
+                            abstention_category="missing_data",
+                            skip_reason="市占率与护城河量化证据在冻结资料中缺失",
+                            required_evidence=["细分市场市占率"],
+                            headline="垄断证据不足：市占率未披露",
+                            reasoning="公司市占率与客户切换成本缺失，按数据缺口弃评。",
+                            override_rule_engine=True,
+                            override_reason="冻结资料未披露市占率",
+                        )
+                    ],
+                )
+
+        overrides_bundle = build_native_panel_overrides(
+            panel,
+            features={"price": 100.0},
+            llm_provider=_SingleAbstainProvider(),
+            profile="medium",
+            required=True,
+        )
+        investors = list(panel["investors"])
+        merge_investor_overrides(investors, overrides_bundle["per_investor_override"])
+        self.assertEqual(investors[0]["signal"], "skip")
+        self.assertIsNone(investors[0]["score"])
+        self.assertEqual(investors[0]["abstention_category"], "missing_data")
+        self.assertEqual(investors[0]["verdict"], "数据缺失")
 
     def test_roleplay_allows_summary_headline_when_reasoning_is_grounded(self) -> None:
         vote = AgentRoleplayVote(

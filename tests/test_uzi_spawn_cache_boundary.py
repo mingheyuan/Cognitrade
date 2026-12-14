@@ -203,7 +203,9 @@ def test_scope_preserves_scheduler_parameters_and_restores_after_failure(isolate
     assert kwargs == {"max_workers": 3, "overall_timeout": 29}
     assert (wrapped.key, wrapped.timeout_sec, wrapped.serial_group) == (job.key, 17, "fixture-group")
     assert wrapped.args[1:] == (job.target, job.args, job.kwargs)
-    assert wrapped.kwargs == {} and job.target is _cache_probe
+    assert wrapped.kwargs["source_deadline"].timeout == 17
+    assert float(wrapped.kwargs["source_deadline"]) > time.monotonic()
+    assert job.target is _cache_probe
 
 
 def test_cache_boundary_does_not_modify_pinned_native_tree():

@@ -185,15 +185,17 @@ _SNAPSHOT_CACHE_TTLS = {
 }
 _DEFAULT_SNAPSHOT_CACHE_TTL = 43200
 _SNAPSHOT_CACHE_SCHEMA_VERSIONS = {
+    "policy": "native-policy-topics-pit-v1+full-query-cache-v2",
+    "governance": "controller-pledge-v2+chairman-disclosures-v2",
     "market": "valuation-history-v2",
     "fundamental": "financial-history-v3",
     "kline": "kline-550-v2",
     "peers": "global-peers-v2",
     "materials": "uzi-industry-materials-v2",
-    "futures": "materials-linked-v2",
-    "capital_flow": "efinance-recovery-v2",
+    "futures": "candidate-material-inventory-two-day-trend-v6",
+    "capital_flow": "capital-main-flow-columns-v7",
 }
-_UZI_NATIVE_SNAPSHOT_CACHE_SCHEMA_VERSION = "uzi-3.9.4-native-raw-v1+quality-v2"
+_UZI_NATIVE_SNAPSHOT_CACHE_SCHEMA_VERSION = "uzi-3.9.4-native-raw-v1+quality-v3-native+tushare-priority-v3"
 _UNAVAILABLE_QUALITY_STATUSES = {
     "degraded",
     "data_gap",
@@ -214,14 +216,21 @@ _UZI_MAX_SYMBOL_WORKERS = 5
 _UZI_FETCHER_WAVE_TIMEOUT_SECONDS = 300.0
 _UZI_BONUS_WAVE_TIMEOUT_SECONDS = 180.0
 _UZI_DEFAULT_FETCHER_TIMEOUT_SECONDS = 90.0
+from research_system.adapters.vendors.institutional_query_budget import CAPITAL_FLOW_COLLECTOR_BUDGET_SECONDS
 _UZI_FETCHER_TIMEOUT_OVERRIDES = {
+    # Four searches plus independent publisher-date checks after TuShare.
+    "policy": 150.0,
+    "capital_flow": CAPITAL_FLOW_COLLECTOR_BUDGET_SECONDS,
     "research": 180.0,
     "fundamental": 150.0,
     "valuation": 150.0,
+    # Governance now reads a complete dated disclosure catalog and all relevant
+    # PDFs after both TuShare endpoints, including long annual reports.
+    "governance": 180.0,
     "events": 120.0,
 }
 _UZI_BONUS_FETCHER_TIMEOUT_SECONDS = 120.0
-_UZI_SIMILAR_STOCKS_TOTAL_TIMEOUT_SECONDS = 30.0
+_UZI_SIMILAR_STOCKS_TOTAL_TIMEOUT_SECONDS = 60.0
 _UZI_SIMILAR_STOCKS_HTTP_TIMEOUT_SECONDS = 5.0
 _UZI_SERIAL_FETCHER_TIMEOUT_SECONDS = 45.0
 _UZI_RECOVERY_TIMEOUT_SECONDS = 30.0
@@ -344,8 +353,18 @@ def _uzi_profile_environment(
     selected = str(profile or "").strip().lower() or None
     with UZI_ENVIRONMENT_LOCK:
         native_profile = profile_module.get_profile(selected)
-        previous = {key: os.environ.get(key) for key in _UZI_PROFILE_ENV_KEYS}
+        # Spawned native fetchers inherit this request's source credentials.
+        # The existing lock covers the complete worker lifetime and restores
+        # values afterwards, so different Settings objects cannot cross-talk.
+        source_env = {
+            "TUSHARE_PROXY_TOKEN": getattr(settings, "tushare_proxy_token", None) or "",
+            "TUSHARE_PROXY_URL": getattr(settings, "tushare_proxy_url", None) or "",
+            "TUSHARE_TOKEN": getattr(settings, "tushare_token", None) or "",
+            "TUSHARE_REQUEST_TIMEOUT_SECONDS": str(getattr(settings, "tushare_request_timeout_seconds", 15)),
+        }
+        previous = {key: os.environ.get(key) for key in (*_UZI_PROFILE_ENV_KEYS, *source_env)}
         try:
+            os.environ.update(source_env)
             profile_module.apply_profile_to_env(native_profile)
             # A CLI invocation starts with a fresh module state.  Reset the
             # pinned DDG counter once per Agent OS collection so one report
@@ -1206,6 +1225,8 @@ def _collect_snapshots(
                     provider_registry=providers,
                     dependencies=dependencies,
                     reason="native serial lane still occupied after an earlier timeout",
+                    as_of_date=as_of_date,
+                    cutoff_at=cutoff_at,
                 )
             else:
                 result = _run_snapshot_skill_with_deadline(
@@ -1215,7 +1236,7 @@ def _collect_snapshots(
                     provider_registry=providers,
                     dependencies=dependencies,
                     research_profile=research_profile,
-                    timeout_seconds=_UZI_SERIAL_FETCHER_TIMEOUT_SECONDS,
+                    timeout_seconds=_uzi_per_fetcher_timeout_seconds("capital_flow") if snapshot_type == "capital_flow" else _UZI_SERIAL_FETCHER_TIMEOUT_SECONDS,
                     occupies_mini_racer_lane=True,
                     as_of_date=as_of_date,
                     cutoff_at=cutoff_at,
@@ -1261,7 +1282,11 @@ def _collect_snapshots(
                         provider_registry=providers,
                         dependencies=dependencies or None,
                         research_profile=research_profile,
-                        timeout_seconds=_UZI_SERIAL_FETCHER_TIMEOUT_SECONDS,
+                        # LHB and governance have their own bounded source
+                        # chains. Use their full per-fetcher allowance here;
+                        # a 45s outer wait would override the inner PDF budget.
+                        timeout_seconds=(_uzi_per_fetcher_timeout_seconds(snapshot_type)
+                                         if snapshot_type in {"lhb", "governance", "policy"} else _UZI_SERIAL_FETCHER_TIMEOUT_SECONDS),
                         as_of_date=as_of_date,
                         cutoff_at=cutoff_at,
                     )
@@ -1362,6 +1387,10 @@ def _collect_snapshots(
                                 timeout_seconds=_uzi_per_fetcher_timeout_seconds(
                                     snapshot_type
                                 ),
+                                provider_registry=providers,
+                                dependencies={"0_basic": dependency_basic(symbol)} if symbol in basic_by_symbol else None,
+                                as_of_date=as_of_date,
+                                cutoff_at=cutoff_at,
                             )
                         except Exception as exc:
                             result = _fetcher_failure_snapshot(
@@ -1375,6 +1404,7 @@ def _collect_snapshots(
                     for future, (index, symbol, snapshot_type) in futures.items():
                         if index in results:
                             continue
+                        deps_for_sym = {"0_basic": dependency_basic(symbol)} if symbol in basic_by_symbol else None
                         if future.done() and not future.cancelled():
                             try:
                                 result = future.result(
@@ -1390,6 +1420,10 @@ def _collect_snapshots(
                                     timeout_seconds=_uzi_per_fetcher_timeout_seconds(
                                         snapshot_type
                                     ),
+                                    provider_registry=providers,
+                                    dependencies=deps_for_sym,
+                                    as_of_date=as_of_date,
+                                    cutoff_at=cutoff_at,
                                 )
                             except Exception as exc:
                                 result = _fetcher_failure_snapshot(
@@ -1405,6 +1439,10 @@ def _collect_snapshots(
                                 symbol=symbol,
                                 snapshot_type=snapshot_type,
                                 timeout_seconds=wave_timeout_seconds,
+                                provider_registry=providers,
+                                dependencies=deps_for_sym,
+                                as_of_date=as_of_date,
+                                cutoff_at=cutoff_at,
                             )
                         store_result(index, symbol, snapshot_type, result)
             finally:
@@ -1474,6 +1512,10 @@ def _collect_snapshots(
                                 symbol=symbol,
                                 snapshot_type=snapshot_type,
                                 timeout_seconds=_UZI_BONUS_FETCHER_TIMEOUT_SECONDS,
+                                provider_registry=providers,
+                                dependencies={"0_basic": dependency_basic(symbol)} if symbol in basic_by_symbol else None,
+                                as_of_date=as_of_date,
+                                cutoff_at=cutoff_at,
                             )
                         except Exception as exc:
                             result = _fetcher_failure_snapshot(
@@ -1487,6 +1529,7 @@ def _collect_snapshots(
                     for future, (index, symbol, snapshot_type) in futures.items():
                         if index in results:
                             continue
+                        deps_for_sym = {"0_basic": dependency_basic(symbol)} if symbol in basic_by_symbol else None
                         if future.done() and not future.cancelled():
                             try:
                                 result = future.result(
@@ -1498,6 +1541,10 @@ def _collect_snapshots(
                                     symbol=symbol,
                                     snapshot_type=snapshot_type,
                                     timeout_seconds=_UZI_BONUS_FETCHER_TIMEOUT_SECONDS,
+                                    provider_registry=providers,
+                                    dependencies=deps_for_sym,
+                                    as_of_date=as_of_date,
+                                    cutoff_at=cutoff_at,
                                 )
                             except Exception as exc:
                                 result = _fetcher_failure_snapshot(
@@ -1513,6 +1560,10 @@ def _collect_snapshots(
                                 symbol=symbol,
                                 snapshot_type=snapshot_type,
                                 timeout_seconds=_UZI_BONUS_WAVE_TIMEOUT_SECONDS,
+                                provider_registry=providers,
+                                dependencies=deps_for_sym,
+                                as_of_date=as_of_date,
+                                cutoff_at=cutoff_at,
                             )
                         store_result(index, symbol, snapshot_type, result)
             finally:
@@ -1548,15 +1599,23 @@ def _run_snapshot_skill_with_deadline(
         max_workers=1, thread_name_prefix="uzi-serial-fetcher"
     )
     context_args = (as_of_date, cutoff_at) if as_of_date is not None else ()
+    deadline = monotonic() + timeout_seconds
+    # End optional enrichment before the hard outer wait so acquired evidence
+    # can be projected and returned. Keep the existing 45s collection ceiling.
+    return_margin = min(0.5, timeout_seconds * 0.1)
+
+    def run_with_collection_budget():
+        remaining = deadline - monotonic() - return_margin
+        if remaining <= 0:
+            raise FutureTimeoutError("collection deadline reached before source start")
+        with uzi_request_timeout_scope(total_timeout_seconds=remaining):
+            return _run_snapshot_skill(
+                query, symbol, snapshot_type, provider_registry, dependencies,
+                research_profile, *context_args,
+            )
+
     future = submit_budget_context(executor,
-        _run_snapshot_skill,
-        query,
-        symbol,
-        snapshot_type,
-        provider_registry,
-        dependencies,
-        research_profile,
-        *context_args,
+        run_with_collection_budget,
     )
     try:
         return future.result(timeout=timeout_seconds)
@@ -1577,6 +1636,8 @@ def _run_snapshot_skill_with_deadline(
             timeout_seconds=timeout_seconds,
             provider_registry=provider_registry,
             dependencies=dependencies,
+            as_of_date=as_of_date,
+            cutoff_at=cutoff_at,
         ), as_of_date=as_of_date, cutoff_at=cutoff_at)
     finally:
         # Provider calls have their own transport deadlines but Python cannot
@@ -1773,9 +1834,7 @@ def _annotate_point_in_time_snapshot(
     start = as_of_date - timedelta(days=max(0, capability.window_days))
     # These adapters declare the actual request/filter window. A capability's
     # maximum lookback must not be presented as a successfully queried range.
-    if snapshot_type in {"policy", "macro", "materials", "futures"} and isinstance(
-        facts.get("query_window"), dict
-    ):
+    if isinstance(facts.get("query_window"), dict):
         window = facts["query_window"]
         actual_start = date.fromisoformat(window["start"])
         actual_end = date.fromisoformat(window["end"])
@@ -1803,6 +1862,60 @@ def _annotate_point_in_time_snapshot(
                 else {"error": prepared.get("degrade_reason") or availability}
             ),
         }
+    elif snapshot_type in {"market", "kline"}:
+        # Keep the public native envelope in step with compatibility aliases;
+        # the original provider facts remain available beside this projection.
+        native_data = _native_contract_aliases(
+            snapshot_type, dict(existing_envelope.get("data") or {})
+        )
+        if snapshot_type == "market":
+            for field in projected:
+                if _missing_dimension_value(native_data.get(field)) and not _missing_dimension_value(projected.get(field)):
+                    native_data[field] = projected[field]
+        facts["_uzi_raw_result"] = {**existing_envelope, "data": native_data}
+    field_sources = dict(prepared.get("field_sources") or {})
+    native_sources = dict((facts.get("_uzi_raw_result") or {}).get("field_sources") or {})
+    projection_aliases = {
+        "market": {
+            "eps": "market_overview.eps",
+            "listed_date": "market_overview.listed_date",
+            "market_cap": "market_overview.market_cap",
+        },
+        "kline": {"kline_daily": "history.bars"},
+    }.get(snapshot_type, {})
+    if snapshot_type == "market":
+        names = {"name": "security_name", "price": "latest_price", "change_pct": "pct_change",
+                 "market_cap_raw": "market_cap", "circulating_cap_raw": "float_market_cap"}
+        projection_aliases.update({key: "market_overview." + names.get(key, key) for key in projected
+                                   if key not in projection_aliases and key not in {"open", "high", "low", "prev_close"}})
+    for field, original_path in projection_aliases.items():
+        if _missing_dimension_value(projected.get(field)):
+            continue
+        source_path = original_path
+        inherited = native_sources.get(field) or field_sources.get(field)
+        if field == "market_cap":
+            inherited = inherited or native_sources.get("market_cap_raw")
+        elif field == "kline_daily":
+            inherited = inherited or native_sources.get("ohlcv")
+        while not inherited and source_path:
+            inherited = field_sources.get(source_path)
+            source_path = source_path.rpartition(".")[0]
+        inherited = inherited or field_sources.get(field) or provider_id
+        field_sources[field] = inherited
+        native_sources[field] = inherited
+    if snapshot_type == "kline":
+        inherited = field_sources.get("history.bars") or field_sources.get("history") or provider_id
+        provider = inherited.get("provider", provider_id) if isinstance(inherited, dict) else inherited
+        for field in ("indicators", "stage", "ma_align", "macd", "rsi", "ma5", "ma20", "ma60", "ma200",
+                      "candles_60d", "ma20_60d", "ma60_60d", "close_60d", "kline_stats"):
+            if not _missing_dimension_value(projected.get(field)):
+                native_sources.setdefault(field, {"provider": provider, "origin": "derived",
+                    "method": "pinned_uzi_kline_calculation", "source_fields": ["history.bars"]})
+                field_sources.setdefault(field, native_sources[field])
+    prepared["field_sources"] = field_sources
+    facts["_uzi_raw_result"] = {
+        **facts["_uzi_raw_result"], "field_sources": native_sources
+    }
     facts["availability"] = availability
     trace = []
     for row in list(prepared.get("source_trace") or []):
@@ -1886,16 +1999,48 @@ def _declared_ohlcv_adjustment(history: dict[str, Any]) -> str | None:
     return "none" if adjustment == "" else str(adjustment)
 
 
+def _native_contract_aliases(
+    snapshot_type: str, data: dict[str, Any]
+) -> dict[str, Any]:
+    """Expose native names for observations already present, without refetching."""
+    projected = dict(data)
+    if snapshot_type == "market" and _missing_dimension_value(projected.get("market_cap")):
+        market_cap = _finite_float(projected.get("market_cap_raw"))
+        if market_cap is not None:
+            # Native basic uses 亿 for display and retains full CNY precision
+            # separately in market_cap_raw. Never alias raw yuan as plain 亿.
+            projected["market_cap"] = f"{market_cap / 1e8:.2f}亿"
+    if snapshot_type == "kline" and _missing_dimension_value(projected.get("kline_daily")):
+        bars = projected.get("ohlcv")
+        if isinstance(bars, list) and bars:
+            projected["kline_daily"] = deepcopy(bars)
+    return projected
+
+
 def _point_in_time_uzi_projection(
     snapshot_type: str, facts: dict[str, Any]
 ) -> dict[str, Any]:
     """Project provider facts into UZI's public per-dimension data shape."""
 
+    preferred = facts.get("_uzi_raw_result")
+    if isinstance(preferred, dict) and isinstance(preferred.get("_source"), dict):
+        if preferred["_source"].get("source_id") in {"tushare", "tushare_proxy"} or (
+            snapshot_type == "valuation" and preferred.get("_valuation_source_policy")
+        ):
+            return _native_contract_aliases(snapshot_type, dict(preferred.get("data") or {}))
+
     if snapshot_type == "market":
         overview = dict(facts.get("market_overview") or {})
         history = dict(facts.get("market_hist") or {})
         latest = dict(history.get("latest_bar") or {})
-        return {
+        return _native_contract_aliases(snapshot_type, {
+            **{key: overview[key] for key in (
+                "full_name", "actual_controller", "chairman", "legal_rep", "reg_asset",
+                "office", "website", "province", "city", "employees", "main_business", "business_scope",
+                "turnover_rate", "amplitude", "volume", "turnover", "free_shares", "dividend_yield_ttm",
+                "name_en", "staff_num", "intro", "office_address", "float_shares", "bps",
+                "high_52w", "low_52w", "ytd_return_pct", "volume_unit", "legal_rep", "registered_capital_cny",
+            ) if overview.get(key) is not None},
             "code": facts.get("symbol") or overview.get("symbol"),
             "name": overview.get("security_name") or latest.get("name"),
             "price": overview.get("latest_price") or latest.get("close"),
@@ -1907,25 +2052,29 @@ def _point_in_time_uzi_projection(
             "pe_dynamic": overview.get("pe_dynamic"),
             "pb": overview.get("pb"),
             "total_shares": overview.get("total_shares"),
+            "eps": overview.get("eps"),
+            "listed_date": overview.get("listed_date"),
             "open": latest.get("open"),
             "high": latest.get("high"),
             "low": latest.get("low"),
             "prev_close": latest.get("pre_close"),
-        }
+        })
     if snapshot_type == "fundamental":
         return _point_in_time_financial_projection(facts)
     if snapshot_type == "kline":
+        from research_system.adapters.vendors.uzi_kline_projection import native_kline_data
         history = dict(facts.get("history") or facts.get("market_hist") or {})
         bars = [
             dict(row)
             for row in list(history.get("bars") or [])
             if isinstance(row, dict)
         ]
-        return {
+        return _native_contract_aliases(snapshot_type, {
             **_point_in_time_kline_indicators(bars),
+            **native_kline_data(bars),
             "ohlcv": bars,
             "ohlcv_adjustment": _declared_ohlcv_adjustment(history),
-        }
+        })
     if snapshot_type == "valuation":
         valuation = dict(facts.get("valuation") or {})
         history = list(
@@ -2005,6 +2154,7 @@ def _point_in_time_financial_projection(facts: dict[str, Any]) -> dict[str, Any]
         "roe_history": roe,
         "financial_health": facts.get("financial_health") or {},
         "raw": facts.get("financial_abstract") or {},
+        **dict(facts.get("financial_data") or {}),
     }
 
 
@@ -2220,7 +2370,9 @@ def _project_uzi_symbol_snapshot(
         else {}
     )
     error = str(
-        (diagnostic_result or {}).get("error") or pipeline_meta.get("error") or ""
+        (diagnostic_result or {}).get("error")
+        or (pipeline_meta.get("error") if pipeline_meta.get("quality") in {None, "", "error"} else "")
+        or ("fetcher timed out" if (diagnostic_result or {}).get("_timeout") else "")
     ).strip()
     if raw_result is not None:
         availability = "available" if data and not error else "data_gap"
@@ -2236,6 +2388,8 @@ def _project_uzi_symbol_snapshot(
         )
         source_text = str((bonus_result or {}).get("source") or f"uzi:{lane}:top_level:{bonus_field}")
         dimension_fallback = bool((bonus_result or {}).get("fallback"))
+        if not bonus_present or bonus_value is None:
+            error = error or f"{fetcher_id}_missing_from_{lane}_collection"
     else:
         availability = "data_gap"
         source_text = f"uzi:{lane}:missing:{fetcher_id}"
@@ -2257,10 +2411,11 @@ def _project_uzi_symbol_snapshot(
 
     fallback_reason = execution.get("fallback_reason")
     fallback_applied = dimension_fallback or bool(fallback_reason)
-    native_source_trace = [
+    actual_source = dict((diagnostic_result or {}).get("_source") or {})
+    native_source_trace = list((diagnostic_result or {}).get("_source_trace") or []) + [
         {
             "source_id": source_text,
-            "provider_id": f"uzi_3_9_2.{fetcher_id}",
+            "provider_id": actual_source.get("provider_id") or f"uzi_3_9_2.{fetcher_id}",
             "status": availability,
             "fallback": fallback_applied,
             **({"error_type": error.split(":", 1)[0]} if error else {}),
@@ -2327,14 +2482,16 @@ def _project_uzi_symbol_snapshot(
         "missing_fields": pipeline_gaps
         or ([] if availability == "available" else [snapshot_type]),
         "fallback_applied": fallback_applied,
+        "field_sources": dict((diagnostic_result or {}).get("field_sources") or {}),
         "source": {
             "skill": f"uzi_{snapshot_type}_snapshot_skill",
             "vendor": "UZI-Skill",
-            "provider_id": f"uzi_3_9_2.{fetcher_id}",
+            "provider_id": actual_source.get("provider_id") or f"uzi_3_9_2.{fetcher_id}",
             "source_id": source_text,
             "chain_position": 0,
             "dim": snapshot_type,
             "from_cache": bool(pipeline_meta.get("cached")),
+            **actual_source,
         },
         "source_trace": native_source_trace,
     }
@@ -2408,6 +2565,7 @@ def _run_uzi_fetcher_snapshot(
     error = str(result.get("error") or "").strip()
     availability = "available" if data and not error else "data_gap"
     source_text = str(result.get("source") or f"uzi:{fetcher_id}").strip()
+    actual_source = dict(result.get("_source") or {})
     facts: dict[str, Any] = {
         **data,
         "availability": availability,
@@ -2456,19 +2614,21 @@ def _run_uzi_fetcher_snapshot(
         "degrade_reason": error or (None if data else f"{fetcher_id}_data_missing"),
         "missing_fields": [] if availability == "available" else [snapshot_type],
         "fallback_applied": bool(result.get("fallback")),
+        "field_sources": dict(result.get("field_sources") or {}),
         "source": {
             "skill": f"uzi_{snapshot_type}_snapshot_skill",
             "vendor": "UZI-Skill",
-            "provider_id": f"uzi_3_9_2.{fetcher_id}",
+            "provider_id": actual_source.get("provider_id") or f"uzi_3_9_2.{fetcher_id}",
             "source_id": source_text,
             "chain_position": 0,
             "dim": snapshot_type,
             "from_cache": False,
+            **actual_source,
         },
-        "source_trace": [
+        "source_trace": list(result.get("_source_trace") or []) + [
             {
                 "source_id": source_text,
-                "provider_id": f"uzi_3_9_2.{fetcher_id}",
+                "provider_id": actual_source.get("provider_id") or f"uzi_3_9_2.{fetcher_id}",
                 "status": availability,
                 "fallback": bool(result.get("fallback")),
                 **({"error_type": error.split(":", 1)[0]} if error else {}),
@@ -2543,6 +2703,8 @@ def _fetcher_timeout_snapshot(
     provider_registry: VendorProviderRegistry | None = None,
     dependencies: dict[str, dict[str, Any]] | None = None,
     reason: str | None = None,
+    as_of_date: date | None = None,
+    cutoff_at: datetime | None = None,
 ) -> dict[str, Any]:
     fetcher_id = _UZI_FETCHER_BY_SNAPSHOT_TYPE.get(snapshot_type)
     reason = reason or f"fetcher timeout > {timeout_seconds:g}s"
@@ -2574,6 +2736,13 @@ def _fetcher_timeout_snapshot(
         "degrade_reason": reason,
         "missing_fields": [snapshot_type],
         "fallback_applied": True,
+        "wave_timing": {
+            "dimension": fetcher_id or snapshot_type,
+            "symbol": symbol,
+            "timed_out": True,
+            "wave_timeout_seconds": float(timeout_seconds),
+            "wave_deadline_remaining_s": 0.0,
+        },
         "source": {
             "skill": f"uzi_{snapshot_type}_snapshot_skill",
             "vendor": "UZI-Skill",
@@ -2593,12 +2762,22 @@ def _fetcher_timeout_snapshot(
             }
         ],
     }
+    handled_recovery_types = {
+        "market",
+        "kline",
+        "valuation",
+        "capital_flow",
+        "governance",
+        "lhb",
+    }
     if snapshot_type == "market":
         snapshot = _recover_market_snapshot(
             snapshot=snapshot,
             query=query,
             symbol=symbol,
             provider_registry=provider_registry,
+            as_of_date=as_of_date,
+            cutoff_at=cutoff_at,
         )
     elif snapshot_type == "kline":
         snapshot = _recover_kline_snapshot(
@@ -2606,11 +2785,14 @@ def _fetcher_timeout_snapshot(
             query=query,
             symbol=symbol,
             provider_registry=provider_registry,
+            as_of_date=as_of_date,
+            cutoff_at=cutoff_at,
         )
     elif snapshot_type == "valuation":
         snapshot = _recover_valuation_snapshot(
             snapshot=snapshot,
             dependencies=dependencies,
+            as_of_date=as_of_date,
         )
     elif snapshot_type == "capital_flow":
         snapshot = _recover_capital_flow_snapshot(
@@ -2618,6 +2800,8 @@ def _fetcher_timeout_snapshot(
             query=query,
             symbol=symbol,
             provider_registry=provider_registry,
+            as_of_date=as_of_date,
+            cutoff_at=cutoff_at,
         )
     elif snapshot_type == "governance":
         snapshot = _recover_governance_snapshot(
@@ -2625,6 +2809,8 @@ def _fetcher_timeout_snapshot(
             query=query,
             symbol=symbol,
             provider_registry=provider_registry,
+            as_of_date=as_of_date,
+            cutoff_at=cutoff_at,
         )
     elif snapshot_type == "lhb":
         snapshot = _recover_lhb_snapshot(
@@ -2632,8 +2818,44 @@ def _fetcher_timeout_snapshot(
             query=query,
             symbol=symbol,
             provider_registry=provider_registry,
+            as_of_date=as_of_date,
+            cutoff_at=cutoff_at,
         )
-    return _apply_dimension_quality_contract(snapshot)
+    elif as_of_date is not None:
+        receipt = _build_historical_recovery_receipt(
+            status="disabled_in_historical_mode",
+            dimension=fetcher_id or snapshot_type,
+            as_of_date=as_of_date,
+            rejection_reason="no_historical_recovery_handler_for_dimension",
+        )
+        snapshot = _attach_historical_recovery_receipt(snapshot, receipt)
+    checked = _apply_dimension_quality_contract(snapshot)
+    if as_of_date is not None:
+        receipt = checked.get("historical_recovery_receipt")
+        if (
+            snapshot_type in handled_recovery_types
+            and not isinstance(receipt, Mapping)
+        ):
+            receipt = _build_historical_recovery_receipt(
+                status="rejected",
+                dimension=fetcher_id or snapshot_type,
+                as_of_date=as_of_date,
+                rejection_reason="missing_historical_recovery_receipt",
+            )
+            checked = _attach_historical_recovery_receipt(checked, receipt)
+        if isinstance(receipt, Mapping) and receipt.get("status") == "passed":
+            return _annotate_point_in_time_snapshot(
+                checked,
+                snapshot_type=snapshot_type,
+                as_of_date=as_of_date,
+                cutoff_at=cutoff_at,
+            )
+        return _bind_historical_failure(
+            checked,
+            as_of_date=as_of_date,
+            cutoff_at=cutoff_at,
+        )
+    return checked
 
 
 def _scoped_capital_flow_recovery_snapshot(
@@ -2641,6 +2863,8 @@ def _scoped_capital_flow_recovery_snapshot(
     query: str,
     symbol: str,
     provider_registry: VendorProviderRegistry | None,
+    as_of_date: date | None = None,
+    cutoff_at: datetime | None = None,
 ) -> dict[str, Any]:
     """Run the target-stock recovery chain without a native universe scan."""
 
@@ -2691,8 +2915,245 @@ def _scoped_capital_flow_recovery_snapshot(
         query=query,
         symbol=symbol,
         provider_registry=provider_registry,
+        as_of_date=as_of_date,
+        cutoff_at=cutoff_at,
     )
-    return _apply_dimension_quality_contract(recovered)
+    checked = _apply_dimension_quality_contract(recovered)
+    if as_of_date is not None:
+        receipt = checked.get("historical_recovery_receipt")
+        if isinstance(receipt, Mapping) and receipt.get("status") == "passed":
+            return _annotate_point_in_time_snapshot(
+                checked,
+                snapshot_type="capital_flow",
+                as_of_date=as_of_date,
+                cutoff_at=cutoff_at,
+            )
+        return _bind_historical_failure(
+            checked,
+            as_of_date=as_of_date,
+            cutoff_at=cutoff_at,
+        )
+    return checked
+
+
+_HISTORICAL_RECOVERY_POLICY_VERSION = "pit_recovery_whitelist_v1"
+_HISTORICAL_RECOVERY_DATE_KEYS = frozenset(
+    {
+        "date",
+        "trade_date",
+        "end_date",
+        "ann_date",
+        "f_ann_date",
+        "publish_date",
+        "published_at",
+        "report_date",
+        "report_period",
+        "timestamp",
+        "trade_dt",
+        "list_date",
+        "unlock_date",
+        "start_date",
+        "latest_lhb_date",
+        "latest_historical_lhb_date",
+    }
+)
+_HISTORICAL_UNADJUSTED_DECLARED = frozenset(
+    {"", "none", "raw", "unadjusted", "raw_unadjusted"}
+)
+_HISTORICAL_BOUNDED_MARKET_SOURCES = frozenset({"tushare", "tushare_proxy"})
+_HISTORICAL_MARKET_OVERVIEW_KEYS = frozenset(
+    {
+        "pe_ttm",
+        "pe_dynamic",
+        "pb",
+        "market_cap",
+        "market_cap_raw",
+        "float_market_cap",
+        "circulating_cap_raw",
+        "turnover_rate",
+        "amplitude",
+        "volume",
+        "turnover",
+        "total_shares",
+        "float_shares",
+        "free_shares",
+        "eps",
+        "bps",
+        "high_52w",
+        "low_52w",
+        "ytd_return_pct",
+    }
+)
+
+
+def _parse_recovery_date(value: Any) -> date | None:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    text = str(value or "").strip()
+    if not text:
+        return None
+    digits = text[:8]
+    if len(digits) == 8 and digits.isdigit():
+        try:
+            return date(int(digits[:4]), int(digits[4:6]), int(digits[6:8]))
+        except ValueError:
+            return None
+    try:
+        return date.fromisoformat(text[:10])
+    except ValueError:
+        return None
+
+
+def _find_future_dated_paths(
+    obj: Any,
+    as_of_date: date,
+    *,
+    prefix: str = "",
+) -> list[str]:
+    violations: list[str] = []
+    if isinstance(obj, Mapping):
+        for key, value in obj.items():
+            key_text = str(key)
+            path = f"{prefix}.{key_text}" if prefix else key_text
+            if key_text in _HISTORICAL_RECOVERY_DATE_KEYS and not isinstance(
+                value, (Mapping, list, tuple)
+            ):
+                parsed = _parse_recovery_date(value)
+                if parsed is not None and parsed > as_of_date:
+                    violations.append(f"{path}={parsed.isoformat()}")
+            elif isinstance(value, (Mapping, list, tuple)):
+                violations.extend(
+                    _find_future_dated_paths(value, as_of_date, prefix=path)
+                )
+    elif isinstance(obj, (list, tuple)):
+        for idx, item in enumerate(obj):
+            if isinstance(item, (Mapping, list, tuple)):
+                violations.extend(
+                    _find_future_dated_paths(
+                        item, as_of_date, prefix=f"{prefix}[{idx}]"
+                    )
+                )
+    return violations
+
+
+def _build_historical_recovery_receipt(
+    *,
+    status: str,
+    dimension: str,
+    as_of_date: date,
+    accepted_fields: Sequence[str] = (),
+    dropped_fields: Sequence[dict[str, Any]] | None = None,
+    rejection_reason: str | None = None,
+    provider_id: str | None = None,
+) -> dict[str, Any]:
+    receipt: dict[str, Any] = {
+        "policy_version": _HISTORICAL_RECOVERY_POLICY_VERSION,
+        "status": status,
+        "dimension": dimension,
+        "as_of_date": as_of_date.isoformat(),
+        "accepted_fields": list(accepted_fields),
+        "dropped_fields": [dict(item) for item in (dropped_fields or ())],
+    }
+    if provider_id:
+        receipt["provider_id"] = provider_id
+    if rejection_reason:
+        receipt["rejection_reason"] = rejection_reason
+    return receipt
+
+
+def _attach_historical_recovery_receipt(
+    snapshot: dict[str, Any],
+    receipt: Mapping[str, Any],
+) -> dict[str, Any]:
+    # Must stay top-level (NOT inside facts) so historical_failure_snapshot()
+    # preserves its facts-free check on rejected/disabled timeout envelopes.
+    updated = dict(snapshot)
+    updated["historical_recovery_receipt"] = dict(receipt)
+    return updated
+
+
+def _reject_historical_recovery(
+    snapshot: dict[str, Any],
+    *,
+    dimension: str,
+    as_of_date: date,
+    rejection_reason: str,
+    recovery: Mapping[str, Any] | None = None,
+    provider_id: str | None = None,
+    dropped_fields: Sequence[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    traced = (
+        _append_recovery_trace(snapshot, dict(recovery))
+        if isinstance(recovery, Mapping)
+        else dict(snapshot)
+    )
+    receipt = _build_historical_recovery_receipt(
+        status="rejected",
+        dimension=dimension,
+        as_of_date=as_of_date,
+        accepted_fields=[],
+        dropped_fields=dropped_fields,
+        rejection_reason=rejection_reason,
+        provider_id=provider_id,
+    )
+    return _attach_historical_recovery_receipt(traced, receipt)
+
+
+def _disable_historical_recovery(
+    snapshot: dict[str, Any],
+    *,
+    dimension: str,
+    as_of_date: date,
+    reason: str,
+) -> dict[str, Any]:
+    receipt = _build_historical_recovery_receipt(
+        status="disabled_in_historical_mode",
+        dimension=dimension,
+        as_of_date=as_of_date,
+        accepted_fields=[],
+        rejection_reason=reason,
+    )
+    return _attach_historical_recovery_receipt(snapshot, receipt)
+
+
+def _swap_timeout_raw_result(
+    snapshot: dict[str, Any],
+    *,
+    symbol: str,
+    recovered_data: Mapping[str, Any],
+    recovery_source: Mapping[str, Any],
+    recovery_provider_id: str,
+    extra_envelope: Mapping[str, Any] | None = None,
+    always_update_source: bool = False,
+) -> dict[str, Any]:
+    updated = dict(snapshot)
+    facts = dict(updated.get("facts") or {})
+    original_raw = facts.get("_uzi_raw_result")
+    is_timeout_or_empty = isinstance(original_raw, Mapping) and (
+        bool(original_raw.get("_timeout"))
+        or bool(original_raw.get("error"))
+        or not isinstance(original_raw.get("data"), Mapping)
+        or not original_raw.get("data")
+    )
+    if is_timeout_or_empty:
+        facts["_uzi_recovery_original_result"] = original_raw
+        envelope: dict[str, Any] = {
+            "ticker": symbol,
+            "data": dict(recovered_data),
+            "source": recovery_provider_id,
+            "_source": dict(recovery_source),
+            "fallback": True,
+        }
+        if extra_envelope:
+            envelope.update(dict(extra_envelope))
+        facts["_uzi_raw_result"] = envelope
+        updated["facts"] = facts
+    if always_update_source or is_timeout_or_empty:
+        updated["source"] = dict(recovery_source)
+        updated["primary_source"] = dict(recovery_source)
+    return updated
 
 
 def _run_recovery_with_deadline(
@@ -2724,8 +3185,17 @@ def _recover_market_snapshot(
     query: str,
     symbol: str | None,
     provider_registry: VendorProviderRegistry | None,
+    as_of_date: date | None = None,
+    cutoff_at: datetime | None = None,
 ) -> dict[str, Any]:
     if not symbol:
+        if as_of_date is not None:
+            return _reject_historical_recovery(
+                snapshot,
+                dimension="0_basic",
+                as_of_date=as_of_date,
+                rejection_reason="missing_symbol",
+            )
         return snapshot
     registry = provider_registry or _default_provider_registry()
     # The native UZI path already attempted its AkShare/XueQiu chain.  Start
@@ -2740,16 +3210,37 @@ def _recover_market_snapshot(
         data_sources=registry.data_sources,
     )
     recovery, error_type = _run_recovery_with_deadline(
-        lambda: MarketSnapshotSkill(fallback_registry).run(query=query, symbol=symbol)
+        lambda: _BasicMarketSnapshotSkill(fallback_registry).run(
+            query=query,
+            symbol=symbol,
+            as_of_date=as_of_date,
+            cutoff_at=cutoff_at,
+        )
     )
     if recovery is None:
-        return _append_recovery_failure(
+        failed = _append_recovery_failure(
             snapshot, "market_fallback", error_type or "ProviderError"
         )
+        if as_of_date is not None:
+            return _reject_historical_recovery(
+                failed,
+                dimension="0_basic",
+                as_of_date=as_of_date,
+                rejection_reason=error_type or "ProviderError",
+            )
+        return failed
     recovery_facts = (
         recovery.get("facts") if isinstance(recovery.get("facts"), dict) else {}
     )
     if str(recovery_facts.get("availability") or "").lower() != "available":
+        if as_of_date is not None:
+            return _reject_historical_recovery(
+                snapshot,
+                dimension="0_basic",
+                as_of_date=as_of_date,
+                rejection_reason="recovery_unavailable",
+                recovery=recovery,
+            )
         return _append_recovery_trace(snapshot, recovery)
 
     overview = (
@@ -2767,6 +3258,240 @@ def _recover_market_snapshot(
         if isinstance(history.get("latest_bar"), dict)
         else {}
     )
+    recovery_source = (
+        dict(recovery.get("source") or {})
+        if isinstance(recovery.get("source"), dict)
+        else {}
+    )
+    recovery_provider_id = str(
+        recovery_source.get("provider_id")
+        or recovery_source.get("source_id")
+        or "market_fallback"
+    )
+    recovery_source_id = str(recovery_source.get("source_id") or "")
+
+    if as_of_date is not None:
+        source_mode = str(
+            history.get("source_mode")
+            or recovery_facts.get("source_mode")
+            or ""
+        ).strip()
+        if source_mode == "quote_snapshot_fallback":
+            return _reject_historical_recovery(
+                snapshot,
+                dimension="0_basic",
+                as_of_date=as_of_date,
+                rejection_reason="quote_snapshot_fallback_not_pit_safe",
+                recovery=recovery,
+                provider_id=recovery_provider_id,
+            )
+        future_violations = _find_future_dated_paths(
+            {
+                "market_hist": history,
+                "market_overview": overview,
+                "query_window": recovery_facts.get("query_window"),
+            },
+            as_of_date,
+        )
+        if future_violations:
+            return _reject_historical_recovery(
+                snapshot,
+                dimension="0_basic",
+                as_of_date=as_of_date,
+                rejection_reason=f"future_dated_field:{future_violations[0]}",
+                recovery=recovery,
+                provider_id=recovery_provider_id,
+            )
+        adjust_value = history.get("adjust")
+        if (
+            adjust_value is None
+            or str(adjust_value).strip().lower()
+            not in _HISTORICAL_UNADJUSTED_DECLARED
+        ):
+            return _reject_historical_recovery(
+                snapshot,
+                dimension="0_basic",
+                as_of_date=as_of_date,
+                rejection_reason="market_hist_not_unadjusted",
+                recovery=recovery,
+                provider_id=recovery_provider_id,
+            )
+        bars = list(history.get("bars") or [])
+        for row in bars:
+            if not isinstance(row, Mapping):
+                return _reject_historical_recovery(
+                    snapshot,
+                    dimension="0_basic",
+                    as_of_date=as_of_date,
+                    rejection_reason="invalid_market_hist_bar",
+                    recovery=recovery,
+                    provider_id=recovery_provider_id,
+                )
+            bar_day = _parse_recovery_date(row.get("date") or row.get("trade_date"))
+            if bar_day is None or bar_day > as_of_date:
+                return _reject_historical_recovery(
+                    snapshot,
+                    dimension="0_basic",
+                    as_of_date=as_of_date,
+                    rejection_reason="market_hist_bar_date_invalid_or_future",
+                    recovery=recovery,
+                    provider_id=recovery_provider_id,
+                )
+        latest_day = _parse_recovery_date(
+            latest_bar.get("date") or latest_bar.get("trade_date")
+        )
+        latest_close = _finite_float(latest_bar.get("close"))
+        if (
+            latest_day is None
+            or latest_day > as_of_date
+            or latest_close is None
+            or latest_close <= 0
+        ):
+            return _reject_historical_recovery(
+                snapshot,
+                dimension="0_basic",
+                as_of_date=as_of_date,
+                rejection_reason="latest_bar_date_or_close_unproven",
+                recovery=recovery,
+                provider_id=recovery_provider_id,
+            )
+
+        is_pit_bounded_overview = (
+            recovery_source_id in {"tushare", "tushare_proxy", "tushare_market"}
+            or recovery_provider_id.startswith("tushare")
+            or (
+                _parse_recovery_date(
+                    overview.get("date")
+                    or overview.get("trade_date")
+                    or overview.get("as_of_date")
+                )
+                not in {None}
+            )
+        )
+        dropped_fields: list[dict[str, Any]] = []
+        sanitized_overview: dict[str, Any] = {
+            "latest_bar": dict(latest_bar),
+        }
+        projected: dict[str, Any] = {
+            "code": symbol,
+            "name": latest_bar.get("name"),
+            "price": latest_close,
+            "change_pct": latest_bar.get("pct_change"),
+            "open": latest_bar.get("open"),
+            "prev_close": latest_bar.get("pre_close"),
+            "high": latest_bar.get("high"),
+            "low": latest_bar.get("low"),
+            "currency": "CNY",
+            "market_hist": {
+                "adjust": str(adjust_value),
+                "bars": bars,
+                "latest_bar": dict(latest_bar),
+                "start_date": history.get("start_date"),
+                "end_date": history.get("end_date"),
+            },
+        }
+        if isinstance(recovery_facts.get("query_window"), dict):
+            q_end = _parse_recovery_date(recovery_facts["query_window"].get("end"))
+            if q_end == as_of_date:
+                projected["query_window"] = dict(recovery_facts["query_window"])
+        if is_pit_bounded_overview:
+            overview_fields = {
+                "name": overview.get("security_name") or latest_bar.get("name"),
+                "industry": overview.get("industry"),
+                "market_cap_raw": overview.get("market_cap"),
+                "circulating_cap_raw": overview.get("float_market_cap"),
+                "pb": overview.get("pb"),
+                "pe_ttm": overview.get("pe_ttm"),
+                "pe_dynamic": overview.get("pe_dynamic"),
+            }
+            for key, value in overview_fields.items():
+                if not _missing_dimension_value(value):
+                    projected[key] = value
+            for key in (
+                "security_name",
+                "industry",
+                "market_cap",
+                "float_market_cap",
+                "pb",
+                "pe_ttm",
+                "pe_dynamic",
+            ):
+                if not _missing_dimension_value(overview.get(key)):
+                    sanitized_overview[key] = overview.get(key)
+        else:
+            for key in (
+                "security_name",
+                "industry",
+                "market_cap",
+                "float_market_cap",
+                "pb",
+                "pe_ttm",
+                "pe_dynamic",
+                "latest_price",
+                "pct_change",
+                "turnover_rate",
+            ):
+                if not _missing_dimension_value(overview.get(key)):
+                    dropped_fields.append(
+                        {
+                            "field": f"market_overview.{key}",
+                            "reason": "undated_live_overview_field_dropped",
+                        }
+                    )
+            if not _missing_dimension_value(latest_bar.get("name")):
+                sanitized_overview["security_name"] = latest_bar.get("name")
+        projected["market_overview"] = sanitized_overview
+
+        merged = _merge_recovered_fields(
+            snapshot,
+            recovery=recovery,
+            projected=projected,
+            partial_reason="uzi_market_historical_pit_recovery_applied",
+            force_fields={"code", "price", "market_hist", "market_overview", "currency"},
+        )
+        raw_data = {
+            key: merged["facts"][key]
+            for key in (
+                "code",
+                "name",
+                "price",
+                "change_pct",
+                "open",
+                "prev_close",
+                "high",
+                "low",
+                "industry",
+                "market_cap_raw",
+                "circulating_cap_raw",
+                "pb",
+                "pe_ttm",
+                "pe_dynamic",
+            )
+            if key in merged["facts"] and not _missing_dimension_value(merged["facts"][key])
+        }
+        swapped = _swap_timeout_raw_result(
+            merged,
+            symbol=symbol,
+            recovered_data=raw_data,
+            recovery_source=recovery_source,
+            recovery_provider_id=recovery_provider_id,
+            always_update_source=True,
+        )
+        accepted = [
+            key
+            for key, value in projected.items()
+            if not _missing_dimension_value(value)
+        ]
+        receipt = _build_historical_recovery_receipt(
+            status="passed",
+            dimension="0_basic",
+            as_of_date=as_of_date,
+            accepted_fields=accepted,
+            dropped_fields=dropped_fields,
+            provider_id=recovery_provider_id,
+        )
+        return _attach_historical_recovery_receipt(swapped, receipt)
+
     projected = {
         "name": overview.get("security_name") or latest_bar.get("name"),
         "price": overview.get("latest_price") or latest_bar.get("close"),
@@ -2807,13 +3532,31 @@ def _recover_market_snapshot(
             "market_cap": projected["market_cap_raw"],
         },
     }
-    return _merge_recovered_fields(
+    if history:
+        projected["market_hist"] = dict(history)
+    merged = _merge_recovered_fields(
         snapshot,
         recovery=recovery,
         projected=projected,
         partial_reason="uzi_market_incomplete_provider_fields_recovered",
         force_fields={"price"},
     )
+    if (snapshot.get("facts") or {}).get("_uzi_raw_result", {}).get("_timeout"):
+        merged = _swap_timeout_raw_result(
+            merged,
+            symbol=symbol,
+            recovered_data={
+                "code": symbol,
+                **{
+                    k: v
+                    for k, v in projected.items()
+                    if k != "market_overview" and k != "market_hist" and not _missing_dimension_value(v)
+                },
+            },
+            recovery_source=recovery_source,
+            recovery_provider_id=recovery_provider_id,
+        )
+    return merged
 
 
 def _recover_kline_snapshot(
@@ -2822,10 +3565,19 @@ def _recover_kline_snapshot(
     query: str,
     symbol: str | None,
     provider_registry: VendorProviderRegistry | None,
+    as_of_date: date | None = None,
+    cutoff_at: datetime | None = None,
 ) -> dict[str, Any]:
     """Recover the full unadjusted history hidden by UZI's 60-row view shape."""
 
     if not symbol:
+        if as_of_date is not None:
+            return _reject_historical_recovery(
+                snapshot,
+                dimension="2_kline",
+                as_of_date=as_of_date,
+                rejection_reason="missing_symbol",
+            )
         return snapshot
     registry = provider_registry or _default_provider_registry()
     fallback_settings = registry.settings.model_copy(deep=True)
@@ -2836,53 +3588,316 @@ def _recover_kline_snapshot(
         fallback_settings,
         data_sources=registry.data_sources,
     )
-    recovery, error_type = _run_recovery_with_deadline(
-        lambda: KlineSnapshotSkill(provider_registry=fallback_registry).run(
-            query=query,
-            symbol=symbol,
+    if as_of_date is not None:
+        recovery, error_type = _run_recovery_with_deadline(
+            lambda: KlineSnapshotSkill(provider_registry=fallback_registry).run(
+                query=query,
+                symbol=symbol,
+                as_of_date=as_of_date,
+                cutoff_at=cutoff_at,
+            )
         )
-    )
+    else:
+        recovery, error_type = _run_recovery_with_deadline(
+            lambda: KlineSnapshotSkill(provider_registry=fallback_registry).run(
+                query=query,
+                symbol=symbol,
+            )
+        )
     if recovery is None:
-        return _append_recovery_failure(
+        failed = _append_recovery_failure(
             snapshot,
             "kline_history_fallback",
             error_type or "ProviderError",
         )
+        if as_of_date is not None:
+            return _reject_historical_recovery(
+                failed,
+                dimension="2_kline",
+                as_of_date=as_of_date,
+                rejection_reason=error_type or "ProviderError",
+            )
+        return failed
     recovery_facts = (
         recovery.get("facts") if isinstance(recovery.get("facts"), dict) else {}
     )
+    recovery_source = (
+        dict(recovery.get("source") or {})
+        if isinstance(recovery.get("source"), dict)
+        else {}
+    )
+    recovery_provider_id = str(
+        recovery_source.get("provider_id")
+        or recovery_source.get("source_id")
+        or "kline_history_fallback"
+    )
+    dual_ohlcv = (
+        list(recovery_facts.get("ohlcv") or [])
+        if isinstance(recovery_facts.get("ohlcv"), list)
+        else []
+    )
     history = (
-        recovery_facts.get("history")
+        dict(recovery_facts.get("history") or {})
         if isinstance(recovery_facts.get("history"), dict)
         else {}
     )
-    bars = list(history.get("bars") or [])
-    if len(bars) < 260:
+    history_bars = list(history.get("bars") or [])
+    native_bars = dual_ohlcv if len(dual_ohlcv) >= 260 else history_bars
+
+    if as_of_date is not None:
+        if str(recovery_facts.get("availability") or "").lower() not in {"available", ""}:
+            return _reject_historical_recovery(
+                snapshot,
+                dimension="2_kline",
+                as_of_date=as_of_date,
+                rejection_reason="recovery_unavailable",
+                recovery=recovery,
+                provider_id=recovery_provider_id,
+            )
+        source_mode = str(
+            history.get("source_mode")
+            or recovery_facts.get("source_mode")
+            or ""
+        ).strip()
+        if source_mode == "quote_snapshot_fallback":
+            return _reject_historical_recovery(
+                snapshot,
+                dimension="2_kline",
+                as_of_date=as_of_date,
+                rejection_reason="quote_snapshot_fallback_not_pit_safe",
+                recovery=recovery,
+                provider_id=recovery_provider_id,
+            )
+        if len(native_bars) < 260:
+            return _reject_historical_recovery(
+                snapshot,
+                dimension="2_kline",
+                as_of_date=as_of_date,
+                rejection_reason="kline_bars_lt_260",
+                recovery=recovery,
+                provider_id=recovery_provider_id,
+            )
+        future_violations = _find_future_dated_paths(
+            {
+                "ohlcv": dual_ohlcv,
+                "history": history,
+                "_unadjusted_ohlcv": recovery_facts.get("_unadjusted_ohlcv"),
+                "query_window": recovery_facts.get("query_window"),
+            },
+            as_of_date,
+        )
+        if future_violations:
+            return _reject_historical_recovery(
+                snapshot,
+                dimension="2_kline",
+                as_of_date=as_of_date,
+                rejection_reason=f"future_dated_field:{future_violations[0]}",
+                recovery=recovery,
+                provider_id=recovery_provider_id,
+            )
+        for series_name, series in (
+            ("ohlcv", native_bars),
+            ("_unadjusted_ohlcv", list(recovery_facts.get("_unadjusted_ohlcv") or [])),
+        ):
+            for row in series:
+                if not isinstance(row, Mapping):
+                    return _reject_historical_recovery(
+                        snapshot,
+                        dimension="2_kline",
+                        as_of_date=as_of_date,
+                        rejection_reason=f"invalid_{series_name}_bar",
+                        recovery=recovery,
+                        provider_id=recovery_provider_id,
+                    )
+                bar_day = _parse_recovery_date(
+                    row.get("date") or row.get("trade_date")
+                )
+                if bar_day is None or bar_day > as_of_date:
+                    return _reject_historical_recovery(
+                        snapshot,
+                        dimension="2_kline",
+                        as_of_date=as_of_date,
+                        rejection_reason=f"{series_name}_bar_date_invalid_or_future",
+                        recovery=recovery,
+                        provider_id=recovery_provider_id,
+                    )
+
+        authentic_unadjusted: list[dict[str, Any]] = []
+        if dual_ohlcv and len(dual_ohlcv) >= 260:
+            declared_adj = str(recovery_facts.get("ohlcv_adjustment") or "qfq").strip().lower()
+            projected_kline: dict[str, Any] = {
+                "ohlcv": dual_ohlcv,
+                "kline_daily": deepcopy(dual_ohlcv),
+                "ohlcv_adjustment": declared_adj or "qfq",
+            }
+            raw_unadjusted = recovery_facts.get("_unadjusted_ohlcv")
+            if isinstance(raw_unadjusted, list) and len(raw_unadjusted) >= 260:
+                authentic_unadjusted = [dict(row) for row in raw_unadjusted if isinstance(row, Mapping)]
+            elif declared_adj in {"none", "unadjusted", "raw_unadjusted", ""}:
+                authentic_unadjusted = [dict(row) for row in dual_ohlcv if isinstance(row, Mapping)]
+            indicator_source = (
+                dict((recovery_facts.get("_uzi_raw_result") or {}).get("data") or {})
+                if isinstance(recovery_facts.get("_uzi_raw_result"), dict)
+                else {}
+            )
+            for field in (
+                "indicators",
+                "stage",
+                "ma_align",
+                "macd",
+                "rsi",
+                "ma5",
+                "ma20",
+                "ma60",
+                "ma200",
+                "candles_60d",
+                "ma20_60d",
+                "ma60_60d",
+                "close_60d",
+                "kline_stats",
+                "volume_ratio",
+                "price_position",
+                "trend_signals",
+                "price_change_1m",
+                "price_change_3m",
+            ):
+                value = recovery_facts.get(field)
+                if value is None:
+                    value = indicator_source.get(field)
+                if not _missing_dimension_value(value):
+                    projected_kline[field] = value
+            from research_system.adapters.vendors.uzi_kline_projection import native_kline_data
+
+            derived_kline = {
+                **_point_in_time_kline_indicators(dual_ohlcv),
+                **native_kline_data(dual_ohlcv),
+            }
+            for field, derived_val in derived_kline.items():
+                if _missing_dimension_value(projected_kline.get(field)) and not _missing_dimension_value(derived_val):
+                    projected_kline[field] = derived_val
+        else:
+            from research_system.adapters.vendors.uzi_kline_projection import native_kline_data
+
+            adj = _declared_ohlcv_adjustment(history) or "none"
+            projected_kline = {
+                **_point_in_time_kline_indicators(history_bars),
+                **native_kline_data(history_bars),
+                "ohlcv": history_bars,
+                "kline_daily": deepcopy(history_bars),
+                "history": history,
+                "ohlcv_adjustment": adj,
+            }
+            if adj in {"none", ""}:
+                authentic_unadjusted = [dict(row) for row in history_bars if isinstance(row, Mapping)]
+
+        if isinstance(recovery_facts.get("query_window"), dict):
+            q_end = _parse_recovery_date(recovery_facts["query_window"].get("end"))
+            if q_end == as_of_date:
+                projected_kline["query_window"] = dict(recovery_facts["query_window"])
+
+        merged = _merge_recovered_fields(
+            snapshot,
+            recovery=recovery,
+            projected=projected_kline,
+            partial_reason="uzi_kline_historical_pit_recovery_applied",
+            force_fields={"ohlcv", "kline_daily", "ohlcv_adjustment"},
+        )
+        if authentic_unadjusted:
+            merged["facts"]["_unadjusted_ohlcv"] = authentic_unadjusted
+        extra_env = (
+            {"_unadjusted_ohlcv": authentic_unadjusted}
+            if authentic_unadjusted
+            else None
+        )
+        swapped = _swap_timeout_raw_result(
+            merged,
+            symbol=symbol,
+            recovered_data={
+                key: merged["facts"][key]
+                for key in projected_kline
+                if key not in {"history", "query_window"}
+                and key in merged["facts"]
+            },
+            recovery_source=recovery_source,
+            recovery_provider_id=recovery_provider_id,
+            extra_envelope=extra_env,
+            always_update_source=True,
+        )
+        accepted = list(projected_kline.keys())
+        if authentic_unadjusted:
+            accepted.append("_unadjusted_ohlcv")
+        receipt = _build_historical_recovery_receipt(
+            status="passed",
+            dimension="2_kline",
+            as_of_date=as_of_date,
+            accepted_fields=accepted,
+            provider_id=recovery_provider_id,
+        )
+        return _attach_historical_recovery_receipt(swapped, receipt)
+
+    if len(history_bars) < 260 and len(dual_ohlcv) < 260:
         return _append_recovery_trace(snapshot, recovery)
-    return _merge_recovered_fields(
-        snapshot,
-        recovery=recovery,
-        projected={
-            "ohlcv": bars,
+    if len(dual_ohlcv) >= 260:
+        projected_live: dict[str, Any] = {
+            "ohlcv": dual_ohlcv,
+            "ohlcv_adjustment": str(recovery_facts.get("ohlcv_adjustment") or "qfq"),
+        }
+    else:
+        projected_live = {
+            "ohlcv": history_bars,
             "history": history,
             "ohlcv_adjustment": _declared_ohlcv_adjustment(history),
-        },
+        }
+    merged_live = _merge_recovered_fields(
+        snapshot,
+        recovery=recovery,
+        projected=projected_live,
         partial_reason="uzi_kline_display_window_recovered_as_full_unadjusted_history",
         force_fields={"ohlcv", "history", "ohlcv_adjustment"},
     )
+    if (snapshot.get("facts") or {}).get("_uzi_raw_result", {}).get("_timeout"):
+        merged_live = _swap_timeout_raw_result(
+            merged_live,
+            symbol=symbol,
+            recovered_data=projected_live,
+            recovery_source=recovery_source,
+            recovery_provider_id=recovery_provider_id,
+        )
+    return merged_live
 
 
 def _recover_valuation_snapshot(
     *,
     snapshot: dict[str, Any],
     dependencies: dict[str, dict[str, Any]] | None,
+    as_of_date: date | None = None,
 ) -> dict[str, Any]:
     basic_result = (dependencies or {}).get("0_basic") or {}
     basic = (
         basic_result.get("data") if isinstance(basic_result.get("data"), dict) else {}
     )
     if not basic:
+        if as_of_date is not None:
+            return _reject_historical_recovery(
+                snapshot,
+                dimension="10_valuation",
+                as_of_date=as_of_date,
+                rejection_reason="dependency_0_basic_missing",
+            )
         return snapshot
+    if as_of_date is not None:
+        if (
+            basic_result.get("error")
+            or basic_result.get("_timeout")
+            or not _positive_dimension_value(basic.get("price"))
+            or _find_future_dated_paths(basic_result, as_of_date)
+        ):
+            return _reject_historical_recovery(
+                snapshot,
+                dimension="10_valuation",
+                as_of_date=as_of_date,
+                rejection_reason="dependency_0_basic_unverified_or_future_dated",
+            )
     pe = basic.get("pe_ttm")
     pe_basis = "ttm"
     if _missing_dimension_value(pe):
@@ -2899,7 +3914,21 @@ def _recover_valuation_snapshot(
         "pe_basis": pe_basis if not _missing_dimension_value(pe) else None,
     }
     if not any(not _missing_dimension_value(value) for value in projected.values()):
+        if as_of_date is not None:
+            return _reject_historical_recovery(
+                snapshot,
+                dimension="10_valuation",
+                as_of_date=as_of_date,
+                rejection_reason="dependency_0_basic_no_valuation_fields",
+            )
         return snapshot
+    if as_of_date is not None and _missing_dimension_value(projected["pe"]) and _missing_dimension_value(projected["pb"]):
+        return _reject_historical_recovery(
+            snapshot,
+            dimension="10_valuation",
+            as_of_date=as_of_date,
+            rejection_reason="dependency_0_basic_missing_pe_and_pb",
+        )
     dependency_source = {
         "skill": "uzi_dependency_recovery",
         "vendor": "Agent OS",
@@ -2919,13 +3948,39 @@ def _recover_valuation_snapshot(
             }
         ],
     }
-    return _merge_recovered_fields(
+    merged = _merge_recovered_fields(
         snapshot,
         recovery=recovery,
         projected=projected,
         partial_reason="uzi_valuation_unavailable_current_fields_recovered_from_0_basic",
         force_fields={"pe", "pb"},
     )
+    if as_of_date is not None:
+        swapped = _swap_timeout_raw_result(
+            merged,
+            symbol=str(snapshot.get("symbol") or ""),
+            recovered_data={
+                key: value
+                for key, value in projected.items()
+                if not _missing_dimension_value(value)
+            },
+            recovery_source=dependency_source,
+            recovery_provider_id="dependency.0_basic",
+            extra_envelope={"_valuation_source_policy": "0_basic_dependency"},
+            always_update_source=True,
+        )
+        accepted = [
+            key for key, value in projected.items() if not _missing_dimension_value(value)
+        ]
+        receipt = _build_historical_recovery_receipt(
+            status="passed",
+            dimension="10_valuation",
+            as_of_date=as_of_date,
+            accepted_fields=accepted,
+            provider_id="dependency.0_basic",
+        )
+        return _attach_historical_recovery_receipt(swapped, receipt)
+    return merged
 
 
 def _recover_lhb_snapshot(
@@ -2934,21 +3989,67 @@ def _recover_lhb_snapshot(
     query: str,
     symbol: str | None,
     provider_registry: VendorProviderRegistry | None,
+    as_of_date: date | None = None,
+    cutoff_at: datetime | None = None,
 ) -> dict[str, Any]:
     if not symbol:
+        if as_of_date is not None:
+            return _reject_historical_recovery(
+                snapshot,
+                dimension="16_lhb",
+                as_of_date=as_of_date,
+                rejection_reason="missing_symbol",
+            )
         return snapshot
     registry = provider_registry or _default_provider_registry()
-    recovery, error_type = _run_recovery_with_deadline(
-        lambda: LHBSnapshotSkill(registry).run(query=query, symbol=symbol)
-    )
+    if as_of_date is not None:
+        recovery, error_type = _run_recovery_with_deadline(
+            lambda: LHBSnapshotSkill(registry).run(
+                query=query,
+                symbol=symbol,
+                as_of_date=as_of_date,
+                cutoff_at=cutoff_at,
+            )
+        )
+    else:
+        recovery, error_type = _run_recovery_with_deadline(
+            lambda: LHBSnapshotSkill(registry).run(query=query, symbol=symbol)
+        )
     if recovery is None:
-        return _append_recovery_failure(
+        failed = _append_recovery_failure(
             snapshot, "lhb_fallback", error_type or "ProviderError"
         )
+        if as_of_date is not None:
+            return _reject_historical_recovery(
+                failed,
+                dimension="16_lhb",
+                as_of_date=as_of_date,
+                rejection_reason=error_type or "ProviderError",
+            )
+        return failed
     recovery_facts = (
         recovery.get("facts") if isinstance(recovery.get("facts"), dict) else {}
     )
+    recovery_source = (
+        dict(recovery.get("source") or {})
+        if isinstance(recovery.get("source"), dict)
+        else {}
+    )
+    recovery_provider_id = str(
+        recovery_source.get("provider_id")
+        or recovery_source.get("source_id")
+        or "lhb_fallback"
+    )
     if str(recovery_facts.get("availability") or "").lower() != "available":
+        if as_of_date is not None:
+            return _reject_historical_recovery(
+                snapshot,
+                dimension="16_lhb",
+                as_of_date=as_of_date,
+                rejection_reason="recovery_unavailable",
+                recovery=recovery,
+                provider_id=recovery_provider_id,
+            )
         return _append_recovery_trace(snapshot, recovery)
     detail_records = [
         dict(row)
@@ -2963,21 +4064,51 @@ def _recover_lhb_snapshot(
         for row in list(recovery_facts.get("lhb_statistics") or [])
         if isinstance(row, dict)
     ]
-    records = detail_records or statistic_records
+    if as_of_date is not None:
+        if statistic_records:
+            return _reject_historical_recovery(
+                snapshot,
+                dimension="16_lhb",
+                as_of_date=as_of_date,
+                rejection_reason="lhb_statistics_live_only",
+                recovery=recovery,
+                provider_id=recovery_provider_id,
+            )
+        future_violations = _find_future_dated_paths(recovery_facts, as_of_date)
+        if future_violations:
+            return _reject_historical_recovery(
+                snapshot,
+                dimension="16_lhb",
+                as_of_date=as_of_date,
+                rejection_reason=f"future_dated_field:{future_violations[0]}",
+                recovery=recovery,
+                provider_id=recovery_provider_id,
+            )
+    # Preserve both lists in full; stock-level totals cannot replace seat records.
+    records = recovery_facts.get("lhb_records", detail_records)
     projected = {
         "lhb_count_30d": recovery_facts.get("lhb_count_30d"),
         "lhb_records": records,
-        "lhb_statistics": statistic_records,
+        "lhb_statistics": [] if as_of_date is not None else statistic_records,
         "latest_lhb_date": recovery_facts.get("latest_lhb_date"),
         "latest_historical_lhb_date": recovery_facts.get("latest_historical_lhb_date"),
         "matched_youzi": recovery_facts.get("matched_youzi") or [],
+        "matched_youzi_detail": recovery_facts.get("matched_youzi_detail") or {},
+        "matched_youzi_query_status": recovery_facts.get("matched_youzi_query_status"),
+        "inst_vs_youzi": recovery_facts.get("inst_vs_youzi"),
+        "unclassified_funds": recovery_facts.get("unclassified_funds"),
+        "lhb_unique_seat_count": recovery_facts.get("lhb_unique_seat_count"),
+        "lhb_count_basis": recovery_facts.get("lhb_count_basis"),
         "buy_top_total": recovery_facts.get("buy_top_total"),
         "sell_top_total": recovery_facts.get("sell_top_total"),
         "browser_evidence": recovery_facts.get("browser_evidence") or {},
         "observation_status": recovery_facts.get("observation_status"),
         "observation_window_days": recovery_facts.get("observation_window_days"),
+        "lhb_query_coverage": recovery_facts.get("lhb_query_coverage"),
     }
-    return _merge_recovered_fields(
+    from research_system.market_data.native_field_contracts import native_allowed_empty_fields
+
+    merged = _merge_recovered_fields(
         snapshot,
         recovery=recovery,
         projected=projected,
@@ -2987,7 +4118,35 @@ def _recover_lhb_snapshot(
             if recovery_facts.get("observation_status") == "verified_non_empty"
             else set()
         ),
+        allowed_empty_fields=set(native_allowed_empty_fields("16_lhb", {"raw": recovery_facts})),
     )
+    if as_of_date is not None:
+        swapped = _swap_timeout_raw_result(
+            merged,
+            symbol=symbol,
+            recovered_data={
+                key: merged["facts"][key]
+                for key in projected
+                if key in merged["facts"]
+            },
+            recovery_source=recovery_source,
+            recovery_provider_id=recovery_provider_id,
+            always_update_source=True,
+        )
+        accepted = [
+            key
+            for key, value in projected.items()
+            if not _missing_dimension_value(value) or key == "lhb_count_30d"
+        ]
+        receipt = _build_historical_recovery_receipt(
+            status="passed",
+            dimension="16_lhb",
+            as_of_date=as_of_date,
+            accepted_fields=accepted,
+            provider_id=recovery_provider_id,
+        )
+        return _attach_historical_recovery_receipt(swapped, receipt)
+    return merged
 
 
 def _recover_governance_snapshot(
@@ -2996,7 +4155,19 @@ def _recover_governance_snapshot(
     query: str,
     symbol: str | None,
     provider_registry: VendorProviderRegistry | None,
+    as_of_date: date | None = None,
+    cutoff_at: datetime | None = None,
 ) -> dict[str, Any]:
+    del cutoff_at
+    if as_of_date is not None:
+        # Governance fallback relies on live-only pledge/insider/overview
+        # tables without point-in-time cutoffs; fail closed in historical mode.
+        return _disable_historical_recovery(
+            snapshot,
+            dimension="11_governance",
+            as_of_date=as_of_date,
+            reason="live_only_governance_tables_not_pit_safe",
+        )
     if not symbol:
         return snapshot
     registry = provider_registry or _default_provider_registry()
@@ -3016,7 +4187,7 @@ def _recover_governance_snapshot(
         recovery.get("facts") if isinstance(recovery.get("facts"), dict) else {}
     )
     projected = {
-        "pledge": recovery_facts.get("pledge") or [],
+        "company_pledge_statistics": recovery_facts.get("company_pledge_statistics") or [],
         "insider_trades_1y": recovery_facts.get("insider_trades_1y") or [],
         "observation_status": recovery_facts.get("observation_status"),
         "source_coverage": recovery_facts.get("source_coverage") or {},
@@ -3025,6 +4196,32 @@ def _recover_governance_snapshot(
         "company_info": recovery_facts.get("info") or {},
         "banking_metrics": recovery_facts.get("banking_metrics") or {},
     }
+    from research_system.adapters.vendors.controller_pledge import sanitize_governance_pledge
+
+    # Older provider/cache payloads may still expose the pre-policy alias.
+    # Classify it before recovery so it cannot mix with a derived observation.
+    classified = sanitize_governance_pledge(recovery_facts)
+    for field in ("pledge", "actual_controller", "controller", "controller_pledge_coverage",
+                  "company_pledge_statistics", "pledge_observations"):
+        if field in classified:
+            projected[field] = classified[field]
+    controller_fields = {"pledge", "pledges", "actual_controller", "controller", "controller_pledge_coverage"}
+    current_facts = sanitize_governance_pledge(dict(snapshot.get("facts") or {}))
+    envelope = _uzi_raw_result(snapshot) or {}
+    current_native = sanitize_governance_pledge(
+        dict(envelope["data"]) if isinstance(envelope.get("data"), dict) else {}
+    )
+    if current_native.get("pledge") or current_facts.get("pledge") or not classified.get("pledge"):
+        # A lower source cannot replace a complete controller observation, nor
+        # merge its missing-coverage diagnostics into a higher source's ratio.
+        projected = {key: value for key, value in projected.items() if key not in controller_fields}
+    else:
+        # Select recovery's full identity/ratio/coverage group before the
+        # generic missing-field merge. Otherwise its valid pledge could retain
+        # the previous source's nonempty "missing" status or controller name.
+        facts = {key: value for key, value in (snapshot.get("facts") or {}).items()
+                 if key not in controller_fields}
+        snapshot = {**snapshot, "facts": facts}
     if not any(not _missing_dimension_value(value) for value in projected.values()):
         return _append_recovery_trace(snapshot, recovery)
     return _merge_recovered_fields(
@@ -3041,46 +4238,89 @@ def _recover_capital_flow_snapshot(
     query: str,
     symbol: str | None,
     provider_registry: VendorProviderRegistry | None,
+    as_of_date: date | None = None,
+    cutoff_at: datetime | None = None,
 ) -> dict[str, Any]:
-    """Recover target-stock flow without replacing the pinned UZI fetcher.
+    """Recover target-stock capital observations without replacing the pinned UZI fetcher.
 
     UZI remains the primary collector for the broad capital-flow dimension.
     When its individual-flow endpoint is empty or the native fetcher times out,
-    the ordinary provider chain fills only the target-stock flow fields.  The
+    the ordinary provider chain fills target-stock observations and their provenance. The
     untouched UZI result remains in ``_uzi_raw_result`` for parity and replay.
     """
 
     if not symbol:
+        if as_of_date is not None:
+            return _reject_historical_recovery(
+                snapshot,
+                dimension="12_capital_flow",
+                as_of_date=as_of_date,
+                rejection_reason="missing_symbol",
+            )
         return snapshot
     registry = provider_registry or _default_provider_registry()
-    # Native UZI has already attempted its AkShare capital-flow endpoint.
-    # Starting the recovery chain with AkShare again can consume the entire
-    # recovery deadline and prevent the healthy eFinance adapter from ever
-    # running.  Recovery therefore starts at the independent zero-key source.
+    # Keep the legacy fallback tail; registry policy prepends configured proxy
+    # and official TuShare sources. The skill bounds the entire chain so a slow
+    # lower source cannot discard already acquired preferred observations.
     fallback_settings = registry.settings.model_copy(deep=True)
     fallback_settings.provider_policy_overrides["capital_flow"] = (
-        "efinance_capital_flow,tushare_capital_flow"
+        "akshare_margin,efinance_capital_flow,tushare_capital_flow"
     )
     fallback_registry = VendorProviderRegistry(
         fallback_settings,
         data_sources=registry.data_sources,
     )
-    recovery, error_type = _run_recovery_with_deadline(
-        lambda: CapitalFlowSnapshotSkill(provider_registry=fallback_registry).run(
-            query=query,
-            symbol=symbol,
+    if as_of_date is not None:
+        recovery, error_type = _run_recovery_with_deadline(
+            lambda: CapitalFlowSnapshotSkill(provider_registry=fallback_registry).run(
+                query=query,
+                symbol=symbol,
+                as_of_date=as_of_date,
+                cutoff_at=cutoff_at,
+            ),
+            timeout_seconds=_uzi_per_fetcher_timeout_seconds("capital_flow"),
         )
-    )
+    else:
+        recovery, error_type = _run_recovery_with_deadline(
+            lambda: CapitalFlowSnapshotSkill(provider_registry=fallback_registry).run(
+                query=query,
+                symbol=symbol,
+            ),
+            timeout_seconds=_uzi_per_fetcher_timeout_seconds("capital_flow"),
+        )
     if recovery is None:
-        return _append_recovery_failure(
+        failed = _append_recovery_failure(
             snapshot,
             "capital_flow_fallback",
             error_type or "ProviderError",
         )
+        if as_of_date is not None:
+            return _reject_historical_recovery(
+                failed,
+                dimension="12_capital_flow",
+                as_of_date=as_of_date,
+                rejection_reason=error_type or "ProviderError",
+            )
+        return failed
     recovery_facts = (
         recovery.get("facts") if isinstance(recovery.get("facts"), dict) else {}
     )
+    recovery_source = dict(recovery.get("source") or {})
+    recovery_provider_id = str(
+        recovery_source.get("provider_id")
+        or recovery_source.get("source_id")
+        or "capital_flow_fallback"
+    )
     if str(recovery_facts.get("availability") or "").lower() != "available":
+        if as_of_date is not None:
+            return _reject_historical_recovery(
+                snapshot,
+                dimension="12_capital_flow",
+                as_of_date=as_of_date,
+                rejection_reason="recovery_unavailable",
+                recovery=recovery,
+                provider_id=recovery_provider_id,
+            )
         failed = dict(snapshot)
         failed["source_trace"] = [
             *list(snapshot.get("source_trace") or []),
@@ -3096,32 +4336,106 @@ def _recover_capital_flow_snapshot(
         "main_fund_flow_20d",
         "main_20d",
         "main_5d",
+        "main_flow_coverage",
         "main_flow_rank",
         "main_flow_rank_status",
+        "money_flow",
+        "northbound",
+        "margin",
+        "margin_recent",
+        "margin_trend",
+        "margin_trend_details",
+        "margin_coverage",
+        "holder_count_history",
+        "holder_count_quarterly",
+        "holder_count_coverage",
+        "shareholder_counts",
+        "holders_trend",
+        "holders_trend_basis",
+        "institutional_history",
+        "institutional_fund_holdings",
+        "capital_flow_coverage",
+        "query_window",
+        "northbound_top10",
+        "northbound_custody_holdings",
+        "top10_float_holders",
+        "block_trades_recent",
+        "unlock_recent",
+        "unlock_announced_schedule",
     )
+    if as_of_date is not None:
+        if str(recovery_facts.get("source_mode") or "") == "quote_snapshot_fallback":
+            return _reject_historical_recovery(
+                snapshot,
+                dimension="12_capital_flow",
+                as_of_date=as_of_date,
+                rejection_reason="quote_snapshot_fallback_not_pit_safe",
+                recovery=recovery,
+                provider_id=recovery_provider_id,
+            )
+        future_violations = _find_future_dated_paths(recovery_facts, as_of_date)
+        if future_violations:
+            return _reject_historical_recovery(
+                snapshot,
+                dimension="12_capital_flow",
+                as_of_date=as_of_date,
+                rejection_reason=f"future_dated_field:{future_violations[0]}",
+                recovery=recovery,
+                provider_id=recovery_provider_id,
+            )
+        q_window = recovery_facts.get("query_window")
+        if not isinstance(q_window, Mapping):
+            return _reject_historical_recovery(
+                snapshot,
+                dimension="12_capital_flow",
+                as_of_date=as_of_date,
+                rejection_reason="missing_historical_query_window",
+                recovery=recovery,
+                provider_id=recovery_provider_id,
+            )
+        q_end = _parse_recovery_date(q_window.get("end"))
+        if q_end is None or q_end > as_of_date:
+            return _reject_historical_recovery(
+                snapshot,
+                dimension="12_capital_flow",
+                as_of_date=as_of_date,
+                rejection_reason="query_window_end_invalid_or_future",
+                recovery=recovery,
+                provider_id=recovery_provider_id,
+            )
     facts = dict(snapshot.get("facts") or {})
+    accepted_fields: list[str] = []
     for field in recovered_fields:
         if field in recovery_facts:
             facts[field] = recovery_facts[field]
+            if not _missing_dimension_value(recovery_facts[field]):
+                accepted_fields.append(field)
     facts["availability"] = "available"
 
     raw_result = facts.get("_uzi_raw_result")
     raw_data = raw_result.get("data") if isinstance(raw_result, dict) else None
     uzi_has_other_data = bool(raw_data) if isinstance(raw_data, dict) else False
-    recovery_source = dict(recovery.get("source") or {})
-    recovery_provider_id = str(
-        recovery_source.get("provider_id") or "capital_flow_fallback"
-    )
+    if not uzi_has_other_data:
+        # The scoped route starts with a deliberate empty/skipped envelope.
+        # Keep it for audit, but validate and persist the successful recovery
+        # as the effective observation instead of inheriting its error flag.
+        facts["_uzi_recovery_original_result"] = raw_result
+        facts["_uzi_raw_result"] = {
+            "ticker": symbol,
+            "data": {key: recovery_facts[key] for key in recovered_fields if key in recovery_facts},
+            "source": recovery_provider_id, "_source": recovery_source, "fallback": True,
+        }
 
     recovered = dict(snapshot)
     recovered.update(
         {
             "facts": facts,
+            **({"source": recovery_source, "primary_source": recovery_source} if not uzi_has_other_data else {}),
             "quality_status": "available" if uzi_has_other_data else "degraded",
             "degraded": not uzi_has_other_data,
             "degrade_reason": None
             if uzi_has_other_data
-            else "uzi_capital_flow_unavailable_core_flow_recovered",
+            else "uzi_capital_flow_observations_recovered",
             "missing_fields": []
             if uzi_has_other_data
             else ["capital_flow.uzi_extended_fields"],
@@ -3130,10 +4444,11 @@ def _recover_capital_flow_snapshot(
             "field_sources": {
                 **dict(snapshot.get("field_sources") or {}),
                 **{
-                    field: recovery_provider_id
-                    for field in recovered_fields
-                    if field in recovery_facts
+                    field: (recovery.get("field_sources") or {}).get(field, recovery_provider_id)
+                    for field in recovered_fields if field in recovery_facts
                 },
+                **{path: source for path, source in (recovery.get("field_sources") or {}).items()
+                   if path.split(".")[0] in recovered_fields},
             },
             "source_trace": [
                 *list(snapshot.get("source_trace") or []),
@@ -3141,6 +4456,15 @@ def _recover_capital_flow_snapshot(
             ],
         }
     )
+    if as_of_date is not None:
+        receipt = _build_historical_recovery_receipt(
+            status="passed",
+            dimension="12_capital_flow",
+            as_of_date=as_of_date,
+            accepted_fields=accepted_fields,
+            provider_id=recovery_provider_id,
+        )
+        return _attach_historical_recovery_receipt(recovered, receipt)
     return recovered
 
 
@@ -3267,13 +4591,16 @@ def _merge_recovered_fields(
     projected: dict[str, Any],
     partial_reason: str,
     force_fields: set[str] | None = None,
+    allowed_empty_fields: set[str] | None = None,
 ) -> dict[str, Any]:
     facts = dict(snapshot.get("facts") or {})
     changed_fields: list[str] = []
     forced = force_fields or set()
     for field, value in projected.items():
         current = facts.get(field)
-        if field in forced and not _missing_dimension_value(value) and current != value:
+        if field in (allowed_empty_fields or ()) and (field not in facts or current != value):
+            merged, changed = value, True
+        elif field in forced and not _missing_dimension_value(value) and current != value:
             merged, changed = value, True
         else:
             merged, changed = _merge_missing_values(current, value)
@@ -3322,6 +4649,8 @@ def _merge_recovered_fields(
 
 
 def _dimension_observations(snapshot: dict[str, Any]) -> dict[str, Any]:
+    from research_system.market_data.native_field_contracts import native_empty_value
+
     raw = _uzi_raw_result(snapshot) or {}
     observations = (
         dict(raw.get("data") or {}) if isinstance(raw.get("data"), dict) else {}
@@ -3330,9 +4659,8 @@ def _dimension_observations(snapshot: dict[str, Any]) -> dict[str, Any]:
     for field, value in facts.items():
         if field.startswith("_") or field in {"availability", "data_gap", "message"}:
             continue
-        merged, changed = _merge_missing_values(observations.get(field), value)
-        if changed:
-            observations[field] = merged
+        if field not in observations or native_empty_value(observations[field]):
+            observations[field] = value
     return observations
 
 
@@ -4387,6 +5715,16 @@ def _recovery_summary(
 
 def _normalize_snapshot_quality(snapshot: dict[str, Any]) -> dict[str, Any]:
     """Promote source quality to a stable per-dimension contract."""
+
+    if str(snapshot.get("snapshot_type") or "") in _UZI_FETCHER_BY_SNAPSHOT_TYPE:
+        normalized = _apply_dimension_quality_contract(snapshot)
+        normalized["scope"] = (
+            "symbol" if str(normalized.get("symbol") or "").strip()
+            else "sector" if normalized.get("sector") or normalized.get("snapshot_type") in {"macro", "industry", "policy"}
+            else "symbol"
+        )
+        normalized["data_period"] = str(normalized.get("data_period") or normalized.get("snapshot_date") or "") or None
+        return normalized
 
     normalized = dict(snapshot)
     facts = (

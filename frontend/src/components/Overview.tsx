@@ -47,11 +47,12 @@ type OverviewProps = {
 }
 
 const chartTooltipStyle = {
-  background: '#101c19',
-  border: '1px solid rgba(148, 180, 169, 0.18)',
-  borderRadius: '8px',
-  color: '#eaf4f0',
+  background: 'var(--surface-solid)',
+  border: '1px solid var(--border-strong)',
+  borderRadius: '10px',
+  color: 'var(--text)',
   fontSize: '12px',
+  boxShadow: 'var(--shadow-sm)',
 }
 
 export function Overview({ onSubmit, onOpenWorkbench, onOpenRuns, onOpenRun }: OverviewProps) {
@@ -90,7 +91,7 @@ export function Overview({ onSubmit, onOpenWorkbench, onOpenRuns, onOpenRun }: O
         <div className="overview-hero-copy">
           <div className="eyebrow-line"><CalendarDays size={14} />{today}</div>
           <h1>今天想研究什么？</h1>
-          <p>问题会直接提交到 `/api/v1/runs`，候选与板块信号则读取 DomainPack 声明的 Agent OS Dashboard。</p>
+          <p>输入研究问题快速启动分析，实时查看筛选候选与板块信号。</p>
           <ResearchComposer onSubmit={onSubmit} running={submitting} />
         </div>
         <aside className="daily-focus-card">

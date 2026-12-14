@@ -1432,6 +1432,141 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
             ["panel.signal_distribution.bearish.unavailable"],
         )
 
+    def test_portfolio_stock_concurrency_runs_in_parallel_and_preserves_order(self) -> None:
+        from threading import Barrier
+        from time import sleep
+        from unittest.mock import patch
+
+        from domain_packs.finance_ashare.subagents.uzi_392_analysis import (
+            execute_native_analysis,
+        )
+
+        provider = _LiteAgentProvider()
+        provider.settings = SimpleNamespace(
+            uzi_llm_max_concurrency=4,
+            uzi_portfolio_stock_concurrency=3,
+        )
+        barrier = Barrier(3, timeout=2.0)
+
+        def fake_execute_symbol(_rows, symbol, **_kwargs):
+            barrier.wait()
+            if symbol == "000858":
+                sleep(0.03)
+            return {
+                "symbol": symbol,
+                "report_allowed": True,
+                "quality_status": "available",
+                "self_review": {"critical_count": 0, "warning_count": 0},
+                "recovery_history": [],
+            }
+
+        with patch(
+            "domain_packs.finance_ashare.subagents.uzi_392_analysis._execute_symbol",
+            side_effect=fake_execute_symbol,
+        ):
+            content = execute_native_analysis(
+                [],
+                ["600519", "000858", "600809"],
+                profile="lite",
+                llm_provider=provider,
+            )
+
+        self.assertEqual(
+            [row["symbol"] for row in content["results"]],
+            ["600519", "000858", "600809"],
+        )
+
+    def test_main_agent_compact_synthesis_facts_retains_all_portfolio_results(self) -> None:
+        from research_system.runtime.core.main_agent import MainAgent
+
+        results = [
+            {
+                "symbol": f"68800{idx}.SH",
+                "report_allowed": idx < 3,
+                "quality_status": "available" if idx < 3 else "quality_gate_blocked",
+                "raw": {"ticker": f"68800{idx}.SH", "dimensions": {"0_basic": {"data": {"name": f"标的{idx}", "industry": "半导体设备"}}}, "huge_blob": "x" * 20_000},
+                "synthesis": {"name": f"标的{idx}", "overall_score": 60.0 + idx, "verdict_label": "观望偏多"},
+                "self_review": {"critical_count": 0 if idx < 3 else 1},
+            }
+            for idx in range(10)
+        ]
+        compacted = MainAgent._compact_synthesis_facts(
+            {
+                "delivery_type": "uzi_portfolio_3_9_4",
+                "evidence": [{"id": i, "title": f"ev-{i}", "huge": "z" * 4000} for i in range(40)],
+                "assessment": {
+                    "summary": "s",
+                    "status": "completed",
+                    "factors": [{"title": f"fac-{i}", "payload": "p" * 4000} for i in range(25)],
+                    "failed": [{"ticker": f"30000{i}.SZ", "reason": "gap", "trace": "t" * 4000} for i in range(10)],
+                },
+            },
+            [
+                {"artifact_type": "stock_snapshot_bundle", "content": {"huge": "y" * 50_000}},
+                {"artifact_id": "a1", "artifact_type": "uzi_native_analysis", "content": {"results": results, "report_allowed": False}},
+            ],
+        )
+        self.assertEqual(len(compacted["portfolio_constituent_results"]), 10)
+        native_rows = compacted["active_board_artifacts"][0]["content"]["results"]
+        self.assertEqual(len(native_rows), 10)
+        self.assertEqual(sum(1 for r in native_rows if r["report_allowed"]), 3)
+        self.assertEqual(native_rows[0]["industry"], "半导体设备")
+        self.assertEqual(len(compacted["report"]["evidence"]), 13)
+        self.assertLess(len(json.dumps(compacted, ensure_ascii=False)), 20_000)
+
+    def test_artifact_board_and_agent_os_report_artifacts_skip_heavy_snapshots(self) -> None:
+        from research_system.runtime.agent_os import AgentOS
+        from research_system.runtime.core.artifact_board import ArtifactBoard
+        from research_system.runtime.platform.settings import Settings
+        from research_system.schemas.artifacts import ArtifactProducer, ArtifactRecord
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_id = "01M9TESTREPORTFAST00000000"
+            board_path = root / "runs" / run_id / "artifact_board.jsonl"
+            board = ArtifactBoard(board_path)
+            prod = ArtifactProducer(executor="test", capability="test", domain_id="finance_ashare")
+            board.add_many([
+                ArtifactRecord(artifact_id="a1", artifact_type="snapshot", run_id=run_id, thread_id="t1", request_id="r1", producer=prod, content={"big": "x" * 20000}),
+                ArtifactRecord(
+                    artifact_id="a2",
+                    artifact_type="stock_snapshot_bundle",
+                    run_id=run_id,
+                    thread_id="t1",
+                    request_id="r1",
+                    producer=prod,
+                    content={
+                        "snapshots": [{"big": "y" * 80000}],
+                        "collection": {"data_source_mode": "bundle_only", "as_of_date": "2026-11-29"},
+                    },
+                ),
+                ArtifactRecord(
+                    artifact_id="a3",
+                    artifact_type="uzi_native_analysis",
+                    run_id=run_id,
+                    thread_id="t1",
+                    request_id="r1",
+                    producer=prod,
+                    content={"results": [{"symbol": "688072.SH", "raw": {"dimensions": {"0_basic": {"data": {"industry": "半导体设备"}}}}}]},
+                ),
+                ArtifactRecord(artifact_id="a4", artifact_type="research_report", run_id=run_id, thread_id="t1", request_id="r1", producer=prod, content={"report_allowed": True}),
+            ])
+            bundle_hdr = board.read_bundle_collection_header(thread_id=None)
+            self.assertIsNotNone(bundle_hdr)
+            self.assertEqual(bundle_hdr["content"]["collection"]["as_of_date"], "2026-11-29")
+            repo_settings = Settings.from_env(repo_root=Path(__file__).resolve().parents[1]).model_copy(
+                update={"workspace_root": root, "runs_root": root / "runs", "reports_root": root / "reports", "memory_root": root / "memory"}
+            )
+            os_inst = AgentOS(repo_settings)
+            rows = os_inst.report_artifacts(run_id)
+            types = {row["artifact_type"]: row for row in rows}
+            self.assertNotIn("snapshot", types)
+            self.assertEqual(types["stock_snapshot_bundle"]["content"]["collection"]["data_source_mode"], "bundle_only")
+            self.assertEqual(
+                types["uzi_native_analysis"]["content"]["results"][0]["raw"]["dimensions"]["0_basic"]["data"]["industry"],
+                "半导体设备",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

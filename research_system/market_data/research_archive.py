@@ -16,6 +16,7 @@ from io import BytesIO
 from itertools import zip_longest
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from threading import Lock
 from time import monotonic
 from typing import Any
 from urllib.parse import urljoin, urlparse
@@ -201,6 +202,42 @@ class ResearchDocumentStore:
             os.replace(temporary_path, destination)
         return digest, str(destination.resolve())
 
+    def _url_index_path(self, url: str) -> Path:
+        digest = hashlib.sha256(str(url).strip().encode("utf-8")).hexdigest()
+        return self.root / "_url_index" / digest[:2] / f"{digest}.json"
+
+    def lookup_immutable_url(self, url: str) -> dict[str, Any] | None:
+        path = self._url_index_path(url)
+        if not path.exists():
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            return None
+        if not isinstance(data, dict):
+            return None
+        if data.get("publication_time_basis") == "observed_upper_bound":
+            return None
+        return data
+
+    def index_immutable_url(self, *, url: str, record: dict[str, Any]) -> None:
+        if (
+            record.get("publication_time_basis") == "observed_upper_bound"
+            or not record.get("publisher_published_at")
+            or record.get("version_proven") is not True
+        ):
+            return
+        path = self._url_index_path(url)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(
+            dir=path.parent, delete=False, mode="w", encoding="utf-8"
+        ) as temporary:
+            json.dump(record, temporary, ensure_ascii=False, sort_keys=True)
+            temporary.flush()
+            os.fsync(temporary.fileno())
+            temporary_path = Path(temporary.name)
+        os.replace(temporary_path, path)
+
 
 def _html_document_body(soup: BeautifulSoup, url: str):
     """Select one document, shared by text and attachment extraction.
@@ -245,6 +282,10 @@ class ResearchArchiveCollector:
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self._cninfo_org_ids: dict[str, str] | None = None
         self.browser_adapter = browser_adapter
+        self._official_search_lock = Lock()
+        self._official_search_consecutive_failures = 0
+        self._official_search_circuit_open = False
+        self._macro_official_search_cache: dict[str, tuple[list[ArchiveCandidate], dict[str, Any]]] = {}
 
     def collect(
         self,
@@ -310,28 +351,66 @@ class ResearchArchiveCollector:
                 cancellation is not None and cancellation.is_set()
             ) or monotonic() >= deadline:
                 break
+            if source == "official_archive_search" and self.search is None:
+                macro_date_key = cutoff_at.date().isoformat() if dimension == "3_macro" else None
+                with self._official_search_lock:
+                    if macro_date_key is not None and macro_date_key in self._macro_official_search_cache:
+                        cached_rows, cached_attempt = self._macro_official_search_cache[macro_date_key]
+                        rows = list(cached_rows)
+                        candidates.extend(rows)
+                        candidate_groups.append(rows)
+                        attempts.append(dict(cached_attempt))
+                        continue
+                    if self._official_search_circuit_open:
+                        attempts.append(
+                            {
+                                "source": source,
+                                "stage": "discovery",
+                                "status": "skipped",
+                                "reason": "official_search_circuit_open",
+                                "http_status": None,
+                                "retryable": True,
+                            }
+                        )
+                        continue
             try:
                 rows = discover()
                 candidates.extend(rows)
                 candidate_groups.append(rows)
-                attempts.append(
-                    {
-                        "source": source,
-                        "stage": "discovery",
-                        "status": "completed",
-                        "candidate_count": len(rows),
-                    }
-                )
+                attempt_record = {
+                    "source": source,
+                    "stage": "discovery",
+                    "status": "completed",
+                    "candidate_count": len(rows),
+                }
+                attempts.append(attempt_record)
+                if source == "official_archive_search" and self.search is None:
+                    with self._official_search_lock:
+                        self._official_search_consecutive_failures = 0
+                        if dimension == "3_macro":
+                            self._macro_official_search_cache[cutoff_at.date().isoformat()] = (
+                                list(rows),
+                                dict(attempt_record),
+                            )
             except Exception as exc:  # noqa: BLE001 - source failures are isolated and disclosed
-                attempts.append(
-                    {
-                        "source": source,
-                        "stage": "discovery",
-                        "status": "failed",
-                        **_error_details(exc),
-                        "retryable": True,
-                    }
-                )
+                attempt_record = {
+                    "source": source,
+                    "stage": "discovery",
+                    "status": "failed",
+                    **_error_details(exc),
+                    "retryable": True,
+                }
+                attempts.append(attempt_record)
+                if source == "official_archive_search" and self.search is None:
+                    with self._official_search_lock:
+                        self._official_search_consecutive_failures += 1
+                        if self._official_search_consecutive_failures >= 3:
+                            self._official_search_circuit_open = True
+                        if dimension == "3_macro":
+                            self._macro_official_search_cache[cutoff_at.date().isoformat()] = (
+                                [],
+                                dict(attempt_record),
+                            )
 
         evidence: list[EvidenceInput] = []
         if requested_urls:
@@ -453,6 +532,122 @@ class ResearchArchiveCollector:
             "unrecoverable": False,  # discovery misses do not prove universal absence
         }
 
+    def _try_reuse_immutable_url(
+        self,
+        *,
+        candidate: ArchiveCandidate,
+        dimension: str,
+        cutoff_at: datetime,
+        observed: datetime,
+        symbol: str,
+        subject: str,
+        subject_terms: tuple[str, ...],
+    ) -> EvidenceInput | None:
+        cached = self.store.lookup_immutable_url(candidate.url)
+        if not isinstance(cached, dict):
+            return None
+        if (
+            candidate.immutable_attachment is not True
+            or cached.get("immutable_attachment") is not True
+            or cached.get("mime_type") != "application/pdf"
+            or cached.get("publication_time_basis") == "observed_upper_bound"
+            or cached.get("version_proven") is not True
+        ):
+            return None
+        pub_raw = str(cached.get("publisher_published_at") or "").strip()
+        if not pub_raw:
+            return None
+        try:
+            published = datetime.fromisoformat(pub_raw)
+        except ValueError:
+            return None
+        if published.tzinfo is None:
+            published = published.replace(tzinfo=timezone.utc)
+        if published > cutoff_at:
+            return None
+        mod_raw = str(cached.get("publisher_modified_at") or "").strip()
+        if mod_raw:
+            try:
+                modified = datetime.fromisoformat(mod_raw)
+            except ValueError:
+                return None
+            if modified.tzinfo is None:
+                modified = modified.replace(tzinfo=timezone.utc)
+            if modified > cutoff_at:
+                return None
+        digest = str(cached.get("content_hash") or "").strip()
+        content_ref = Path(str(cached.get("content_ref") or ""))
+        if not digest or not content_ref.is_file():
+            return None
+        try:
+            if hashlib.sha256(content_ref.read_bytes()).hexdigest() != digest:
+                return None
+        except OSError:
+            return None
+        text_binding = cached.get("text_extraction")
+        if not isinstance(text_binding, dict):
+            return None
+        text_ref = Path(str(text_binding.get("text_content_ref") or ""))
+        expected_text_hash = str(text_binding.get("text_content_hash") or "")
+        if not expected_text_hash or not text_ref.is_file():
+            return None
+        try:
+            text_bytes = text_ref.read_bytes()
+            if hashlib.sha256(text_bytes).hexdigest() != expected_text_hash:
+                return None
+            full_text = text_bytes.decode("utf-8")
+        except (OSError, UnicodeDecodeError):
+            return None
+        reuse_candidate = (
+            candidate
+            if candidate.title
+            else ArchiveCandidate(**{**candidate.__dict__, "title": str(cached.get("title") or "")})
+        )
+        relevance = _relevance_basis(
+            full_text,
+            reuse_candidate,
+            dimension=dimension,
+            symbol=symbol,
+            subject=subject,
+            subject_terms=subject_terms,
+        )
+        reconstruction = observed > cutoff_at
+        document_id = str(cached.get("publisher_document_id") or "")
+        proof_basis = str(cached.get("proof_basis") or "publisher_document_id_and_dated_attachment")
+        return EvidenceInput(
+            provider=urlparse(candidate.url).hostname or "official_archive",
+            source_url=candidate.url,
+            source_kind="research_document",
+            title=reuse_candidate.title[:512] or document_id,
+            mime_type=str(cached.get("mime_type") or "application/pdf"),
+            content_hash=digest,
+            content_ref=str(content_ref),
+            inline_content=str(cached.get("inline_content") or ""),
+            published_at=published,
+            observed_at=observed,
+            grade=EvidenceGrade.B if reconstruction else EvidenceGrade.A,
+            immutable_proof=True,
+            metadata={
+                "archive_version": ARCHIVE_VERSION,
+                "text_extraction": dict(text_binding),
+                "dimension": dimension,
+                "evidence_mode": "public_archive_reconstruction"
+                if reconstruction
+                else "contemporaneous_archive",
+                "proof_basis": proof_basis if reconstruction else "captured_before_cutoff",
+                "publisher_document_id": document_id,
+                "listing_url": cached.get("listing_url") or candidate.listing_url,
+                "listing_hash": cached.get("listing_hash") or candidate.listing_hash,
+                "publisher_modified_at": mod_raw or None,
+                "publisher_published_at": published.isoformat(),
+                "pre_download_reused": True,
+                "field_paths": ["$research"],
+                "purpose": "research_context",
+                "research_completion": "not_assessed",
+                "relevance": relevance,
+            },
+        )
+
     def archive(
         self,
         candidate: ArchiveCandidate,
@@ -468,6 +663,17 @@ class ResearchArchiveCollector:
         observed = self.clock().astimezone(timezone.utc)
         _check_url(candidate.url, dimension)
         _check_document_url(candidate.url)
+        reused = self._try_reuse_immutable_url(
+            candidate=candidate,
+            dimension=dimension,
+            cutoff_at=cutoff_at,
+            observed=observed,
+            symbol=symbol,
+            subject=subject,
+            subject_terms=subject_terms,
+        )
+        if reused is not None:
+            return reused
         deadline = min(deadline or float("inf"), monotonic() + 35)
         response = self.http.get(
             candidate.url, timeout=(10, 25), stream=True, allow_redirects=False
@@ -638,6 +844,35 @@ class ResearchArchiveCollector:
             excerpt, text_binding = archive_text(self.store, text, source_hash=digest, extraction=extraction)
         except ResearchTextError as exc:
             raise ArchiveEvidenceError(exc.code, exc.code) from None
+        if (
+            suffix == "pdf"
+            and candidate.immutable_attachment is True
+            and bool(candidate.listing_hash)
+            and publication_metadata.get("publication_time_basis") != "observed_upper_bound"
+            and version_proven
+        ):
+            published_utc = published if published.tzinfo else published.replace(tzinfo=timezone.utc)
+            self.store.index_immutable_url(
+                url=candidate.url,
+                record={
+                    "url": candidate.url,
+                    "title": candidate.title[:512] or document_id,
+                    "mime_type": mime,
+                    "immutable_attachment": True,
+                    "content_hash": digest,
+                    "content_ref": ref,
+                    "inline_content": excerpt,
+                    "text_extraction": text_binding,
+                    "publisher_document_id": document_id,
+                    "listing_url": candidate.listing_url,
+                    "listing_hash": candidate.listing_hash,
+                    "publisher_published_at": published_utc.isoformat(),
+                    "publisher_modified_at": modified.isoformat() if modified else None,
+                    "publication_time_basis": "publisher_published_at",
+                    "proof_basis": proof_basis,
+                    "version_proven": True,
+                },
+            )
         return EvidenceInput(
             provider=urlparse(candidate.url).hostname or "official_archive",
             source_url=candidate.url,

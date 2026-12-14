@@ -515,6 +515,79 @@ class UziQualitativeDeepDiveTests(unittest.TestCase):
         self.assertIn("UZI_REPAIR_FEEDBACK=", provider.user_prompts["B · Industry-Events"][1])
         self.assertNotIn("UZI_REPAIR_FEEDBACK=", provider.user_prompts["A · Macro-Policy"][0])
 
+    def test_qualitative_ungrounded_url_feedback_carries_invalid_and_allowed_urls(self) -> None:
+        from domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive import (
+            QualitativeDimension,
+            QualitativeEvidence,
+            QualitativeGroupResult,
+            _validate_group,
+        )
+        from domain_packs.finance_ashare.subagents.uzi_llm_support import (
+            UziQualitativeValidationError,
+        )
+
+        group = QualitativeGroupResult(
+            agent_reviewed=True,
+            group_label="A · Macro-Policy",
+            dimensions=[
+                QualitativeDimension(
+                    dimension_id="3_macro",
+                    evidence=[
+                        QualitativeEvidence(url="https://valid.test/macro", source="官方", retrieved_at="2026-08-01", finding="f1"),
+                        QualitativeEvidence(url="https://valid.test/macro", source="官方", retrieved_at="2026-08-01", finding="f2"),
+                    ],
+                    conclusion="c1",
+                ),
+                QualitativeDimension(
+                    dimension_id="13_policy",
+                    evidence=[
+                        QualitativeEvidence(url="https://wrong.test/hallucinated", source="网传", retrieved_at="2026-08-01", finding="f3"),
+                        QualitativeEvidence(url="https://valid.test/policy", source="官方", retrieved_at="2026-08-01", finding="f4"),
+                    ],
+                    conclusion="c2",
+                ),
+            ],
+        )
+        bundle = {
+            "3_macro": {"allowed_urls": ["https://valid.test/macro"]},
+            "13_policy": {"allowed_urls": ["https://valid.test/policy"]},
+        }
+        with self.assertRaises(UziQualitativeValidationError) as ctx:
+            _validate_group(group, ("3_macro", "13_policy"), bundle)
+        self.assertEqual(ctx.exception.code, "qualitative_ungrounded_url")
+        self.assertIn("https://wrong.test/hallucinated", ctx.exception.detail or "")
+        self.assertIn("https://valid.test/policy", ctx.exception.detail or "")
+
+    def test_compact_frozen_reader_hints_prioritizes_catalog_and_inlines_short_docs(self) -> None:
+        from domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive import _compact_frozen_reader_hints
+        from research_system.runtime.providers.frozen_documents import FrozenDocuments
+
+        corpus = FrozenDocuments(
+            [
+                ("snapshot[0].kline", {"close": 100}),
+                ("stock_document[0].年报", "长年报正文" * 2000),
+                ("evidence.3_macro", {"summary": "PMI 回升", "allowed_urls": ["https://valid.test/macro"]}),
+                ("company_context", {"symbol": "688012.SH", "name": "中微公司"}),
+            ],
+            input_hash="h1",
+        )
+        hints = _compact_frozen_reader_hints(
+            corpus,
+            {"3_macro": {"allowed_urls": ["https://valid.test/macro"]}},
+        )
+        assert "FROZEN_CATALOG_INDEX=" in hints
+        assert "FROZEN_INLINE_SHORT_DOCS=" in hints
+        catalog_line = [l for l in hints.splitlines() if l.startswith("FROZEN_CATALOG_INDEX=")][0]
+        catalog = json.loads(catalog_line.split("=", 1)[1])
+        labels = [row["label"] for row in catalog]
+        self.assertEqual(
+            labels,
+            ["company_context", "evidence.3_macro", "stock_document[0].年报", "snapshot[0].kline"],
+        )
+        inline_line = [l for l in hints.splitlines() if l.startswith("FROZEN_INLINE_SHORT_DOCS=")][0]
+        inline_docs = json.loads(inline_line.split("=", 1)[1])
+        self.assertEqual([row["label"] for row in inline_docs], ["company_context", "evidence.3_macro"])
+
 
 if __name__ == "__main__":
     unittest.main()

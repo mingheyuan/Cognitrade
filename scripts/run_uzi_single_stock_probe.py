@@ -444,6 +444,7 @@ def run_freeze(
         "as_of_date": as_of.isoformat(),
         "report_kind": "single_stock",
         "workflow_pins": {"research_profile": "medium", "agent_workflow_mode": "full"},
+        "include_snapshots": True,
     }
     writer.write("manifest-request", request)
     manifest = api("POST", DATA + "/report-manifests", request)

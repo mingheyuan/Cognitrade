@@ -87,6 +87,7 @@ def render_uzi_native_html(
     artifacts: Iterable[dict[str, Any]],
     *,
     run_id: str,
+    symbol: str | None = None,
 ) -> RenderedUziReport:
     """Render the exact UZI single, versus or portfolio presentation."""
 
@@ -99,6 +100,55 @@ def render_uzi_native_html(
     if report.get("report_allowed") is not True:
         raise ReportArtifactMissingError("UZI critical 质量门未通过")
     delivery_type = str(report.get("delivery_type") or "")
+    requested_symbol = str(symbol or "").strip()
+    if requested_symbol:
+        if delivery_type not in {"uzi_native_3_9_4", "uzi_versus_3_9_4", "uzi_portfolio_3_9_4"}:
+            raise ReportArtifactMissingError("该运行不是 UZI 3.9.4 原生报告")
+        native_content = _record(native_artifact.get("content"))
+        target_key = ticker_identity(requested_symbol)
+        matched = next(
+            (
+                dict(row)
+                for row in list(native_content.get("results") or [])
+                if isinstance(row, dict)
+                and row.get("report_allowed") is True
+                and (
+                    (target_key and target_key in {
+                        ticker_identity(row.get("symbol")),
+                        ticker_identity(_record(row.get("raw")).get("ticker")),
+                    })
+                    or requested_symbol.upper() in {
+                        str(row.get("symbol") or "").strip().upper(),
+                        str(_record(row.get("raw")).get("ticker") or "").strip().upper(),
+                    }
+                )
+            ),
+            None,
+        )
+        if matched is None:
+            raise ReportArtifactMissingError(f"未找到通过质量门的标的报告：{requested_symbol}")
+        single_native = {
+            **native_content,
+            "results": [matched],
+            "report_allowed": True,
+        }
+        segmental_model, segmental_validation = _validated_segmental(rows)
+        try:
+            html_document, resolved_symbol = render_exact_uzi_392_report(
+                single_native,
+                segmental_model=segmental_model,
+                segmental_validation=segmental_validation,
+            )
+        except UziNativeQualityGateError as exc:
+            raise ReportArtifactMissingError(str(exc)) from exc
+        html_document = _historical_report_disclosure(html_document, rows, native_artifact)
+        safe_symbol = re.sub(r"[^A-Za-z0-9._-]", "-", resolved_symbol).strip("-") or "unknown"
+        return RenderedUziReport(
+            html=html_document,
+            filename_stem=f"uzi-report-{safe_symbol}-{run_id}",
+            symbol=resolved_symbol,
+            source_artifact_ids=_source_artifact_ids(rows),
+        )
     if delivery_type == "uzi_versus_3_9_4":
         rendered = _render_uzi_versus(
             rows,
@@ -271,6 +321,36 @@ def _render_uzi_portfolio(
     if not metrics:
         raise ReportArtifactMissingError("UZI --portfolio 没有与持仓匹配的可用成分")
     health = portfolio_runner._portfolio_health(metrics)
+    covered_weight = sum(float(row.get("_weight") or 0.0) for row in metrics)
+    total_holdings = len(normalized_holdings)
+    coverage_notice = ""
+    if len(metrics) < total_holdings and 0.0 < covered_weight < 0.999:
+        raw_weighted = health.get("weighted_score", 0)
+        valid = [row for row in metrics if row.get("overall_score") is not None]
+        if valid:
+            norm_score = round(
+                sum(float(row["overall_score"]) * float(row.get("_weight") or 0.0) for row in valid)
+                / covered_weight,
+                1,
+            )
+            max_weight = float(health.get("max_weight") or 0.0)
+            n_industries = int(health.get("n_industries") or 0)
+            if norm_score >= 70 and max_weight < 0.40 and n_industries >= 3:
+                verdict = "🟢 健康 · 加权分高 · 分散度好"
+            elif norm_score >= 55:
+                verdict = "🟡 一般 · 有改善空间"
+            else:
+                verdict = "🔴 风险 · 加权分偏低或过度集中"
+            health = {**health, "weighted_score": norm_score, "verdict": verdict}
+            coverage_notice = (
+                '<aside id="cognitrade-portfolio-coverage-disclosure" role="note" '
+                'style="max-width:1200px;margin:16px auto;padding:12px 16px;'
+                'border:1px solid #2b6cb0;background:#ebf4ff;color:#1a365d;font:14px/1.6 sans-serif">'
+                f'组合质量门覆盖提示：本次通过质量门成分股 {len(metrics)}/{total_holdings} 只'
+                f'（原持仓权重合计 {covered_weight * 100:.1f}%），加权评分 {norm_score} '
+                f'为按已通过成分归一化加权结果（未归一化原口径为 {raw_weighted}）。'
+                '</aside>'
+            )
     portfolio_name = str(report.get("portfolio_name") or "UZI Portfolio")
     html_document = portfolio_runner._render_html(
         portfolio_name,
@@ -278,6 +358,14 @@ def _render_uzi_portfolio(
         health,
         str(native_content.get("profile") or "lite"),
     )
+    if coverage_notice:
+        html_document = re.sub(
+            r"(<body\b[^>]*>)",
+            lambda match: match.group(1) + coverage_notice,
+            html_document,
+            count=1,
+            flags=re.I,
+        )
     safe_name = re.sub(r"[^A-Za-z0-9._-]", "-", portfolio_name).strip("-") or "portfolio"
     return RenderedUziReport(
         html=html_document,

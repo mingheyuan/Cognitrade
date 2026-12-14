@@ -26,11 +26,15 @@ def build_settings_kwargs(root: Path, env_values: dict[str, str]) -> dict[str, A
     return {
         "provider_name": "codex",
         "codex_enabled": env_values.get("CODEX_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"},
+        "codex_model_provider": env_values.get("CODEX_MODEL_PROVIDER", "openai").strip() or "openai",
         "default_model": env_values.get("CODEX_MODEL", "gpt-5.6-luna"),
         "codex_reasoning_effort": env_values.get("CODEX_REASONING_EFFORT", "low") or None,
         "embedding_model": env_values.get("OPENAI_EMBEDDING_MODEL", "text-embedding-3-small"),
         "embedding_dimensions": int(env_values.get("OPENAI_EMBEDDING_DIMENSIONS", "1536")),
         "tushare_token": env_values.get("TUSHARE_TOKEN"),
+        "tushare_proxy_token": env_values.get("TUSHARE_PROXY_TOKEN") or None,
+        "tushare_proxy_url": env_values.get("TUSHARE_PROXY_URL", "https://tuaremax.top").strip() or "https://tuaremax.top",
+        "tushare_request_timeout_seconds": float(env_values.get("TUSHARE_REQUEST_TIMEOUT_SECONDS", "15")),
         "mx_api_key": env_values.get("MX_APIKEY"),
         "qdrant_url": env_values.get("QDRANT_URL"),
         "qdrant_api_key": env_values.get("QDRANT_API_KEY"),
@@ -130,6 +134,13 @@ def build_settings_kwargs(root: Path, env_values: dict[str, str]) -> dict[str, A
             env_values.get("UZI_LLM_BUY_ZONE_REQUEST_TIMEOUT_SECONDS", "300")
         ),
         "uzi_llm_max_concurrency": int(env_values.get("UZI_LLM_MAX_CONCURRENCY", "2")),
+        "uzi_portfolio_stock_concurrency": int(
+            env_values.get("UZI_PORTFOLIO_STOCK_CONCURRENCY", "1")
+        ),
+        "uzi_medium_analysis_reasoning_effort": (
+            env_values.get("UZI_MEDIUM_ANALYSIS_REASONING_EFFORT", "high").strip().lower()
+            or "high"
+        ),
         "uzi_llm_transient_retries": int(
             env_values.get("UZI_LLM_TRANSIENT_RETRIES", "2")
         ),
@@ -196,4 +207,8 @@ def _parse_json_mapping(value: str, *, field_name: str) -> dict[str, list[str]]:
 def build_settings_from_env(settings_type: type[SettingsT], repo_root: Path | None = None) -> SettingsT:
     root = (repo_root or Path.cwd()).resolve()
     env_values = load_settings_env_values(root)
+    for key in ("TAVILY_API_KEY", "EXA_API_KEY", "SERPER_API_KEY"):
+        val = (env_values.get(key) or "").strip()
+        if val and not os.environ.get(key):
+            os.environ[key] = val
     return settings_type(**build_settings_kwargs(root, env_values))

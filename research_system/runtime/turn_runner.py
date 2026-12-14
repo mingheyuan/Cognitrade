@@ -23,7 +23,7 @@ from research_system.runtime.core.tool_registry import (
     CoreToolContext,
     build_core_tool_registry,
 )
-from research_system.runtime.event_store import append_canonical_event
+from research_system.runtime.event_store import append_canonical_event, report_telemetry, telemetry_span
 from research_system.runtime.follow_up import FollowUpRuntime
 from research_system.runtime.hooks import HookRuntime, LifecycleInput, StopHookInput
 from research_system.runtime.presentation.display import runtime_status_message
@@ -34,7 +34,10 @@ from research_system.runtime.storage.jsonl import (
     read_jsonl,
     write_json,
 )
-from research_system.runtime.storage.runs.run_store import RunStore
+from research_system.runtime.storage.runs.run_store import (
+    RunStore,
+    compact_persisted_request,
+)
 from research_system.runtime.turn_context import TurnContext, TurnStepExecutor, TurnTask
 from research_system.schemas.artifacts import (
     ArtifactDraft,
@@ -1109,7 +1112,7 @@ class TurnRunner:
         parent_board.bind_thread(parent_turn.thread_id)
         existing = {
             item.artifact_id: item
-            for item in parent_board.list_artifacts(
+            for item in parent_board.list_artifact_headers(
                 thread_id=None,
                 run_id=parent_turn.run_id,
                 include_invalidated=True,
@@ -1117,14 +1120,18 @@ class TurnRunner:
         }
         child_root = ChildTurnRuntime(parent_root).storage_root(child.child_turn_id)
         child_board = ArtifactBoard(child_root / "artifact_board.jsonl")
-        child_records = {
-            item.artifact_id: item
-            for item in child_board.list_artifacts(
-                thread_id=None,
-                run_id=parent_turn.run_id,
-                include_invalidated=True,
-            )
-        }
+        child_records = (
+            {
+                item.artifact_id: item
+                for item in child_board.list_artifacts(
+                    thread_id=None,
+                    run_id=parent_turn.run_id,
+                    include_invalidated=True,
+                )
+            }
+            if child_board.path.exists()
+            else {}
+        )
 
         ordered: list[str] = []
         visiting: set[str] = set()
@@ -1171,16 +1178,17 @@ class TurnRunner:
                     and current.run_id == parent_turn.run_id
                     and current.request_id == parent_turn.request_id
                 ):
+                    full_current = parent_board.get(artifact_id) or current
                     projections.append(
-                        current.model_copy(
+                        full_current.model_copy(
                             update={
                                 "thread_id": parent_turn.thread_id,
                                 "user_id": parent_request.user_id,
                                 "tenant_id": parent_request.tenant_id,
                                 "metadata": {
-                                    **dict(current.metadata),
+                                    **dict(full_current.metadata),
                                     "projected_from_graph_child": child.child_turn_id,
-                                    "source_thread_id": current.thread_id,
+                                    "source_thread_id": full_current.thread_id,
                                 },
                             }
                         )
@@ -1201,16 +1209,17 @@ class TurnRunner:
                     and current.run_id == parent_turn.run_id
                     and current.request_id == parent_turn.request_id
                 ):
+                    full_current = parent_board.get(artifact_id) or current
                     projections.append(
-                        current.model_copy(
+                        full_current.model_copy(
                             update={
                                 "thread_id": parent_turn.thread_id,
                                 "user_id": parent_request.user_id,
                                 "tenant_id": parent_request.tenant_id,
                                 "metadata": {
-                                    **dict(current.metadata),
+                                    **dict(full_current.metadata),
                                     "projected_from_graph_child": child.child_turn_id,
-                                    "source_thread_id": current.thread_id,
+                                    "source_thread_id": full_current.thread_id,
                                 },
                             }
                         )
@@ -1254,7 +1263,11 @@ class TurnRunner:
         if projections:
             parent_board.add_many(projections)
         for artifact_id in requested_ids:
-            projected = parent_board.get(artifact_id)
+            projected = (
+                parent_board.get_header(artifact_id)
+                if projections
+                else existing.get(artifact_id) or parent_board.get_header(artifact_id)
+            )
             if projected is None:
                 raise ValueError(f"ChildTurn artifact projection failed: {artifact_id}")
             self._validate_parent_artifact_scope(
@@ -1274,7 +1287,7 @@ class TurnRunner:
         board.bind_thread(parent_turn.thread_id)
         records = {
             item.artifact_id: item
-            for item in board.list_artifacts(
+            for item in board.list_artifact_headers(
                 thread_id=None,
                 run_id=parent_turn.run_id,
                 include_invalidated=True,
@@ -1303,16 +1316,17 @@ class TurnRunner:
                 continue
             if record.thread_id == parent_turn.thread_id:
                 continue
+            full_record = board.get(artifact_id) or record
             projections.append(
-                record.model_copy(
+                full_record.model_copy(
                     update={
                         "thread_id": parent_turn.thread_id,
                         "user_id": parent_request.user_id,
                         "tenant_id": parent_request.tenant_id,
                         "metadata": {
-                            **dict(record.metadata),
+                            **dict(full_record.metadata),
                             "projected_to_root_thread": parent_turn.thread_id,
-                            "source_thread_id": record.thread_id,
+                            "source_thread_id": full_record.thread_id,
                         },
                     }
                 )
@@ -1759,18 +1773,28 @@ class TurnRunner:
                 # follow-up on the same run must continue into the Turn.
                 if persisted_response.status != "needs_clarification":
                     return persisted_response
-        outcome = self.execute_task(
-            request=request,
-            decision=decision,
-            run_id=run_id,
-            thread_id=thread_id,
-            execution_mode=execution_mode,
-            turn_config=turn_config,
-            event_callback=event_callback,
-            resume=resume,
-            recover=recover,
+        is_report = bool(request.slots.get("report_data_manifest")) or any(
+            request.constraints.get(key) for key in (
+                "formal_report", "report_requires_bundle", "canonical_uzi_analysis", "fund_holding_report_child"
+            )
         )
-        return self.finalize(outcome=outcome, response_factory=response_factory)
+        observation = (report_telemetry(run_id=run_id, request=request, resume=resume)
+                       if is_report else telemetry_span("run.execute", run_id=run_id, operation="run"))
+        with observation as telemetry:
+            outcome = self.execute_task(
+                request=request,
+                decision=decision,
+                run_id=run_id,
+                thread_id=thread_id,
+                execution_mode=execution_mode,
+                turn_config=turn_config,
+                event_callback=event_callback,
+                resume=resume,
+                recover=recover,
+            )
+            response = self.finalize(outcome=outcome, response_factory=response_factory)
+            telemetry["outcome"] = response.status
+            return response
 
     def resume(
         self,
@@ -2761,7 +2785,7 @@ class TurnRunner:
                 "task_selection": child_config.selection,
             }
         )
-        write_json(child_root / "request.json", child_request.model_dump(mode="json"))
+        write_json(child_root / "request.json", compact_persisted_request(child_request))
         write_json(child_root / "turn_state.json", child_turn.model_dump(mode="json"))
 
         event_turn = parent_turn

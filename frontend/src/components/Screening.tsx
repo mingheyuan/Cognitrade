@@ -56,7 +56,7 @@ export function Screening({ onSubmit, onOpenRun }: ScreeningProps) {
   return (
     <main className="page-content screening-page">
       <header className="page-heading">
-        <div><span className="page-kicker">STOCK SCREENING · AGENT OS</span><h1>智能筛选</h1><p>候选、评分、数据缺口和来源均来自最新 `screening_result` Artifact。</p></div>
+        <div><span className="page-kicker">STOCK SCREENING · AGENT OS</span><h1>智能筛选</h1><p>展示最新筛选候选、综合评分与核心风险。</p></div>
         <div className="page-heading-actions">
           <label className="screening-profile-select"><span>研究周期</span><AppSelect aria-label="研究周期" value={investmentCycle} onChange={(event) => setInvestmentCycle(event.target.value as InvestmentCycle)}><option value="">请选择</option><option value="short_term">短期</option><option value="mid_term">中期</option><option value="long_term">长期</option></AppSelect></label>
           <label className="screening-profile-select"><span>研究深度</span><AppSelect value={researchProfile} onChange={(event) => setResearchProfile(event.target.value as ResearchProfile)}><option value="">请选择</option><option value="lite">速判 · 1–2 分钟</option><option value="medium">标准 · 5–8 分钟</option><option value="deep">深度 · 15–20 分钟</option></AppSelect></label>
@@ -70,10 +70,10 @@ export function Screening({ onSubmit, onOpenRun }: ScreeningProps) {
       </section>
 
       <section className="screening-summary-grid">
-        <article><span>候选数量</span><strong>{asNumber(scorecard.candidate_count) ?? allCandidates.length}</strong><small>最新 screening_result</small></article>
-        <article><span>深度核验</span><strong>{asNumber(scorecard.deep_checked_count) ?? allCandidates.filter((candidate) => candidate.deepChecked).length}</strong><small>市场、财务与披露证据齐备</small></article>
-        <article><span>核心候选</span><strong>{asNumber(scorecard.top_candidate_count) ?? allCandidates.filter((candidate) => candidate.tier === 'core').length}</strong><small>当前策略优先结果</small></article>
-        <article><span>观察候选</span><strong>{asNumber(scorecard.watchlist_candidate_count) ?? allCandidates.filter((candidate) => candidate.tier === 'watchlist').length}</strong><small>数据缺口会明确保留</small></article>
+        <article><span>候选数量</span><strong>{asNumber(scorecard.candidate_count) ?? allCandidates.length}</strong><small>最新结果</small></article>
+        <article><span>深度核验</span><strong>{asNumber(scorecard.deep_checked_count) ?? allCandidates.filter((candidate) => candidate.deepChecked).length}</strong><small>证据齐备</small></article>
+        <article><span>核心候选</span><strong>{asNumber(scorecard.top_candidate_count) ?? allCandidates.filter((candidate) => candidate.tier === 'core').length}</strong><small>优先关注</small></article>
+        <article><span>观察候选</span><strong>{asNumber(scorecard.watchlist_candidate_count) ?? allCandidates.filter((candidate) => candidate.tier === 'watchlist').length}</strong><small>持续跟踪</small></article>
       </section>
 
       <section className="dashboard-panel screening-results-panel">

@@ -21,6 +21,7 @@ from research_system.adapters.vendors.provider_registry import (
     VendorProviderRegistry,
 )
 from research_system.runtime.platform.settings import Settings
+from tests.market_data.test_native_only_contract import native_validation_result
 
 
 class _FailingMarketAdapter:
@@ -62,10 +63,10 @@ class FinanceProviderExecutionTests(unittest.TestCase):
             ):
                 result = snapshot_collector._bundle_result(
                     snapshots=[{
-                        "snapshot_type": "market", "symbol": "600001",
+                        "snapshot_type": "notice", "symbol": "600001",
                         "quality_status": "degraded", "facts": {}, **fields,
                     }],
-                    symbols=["600001"], requested=["market"], universe_rows=[],
+                    symbols=["600001"], requested=["notice"], universe_rows=[],
                     universe_source="supplied_symbols", enrichment_targets=[],
                     query="离线降级汇总回归", research_profile="workspace_market_data",
                     settings=settings,
@@ -76,9 +77,18 @@ class FinanceProviderExecutionTests(unittest.TestCase):
                 self.assertEqual(collection["degrade_reasons"], [expected])
                 self.assertEqual(collection["quality_counts"], {"degraded": 1})
 
+    def _assert_native_quality(self, result):
+        dimension = snapshot_collector._UZI_FETCHER_BY_SNAPSHOT_TYPE[result["snapshot_type"]]
+        expected = native_validation_result(dimension, snapshot_collector._dimension_observations(result))
+        self.assertEqual(result["quality_status"], {
+            "full": "available", "partial": "degraded", "missing": "data_gap",
+        }[expected.quality.value])
+        self.assertEqual(result["missing_fields"], expected.data_gaps)
+        return expected
+
     def _registry(self, *, tushare_token: str | None = None) -> VendorProviderRegistry:
         settings = Settings.from_env(Path(__file__).resolve().parents[1]).model_copy(
-            update={"tushare_token": tushare_token}
+            update={"tushare_token": tushare_token, "tushare_proxy_token": None}
         )
         return VendorProviderRegistry(settings)
 
@@ -111,11 +121,11 @@ class FinanceProviderExecutionTests(unittest.TestCase):
         self.assertNotIn("tushare_fundamental", [item.provider_id for item in without_key])
         self.assertIn("tushare_fundamental", [item.provider_id for item in with_key])
 
-    def test_capital_flow_uses_efinance_before_tushare_after_akshare_failure(self) -> None:
+    def test_capital_flow_uses_tushare_before_other_sources(self) -> None:
         registry = self._registry(tushare_token="configured")
         self.assertEqual(
             [item.provider_id for item in registry.get_provider_chain("capital_flow", "cn_equity")],
-            ["akshare_capital_flow", "efinance_capital_flow", "tushare_capital_flow"],
+            ["tushare_capital_flow", "akshare_margin", "akshare_capital_flow", "efinance_capital_flow"],
         )
         skill = CapitalFlowSnapshotSkill(registry)
         skill.adapters = {
@@ -129,8 +139,8 @@ class FinanceProviderExecutionTests(unittest.TestCase):
         self.assertEqual(snapshot["source"]["provider_id"], "efinance_capital_flow")
         self.assertTrue(snapshot["fallback_applied"])
         self.assertEqual(
-            [row["status"] for row in snapshot["source_trace"][:2]],
-            ["provider_unavailable", "available"],
+            [row["status"] for row in snapshot["source_trace"]],
+            ["provider_unavailable", "provider_unavailable", "provider_unavailable", "available"],
         )
 
     def test_provider_override_cannot_activate_disabled_or_uncredentialed_adapters(self) -> None:
@@ -283,7 +293,7 @@ class FinanceProviderExecutionTests(unittest.TestCase):
         self.assertEqual(result["facts"]["price"], 1418.2)
         self.assertEqual(result["facts"]["market_overview"]["latest_price"], 1418.2)
         self.assertEqual(result["field_sources"]["price"], "efinance_market")
-        self.assertEqual(result["quality_status"], "available")
+        self._assert_native_quality(result)
 
     def test_uzi_valuation_timeout_recovers_current_multiples_but_marks_history_gap(self) -> None:
         upstream = {
@@ -319,9 +329,11 @@ class FinanceProviderExecutionTests(unittest.TestCase):
         self.assertEqual(result["facts"]["pe_basis"], "dynamic")
         self.assertEqual(result["field_sources"]["pe"], "dependency.0_basic")
         self.assertEqual(result["quality_status"], "degraded")
-        self.assertIn("valuation.pe_history", result["facts"]["data_gap"])
+        self._assert_native_quality(result)
+        self.assertNotIn("valuation.pe_history", result["missing_fields"])
+        self.assertIn("pe_quantile", result["missing_fields"])
 
-    def test_uzi_lhb_recovery_uses_event_count_not_seat_row_count(self) -> None:
+    def test_uzi_lhb_recovery_preserves_native_seat_count_not_statistic_event_count(self) -> None:
         upstream = {
             "ticker": "600519.SH",
             "data": {"lhb_count_30d": 0, "lhb_records": [], "matched_youzi": []},
@@ -334,7 +346,7 @@ class FinanceProviderExecutionTests(unittest.TestCase):
                 "buy_detail": [{"营业部名称": "A"}, {"营业部名称": "B"}],
                 "sell_detail": [{"营业部名称": "C"}],
                 "lhb_statistics": [{"上榜次数": 1}],
-                "lhb_count_30d": 1,
+                "lhb_count_30d": 3,
                 "latest_lhb_date": "20260821",
                 "observation_status": "verified_non_empty",
                 "observation_window_days": 30,
@@ -357,9 +369,9 @@ class FinanceProviderExecutionTests(unittest.TestCase):
             )
 
         self.assertEqual(result["facts"]["_uzi_raw_result"], upstream)
-        self.assertEqual(result["facts"]["lhb_count_30d"], 1)
+        self.assertEqual(result["facts"]["lhb_count_30d"], 3)
         self.assertEqual(len(result["facts"]["lhb_records"]), 3)
-        self.assertEqual(result["quality_status"], "available")
+        self._assert_native_quality(result)
 
     def test_uzi_governance_recovery_can_verify_a_true_empty_observation(self) -> None:
         upstream = {
@@ -402,7 +414,7 @@ class FinanceProviderExecutionTests(unittest.TestCase):
 
         self.assertEqual(result["facts"]["_uzi_raw_result"], upstream)
         self.assertEqual(result["facts"]["observation_status"], "verified_empty")
-        self.assertEqual(result["quality_status"], "available")
+        self._assert_native_quality(result)
 
     def test_empty_native_observations_are_not_reported_as_available(self) -> None:
         cases = {
@@ -429,9 +441,9 @@ class FinanceProviderExecutionTests(unittest.TestCase):
                 }
                 result = snapshot_collector._apply_dimension_quality_contract(snapshot)
                 self.assertEqual(result["quality_status"], "degraded")
-                self.assertTrue(result["facts"]["data_gap"])
-                if snapshot_type in {"governance", "lhb"}:
-                    self.assertEqual(result["facts"]["observation_status"], "unverified_empty")
+                self._assert_native_quality(result)
+                self.assertNotIn("observation_status", result["facts"])
+                self.assertEqual(result["facts"]["_uzi_raw_result"]["data"], data)
 
         verified_lhb = snapshot_collector._apply_dimension_quality_contract(
             {
@@ -452,7 +464,9 @@ class FinanceProviderExecutionTests(unittest.TestCase):
                 "missing_fields": [],
             }
         )
-        self.assertEqual(verified_lhb["quality_status"], "available")
+        self._assert_native_quality(verified_lhb)
+        self.assertEqual(verified_lhb["quality_status"], "degraded")
+        self.assertIn("lhb_records", verified_lhb["missing_fields"])
 
         verified_governance = snapshot_collector._apply_dimension_quality_contract(
             {
@@ -476,7 +490,9 @@ class FinanceProviderExecutionTests(unittest.TestCase):
                 "missing_fields": [],
             }
         )
-        self.assertEqual(verified_governance["quality_status"], "available")
+        self._assert_native_quality(verified_governance)
+        self.assertEqual(verified_governance["quality_status"], "degraded")
+        self.assertIn("pledge", verified_governance["missing_fields"])
 
     def test_uzi_serial_timeout_does_not_queue_the_next_locked_dimensions(self) -> None:
         release = Event()

@@ -19,7 +19,7 @@ import {
   UserRound,
 } from 'lucide-react'
 import { useState } from 'react'
-import { useCognitrade } from '../CognitradeContext'
+import { useCognitrade, useLiveRunStream } from '../CognitradeContext'
 import { INTENT_LABELS } from '../data'
 import {
   asNumber,
@@ -192,12 +192,10 @@ export function Workbench({ onSubmit, onSelectEvidence }: WorkbenchProps) {
     submittedQuery,
     runs,
     lastResponse,
-    liveProgress,
-    liveAnswer,
-    liveEvents,
     exportRunReport,
   } = useCognitrade()
-  const [exportingReport, setExportingReport] = useState<'' | RunReportFormat>('')
+  const { liveProgress, liveAnswer, liveEvents } = useLiveRunStream()
+  const [exportingReport, setExportingReport] = useState('')
   const [reportExportError, setReportExportError] = useState('')
   const report = reportFromDetail(selectedRun)
   const evidences = evidenceFromReport(report)
@@ -216,6 +214,29 @@ export function Workbench({ onSubmit, onSelectEvidence }: WorkbenchProps) {
     && report.report_allowed === true
     && asNumber(report.critical_count) === 0
   const hasUziSingleReport = deliveryType === 'uzi_native_3_9_4'
+  const uziConstituentReports = (() => {
+    if (!hasUziReport || (deliveryType !== 'uzi_portfolio_3_9_4' && deliveryType !== 'uzi_versus_3_9_4')) {
+      return [] as Array<{ symbol: string; name: string; score: number | null }>
+    }
+    const artifacts = Array.isArray(selectedRun?.replay.artifacts) ? selectedRun.replay.artifacts : []
+    const nativeArt = [...artifacts]
+      .reverse()
+      .map(asRecord)
+      .find((item) => asString(item.artifact_type) === 'uzi_native_analysis' && (asString(item.status) || 'active') === 'active')
+    const results = Array.isArray(asRecord(nativeArt?.content).results)
+      ? (asRecord(nativeArt?.content).results as unknown[]).map(asRecord)
+      : []
+    return results
+      .filter((row) => row.report_allowed === true && asString(row.symbol))
+      .map((row) => {
+        const syn = asRecord(row.synthesis)
+        return {
+          symbol: asString(row.symbol),
+          name: asString(syn.name) || asString(row.symbol),
+          score: asNumber(syn.overall_score),
+        }
+      })
+  })()
   const updatedAt = selectedRun?.events.events.at(-1)?.created_at
   const snapshot = asRecord(selectedRun?.replay.snapshot)
   const isConversation = intent === 'core.conversation.answer' || asString(snapshot.request_kind) === 'conversation'
@@ -233,12 +254,13 @@ export function Workbench({ onSubmit, onSelectEvidence }: WorkbenchProps) {
     ? report.evidence.filter((item) => Boolean(asRecord(asRecord(item).metadata).degraded)).length
     : 0
 
-  const handleReportExport = async (format: RunReportFormat) => {
+  const handleReportExport = async (format: RunReportFormat, symbol?: string) => {
     if (!selectedRunId || exportingReport) return
-    setExportingReport(format)
+    const key = symbol ? `${symbol}:${format}` : format
+    setExportingReport(key)
     setReportExportError('')
     try {
-      const exported = await exportRunReport(selectedRunId, format)
+      const exported = await exportRunReport(selectedRunId, format, symbol)
       const objectUrl = URL.createObjectURL(exported.blob)
       const anchor = document.createElement('a')
       anchor.href = objectUrl
@@ -391,7 +413,7 @@ export function Workbench({ onSubmit, onSelectEvidence }: WorkbenchProps) {
           <section className="live-empty-state live-empty-state--large">
             <Database size={26} />
             <h2>暂无可展示的真实研究运行</h2>
-            <p>连接后端后，历史 run 会从 `/api/v1/runs` 载入。提交下方问题可创建第一条研究记录。</p>
+            <p>输入股票、基金或行业问题即可启动多 Agent 研究。</p>
           </section>
         )}
 
@@ -480,6 +502,34 @@ export function Workbench({ onSubmit, onSelectEvidence }: WorkbenchProps) {
                     {hasUziSingleReport && <button type="button" onClick={() => void handleReportExport('war-report')} disabled={Boolean(exportingReport)}><Download size={15} />{exportingReport === 'war-report' ? '正在生成' : '战报 PNG'}</button>}
                     {hasUziSingleReport && <button type="button" onClick={() => void handleReportExport('one-liner')} disabled={Boolean(exportingReport)}><Download size={15} />{exportingReport === 'one-liner' ? '正在生成' : 'One-liner'}</button>}
                   </div>
+                  {uziConstituentReports.length > 0 && (
+                    <div className="uzi-report-export__constituents" aria-label="成分股完整独立报告">
+                      <span className="uzi-report-export__constituents-label">完整单股报告（22维 + 评委）：</span>
+                      <div className="uzi-report-export__constituents-list">
+                        {uziConstituentReports.map((item) => (
+                          <div key={item.symbol} className="uzi-report-export__constituent-chip">
+                            <span>
+                              {item.name} <small>({item.symbol}{item.score !== null ? ` · ${item.score}分` : ''})</small>
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => void handleReportExport('html', item.symbol)}
+                              disabled={Boolean(exportingReport)}
+                            >
+                              {exportingReport === `${item.symbol}:html` ? '生成中' : '完整 HTML'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleReportExport('pdf', item.symbol)}
+                              disabled={Boolean(exportingReport)}
+                            >
+                              {exportingReport === `${item.symbol}:pdf` ? '生成中' : 'PDF'}
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                   {reportExportError && <p role="alert">{reportExportError}</p>}
                 </section>
               )}
@@ -540,7 +590,7 @@ export function Workbench({ onSubmit, onSelectEvidence }: WorkbenchProps) {
               )}
 
               <section className="report-section">
-                  <div className="report-section-heading"><div><span className="section-index">02</span><div><h3>运行指标</h3><p>来自 `/metrics` 的实时持久化统计</p></div></div></div>
+                  <div className="report-section-heading"><div><span className="section-index">02</span><div><h3>运行指标</h3><p>来自 <code>/metrics</code> 的实时持久化统计</p></div></div></div>
                 <div className="metric-grid">
                   <MetricCard label="事件" value={Number(counts.events || selectedRun.events.events.length)} note="events.jsonl" />
                   <MetricCard label="步骤" value={selectedRun.steps.steps.length} note="执行图顶层节点" />

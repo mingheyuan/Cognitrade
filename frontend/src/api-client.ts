@@ -229,11 +229,13 @@ export class CognitradeApiClient {
     return this.request(`/runs/${encodeURIComponent(runId)}/replay`)
   }
 
-  getRunReport(runId: string, format: RunReportFormat): Promise<RunReportExport> {
+  getRunReport(runId: string, format: RunReportFormat, symbol?: string): Promise<RunReportExport> {
+    const symbolQuery = symbol ? `&symbol=${encodeURIComponent(symbol)}` : ''
+    const filePrefix = symbol ? `uzi-report-${symbol}-${runId}` : `uzi-report-${runId}`
     return this.requestBlob(
-      `/runs/${encodeURIComponent(runId)}/report?format=${encodeURIComponent(format)}`,
+      `/runs/${encodeURIComponent(runId)}/report?format=${encodeURIComponent(format)}${symbolQuery}`,
       format === 'pdf' ? 'application/pdf' : 'text/html',
-      `uzi-report-${runId}.${format}`,
+      `${filePrefix}.${format}`,
     )
   }
 

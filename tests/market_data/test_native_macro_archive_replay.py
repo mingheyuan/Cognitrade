@@ -24,22 +24,25 @@ def recording(documents=None, **kwargs):
     )
 
 
-def test_missing_archive_preserves_native_defaults_but_never_claims_observed_neutral():
+def test_missing_archive_displays_insufficient_evidence_and_remains_unassessed():
+    loaded_macro = sys.modules.get("fetch_macro")
     value = recording()
     result = native_macro.replay_macro(value, deadline_at=monotonic() + 30)
     assert result["status"] == "completed", result
     data = result["native_result"]["data"]
     assert data["year"] == 2025
-    assert data["rate_cycle"] == "中性（2025 货币政策）"
+    assert all(data[field] == "证据不足" for field in (
+        "rate_cycle", "fx_trend", "geo_risk", "commodity", "growth_momentum"))
+    assert len(result["native_result"]["_pipeline"]["data_gaps"]) == 5
     assert result["native_result"]["fallback"] is False
     assert all(row["status"] == "unassessed" and row["evidence_count"] == 0
                and row["verified_neutral_fact"] is False for row in result["coverage"].values())
-    assert len(result["calls"]) == 6
+    assert len(result["calls"]) == 7
     assert result["isolation_events"] == []
-    assert "fetch_macro" not in sys.modules
+    assert sys.modules.get("fetch_macro") is loaded_macro
 
 
-def test_exact_six_native_queries_and_history_clock_are_replayed():
+def test_six_native_queries_and_host_growth_query_replay_with_history_clock():
     value = recording([document("货币政策讨论降息、宽松、利好、稳定。\n美联储利率周期。\n人民币汇率走势。")])
     before = deepcopy(value)
     result = native_macro.replay_macro(value, deadline_at=monotonic() + 30)
@@ -48,12 +51,25 @@ def test_exact_six_native_queries_and_history_clock_are_replayed():
     assert result["recording_hash"] == native_macro.canonical_hash(value)
     assert result["native_result"]["data"]["rate_cycle"] == "利好（2025 货币政策）"
     assert [row["key"] for row in result["calls"]] == list(native_macro.QUERIES)
-    assert [row["leaf"] for row in result["calls"]] == ["trusted"] * 3 + ["untrusted"] * 3
+    assert [row["leaf"] for row in result["calls"]] == ["trusted"] * 3 + ["untrusted"] * 3 + ["trusted"]
     assert [row["query"] for row in value["queries"]] == [
         "2025 中国 利率 货币政策 降息 最新", "2025 美联储 利率周期 最新", "2025 人民币 汇率 走势",
         "2025 中美关系 贸易 制裁 测试行业", "2025 大宗商品 周期 CRB指数", "2025 测试行业 宏观 政策 利好 利空",
+        "2025 中国 测试行业 增长动能 PMI 社融 M2 需求 景气度",
     ]
     assert value == before
+
+
+def test_growth_archive_uses_native_rule_and_only_observed_evidence():
+    value = recording([document("PMI需求回暖、稳定、利好。", url="https://www.stats.gov.cn/offline")])
+    result = native_macro.replay_macro(value, deadline_at=monotonic() + 30)
+    assert result["status"] == "completed", result
+    assert result["native_result"]["data"]["growth_momentum"] == "利好"
+    assert result["coverage"]["growth_momentum"]["evidence_count"] == 1
+    lineage = result["native_result"]["field_sources"]["growth_momentum"]
+    assert lineage["origin"] == "derived" and lineage["hypothesis"] is True
+    assert lineage["evidence_ids"] == [value["corpus"][0]["evidence_id"]]
+    assert result["isolation_events"] == []
 
 
 def test_exact_spans_keep_topic_in_native_consumed_200_characters():

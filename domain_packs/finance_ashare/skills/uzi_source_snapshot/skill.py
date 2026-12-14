@@ -43,6 +43,13 @@ from research_system.market_data.instruments import SecurityIdentityResolver
 _UZI_INDUSTRY_MATERIALS: dict[str, tuple[tuple[str, str], ...]] = {
     "光学光电子": (("玻璃", "FG0"), ("铜", "CU0")),
     "半导体": (("铜", "CU0"), ("黄金", "AU0"), ("白银", "AG0")),
+    "半导体设备": (("铜", "CU0"), ("黄金", "AU0"), ("白银", "AG0")),
+    "半导体材料": (("铜", "CU0"), ("黄金", "AU0"), ("白银", "AG0")),
+    "集成电路制造": (("铜", "CU0"), ("黄金", "AU0"), ("白银", "AG0")),
+    "数字芯片设计": (("铜", "CU0"), ("黄金", "AU0"), ("白银", "AG0")),
+    "模拟芯片设计": (("铜", "CU0"), ("黄金", "AU0"), ("白银", "AG0")),
+    "集成电路封测": (("铜", "CU0"), ("黄金", "AU0"), ("白银", "AG0")),
+    "分立器件": (("铜", "CU0"), ("黄金", "AU0"), ("白银", "AG0")),
     "医药生物": (("黄金", "AU0"),),
     "电池": (("碳酸锂", "LC0"), ("镍", "NI0"), ("钴", "")),
     "钢铁": (("铁矿石", "I0"), ("焦炭", "J0"), ("螺纹钢", "RB0")),
@@ -101,7 +108,7 @@ class UziSourceSnapshotSkill:
         snapshot_date = (as_of_date or date.today()).isoformat()
         provider = self._selected_provider()
         try:
-            facts = self._collect(
+            facts = self._collect_with_priority(
                 query=query,
                 symbol=symbol,
                 dependencies=dependencies or {},
@@ -156,6 +163,7 @@ class UziSourceSnapshotSkill:
                 primary_source=source,
                 source_confidence="medium",
                 source_trace=source_trace,
+                field_sources=dict(facts.pop("_field_sources", {}) or {}),
             ).model_dump(mode="json")
         except Exception as exc:
             source = SnapshotSource(
@@ -189,6 +197,88 @@ class UziSourceSnapshotSkill:
                     }
                 ],
             )
+
+    def _collect_with_priority(self, *, query, symbol, dependencies, as_of_date):
+        """Apply the same source policy to direct and historical Pack calls."""
+        settings = self.provider_registry.settings if self.provider_registry else None
+        if not symbol or (self.snapshot_type not in {"industry", "materials", "futures", "valuation", "governance"} and (
+            settings is None or not (settings.tushare_proxy_token or settings.tushare_token)
+        )):
+            return self._collect(query=query, symbol=symbol, dependencies=dependencies, as_of_date=as_of_date)
+        from domain_packs.finance_ashare.tools.snapshot_collector import (
+            _UZI_FETCHER_BY_SNAPSHOT_TYPE, _point_in_time_uzi_projection,
+        )
+        from domain_packs.finance_ashare.vendor.uzi_3_9_2.source_priority import run_preferred_dimension
+
+        original_facts = {}
+
+        def fallback():
+            original_facts.update(self._collect(
+                query=query, symbol=symbol, dependencies=dependencies, as_of_date=as_of_date,
+            ))
+            source = dict(original_facts.get("_source") or {})
+            if not source:
+                providers = self.provider_registry.get_provider_chain(self.snapshot_type, "cn_equity") if self.provider_registry else []
+                provider = next((p for p in providers if p.source_id not in {"tushare", "tushare_proxy"}), None)
+                source = {"vendor": provider.vendor_name if provider else "finance_pack",
+                          "provider_id": provider.provider_id if provider else f"finance_pack.{self.snapshot_type}",
+                          "source_id": provider.source_id if provider else "finance_pack"}
+            return {
+                "ticker": symbol,
+                "data": _point_in_time_uzi_projection(self.snapshot_type, original_facts),
+                "source": source["provider_id"], "_source": source,
+                "_source_trace": list(original_facts.get("_source_trace") or []),
+                "field_sources": dict(original_facts.get("_field_sources") or {}),
+                # A partially populated lower-priority result can still fill
+                # holes. Do not discard its valid fields just for being degraded.
+                **({"error": "source_data_gap"} if original_facts.get("availability") in {"provider_unavailable", "parse_failed", "rate_limited", "no_data"} else {}),
+            }
+
+        result = run_preferred_dimension(
+            _UZI_FETCHER_BY_SNAPSHOT_TYPE.get(self.snapshot_type, self.snapshot_type),
+            symbol, fallback, settings=settings, dependencies=dependencies, as_of_date=as_of_date,
+        )
+        source = dict(result.get("_source") or {})
+        wave_timing = result.get("_wave_timing")
+        timing_extra = {"_wave_timing": wave_timing} if isinstance(wave_timing, dict) else {}
+        if (self.snapshot_type == "materials"
+            and source.get("source_id") not in {"tushare", "tushare_proxy"}
+            and not (result.get("data") or {}).get("cost_share_details")):
+            # Failed disclosure metadata must not turn an unavailable native
+            # price result into available business data.
+            return {**original_facts, "_source": source,
+                    "_source_trace": list(result.get("_source_trace") or []), **timing_extra}
+        if source.get("source_id") not in {"tushare", "tushare_proxy"} and self.snapshot_type not in {"industry", "materials", "futures", "valuation", "governance"}:
+            return {**original_facts, "_source": source,
+                    "_source_trace": list(result.get("_source_trace") or []), **timing_extra}
+        data = dict(result.get("data") or {})
+        if self.snapshot_type == "valuation" and result.get("_valuation_source_policy"):
+            from research_system.adapters.vendors.tushare_dimension_router import has_data
+            from research_system.adapters.vendors.uzi_valuation_sources import FIELDS
+            # Keep the managed observation when CNInfo is the primary provider,
+            # including an explicit gap if every source failed.
+            original_facts.pop("valuation", None)
+            return {**original_facts, **data,
+                "availability": "available" if any(has_data(data.get(key)) for key in FIELDS) else "data_gap",
+                "_uzi_raw_result": result, "_source": source,
+                "_source_trace": list(result.get("_source_trace") or []),
+                "_field_sources": dict(result.get("field_sources") or {}), **timing_extra}
+        if self.snapshot_type == "futures":
+            # Inventory metadata is not proof that a failed price collection
+            # succeeded. Also remove an unverified original inventory value.
+            original_facts.pop("inventory", None)
+            return {**original_facts, **data,
+                "availability": "available" if source.get("source_id") in {"tushare", "tushare_proxy"}
+                    else original_facts.get("availability", "data_gap"),
+                "_uzi_raw_result": result, "_source": source,
+                "_source_trace": list(result.get("_source_trace") or []),
+                "_field_sources": dict(result.get("field_sources") or {}), **timing_extra}
+        return {
+            **original_facts, **data, "availability": "available",
+            "_uzi_raw_result": result, "_source": source,
+            "_source_trace": list(result.get("_source_trace") or []),
+            "_field_sources": dict(result.get("field_sources") or {}), **timing_extra,
+        }
 
     def _collect(
         self,
@@ -319,7 +409,7 @@ class UziSourceSnapshotSkill:
                 "info": dict(facts.get("info") or {}),
                 "banking_metrics": dict(facts.get("banking_metrics") or {}),
                 "bank_peer_comparison": dict(facts.get("bank_peer_comparison") or {}),
-                "pledge": structured["pledge"],
+                "company_pledge_statistics": structured["company_pledge_statistics"],
                 "insider_trades_1y": structured["insider_trades_1y"],
                 "observation_status": structured["observation_status"],
                 "source_coverage": structured["source_coverage"],
@@ -1406,7 +1496,7 @@ class UziSourceSnapshotSkill:
         code = "".join(
             character for character in str(symbol or "") if character.isdigit()
         )[-6:]
-        pledge: list[dict[str, Any]] = []
+        company_pledge_statistics: list[dict[str, Any]] = []
         insider: list[dict[str, Any]] = []
         coverage: dict[str, str] = {}
         trace: list[dict[str, Any]] = []
@@ -1415,7 +1505,7 @@ class UziSourceSnapshotSkill:
             (
                 "em_data.stock_gpzy_pledge_ratio",
                 lambda: ak.stock_gpzy_pledge_ratio_em(),
-                "pledge",
+                "company_pledge_statistics",
             ),
             (
                 "em_data.stock_ggcg",
@@ -1461,8 +1551,8 @@ class UziSourceSnapshotSkill:
                         as_of_date=as_of_date,
                         window_days=365,
                     )
-                if field == "pledge":
-                    pledge = normalized_rows
+                if field == "company_pledge_statistics":
+                    company_pledge_statistics = normalized_rows
                 else:
                     insider = normalized_rows
                 coverage[field] = "available"
@@ -1485,9 +1575,9 @@ class UziSourceSnapshotSkill:
 
         complete = all(
             coverage.get(field) == "available"
-            for field in ("pledge", "insider_trades_1y")
+            for field in ("company_pledge_statistics", "insider_trades_1y")
         )
-        if pledge or insider:
+        if company_pledge_statistics or insider:
             observation_status = (
                 "verified_non_empty" if complete else "partially_verified_non_empty"
             )
@@ -1498,7 +1588,7 @@ class UziSourceSnapshotSkill:
         else:
             observation_status = "unverified_empty"
         return {
-            "pledge": pledge,
+            "company_pledge_statistics": company_pledge_statistics,
             "insider_trades_1y": insider,
             "observation_status": observation_status,
             "source_coverage": coverage,

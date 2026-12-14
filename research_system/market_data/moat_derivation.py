@@ -366,15 +366,17 @@ def moat_derivation_ingest(repository, *, packet, task, as_of_date, registry):
         ingest.query_manifest["moat_derivation"]["original"] = packet["original"]
     if packet.get("document_representation_selection"):
         ingest.query_manifest["moat_derivation"]["document_representation_selection"] = deepcopy(packet["document_representation_selection"])
-    return ingest
+    from research_system.market_data.preferred_archive_sources import merge_preferred_archive_ingest
+    return merge_preferred_archive_ingest(ingest, packet=packet, task=task, as_of_date=as_of_date, registry=registry)
 
 
 def validate_persisted_moat(repository, snapshot, packet):
     cutoff = cutoff_at_for_date(snapshot.as_of_date, snapshot.exchange_timezone)
     if _snapshot_pit_visibility_errors(repository, snapshot, cutoff):
         raise MoatDependencyError("moat_output_pit_invalid")
-    if packet["status"] == "completed":
-        expected = packet["replay"]["native_result"]
+    from research_system.market_data.preferred_archive_sources import expected_native_result
+    expected = expected_native_result(packet)
+    if expected is not None:
         if snapshot.payload_json.get("_uzi_raw_result") != expected:
             raise MoatDependencyError("moat_native_envelope_mismatch")
         projected = project_native_result(snapshot)

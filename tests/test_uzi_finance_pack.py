@@ -276,7 +276,7 @@ class UziFinancePackTests(unittest.TestCase):
                 "16_lhb", "17_sentiment", "18_trap", "19_contests", "6_fund_holders", "similar_stocks",
             },
         )
-        self.assertEqual(mapping["source"]["commit"], "b3665e85b8666477038e11157d8e8feb0e006b76")
+        self.assertEqual(mapping["source"]["commit"], "1306528f989987a79547d550f206ad93e48c5772")
         self.assertEqual(mapping["profiles"]["lite"]["panel_seats"], 66)
         self.assertEqual(mapping["profiles"]["medium"]["panel_seats"], 66)
         self.assertEqual(mapping["profiles"]["deep"]["panel_seats"], 66)

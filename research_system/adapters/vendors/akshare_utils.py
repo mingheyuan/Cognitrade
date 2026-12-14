@@ -93,7 +93,7 @@ _CN_UNIT_MULTIPLIERS: dict[str, float] = {
 
 def coerce_numeric(value: Any) -> float | None:
     normalized = normalize_value(value)
-    if normalized in (None, "", False):
+    if normalized is None or normalized == "":
         return None
     if isinstance(normalized, bool):
         return None

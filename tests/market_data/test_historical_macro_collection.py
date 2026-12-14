@@ -57,7 +57,8 @@ def test_explicit_macro_derivation_runs_without_benchmark_and_reuses_success(har
     assert payload["_uzi_collector_original_result"] == old["payload"]["_uzi_raw_result"]
     assert manifest["macro_derivation"]["status"] == "completed"
     assert not manifest["macro_derivation"]["unassessed_groups"]
-    assert len(manifest["macro_derivation"]["calls"]) == 6
+    assert len(manifest["macro_derivation"]["calls"]) == 7
+    assert payload["_uzi_raw_result"]["data"]["growth_momentum"] == "利好"
     assert manifest["macro_derivation"]["isolation_events"] == []
     again = run(coordinator)
     assert again["tasks"][0]["status"] == "succeeded"
@@ -67,14 +68,16 @@ def test_explicit_macro_derivation_runs_without_benchmark_and_reuses_success(har
         assert original.content_hash == old["hash"] and original.payload_json == old["payload"]
 
 
-def test_partial_macro_corpus_does_not_remove_native_values_or_add_report_gate(harness, coordinator):  # noqa: F811
+def test_partial_macro_corpus_marks_empty_fields_without_adding_report_gate(harness, coordinator):  # noqa: F811
     seed(harness, public_text=None, generic_text="纯虚构：地缘政治风险与贸易摩擦。")
     result = run(coordinator)
     assert result["status"] == "partial", result["tasks"]
     _, payload, manifest = selected(harness, result)
     assert manifest["collection_outcome"] == "partial"
-    assert len(manifest["macro_derivation"]["unassessed_groups"]) == 5
-    assert payload["_uzi_raw_result"]["data"]["rate_cycle"] == f"中性（{AS_OF.year} 货币政策）"
+    assert len(manifest["macro_derivation"]["unassessed_groups"]) == 6
+    assert payload["_uzi_raw_result"]["data"]["growth_momentum"] == "证据不足"
+    assert payload["_uzi_raw_result"]["data"]["rate_cycle"] == "证据不足"
+    assert payload["_uzi_raw_result"]["data"]["geo_risk"] == "中性（地缘风险）"
     assert not manifest.get("degradation", {}).get("excluded_from_scoring")
     assert result["tasks"][0]["retryable"] is False
 

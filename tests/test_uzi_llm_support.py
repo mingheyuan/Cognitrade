@@ -217,6 +217,36 @@ class UziLlmSupportTests(unittest.TestCase):
         self.assertEqual(progress[-1]["request_phase"], "completed")
         self.assertIn("http_seconds", progress[-1]["request_timing"])
 
+    @patch("domain_packs.finance_ashare.subagents.uzi_llm_support.random", return_value=0.0)
+    @patch("domain_packs.finance_ashare.subagents.uzi_llm_support.sleep")
+    def test_transient_ssl_unexpected_eof_retries_with_backoff(
+        self,
+        sleep_mock,
+        _random_mock,
+    ) -> None:
+        provider = _TransientProvider(
+            failures=2,
+            message="URLError: <urlopen error [SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol>",
+        )
+
+        result = parse_uzi_structured(provider, schema=dict)
+
+        self.assertEqual(result, {"ok": True})
+        self.assertEqual(provider.calls, 3)
+        self.assertEqual(
+            [call.args[0] for call in sleep_mock.call_args_list],
+            [2.0, 4.0],
+        )
+
+    def test_portfolio_stock_concurrency_allows_up_to_10_and_rejects_11(self) -> None:
+        from pathlib import Path
+        from research_system.runtime.platform.settings import Settings
+
+        base = Settings.from_env(Path(__file__).resolve().parents[1])
+        base.model_copy(update={"uzi_portfolio_stock_concurrency": 10}).validate()
+        with self.assertRaises(ValueError):
+            base.model_copy(update={"uzi_portfolio_stock_concurrency": 11}).validate()
+
 
 if __name__ == "__main__":
     unittest.main()

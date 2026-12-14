@@ -1,6 +1,6 @@
 {
   "fixture_id": "uzi-finance-replay-600000-20260712-v1",
-  "source_commit": "b3665e85b8666477038e11157d8e8feb0e006b76",
+  "source_commit": "1306528f989987a79547d550f206ad93e48c5772",
   "as_of": "2026-07-12T00:00:00Z",
   "symbols": ["600000"],
   "snapshots": [

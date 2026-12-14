@@ -176,3 +176,79 @@ def test_recovery_cancel_or_lost_lease_cannot_start_research(stage, monkeypatch,
     )
     assert result == {}
     assert calls == []
+
+
+def test_research_archive_budget_scales_with_symbols_and_downgrades_deadline_exceeded(stage):
+    coordinator, job, *_rest = stage
+    assert coordinator._research_archive_budget_seconds(1) == 600.0
+    assert coordinator._research_archive_budget_seconds(9) == 3240.0
+    assert coordinator._research_archive_budget_seconds(20) == 3600.0
+
+    from research_system.market_data.models import MarketDataCollectionJob, MarketDataCollectionTask
+    with coordinator.database.session() as session:
+        row = session.get(MarketDataCollectionJob, job["id"])
+        row.progress_json = {
+            **dict(row.progress_json or {}),
+            "research_archive": {"status": "partial", "deadline_exceeded": True, "failed": 48},
+        }
+        tasks = session.query(MarketDataCollectionTask).filter_by(job_id=job["id"]).all()
+        for t in tasks:
+            t.status = "succeeded"
+    coordinator._finish_job(job["id"], cancelled=False, worker_id="worker")
+    with coordinator.database.session() as session:
+        refreshed = session.get(MarketDataCollectionJob, job["id"])
+        assert refreshed.status == "partial"
+        assert refreshed.error_summary == "research_archive_deadline_exceeded"
+
+
+def test_official_archive_search_circuit_breaker_and_macro_rebind(tmp_path):
+    from research_system.market_data.research_archive import (
+        ResearchArchiveCollector,
+        ResearchDocumentStore,
+    )
+    from research_system.market_data.preferred_archive_sources import (
+        apply_macro_search_fallback,
+        rebind_macro_preferred_receipt,
+    )
+    from research_system.market_data.contracts import canonical_hash
+
+    collector = ResearchArchiveCollector(store=ResearchDocumentStore(tmp_path / "store"))
+    call_count = {"official": 0, "cninfo": 0}
+
+    def fail_official(*_a, **_k):
+        call_count["official"] += 1
+        raise TimeoutError("ddgs timed out")
+
+    collector._official_candidates = fail_official
+    collector._cninfo_candidates = lambda *_a, **_k: (call_count.__setitem__("cninfo", call_count["cninfo"] + 1) or [])
+    cutoff = datetime(2026, 12, 7, 15, 0, tzinfo=timezone.utc)
+
+    for _ in range(5):
+        res = collector.collect(dimension="13_policy", symbol="688012.SH", subject="中微公司", cutoff_at=cutoff)
+        assert res["attempts"][0]["source"] == "official_archive_search"
+
+    # After 3 consecutive failures, the remaining 2 attempts short-circuit immediately
+    assert call_count["official"] == 3
+    assert res["attempts"][0]["status"] == "skipped"
+    assert res["attempts"][0]["reason"] == "official_search_circuit_open"
+
+    # Verify macro receipt rebind + fallback merge recompute a valid binding_hash
+    base_receipt = {
+        "dimension": "3_macro",
+        "symbol": "688012.SH",
+        "as_of_date": "2026-12-07",
+        "result": {"ticker": "688012.SH", "data": {"rate_cycle": "宽松"}, "field_sources": {}},
+        "trace": [{"source_id": "tushare", "status": "ok"}],
+    }
+    base_receipt["binding_hash"] = canonical_hash(base_receipt)
+    rebound = rebind_macro_preferred_receipt(base_receipt, symbol="002371.SZ")
+    assert rebound["symbol"] == "002371.SZ"
+    assert rebound["result"]["ticker"] == "002371.SZ"
+    fallback = {
+        "result": {"data": {"fx_trend": "平稳"}},
+        "trace": [{"source_id": "ddgs", "status": "completed"}],
+    }
+    merged = apply_macro_search_fallback(rebound, fallback)
+    check_payload = {k: v for k, v in merged.items() if k != "binding_hash"}
+    assert merged["binding_hash"] == canonical_hash(check_payload)
+    assert merged["result"]["data"]["fx_trend"] == "平稳"

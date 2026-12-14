@@ -32,7 +32,14 @@ import { errorMessageWithRequestId, localizeErrorMessage } from './utils/error-m
 
 type ConnectionState = 'connecting' | 'online' | 'auth-required' | 'offline'
 
+type LiveRunStreamValue = {
+  liveProgress: string
+  liveAnswer: string
+  liveEvents: RunEvent[]
+}
+
 type CognitradeContextValue = {
+  client: CognitradeApiClient
   settings: ApiConnectionSettings
   connectionState: ConnectionState
   systemStatus: SystemStatus | null
@@ -48,9 +55,6 @@ type CognitradeContextValue = {
   submitting: boolean
   submittedQuery: string
   lastResponse: ResearchResponse | null
-  liveProgress: string
-  liveAnswer: string
-  liveEvents: RunEvent[]
   error: string
   configure: (settings: ApiConnectionSettings) => void
   refresh: () => Promise<void>
@@ -59,12 +63,26 @@ type CognitradeContextValue = {
   createRun: (query: string, intent?: ResearchIntent, constraints?: Record<string, unknown>) => Promise<ResearchResponse>
   cancelRun: (runId: string) => Promise<void>
   rerunRun: (runId: string, fromNode: string) => Promise<ResearchResponse>
-  exportRunReport: (runId: string, format: RunReportFormat) => Promise<RunReportExport>
+  exportRunReport: (runId: string, format: RunReportFormat, symbol?: string) => Promise<RunReportExport>
   clearError: () => void
 }
 
 const CognitradeContext = createContext<CognitradeContextValue | null>(null)
+const LiveRunStreamContext = createContext<LiveRunStreamValue>({
+  liveProgress: '',
+  liveAnswer: '',
+  liveEvents: [],
+})
 const CHAT_THREAD_STORAGE_KEY = 'cognitrade.chat.thread-id'
+function mergeLatestRuns(current: RunHistoryRecord[], latest: RunHistoryRecord[]): RunHistoryRecord[] {
+  const byId = new Map<string, RunHistoryRecord>()
+  for (const run of latest) byId.set(run.run_id, run)
+  for (const run of current) {
+    if (!byId.has(run.run_id)) byId.set(run.run_id, run)
+  }
+  return Array.from(byId.values())
+}
+
 function errorMessage(error: unknown): string {
   if (error instanceof CognitradeApiError) {
     return errorMessageWithRequestId(error.message, error.requestId)
@@ -289,7 +307,9 @@ export function CognitradeProvider({ children }: { children: ReactNode }) {
     if (!selectedRunId || !selectedNeedsDelivery) return
     const timer = window.setInterval(() => {
       void loadRun(selectedRunId, true)
-      void client.listAllRuns().then(setRuns).catch(() => undefined)
+      void client.listRuns(50, 0).then((latest) => {
+        setRuns((current) => mergeLatestRuns(current, latest))
+      }).catch(() => undefined)
     }, 2000)
     return () => window.clearInterval(timer)
   }, [client, loadRun, selectedNeedsDelivery, selectedRunId])
@@ -408,10 +428,10 @@ export function CognitradeProvider({ children }: { children: ReactNode }) {
   )
 
   const exportRunReport = useCallback(
-    async (runId: string, format: RunReportFormat) => {
+    async (runId: string, format: RunReportFormat, symbol?: string) => {
       setError('')
       try {
-        return await client.getRunReport(runId, format)
+        return await client.getRunReport(runId, format, symbol)
       } catch (exportError) {
         setError(errorMessage(exportError))
         throw exportError
@@ -420,8 +440,14 @@ export function CognitradeProvider({ children }: { children: ReactNode }) {
     [client],
   )
 
+  const streamValue = useMemo<LiveRunStreamValue>(
+    () => ({ liveProgress, liveAnswer, liveEvents }),
+    [liveProgress, liveAnswer, liveEvents],
+  )
+
   const value = useMemo<CognitradeContextValue>(
     () => ({
+      client,
       settings,
       connectionState,
       systemStatus,
@@ -437,9 +463,6 @@ export function CognitradeProvider({ children }: { children: ReactNode }) {
       submitting,
       submittedQuery,
       lastResponse,
-      liveProgress,
-      liveAnswer,
-      liveEvents,
       error,
       configure,
       refresh,
@@ -452,6 +475,7 @@ export function CognitradeProvider({ children }: { children: ReactNode }) {
       clearError: () => setError(''),
     }),
     [
+      client,
       settings,
       connectionState,
       systemStatus,
@@ -467,9 +491,6 @@ export function CognitradeProvider({ children }: { children: ReactNode }) {
       submitting,
       submittedQuery,
       lastResponse,
-      liveProgress,
-      liveAnswer,
-      liveEvents,
       error,
       configure,
       refresh,
@@ -482,7 +503,11 @@ export function CognitradeProvider({ children }: { children: ReactNode }) {
     ],
   )
 
-  return <CognitradeContext.Provider value={value}>{children}</CognitradeContext.Provider>
+  return (
+    <CognitradeContext.Provider value={value}>
+      <LiveRunStreamContext.Provider value={streamValue}>{children}</LiveRunStreamContext.Provider>
+    </CognitradeContext.Provider>
+  )
 }
 
 async function waitForStreamReconnect(attempt: number, signal: AbortSignal): Promise<void> {
@@ -500,4 +525,8 @@ export function useCognitrade(): CognitradeContextValue {
   const value = useContext(CognitradeContext)
   if (!value) throw new Error('useCognitrade 必须在 CognitradeProvider 内部使用')
   return value
+}
+
+export function useLiveRunStream(): LiveRunStreamValue {
+  return useContext(LiveRunStreamContext)
 }

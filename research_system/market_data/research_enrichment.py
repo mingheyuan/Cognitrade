@@ -39,6 +39,7 @@ from domain_packs.finance_ashare.subagents.uzi_llm_support import (
     parse_uzi_structured,
 )
 from domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive import (
+    DEFAULT_PROMPT_VIEW_MAX_CHARACTERS,
     _GROUPS,
     QUALITATIVE_SOURCE_ATTRIBUTION_RULES,
     QualitativeGroupResult,
@@ -623,6 +624,124 @@ def _research_task_scope(context, profile_scope):
     return scope
 
 
+def _build_enrichment_user_prompt(*, context, profile_scope, dimensions, group_label, inputs):
+    research_context, citation_receipt = _research_citation_view(context, profile_scope)
+    prompt_context = group_document_view(research_context)
+    if inputs.get("_read_only_context"):
+        prompt_context = reference_matching_raw(prompt_context, inputs["_read_only_context"])
+    prompt = (
+        "DATA_CENTER_TASK_SCOPE=" + canonical_json(_research_task_scope(context, profile_scope)) + "\n"
+        + _group_user_prompt(group_label=group_label, dimensions=dimensions,
+                             evidence_bundle=prompt_context, workflow="data_center")
+    )
+    if inputs.get("_read_only_context"):
+        read_only_context = background_view(inputs["_read_only_context"], enrichment_version=ENRICHMENT_VERSION)
+        prompt += "\nREAD_ONLY_RESEARCH_CONTEXT=" + canonical_json(read_only_context)
+    if profile_scope:
+        prompt += "\nCOMPANY_PROFILE_SCOPE=" + canonical_json(_company_profile_prompt_scope(profile_scope, context))
+    return research_context, citation_receipt, prompt
+
+
+def _admit_whole_documents_within_budget(*, context, profile_scope, dimensions, group_label,
+                                         inputs, system_prompt, max_characters=DEFAULT_PROMPT_VIEW_MAX_CHARACTERS,
+                                         safety_margin=4000):
+    """Select whole PIT documents fitting the dynamic prompt budget; never truncate a doc."""
+    # Round-robin across dimensions favoring newest published/observed docs first.
+    per_dim_queues = []
+    for dim in dimensions:
+        docs = list((context.get(dim) or {}).get("documents") or [])
+        ranked = sorted(
+            enumerate(docs),
+            key=lambda pair: (
+                str(pair[1].get("published_at") or pair[1].get("observed_at") or ""),
+                -pair[0],
+            ),
+            reverse=True,
+        )
+        per_dim_queues.append([(dim, idx, doc) for idx, doc in ranked])
+    ordered = []
+    while any(per_dim_queues):
+        for queue in per_dim_queues:
+            if queue:
+                ordered.append(queue.pop(0))
+
+    selected_indices: dict[str, set[int]] = {dim: set() for dim in dimensions}
+    effective_limit = max(0, max_characters - safety_margin)
+
+    def _subset_context(indices_map):
+        subset = {}
+        for dim in dimensions:
+            row = dict(context.get(dim) or {})
+            docs = list(row.get("documents") or [])
+            kept = [doc for idx, doc in enumerate(docs) if idx in indices_map[dim]]
+            row["documents"] = kept
+            row["allowed_urls"] = list(dict.fromkeys(d["url"] for d in kept if d.get("url")))
+            subset[dim] = row
+        return subset
+
+    def _subset_profile_scope(subset_ctx):
+        if not profile_scope:
+            return None
+        kept_ids = {
+            (d.get("evidence_id"), d.get("document_hash"))
+            for dim in dimensions
+            for d in (subset_ctx.get(dim) or {}).get("documents") or []
+        }
+        filtered_docs = [
+            d for d in (profile_scope.get("documents") or [])
+            if (d.get("evidence_id"), d.get("document_hash")) in kept_ids
+        ]
+        return {**profile_scope, "documents": filtered_docs}
+
+    base_ctx = _subset_context(selected_indices)
+    base_scope = _subset_profile_scope(base_ctx)
+    _, _, base_prompt = _build_enrichment_user_prompt(
+        context=base_ctx, profile_scope=base_scope,
+        dimensions=dimensions, group_label=group_label, inputs=inputs,
+    )
+    remaining = effective_limit - len(system_prompt) - len(base_prompt)
+    for dim, idx, doc in ordered:
+        doc_cost = len(canonical_json(doc)) + 32
+        if doc_cost > remaining:
+            continue
+        candidate_indices = {k: set(v) for k, v in selected_indices.items()}
+        candidate_indices[dim].add(idx)
+        cand_ctx = _subset_context(candidate_indices)
+        cand_scope = _subset_profile_scope(cand_ctx)
+        _, _, cand_prompt = _build_enrichment_user_prompt(
+            context=cand_ctx, profile_scope=cand_scope,
+            dimensions=dimensions, group_label=group_label, inputs=inputs,
+        )
+        if len(system_prompt) + len(cand_prompt) <= max_characters:
+            selected_indices = candidate_indices
+            remaining = effective_limit - len(system_prompt) - len(cand_prompt)
+
+    if not any(selected_indices.values()):
+        # No whole document can fit (e.g. a single oversized document); let
+        # _check_qualitative_prompt_budget fail loudly instead of silently
+        # running the model with zero documents.
+        research_context, citation_receipt, prompt = _build_enrichment_user_prompt(
+            context=context, profile_scope=profile_scope,
+            dimensions=dimensions, group_label=group_label, inputs=inputs,
+        )
+        return context, profile_scope, research_context, citation_receipt, prompt, []
+
+    final_ctx = _subset_context(selected_indices)
+    final_scope = _subset_profile_scope(final_ctx)
+    deferred_ids = []
+    for dim in dimensions:
+        for idx, doc in enumerate((context.get(dim) or {}).get("documents") or []):
+            if idx not in selected_indices[dim]:
+                deferred_ids.append(
+                    str(doc.get("evidence_id") or doc.get("document_hash") or f"{dim}:{idx}")
+                )
+    research_context, citation_receipt, prompt = _build_enrichment_user_prompt(
+        context=final_ctx, profile_scope=final_scope,
+        dimensions=dimensions, group_label=group_label, inputs=inputs,
+    )
+    return final_ctx, final_scope, research_context, citation_receipt, prompt, deferred_ids
+
+
 def request_fact_proposals(provider, *, group_label, dimensions, inputs, deadline_at,
                            cancellation=None, profile="medium"):
     if reason := _stop_reason(deadline_at, cancellation):
@@ -634,19 +753,12 @@ def request_fact_proposals(provider, *, group_label, dimensions, inputs, deadlin
     schema = CompanyResearchSuggestionGroup if profile_scope else ResearchSuggestionGroup
     parsed = None
     citation_receipt = None
+    deferred_document_ids: list[str] = []
     try:
-        research_context, citation_receipt = _research_citation_view(context, profile_scope)
-        prompt_context = group_document_view(research_context)
-        if inputs.get("_read_only_context"):
-            prompt_context = reference_matching_raw(prompt_context, inputs["_read_only_context"])
-        prompt = (
-            "DATA_CENTER_TASK_SCOPE=" + canonical_json(_research_task_scope(context, profile_scope)) + "\n"
-            + _group_user_prompt(group_label=group_label, dimensions=dimensions,
-                                 evidence_bundle=prompt_context, workflow="data_center")
+        research_context, citation_receipt, prompt = _build_enrichment_user_prompt(
+            context=context, profile_scope=profile_scope,
+            dimensions=dimensions, group_label=group_label, inputs=inputs,
         )
-        if inputs.get("_read_only_context"):
-            read_only_context = background_view(inputs["_read_only_context"], enrichment_version=ENRICHMENT_VERSION)
-            prompt += "\nREAD_ONLY_RESEARCH_CONTEXT=" + canonical_json(read_only_context)
         system_prompt = (
                 "你在用户显式启动的数据中心任务内执行原生UZI三组研究。只读给定已归档原文，不联网。"
                 "DATA_CENTER_TASK_SCOPE分别列出research.dimensions、普通proposals和公司身份company_profile_proposals的目标；"
@@ -690,7 +802,6 @@ def request_fact_proposals(provider, *, group_label, dimensions, inputs, deadlin
                 "全文提取不代表OCR或图表已被完整识别。"
             )
         if profile_scope:
-            prompt += "\nCOMPANY_PROFILE_SCOPE=" + canonical_json(_company_profile_prompt_scope(profile_scope, context))
             system_prompt += (
                 "本任务还显式授权修订COMPANY_PROFILE_SCOPE.target的公司身份；"
                 f"提案权限视图{PROFILE_PROPOSAL_VIEW_VERSION}：input_immutable只表示旧快照和原文不可改，"
@@ -715,6 +826,23 @@ def request_fact_proposals(provider, *, group_label, dimensions, inputs, deadlin
                 "已授权的0_basic身份修订与本组行业指标修改是两条不同范围，不以伙伴只读为由拒绝身份提案。"
                 "普通proposals仍限FACT_FIELDS，不能用它修改0_basic；新身份会要求相关数据重建，不改旧快照或行情观测时间。"
             )
+        if len(system_prompt) + len(prompt) > DEFAULT_PROMPT_VIEW_MAX_CHARACTERS:
+            (
+                context,
+                profile_scope,
+                research_context,
+                citation_receipt,
+                prompt,
+                deferred_document_ids,
+            ) = _admit_whole_documents_within_budget(
+                context=context,
+                profile_scope=profile_scope,
+                dimensions=dimensions,
+                group_label=group_label,
+                inputs=inputs,
+                system_prompt=system_prompt,
+                max_characters=DEFAULT_PROMPT_VIEW_MAX_CHARACTERS,
+            )
         _check_qualitative_prompt_budget(system_prompt, prompt)
         parsed = parse_uzi_structured(
             provider, schema=schema, system_prompt=system_prompt,
@@ -728,13 +856,17 @@ def request_fact_proposals(provider, *, group_label, dimensions, inputs, deadlin
             return {"status": reason, "proposals": []}
         rejection_diagnostics = []
         resolved = resolve_fact_suggestions(parsed.proposals, inputs=context, diagnostics=rejection_diagnostics)
-        output = {"status": "completed", **parsed.model_dump(mode="json"),
+        output = {"status": "degraded" if deferred_document_ids else "completed",
+                  **parsed.model_dump(mode="json"),
                   "proposal_protocol": SUGGESTIONS_VERSION,
                   "period_binding_version": PERIOD_BINDING_VERSION,
                   "citation_locator_version": CITATION_LOCATOR_VERSION,
                   "research_citation_scope": citation_receipt,
                   "proposals": resolved["proposals"],
                   "proposal_rejections": [{"proposal_kind": "fact", **row} for row in resolved["rejected"]]}
+        if deferred_document_ids:
+            output["deferred_document_ids"] = deferred_document_ids
+            output["budget_degrade_reason"] = "whole_document_budget_deferred"
         if diagnostics := _proposal_period_diagnostics(parsed.proposals, resolved["rejected"]):
             output["proposal_diagnostics"] = diagnostics
         if profile_scope:

@@ -7,9 +7,11 @@ through an explicit collection job or an explicitly enabled subscription tick.
 """
 
 from collections.abc import Mapping
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
+
+from research_system.strategies.trading_calendar import trading_dates
 
 from pydantic import ValidationError
 from sqlalchemy import func, select
@@ -88,6 +90,12 @@ from research_system.market_data.subscriptions import (
 )
 from research_system.runtime.platform.settings import Settings
 from research_system.strategies.database import StrategyDatabase
+
+
+FUND_MULTIDAY_MAX_TRADING_DAYS_MISSING_OR_STALE = 20
+FUND_MULTIDAY_MAX_TRADING_DAYS_FORCE_ALL = 5
+FUND_MULTIDAY_MAX_CALENDAR_SPAN_DAYS = 45
+_SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
 
 class MarketDataServiceError(RuntimeError):
@@ -467,10 +475,10 @@ class MarketDataCenterService:
                         "每个基金持仓任务只能指定一只父基金",
                         status_code=422,
                     )
-                if start_date != end_date:
+                if end_date < start_date:
                     raise MarketDataServiceError(
-                        "fund_collection_single_date_required",
-                        "基金持仓任务按日冻结，每次只能指定同一天",
+                        "collection_date_range_invalid",
+                        "结束日期不能早于开始日期",
                         status_code=422,
                     )
                 if int(request.get("top_n") or 10) != 10:
@@ -488,16 +496,29 @@ class MarketDataCenterService:
                         "基金十大持仓分析固定采集每只股票的完整 22 槽合同",
                         status_code=422,
                     )
-                return self.fund_collection.create_job(
+                mode = str(request.get("mode") or "missing_or_stale")
+                fund_code = identities[0].code
+                if start_date == end_date:
+                    return self.fund_collection.create_job(
+                        tenant_id=tenant_id,
+                        user_id=user_id,
+                        actor_id=actor_id,
+                        fund_code=fund_code,
+                        as_of_date=start_date,
+                        equity_dimensions="all",
+                        mode=mode,
+                        max_concurrency=concurrency,
+                        publish_when_complete=False,
+                    )
+                return self._create_fund_multiday_collection_jobs(
                     tenant_id=tenant_id,
                     user_id=user_id,
                     actor_id=actor_id,
-                    fund_code=identities[0].code,
-                    as_of_date=start_date,
-                    equity_dimensions="all",
-                    mode=str(request.get("mode") or "missing_or_stale"),
+                    fund_code=fund_code,
+                    start_date=start_date,
+                    end_date=end_date,
+                    mode=mode,
                     max_concurrency=concurrency,
-                    publish_when_complete=False,
                 )
             return self.collection.create_job(
                 tenant_id=tenant_id,
@@ -515,6 +536,147 @@ class MarketDataCenterService:
             )
         except CollectionJobError as exc:
             raise MarketDataServiceError(exc.code, exc.message, status_code=exc.status_code) from exc
+
+    def _create_fund_multiday_collection_jobs(
+        self,
+        *,
+        tenant_id: str,
+        user_id: str,
+        actor_id: str,
+        fund_code: str,
+        start_date: date,
+        end_date: date,
+        mode: str,
+        max_concurrency: int,
+    ) -> dict[str, Any]:
+        if mode not in {"missing_or_stale", "force_all"}:
+            raise MarketDataServiceError(
+                "collection_mode_invalid",
+                "不支持的采集模式",
+                status_code=422,
+            )
+        local_today_fn = getattr(self.fund_collection, "_local_today", None)
+        current_shanghai_date = (
+            local_today_fn()
+            if callable(local_today_fn)
+            else datetime.now(_SHANGHAI_TZ).date()
+        )
+        if end_date > current_shanghai_date:
+            raise MarketDataServiceError(
+                "collection_future_date",
+                "基金持仓采集不能请求上海市场尚未发生的未来日期",
+                status_code=422,
+            )
+        if (end_date - start_date).days + 1 > FUND_MULTIDAY_MAX_CALENDAR_SPAN_DAYS:
+            raise MarketDataServiceError(
+                "fund_collection_range_too_large",
+                f"基金多日区间跨度不能超过 {FUND_MULTIDAY_MAX_CALENDAR_SPAN_DAYS} 个自然日",
+                status_code=422,
+            )
+        target_dates = sorted(trading_dates(start_date, end_date))
+        target_set = set(target_dates)
+        all_calendar_days = [
+            start_date + timedelta(days=offset)
+            for offset in range((end_date - start_date).days + 1)
+        ]
+        skipped_non_trading_days = [
+            day.isoformat() for day in all_calendar_days if day not in target_set
+        ]
+        if not target_dates:
+            raise MarketDataServiceError(
+                "fund_collection_no_trading_days",
+                "所选日期区间内没有 A 股交易日，请调整起止日期",
+                status_code=422,
+            )
+        max_trading_days = (
+            FUND_MULTIDAY_MAX_TRADING_DAYS_FORCE_ALL
+            if mode == "force_all"
+            else FUND_MULTIDAY_MAX_TRADING_DAYS_MISSING_OR_STALE
+        )
+        if len(target_dates) > max_trading_days:
+            raise MarketDataServiceError(
+                "fund_collection_range_too_large",
+                f"基金多日采集在 {mode} 模式下单次最多支持 {max_trading_days} 个交易日（当前包含 {len(target_dates)} 个交易日）",
+                status_code=422,
+            )
+
+        normalized_symbol = str(fund_code).strip().upper()
+        active_by_date: dict[date, str] = {}
+        with self.database.session() as session:
+            active_rows = list(
+                session.scalars(
+                    select(MarketDataCollectionJob)
+                    .where(
+                        MarketDataCollectionJob.tenant_id == tenant_id,
+                        MarketDataCollectionJob.user_id == user_id,
+                        MarketDataCollectionJob.job_type == FUND_HOLDING_JOB_TYPE,
+                        MarketDataCollectionJob.parent_job_id.is_(None),
+                        MarketDataCollectionJob.start_date.in_(target_dates),
+                        MarketDataCollectionJob.end_date
+                        == MarketDataCollectionJob.start_date,
+                        MarketDataCollectionJob.status.in_(("queued", "running")),
+                        MarketDataCollectionJob.cancel_requested.is_(False),
+                    )
+                    .order_by(MarketDataCollectionJob.created_at.desc())
+                )
+            )
+            for row in active_rows:
+                if _job_contains_symbol(row, normalized_symbol):
+                    active_by_date.setdefault(row.start_date, row.id)
+
+        submit_fn = getattr(self.fund_collection, "submit", None)
+        supports_deferred_submit = callable(submit_fn)
+        ordered_jobs: list[dict[str, Any]] = []
+        created_jobs: list[dict[str, Any]] = []
+        reused_jobs: list[dict[str, Any]] = []
+        job_ids_to_submit: list[str] = []
+
+        for target_date in target_dates:
+            existing_job_id = active_by_date.get(target_date)
+            if existing_job_id is not None:
+                reused = self.fund_collection.get_job(
+                    existing_job_id,
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                )
+                reused_jobs.append(reused)
+                ordered_jobs.append(reused)
+                continue
+            create_kwargs: dict[str, Any] = {
+                "tenant_id": tenant_id,
+                "user_id": user_id,
+                "actor_id": actor_id,
+                "fund_code": fund_code,
+                "as_of_date": target_date,
+                "equity_dimensions": "all",
+                "mode": mode,
+                "max_concurrency": max_concurrency,
+                "publish_when_complete": False,
+            }
+            if supports_deferred_submit:
+                create_kwargs["submit"] = False
+            created = self.fund_collection.create_job(**create_kwargs)
+            created_jobs.append(created)
+            ordered_jobs.append(created)
+            if supports_deferred_submit:
+                jid = str(created.get("job_id") or created.get("id") or "").strip()
+                if jid:
+                    job_ids_to_submit.append(jid)
+
+        if supports_deferred_submit:
+            for jid in job_ids_to_submit:
+                submit_fn(jid)
+
+        primary = dict(ordered_jobs[0])
+        primary["created_jobs"] = created_jobs
+        primary["reused_jobs"] = reused_jobs
+        primary["skipped_non_trading_days"] = skipped_non_trading_days
+        primary["requested_range"] = {
+            "start_date": start_date.isoformat(),
+            "end_date": end_date.isoformat(),
+        }
+        primary["trading_dates"] = [day.isoformat() for day in target_dates]
+        return primary
 
     def list_collection_jobs(self, **kwargs: Any) -> dict[str, Any]:
         tenant_id = str(kwargs["tenant_id"])

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import json
 from datetime import date, datetime
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Query, Response, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.concurrency import run_in_threadpool
 
@@ -158,6 +159,7 @@ class ReportManifestRequest(BaseModel):
     weights: dict[str, float] = Field(default_factory=dict)
     asset_family: Literal["equity", "fund"] = "equity"
     fund_bundle_id: str | None = Field(default=None, min_length=1, max_length=26)
+    include_snapshots: bool = False
 
 
 class InstrumentResolveRequest(BaseModel):
@@ -511,19 +513,59 @@ async def test_provider(provider_id: str, service=_MARKET_DATA_CENTER_DEPENDENCY
     return await _call_service(service.test_provider, provider_id)
 
 
+def _slim_report_manifest_response(payload: dict[str, Any]) -> dict[str, Any]:
+    """Omit multi-hundred-MB materialized snapshot bodies from default HTTP responses.
+
+    Callers only need manifest identity, hashes, bundle summaries and preflight
+    metadata; formal report runs reload immutable snapshots by manifest_id.
+    """
+    slim = dict(payload)
+    if isinstance(payload.get("items"), list):
+        slim["items"] = [
+            {
+                key: value
+                for key, value in item.items()
+                if key not in {"snapshots", "source_refs", "native_quant_auxiliary_recording"}
+            }
+            if isinstance(item, dict)
+            else item
+            for item in payload["items"]
+        ]
+    if isinstance(payload.get("dependencies"), list):
+        slim["dependencies"] = [
+            {
+                key: value
+                for key, value in dep.items()
+                if key not in {"snapshots", "source_refs"}
+            }
+            if isinstance(dep, dict)
+            else dep
+            for dep in payload["dependencies"]
+        ]
+    return slim
+
+
 @router.post("/report-manifests", status_code=status.HTTP_201_CREATED)
 async def create_report_manifest(
     request: ReportManifestRequest,
     principal: ApiPrincipal = _PRINCIPAL_DEPENDENCY,
     service=_MARKET_DATA_CENTER_DEPENDENCY,
-) -> dict[str, Any]:
+) -> Response:
     tenant_id, user_id, actor_id = _owner(principal)
-    return await _call_service(
+    payload_dict = request.model_dump(mode="json")
+    include_snapshots = bool(payload_dict.pop("include_snapshots", False))
+    result = await _call_service(
         service.create_report_manifest,
         tenant_id=tenant_id,
         user_id=user_id,
         actor_id=actor_id,
-        request=request.model_dump(mode="json"),
+        request=payload_dict,
+    )
+    response_payload = result if include_snapshots else _slim_report_manifest_response(result)
+    return Response(
+        content=json.dumps(response_payload, ensure_ascii=False, default=str),
+        media_type="application/json",
+        status_code=status.HTTP_201_CREATED,
     )
 
 

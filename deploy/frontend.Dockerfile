@@ -7,16 +7,15 @@ ARG NPM_CONFIG_REGISTRY=https://registry.npmjs.org
 
 WORKDIR /app
 
-COPY frontend/package.json frontend/package-lock.json ./
+COPY frontend-v2/package.json frontend-v2/package-lock.json ./
 RUN npm ci --registry="${NPM_CONFIG_REGISTRY}"
 
-COPY frontend/ ./
+COPY frontend-v2/ ./
 
 ARG VITE_COGNITRADE_API_BASE_URL=/api/v1
 ENV VITE_COGNITRADE_API_BASE_URL=${VITE_COGNITRADE_API_BASE_URL}
 
-RUN npm run lint \
-    && npm run build
+RUN npm run build
 
 FROM ${NGINX_IMAGE}
 

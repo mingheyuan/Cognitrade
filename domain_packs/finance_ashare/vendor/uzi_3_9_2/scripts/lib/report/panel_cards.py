@@ -18,6 +18,9 @@ assemble_report.py 做 re-export · 所有历史调用不变.
 """
 from __future__ import annotations
 
+from lib.report.security import escape_payload, safe_asset_id
+from lib.panel_status import status_label
+
 
 def _safe(v, default="—"):
     """local helper · 避免循环 import assemble_report."""
@@ -32,10 +35,11 @@ GROUP_LABELS = {"A": "价值", "B": "成长", "C": "宏观", "D": "技术", "E":
 
 def render_jury_seat(inv: dict) -> str:
     """One judge seat on the judging board (50 灯). Click → scroll to chat message."""
+    inv = escape_payload(inv)
     sig = inv.get("signal", "neutral")
     name = (inv.get("name") or "")[:4]
-    score = inv.get("score", 0)
-    inv_id = inv["investor_id"]
+    score = "—" if sig == "skip" else inv.get("score", 0)
+    inv_id = safe_asset_id(inv.get("investor_id"))
     return f'''<div class="seat {sig}" data-group="{inv.get("group", "")}" data-target="msg-{inv_id}" title="{inv.get("name", "")} · {inv.get("verdict", "")} · 点击查看完整结论">
   <img src="avatars/{inv_id}.svg" class="seat-avatar" alt="">
   <div class="seat-name">{name}</div>
@@ -58,23 +62,29 @@ def _li(items: list) -> str:
 
 def render_chat_message(inv: dict) -> str:
     """One chat bubble + expandable full conclusion."""
+    inv = escape_payload(inv)
     sig = inv.get("signal", "neutral")
     group = inv.get("group", "")
     group_label = GROUP_LABELS.get(group, group)
-    score = inv.get("score", 0)
+    score = "—" if sig == "skip" else inv.get("score", 0)
     confidence = inv.get("confidence", 0)
     reasoning = _safe(inv.get("reasoning") or inv.get("comment"), "—")
     comment = _safe(inv.get("comment"), "")
-    verdict = _safe(inv.get("verdict"), "—")
+    verdict = status_label(inv) if sig == "skip" else _safe(inv.get("verdict"), "—")
+    if sig == "skip" and inv.get("skip_reason"):
+        reasoning = _safe(inv["skip_reason"], "—")
     pass_items = inv.get("pass") or []
     fail_items = inv.get("fail") or []
     ideal_price = inv.get("ideal_price")
     period = _safe(inv.get("period"), "—")
-    inv_id = inv["investor_id"]
+    inv_id = safe_asset_id(inv.get("investor_id"))
 
     bubble_main = f'<div class="msg-reasoning">{reasoning}</div>'
     if comment and comment != reasoning:
         bubble_main += f'<div class="msg-comment">💬 "{comment}"</div>'
+
+    if sig == "skip":
+        bubble_main += f'<div class="msg-abstention">{status_label(inv)} · {inv.get("skip_reason") or inv.get("headline") or ""}</div>'
 
     # Full conclusion (collapsed by default, click to expand)
     pass_html = f'<div class="conc-block"><div class="conc-label">✅ 命中</div><ul>{_li(pass_items)}</ul></div>' if pass_items else ""
@@ -158,6 +168,8 @@ def render_top3_bears(investors: list[dict]) -> str:
 
 def _render_top3_by_signal(investors: list[dict], target_signal: str, empty_msg: str) -> str:
     """v2.9.1 · 提取公共逻辑 + 空时给友好提示而不是 3 个空 div"""
+    investors = escape_payload(investors)
+    empty_msg = escape_payload(empty_msg)
     hits = sorted(
         [i for i in investors if i.get("signal") == target_signal and i.get("mandate") != "short"],
         key=lambda x: x.get("score", 0),
@@ -173,7 +185,7 @@ def _render_top3_by_signal(investors: list[dict], target_signal: str, empty_msg:
     for inv in hits:
         cells.append(
             f'<div class="sc-best-cell">'
-            f'<img src="avatars/{inv["investor_id"]}.svg">'
+            f'<img src="avatars/{safe_asset_id(inv.get("investor_id"))}.svg">'
             f'<div class="name">{inv.get("name")}</div>'
             f'<div class="score-num">{inv.get("score", 0)}</div>'
             f"</div>"
@@ -188,4 +200,5 @@ def _render_top3_by_signal(investors: list[dict], target_signal: str, empty_msg:
 
 
 def render_risks(risks: list[str]) -> str:
+    risks = escape_payload(risks)
     return "\n".join(f"<li>{r}</li>" for r in risks)

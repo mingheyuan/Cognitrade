@@ -68,6 +68,7 @@ class ProviderHealthService:
             },
             "credentials": {
                 "tushare_token_configured": bool(self.settings.tushare_token),
+                "tushare_proxy_token_configured": bool(self.settings.tushare_proxy_token),
                 "mx_api_key_configured": bool(self.settings.mx_api_key),
             },
         }

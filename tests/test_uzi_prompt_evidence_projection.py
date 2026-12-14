@@ -110,3 +110,78 @@ def test_input_budget_is_not_a_model_output_repair_or_model_deadline():
     recovery = native_recovery({"results": [{"self_review": {"issues": [issue]}}]})
     assert recovery["kind"] == "pipeline_failure" and recovery["action"] == "inspect"
     assert recovery["exhausted_stages"] == []
+
+
+def test_compact_raw_for_agent_handles_large_arrays_with_indexed_sequence_paths():
+    import json
+    from domain_packs.finance_ashare.subagents.uzi_392_analysis import (
+        _compact_raw_for_agent,
+        _leaf_paths,
+        _path_value,
+    )
+
+    raw = {
+        "ticker": "688012.SH",
+        "market": "A",
+        "dimensions": {
+            "12_capital_flow": {
+                "data": {
+                    "institutional_fund_holdings": [
+                        {"fund_code": f"00{i:04d}", "shares": i * 100} for i in range(8452)
+                    ]
+                }
+            },
+            "10_valuation": {
+                "data": {
+                    "pe_history": [round(20.0 + i * 0.1, 2) for i in range(1203)]
+                }
+            },
+        },
+    }
+    truncations: list[dict] = []
+    view = _compact_raw_for_agent(raw, truncations=truncations)
+    assert len(json.dumps(view, ensure_ascii=False)) < 500_000
+    assert "__uzi_indexed_sequence__" in view["dimensions"]["10_valuation"]["data"]["pe_history"]
+    paths = set(_leaf_paths(view))
+    assert "dimensions.10_valuation.data.pe_history[0]" in paths
+    assert "dimensions.10_valuation.data.pe_history[1202]" in paths
+    assert "dimensions.12_capital_flow.data.institutional_fund_holdings[8451].fund_code" in paths
+    assert not any("__uzi_indexed_sequence__" in p for p in paths)
+    assert _path_value(view, "dimensions.10_valuation.data.pe_history[1202]") == _path_value(
+        raw, "dimensions.10_valuation.data.pe_history[1202]"
+    )
+    assert _path_value(
+        view, "dimensions.12_capital_flow.data.institutional_fund_holdings[8451].fund_code"
+    ) == "008451"
+    with pytest.raises(KeyError):
+        _path_value(view, "dimensions.10_valuation.data.pe_history[500]")
+
+
+def test_codex_provider_extracts_fenced_or_wrapped_json_without_relaxing_schema():
+    from types import SimpleNamespace
+    from pydantic import BaseModel, ConfigDict
+    from research_system.runtime.providers.codex_provider import CodexProvider
+    from research_system.runtime.providers.errors import StructuredOutputError
+
+    class StrictSample(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        symbol: str
+        score: int
+
+    provider = CodexProvider(SimpleNamespace(llm_request_timeout_seconds=30, codex_enabled=True))
+
+    # 1. Markdown ```json ... ``` wrapped output parses cleanly
+    provider._execute = lambda **_kw: '分析完成如下：\n```json\n{"symbol": "688012.SH", "score": 88}\n```\n以上。'
+    parsed = provider.parse_cancellable(system_prompt="s", user_prompt="u", schema=StrictSample)
+    assert parsed.symbol == "688012.SH" and parsed.score == 88
+
+    # 2. Bare prose-wrapped JSON object parses cleanly
+    provider._execute = lambda **_kw: 'Result: {"symbol": "002371.SZ", "score": 91} done.'
+    parsed2 = provider.parse_cancellable(system_prompt="s", user_prompt="u", schema=StrictSample)
+    assert parsed2.symbol == "002371.SZ" and parsed2.score == 91
+
+    # 3. Extra forbidden field inside fenced JSON is still strictly rejected
+    provider._execute = lambda **_kw: '```json\n{"symbol": "688012.SH", "score": 88, "extra_omitted": true}\n```'
+    with pytest.raises(StructuredOutputError) as exc_info:
+        provider.parse_cancellable(system_prompt="s", user_prompt="u", schema=StrictSample)
+    assert "extra_forbidden" in str(exc_info.value.__cause__)

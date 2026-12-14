@@ -24,6 +24,8 @@ class ReaderProvider(_Provider):
 
     def parse(self, *, system_prompt, user_prompt, schema, frozen_corpus, **kwargs):
         self.initial_lengths.append(len(system_prompt) + len(user_prompt))
+        assert "FROZEN_CATALOG_INDEX=" in system_prompt
+        assert "FROZEN_ALLOWED_URLS_BY_DIM=" in system_prompt
         session = frozen_corpus.session()
         bundle = {}
         for doc in frozen_corpus._catalog:

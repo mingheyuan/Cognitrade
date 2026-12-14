@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from threading import Event, local
 from typing import Any, TypeVar
 
@@ -13,6 +14,61 @@ from .errors import LLMUnavailableError, StructuredOutputError
 from .structured_output import strict_schema
 
 SchemaT = TypeVar("SchemaT", bound=BaseModel)
+
+_JSON_FENCE_RE = re.compile(r"```(?:json)?\s*\n?(.*?)```", re.IGNORECASE | re.DOTALL)
+
+
+def _extract_json_candidates(text: str) -> list[str]:
+    """Extract valid JSON object/array payloads from Markdown-fenced or prose-wrapped text.
+
+    Used only as a transport fallback when raw ``model_validate_json`` fails with
+    ``json_invalid``. Every extracted candidate still goes through the exact same
+    strict Pydantic schema & validator pipeline.
+    """
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def _add_if_valid_json(raw: str) -> None:
+        trimmed = raw.strip()
+        if not trimmed or trimmed in seen or not trimmed.startswith(("{", "[")):
+            return
+        try:
+            parsed = json.loads(trimmed)
+        except json.JSONDecodeError:
+            return
+        if isinstance(parsed, (dict, list)):
+            seen.add(trimmed)
+            candidates.append(trimmed)
+
+    for match in _JSON_FENCE_RE.finditer(text):
+        _add_if_valid_json(match.group(1))
+
+    decoder = json.JSONDecoder()
+    pos = 0
+    length = len(text)
+    decoded_spans: list[str] = []
+    while pos < length:
+        brace = text.find("{", pos)
+        if brace == -1:
+            break
+        try:
+            obj, end = decoder.raw_decode(text, brace)
+        except json.JSONDecodeError:
+            pos = brace + 1
+            continue
+        if isinstance(obj, dict):
+            decoded_spans.append(text[brace:end].strip())
+        pos = max(end, brace + 1)
+    # Prefer the largest top-level JSON object when prose contains tiny inline dicts.
+    for span in sorted(decoded_spans, key=len, reverse=True):
+        if span not in seen:
+            seen.add(span)
+            candidates.append(span)
+    return candidates
+
+
+def _is_json_invalid_error(exc: ValidationError) -> bool:
+    return any(err.get("type") == "json_invalid" for err in exc.errors())
 
 
 class CodexProvider:
@@ -36,7 +92,8 @@ class CodexProvider:
         return dict(getattr(self._calls, "metadata", {}))
 
     def health(self) -> dict:
-        return asyncio.run(asyncio.wait_for(codex_transport.health(), timeout=20))
+        model_provider = getattr(self.settings, "codex_model_provider", "openai")
+        return asyncio.run(asyncio.wait_for(codex_transport.health(model_provider=model_provider), timeout=20))
 
     async def execute_async(self, *, system_prompt: str, user_prompt: str,
                             output_schema: dict | None = None, timeout_seconds: float | None = None,
@@ -44,11 +101,13 @@ class CodexProvider:
                             deadline_at: float | None = None, frozen_corpus=None) -> dict:
         if not self.available:
             raise LLMUnavailableError("llm_provider_unavailable: codex_explicitly_disabled")
+        model_provider = getattr(self.settings, "codex_model_provider", "openai")
         return await codex_transport.execute(model=self.settings.default_model,
             instructions=system_prompt, prompt=user_prompt, output_schema=output_schema,
             effort=reasoning_effort or self.settings.codex_reasoning_effort,
             timeout=self.request_timeout_seconds if timeout_seconds is None else float(timeout_seconds),
             deadline_at=deadline_at, cancellation=cancellation,
+            model_provider=model_provider,
             **({"frozen_session": frozen_corpus.session()} if frozen_corpus is not None else {}))
 
     def _execute(self, **kwargs) -> str:
@@ -85,6 +144,17 @@ class CodexProvider:
         try:
             return schema.model_validate_json(text, context=validation_context)
         except ValidationError as exc:
+            if _is_json_invalid_error(exc):
+                last_validation_error: ValidationError | None = None
+                for candidate in _extract_json_candidates(text):
+                    if candidate == text.strip():
+                        continue
+                    try:
+                        return schema.model_validate_json(candidate, context=validation_context)
+                    except ValidationError as candidate_exc:
+                        last_validation_error = candidate_exc
+                if last_validation_error is not None:
+                    raise StructuredOutputError("model structured output failed schema validation") from last_validation_error
             raise StructuredOutputError("model structured output failed schema validation") from exc
 
     def complete(self, *, system_prompt: str, user_prompt: str, temperature: float = 0.2,

@@ -110,3 +110,56 @@ def test_bridge_records_only_executed_calls_and_honors_cancellation():
     bridge.handle("item/tool/call", {"threadId": "t", "callId": "y", "tool": "frozen_read", "arguments": {}})
     assert isinstance(bridge.failure, LLMCancelledError)
     assert session.audit()["tool_calls"] == 1
+
+
+def test_custom_read_characters_allows_larger_chunks_while_default_stays_6000():
+    text = "正文块" * 8000
+    corpus = FrozenDocuments([("long", text)], input_hash="f", read_characters=20000)
+    session = corpus.session()
+    chunk = session.call("frozen_read", {"document_id": digest(text), "offset": 0, "length": 20000})
+    assert len(chunk["text"]) == 20000 and chunk["next_offset"] == 20000
+    with pytest.raises(ValueError, match="frozen_tool_range_invalid"):
+        session.call("frozen_read", {"document_id": digest(text), "offset": 0, "length": 20001})
+    default_session = FrozenDocuments([("short", text)], input_hash="f").session()
+    with pytest.raises(ValueError, match="frozen_tool_range_invalid"):
+        default_session.call("frozen_read", {"document_id": digest(text), "offset": 0, "length": 6001})
+
+
+def test_multi_search_per_doc_quota_and_tool_budget_brake():
+    doc_a = "公司受益于光刻机设备国产化，光刻机客户导入顺利。另外上游靶材涨价。最后再次提及光刻机出货。" + ("填充文本" * 500)
+    doc_b = "行业下游晶圆厂扩产加速，半导体设备资本开支上行。"
+    corpus = FrozenDocuments(
+        [("stock_document[0]", doc_a), ("evidence.7_industry", doc_b)],
+        input_hash="f",
+        read_characters=20000,
+        search_window_before=200,
+        search_window_after=600,
+        max_matches_per_document=1,
+        max_tool_calls=4,
+        enable_multi_search=True,
+    )
+    session = corpus.session()
+    assert "frozen_search_multi" in {tool["name"] for tool in session.tools}
+
+    # Global single-keyword search enforces per-doc cap=1 so doc_a does not hog results
+    single = session.call("frozen_search", {"query": "光刻机", "document_id": "", "offset": 0})
+    assert len(single["matches"]) == 1
+    assert single["remaining_tool_calls"] == 3
+    assert "budget_notice" in single
+
+    # Multi-keyword OR search hits both docs in 1 call and merges overlapping spans within doc_a
+    multi = session.call(
+        "frozen_search_multi",
+        {"queries": ["光刻机", "靶材", "资本开支"], "document_id": "", "max_per_doc": 2},
+    )
+    assert multi["matched_documents"] == 2
+    assert multi["remaining_tool_calls"] == 2
+
+    session.call("frozen_list", {"offset": 0})
+    last_ok = session.call("frozen_read", {"document_id": digest(doc_b), "offset": 0, "length": 200})
+    assert last_ok["remaining_tool_calls"] == 0
+
+    # Further calls past budget return graceful budget_exhausted without raising ValueError
+    exhausted = session.call("frozen_search", {"query": "晶圆", "document_id": "", "offset": 0})
+    assert exhausted["budget_exhausted"] is True
+    assert exhausted["remaining_tool_calls"] == 0

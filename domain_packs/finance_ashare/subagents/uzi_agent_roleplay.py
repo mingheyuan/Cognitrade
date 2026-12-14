@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from copy import deepcopy
 from dataclasses import dataclass
 from hashlib import sha256
+from math import isfinite
 from pathlib import Path
 from threading import Event, get_ident
 from typing import Any, Literal
@@ -44,9 +45,9 @@ from domain_packs.finance_ashare.subagents.uzi_stage_progress import (
     notify_stage_progress,
 )
 
-LATEST_UZI_SOURCE_COMMIT = "b3665e85b8666477038e11157d8e8feb0e006b76"
+LATEST_UZI_SOURCE_COMMIT = "1306528f989987a79547d550f206ad93e48c5772"
 _LOGGER = logging.getLogger("uvicorn.error")
-_ROLEPLAY_STAGE_CACHE_SCHEMA_VERSION = "uzi-3.9.4-roleplay-stage-v1"
+_ROLEPLAY_STAGE_CACHE_SCHEMA_VERSION = "uzi-3.9.4-roleplay-stage-v2"
 PERSONAS_DIR = (
     Path(__file__).resolve().parents[1]
     / "vendor"
@@ -54,7 +55,29 @@ PERSONAS_DIR = (
     / "skill"
     / "personas"
 )
-_SIGNALS = {"bullish", "bearish", "neutral", "skip", "insufficient_evidence"}
+_SIGNALS = {"bullish", "bearish", "neutral", "skip"}
+AbstentionCategory = Literal[
+    "market_not_applicable",
+    "method_not_applicable",
+    "strategy_out_of_scope",
+    "conditions_not_met",
+    "missing_model",
+    "missing_data",
+    "unverified_data",
+    "school_locked",
+    "unspecified",
+]
+_ABSTENTION_CATEGORIES = frozenset({
+    "market_not_applicable",
+    "method_not_applicable",
+    "strategy_out_of_scope",
+    "conditions_not_met",
+    "missing_model",
+    "missing_data",
+    "unverified_data",
+    "school_locked",
+    "unspecified",
+})
 _GROUP_BATCHES: tuple[tuple[str, frozenset[str]], ...] = (
     ("A+B · 经典价值与成长", frozenset({"A", "B"})),
     ("C · 宏观对冲", frozenset({"C"})),
@@ -65,6 +88,8 @@ _GROUP_BATCHES: tuple[tuple[str, frozenset[str]], ...] = (
 _ROLEPLAY_REPAIR_HINTS = {
     "roleplay_override_reason_missing":
         "对应评委声明覆盖规则但 override_reason 为空；说明实际覆盖的依据，不改变评分或评级来规避校验。",
+    "roleplay_active_score_missing":
+        "对应评委给出了看多/看空/中性立场但缺少有效的 0–100 数值评分 score；请补全有限数值 score（若因数据缺失/证据不足弃评请使用 signal='skip' 与对应的 abstention_category）。",
     "roleplay_rationale_grounding_missing":
         ("对应评委的理由未通过事实依据检查；引用已有冻结事实、明确数据缺口或合法弃评依据，"
          "不编造数字，不改变评分或评级来规避校验。"),
@@ -75,12 +100,15 @@ class AgentRoleplayVote(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     investor_id: str = Field(min_length=1)
-    signal: Literal["bullish", "bearish", "neutral", "skip", "insufficient_evidence"]
-    score: float = Field(ge=0, le=100)
+    signal: Literal["bullish", "bearish", "neutral", "skip"]
+    score: float | None = Field(default=None, ge=0, le=100, allow_inf_nan=False)
     headline: str = Field(min_length=1)
     reasoning: str = Field(min_length=1)
     comment: str | None = None
     verdict: str | None = None
+    abstention_category: AbstentionCategory | None = None
+    skip_reason: str | None = None
+    required_evidence: list[str] | None = None
     override_rule_engine: bool
     override_reason: str | None = None
 
@@ -88,6 +116,11 @@ class AgentRoleplayVote(BaseModel):
     def validate_override(self) -> "AgentRoleplayVote":
         if self.override_rule_engine and not str(self.override_reason or "").strip():
             raise ValueError("override_reason is required when overriding the rule engine")
+        if self.signal in {"bullish", "bearish", "neutral"}:
+            if self.score is None or isinstance(self.score, bool) or not isfinite(self.score):
+                raise ValueError("active signal requires a finite score in [0, 100]")
+        else:
+            self.score = None
         # Task3 requires concrete facts, not digits or a host keyword list.
         # Keep that obligation in the unchanged native protocol/content review;
         # structural acceptance alone never proves semantic grounding.
@@ -289,10 +322,11 @@ def apply_deep_agent_roleplay(
             if hints:
                 user_prompt += "\n定向修复说明：\n" + "\n".join(hints)
         pending_batches.append((label, group_votes, user_prompt, cache_path))
+    ordered_batches = sorted(pending_batches, key=lambda item: -len(item[1]))
     with ThreadPoolExecutor(
         max_workers=resolve_uzi_llm_worker_count(
             llm_provider,
-            len(pending_batches),
+            len(ordered_batches),
             ceiling=5,
         ),
         thread_name_prefix="uzi-roleplay",
@@ -306,7 +340,7 @@ def apply_deep_agent_roleplay(
                 user_prompt=user_prompt,
                 research_profile=profile,
             ): (label, group_votes, cache_path)
-            for label, group_votes, user_prompt, cache_path in pending_batches
+            for label, group_votes, user_prompt, cache_path in ordered_batches
         }
         for future in as_completed(futures):
             if cancellation is not None and cancellation.is_set():
@@ -353,14 +387,44 @@ def apply_deep_agent_roleplay(
 
     for vote in votes:
         override = overrides[str(vote.get("investor_id") or "")]
-        vote["original_rule_signal"] = vote.get("signal")
+        original_rule_signal = vote.get("signal")
+        original_abstention_category = vote.get("abstention_category")
+        original_skip_reason = vote.get("skip_reason")
+        original_required_evidence = vote.get("required_evidence")
+        vote["original_rule_signal"] = original_rule_signal
         vote["original_rule_score"] = vote.get("score")
-        for key in ("signal", "score", "headline", "reasoning", "comment", "verdict"):
+        if override["signal"] == "skip":
+            override["score"] = None
+            if (
+                not override.get("abstention_category")
+                and original_rule_signal == "skip"
+                and original_abstention_category in _ABSTENTION_CATEGORIES
+            ):
+                override["abstention_category"] = original_abstention_category
+            if not override.get("skip_reason"):
+                if original_rule_signal == "skip" and str(original_skip_reason or "").strip():
+                    override["skip_reason"] = str(original_skip_reason).strip()
+                else:
+                    fallback_reason = str(override.get("headline") or override.get("reasoning") or "").strip()
+                    override["skip_reason"] = fallback_reason or None
+            if override.get("required_evidence") is None and original_rule_signal == "skip" and original_required_evidence is not None:
+                override["required_evidence"] = deepcopy(original_required_evidence)
+        for key in (
+            "signal",
+            "score",
+            "headline",
+            "reasoning",
+            "comment",
+            "verdict",
+            "abstention_category",
+            "skip_reason",
+            "required_evidence",
+        ):
             value = override.get(key)
             if value is not None:
                 vote[key] = value
         if override["signal"] == "skip":
-            vote["score"] = 0.0
+            vote["score"] = None
         vote["agent_roleplay_applied"] = True
         vote["override_rule_engine"] = bool(override.get("override_rule_engine"))
         vote["override_reason"] = override.get("override_reason")
@@ -421,6 +485,9 @@ def _batch_user_prompt(
                 "investor_id": vote.get("investor_id"),
                 "rule_signal": vote.get("signal"),
                 "rule_score": vote.get("score"),
+                "rule_abstention_category": vote.get("abstention_category"),
+                "rule_skip_reason": vote.get("skip_reason"),
+                "rule_required_evidence": vote.get("required_evidence"),
                 "pass_rules": vote.get("pass_rules") or vote.get("pass"),
                 "fail_rules": vote.get("fail_rules") or vote.get("fail"),
                 "skipped_rule_count": vote.get("skipped_rule_count"),
@@ -445,6 +512,9 @@ def _batch_user_prompt(
         "逐一扮演下面列出的每位评委。规则引擎只是可审计参考，不是最终判断。"
         "flagship 必须优先遵守 YAML persona 的 key_metrics、avoids 与 voice；stub 只能依据规则和已给数据，"
         "不得编造公开言论、当前持仓或未提供的事实。非 A 股标的对游资应 skip。"
+        "signal 仅可取 bullish / bearish / neutral / skip 四种；非 skip 必须给出 0-100 有限数值 score；"
+        "因数据缺失或证据不足弃评时必须使用 signal='skip'、score=null，并在 abstention_category 中准确填写 "
+        "missing_data（数据缺失）或 unverified_data（证据未核验）等原生枚举，同时填写 skip_reason 与 required_evidence。"
         "每个 headline 必须引用一个具体数字、已观测事实或明确的数据缺口；reasoning 必须说明其方法论如何作用于这些证据。"
         "若覆盖规则结论，override_rule_engine=true 且给出 override_reason。"
         "必须且只能返回本组每个 investor_id 一次。\n\n"
@@ -706,7 +776,7 @@ def _roleplay_gap(
 def _recompute_panel_aggregates(result: dict[str, Any]) -> None:
     votes = [row for row in list(result.get("votes") or []) if isinstance(row, dict)]
     result["distribution"] = dict(Counter(str(row.get("signal") or "neutral") for row in votes))
-    active = [row for row in votes if row.get("signal") not in {"skip", "insufficient_evidence"}]
+    active = [row for row in votes if row.get("signal") != "skip"]
     scores = [float(row["score"]) for row in active if row.get("score") is not None]
     result["average_score"] = round(sum(scores) / len(scores), 2) if scores else None
     result["skipped_seat_count"] = sum(row.get("signal") == "skip" for row in votes)

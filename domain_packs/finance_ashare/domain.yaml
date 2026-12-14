@@ -1118,7 +1118,7 @@ metadata:
     uzi_source_mapping: migration/uzi_source_mapping.yaml
     uzi_source_mapping_schema: migration/uzi_source_mapping.schema.json
     uzi_source_mapping_schema_version: "3"
-    source_commit: b3665e85b8666477038e11157d8e8feb0e006b76
+    source_commit: 1306528f989987a79547d550f206ad93e48c5772
     methodology_version: 3.9.4-source-parity
   dashboard_views:
     overview:

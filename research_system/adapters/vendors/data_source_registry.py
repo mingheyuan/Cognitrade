@@ -47,6 +47,10 @@ class DataSourceRegistry:
         return list(self._sources.values())
 
     def _default_sources(self) -> list[DataSource]:
+        from research_system.market_data.dimension_contracts import DEFAULT_DIMENSION_REGISTRY
+
+        tushare_dims = tuple(contract.snapshot_type for contract in DEFAULT_DIMENSION_REGISTRY
+                             if contract.snapshot_type != "contests")
         sources = self._uzi_sources()
         local_sources = [
             DataSource(
@@ -60,7 +64,7 @@ class DataSourceRegistry:
                 access="sdk",
                 stability="medium",
                 latency_level="low",
-                notes="Current primary SDK for A-share market and sector snapshots.",
+                notes="A-share market and sector SDK; used after configured TuShare endpoints where supported.",
             ),
             DataSource(
                 id="cninfo",
@@ -155,17 +159,31 @@ class DataSourceRegistry:
             ),
             DataSource(
                 id="tushare",
-                name_cn="TuShare",
+                name_cn="TuShare 官方接口",
                 base_url="https://tushare.pro",
                 markets=("cn", "cn_equity"),
-                dims=("fundamental", "market", "capital_flow", "lhb"),
+                dims=tushare_dims,
                 tier="tier2",
                 official=False,
                 access="http",
                 requires_key=True,
                 stability="medium",
                 latency_level="medium",
-                notes="Optional keyed fallback for market, fundamentals, money flow and LHB datasets.",
+                notes="Official TuShare endpoint with its own credential; second priority after the configured third-party TuShare endpoint. Per-dimension partial coverage and API permission are verified during collection; contest data has no equivalent interface.",
+            ),
+            DataSource(
+                id="tushare_proxy",
+                name_cn="第三方 TuShare 接口",
+                base_url="",
+                markets=("cn", "cn_equity"),
+                dims=tushare_dims,
+                tier="tier2",
+                official=False,
+                access="http",
+                requires_key=True,
+                stability="low",
+                latency_level="medium",
+                notes="First-priority TuShare-compatible endpoint configured by TUSHARE_PROXY_URL and TUSHARE_PROXY_TOKEN; independent from the official source. Capability does not establish upstream authenticity or successful access.",
             ),
             DataSource(
                 id="xueqiu",
@@ -276,7 +294,7 @@ class DataSourceRegistry:
                     notes="UZI-Skill 3.9.4 source registry parity entry; availability is verified per run.",
                     upstream_dims=upstream_dims,
                     health=str(health),
-                    upstream="UZI-Skill@b3665e85b8666477038e11157d8e8feb0e006b76",
+                    upstream="UZI-Skill@1306528f989987a79547d550f206ad93e48c5772",
                 )
             )
         return rows

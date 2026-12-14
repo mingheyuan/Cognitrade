@@ -15,16 +15,26 @@ from domain_packs.finance_ashare.subagents.uzi_392_native_methods import build_u
 from domain_packs.finance_ashare.subagents.uzi_methodology import select_profile
 from domain_packs.finance_ashare.tools import snapshot_collector
 from domain_packs.finance_ashare.vendor.uzi_3_9_2 import Uzi392FetcherRuntime
+from tests.market_data.test_native_only_contract import native_validation_result
 
 
 class UziRootCollectionRouterTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # These are native lane/cache fixtures. Local .env credentials must
+        # not silently activate the separately tested source-policy cache.
+        endpoints = patch.dict(os.environ, {"TUSHARE_TOKEN": "", "TUSHARE_PROXY_TOKEN": ""})
+        endpoints.start()
+        self.addCleanup(endpoints.stop)
+
     def _runtime(self, workspace_root: Path) -> Uzi392FetcherRuntime:
         return Uzi392FetcherRuntime(workspace_root=workspace_root)
 
     def test_pipeline_partial_is_a_degraded_snapshot_with_explicit_gaps(self) -> None:
         raw_result = {
             "ticker": "600519.SH",
-            "data": {"roe_history": [30.0, 31.0]},
+            "data": {"roe_history": [30.0, 31.0], "roe": 31.0, "net_margin": 20.0,
+                     "revenue_growth": 10.0, "financial_health": {"ratio": 1},
+                     "ocf_history": [1, 2], "ocf_to_net_income_ratio": 1.0},
             "source": "legacy:fetch_financials",
             "fallback": False,
             "_pipeline": {
@@ -54,7 +64,7 @@ class UziRootCollectionRouterTests(unittest.TestCase):
         self.assertEqual(normalized["facts"]["availability"], "degraded")
         self.assertIs(normalized["facts"]["_uzi_raw_result"], raw_result)
 
-    def test_capital_flow_partial_without_target_observation_is_data_gap(self) -> None:
+    def test_capital_flow_native_partial_does_not_require_host_target_observation(self) -> None:
         raw_result = {
             "ticker": "000858.SZ",
             "data": {
@@ -107,23 +117,14 @@ class UziRootCollectionRouterTests(unittest.TestCase):
                 no_resume=True,
             )[0]
 
-        self.assertEqual(row["quality_status"], "data_gap")
+        expected = native_validation_result("12_capital_flow", raw_result["data"])
+        self.assertEqual(expected.quality.value, "partial")
+        self.assertEqual(row["quality_status"], "degraded")
         self.assertTrue(row["degraded"])
-        self.assertEqual(
-            row["missing_fields"],
-            [
-                "northbound",
-                "margin_recent",
-                "main_fund_flow_20d",
-                "capital_flow_target_observation",
-            ],
-        )
-        self.assertIn(
-            "capital_flow_target_observation_missing",
-            row["degrade_reasons"],
-        )
-        self.assertEqual(row["facts"]["availability"], "data_gap")
-        self.assertEqual(row["source_trace"][0]["status"], "data_gap")
+        self.assertEqual(row["missing_fields"], expected.data_gaps)
+        self.assertNotIn("capital_flow_target_observation_missing", row["degrade_reasons"])
+        self.assertEqual(row["facts"]["availability"], "degraded")
+        self.assertEqual(row["source_trace"][0]["status"], "degraded")
         self.assertEqual(row["facts"]["_uzi_raw_result"], raw_result)
 
     def test_capital_flow_partial_with_target_observation_is_degraded(self) -> None:
@@ -168,13 +169,13 @@ class UziRootCollectionRouterTests(unittest.TestCase):
             )[0]
 
         self.assertEqual(row["quality_status"], "degraded")
-        self.assertEqual(row["missing_fields"], ["northbound", "margin_recent"])
+        self.assertEqual(row["missing_fields"], native_validation_result("12_capital_flow", raw_result["data"]).data_gaps)
         self.assertIn("uzi_pipeline_partial", row["degrade_reasons"])
         self.assertEqual(row["source_trace"][0]["status"], "degraded")
 
-    def test_capital_flow_uses_symbol_value_not_transport_presence_wrapper(self) -> None:
+    def test_capital_flow_symbol_transport_does_not_add_a_non_native_quality_gate(self) -> None:
         for field in ("margin_recent", "holder_count_history", "block_trades_recent", "unlock_recent"):
-            for row_symbol, expected in (("688041", "degraded"), ("688012", "data_gap")):
+            for row_symbol in ("688041", "688012"):
                 with self.subTest(field=field, row_symbol=row_symbol):
                     raw_result = {
                         "data": {field: [{"代码": row_symbol, "recorded": 1}]},
@@ -195,7 +196,10 @@ class UziRootCollectionRouterTests(unittest.TestCase):
                         snapshot_type="capital_flow",
                         symbol_result=symbol_result,
                     )
-                    self.assertEqual(row["quality_status"], expected)
+                    expected = native_validation_result("12_capital_flow", raw_result["data"])
+                    self.assertEqual(expected.quality.value, "partial")
+                    self.assertEqual(row["quality_status"], "degraded")
+                    self.assertEqual(row["missing_fields"], expected.data_gaps)
                     self.assertEqual(row["facts"]["_uzi_raw_result"], raw_result)
                     self.assertEqual(row["facts"]["_uzi_root_fields"]["full"], {
                         "present": False, "value": None,
@@ -1026,6 +1030,13 @@ class UziRootCollectionRouterTests(unittest.TestCase):
                 patch.object(pipeline_run, "_preflight_guards"),
                 patch.object(pipeline_collect, "DEPENDENT_DIMS", set()),
                 patch.object(pipeline_collect, "get_fetcher", side_effect=get_fetcher),
+                # This test exercises native registry transport only. The
+                # corrected LHB host route is covered independently; disable
+                # it here so this offline fixture executes every fake leaf.
+                patch(
+                    "research_system.adapters.vendors.tushare_dimension_router.collect_preferred_dimension",
+                    return_value=None,
+                ),
                 patch.object(
                     pipeline_collect, "run_process_jobs", side_effect=run_jobs
                 ),

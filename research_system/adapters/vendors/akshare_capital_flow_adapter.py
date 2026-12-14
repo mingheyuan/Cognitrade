@@ -24,7 +24,7 @@ class AkShareCapitalFlowAdapter:
     ) -> dict[str, Any]:
         market = self._market_code(symbol)
         individual_df = call_with_retry(
-            lambda: ak.stock_individual_fund_flow(stock=symbol, market=market),
+            lambda: ak.stock_individual_fund_flow(stock=normalize_ashare_symbol(symbol.split(".")[0])[-6:], market=market),
             retries=2,
             delay_seconds=0.5,
         )
@@ -45,7 +45,7 @@ class AkShareCapitalFlowAdapter:
             except (OSError, RequestException) as exc:
                 # The individual flow is still useful when the optional ranking endpoint is unavailable.
                 main_rank_status = classify_provider_exception(exc)
-        normalized_symbol = normalize_ashare_symbol(symbol)
+        normalized_symbol = normalize_ashare_symbol(symbol.split(".")[0])
         rank_row = None
         if main_rank_df is not None and not main_rank_df.empty:
             for row in main_rank_df.to_dict("records"):
@@ -83,7 +83,7 @@ class AkShareCapitalFlowAdapter:
         }
 
     def _market_code(self, symbol: str) -> str:
-        normalized = normalize_ashare_symbol(symbol)
+        normalized = normalize_ashare_symbol(symbol.split(".")[0])
         if normalized.startswith("sh"):
             return "sh"
         if normalized.startswith("bj"):
