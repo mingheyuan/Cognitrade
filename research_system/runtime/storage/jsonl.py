@@ -20,10 +20,13 @@ def read_jsonl(path: Path) -> list[dict]:
     return _read_jsonl_with_retry(path)
 
 
-def write_json(path: Path, item: dict) -> None:
+def write_json(path: Path, item: dict, *, compact: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as handle:
-        json.dump(item, handle, ensure_ascii=True, indent=2)
+        if compact:
+            json.dump(item, handle, ensure_ascii=False, separators=(",", ":"))
+        else:
+            json.dump(item, handle, ensure_ascii=True, indent=2)
         handle.write("\n")
         temp_path = Path(handle.name)
     _replace_with_retry(temp_path, path)

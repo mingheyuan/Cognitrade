@@ -4,6 +4,7 @@ from importlib import import_module
 import pytest
 
 from research_system.market_data.quant_auxiliary import (
+    HOLDINGS_YEAR,
     QuantAuxiliaryInputError,
     collect_quant_auxiliary_inputs,
     find_quant_auxiliary_binding,
@@ -39,7 +40,14 @@ class Source:
             "rows": (
                 [{"fund_code": f"00000{i}", "fund_name": f"Fund {i}"} for i in range(3)]
                 if operation == "all_holding_funds"
-                else [{"股票代码": "688041", "占净值比例": 1.5}]
+                else [
+                    {
+                        "股票代码": "688041",
+                        "占净值比例": 1.5,
+                        "report_period": "2026-06-30",
+                        "holdings_status": "available",
+                    }
+                ]
             ),
         }
 
@@ -74,7 +82,7 @@ def test_exact_native_requests_are_frozen_and_replayed_without_a_source(database
     assert source.calls[1][1] == {
         "fund_code": "000000",
         "top_n": 10,
-        "holdings_year": "2025",
+        "holdings_year": HOLDINGS_YEAR,
     }
     with replay_quant_auxiliary_inputs(
         database, binding=binding, raw=RAW
@@ -104,7 +112,8 @@ def test_large_manager_input_is_not_capped_and_duplicate_requests_are_reused(dat
         signal = import_module("lib.quant_signal").detect_quant_signal(
             "688041.SH", raw["fund_managers"]
         )
-    assert signal["active_funds_total"] == signal["count"] == 751
+    # Upstream 1306528f deduplicates repeated fund_code entries (21 distinct funds).
+    assert signal["active_funds_total"] == signal["count"] == 21
 
 
 @pytest.mark.parametrize("empty", [True, False])
@@ -734,7 +743,7 @@ def test_native_source_captures_actual_parameters_and_swallowed_failures(monkeyp
             return pd.DataFrame([{"基金代码": "000001", "基金名称": "Recorded"}])
 
         def fund_portfolio_hold_em(self, *, symbol, date):
-            assert symbol == "000001" and date == "2025"
+            assert symbol == "000001" and str(date).isdigit() and len(str(date)) == 4
             raise ConnectionError("offline fixture")
 
     provider = Akshare()
@@ -750,7 +759,7 @@ def test_native_source_captures_actual_parameters_and_swallowed_failures(monkeyp
     assert lookup["status"] == "available"
     failed = source.fetch(
         "top_holdings",
-        {"fund_code": "000001", "top_n": 10, "holdings_year": "2025"},
+        {"fund_code": "000001", "top_n": 10, "holdings_year": HOLDINGS_YEAR},
         deadline=monotonic() + 2,
     )
     assert failed["status"] == "source_error"

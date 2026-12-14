@@ -37,9 +37,9 @@ from research_system.market_data.repository import MarketDataRepository
 
 VERSION = "native-quant-aux-v1"
 REPLAY_POLICY = "native-optional-auxiliary-v2"
-NATIVE_COMMIT = "b3665e85b8666477038e11157d8e8feb0e006b76"
+NATIVE_COMMIT = "1306528f989987a79547d550f206ad93e48c5772"
 HOLDINGS_YEAR = (
-    "2025"  # Pinned lib.quant_signal.HOLDINGS_QUARTER, not a host correction.
+    "dynamic_latest_quarter_v2"  # Upstream lib.quant_signal selects latest ended quarter dynamically.
 )
 _RESPONSE_PROVIDER = "uzi.native_quant_auxiliary.response"
 _RECEIPT_PROVIDER = "uzi.native_quant_auxiliary.receipt"
@@ -85,7 +85,13 @@ def _native_module():
             workspace_root=Path(__file__).resolve().parents[2] / "workspace"
         )
     module = importlib.import_module("lib.quant_signal")
-    if module.HOLDINGS_QUARTER != HOLDINGS_YEAR:
+    legacy_quarter = getattr(module, "HOLDINGS_QUARTER", None)
+    if legacy_quarter is not None:
+        if legacy_quarter != HOLDINGS_YEAR:
+            raise QuantAuxiliaryInputError("native_quant_version_mismatch")
+    elif not hasattr(module, "HOLDINGS_MAX_AGE_DAYS") or not callable(
+        getattr(module, "_fetch_top_holdings", None)
+    ):
         raise QuantAuxiliaryInputError("native_quant_version_mismatch")
     return module
 
@@ -159,7 +165,8 @@ class NativeQuantSource:
                         rows = module._fetch_all_holding_funds(**parameters)
                     elif operation == "top_holdings":
                         args = dict(parameters)
-                        if args.pop("holdings_year") != module.HOLDINGS_QUARTER:
+                        expected_year = getattr(module, "HOLDINGS_QUARTER", HOLDINGS_YEAR)
+                        if args.pop("holdings_year") != expected_year:
                             raise QuantAuxiliaryInputError(
                                 "native_quant_version_mismatch"
                             )
@@ -178,7 +185,11 @@ class NativeQuantSource:
             else "source_error",
             "rows": rows,
             "source_requests": calls,
-            "errors": [row["error_type"] for row in calls if row.get("error_type")],
+            "errors": list(
+                dict.fromkeys(
+                    row["error_type"] for row in calls if row.get("error_type")
+                )
+            ),
         }
 
 
@@ -624,7 +635,7 @@ def replay_quant_auxiliary_recording(recording, *, raw, binding=None):
                     "top_holdings",
                     fund_code=fund_code,
                     top_n=top_n,
-                    holdings_year=module.HOLDINGS_QUARTER,
+                    holdings_year=getattr(module, "HOLDINGS_QUARTER", HOLDINGS_YEAR),
                 )
             )
             yield diagnostics
@@ -662,6 +673,137 @@ def replay_quant_auxiliary_inputs(database, *, binding, raw):
         yield diagnostics
 
 
+_OWNED_BONUS_PROJECTIONS = frozenset(
+    {"uzi-dim-result-v5", "uzi-dim-result-v6", "uzi-dim-result-v7", "uzi-dim-result-v8"}
+)
+_OWNER_DECISION_REASONS = frozenset(
+    {
+        "selected_owner_data",
+        "selected_owner_transport",
+        "owner_not_point_in_time_available",
+        "owner_failed_without_bonus_observation",
+        "conflicting_owner_observations",
+        "native_bonus_from_retained_pipeline_envelope",
+    }
+)
+
+
+def _project_quant_input_row(
+    repository,
+    row,
+    *,
+    projection_version,
+    cutoff_at,
+    evidence_bindings,
+):
+    from research_system.market_data.bundles import native_transport_facts
+    from research_system.market_data.evidence_bindings import load_bound_evidence
+    from research_system.market_data.native_projection import (
+        PROJECTION_VERSION,
+        project_native_result,
+    )
+
+    effective_version = projection_version or PROJECTION_VERSION
+    evidence = (
+        load_bound_evidence(repository, row.id, evidence_bindings)
+        if evidence_bindings is not None
+        else repository.list_snapshot_evidence(row.id)
+    )
+    transport = native_transport_facts(
+        row,
+        evidence=evidence,
+        cutoff_at=_utc(cutoff_at)
+        if cutoff_at
+        else cutoff_at_for_date(row.as_of_date, row.exchange_timezone),
+        projection_version=effective_version,
+    )
+    is_owner = row.dimension == "6_fund_holders"
+    return {
+        "snapshot_id": row.id,
+        "snapshot_type": "fund_holders" if is_owner else "",
+        "facts": {
+            **transport,
+            "_uzi_raw_result": (
+                project_native_result(row, version=effective_version)
+                if is_owner
+                else {}
+            ),
+        },
+    }
+
+
+def raw_quant_inputs_from_bundle(
+    repository,
+    *,
+    symbol,
+    bundle_items,
+    projection_version=None,
+    cutoff_at=None,
+    evidence_bindings=None,
+):
+    """Load only the owner dimension first for owned bonus projections.
+
+    In v5-v8, ``select_bonus_inputs`` resolves ``fund_managers`` solely from
+    ``6_fund_holders`` whenever an owner observation exists, avoiding loading
+    large non-owner payloads (such as multi-megabyte ``12_capital_flow`` rows).
+    Falls back to all bundle snapshots if no owner observation is present.
+    """
+    from research_system.market_data.native_projection import PROJECTION_VERSION
+
+    effective_version = projection_version or PROJECTION_VERSION
+    items = [item for item in bundle_items if getattr(item, "snapshot_id", None)]
+    if effective_version in _OWNED_BONUS_PROJECTIONS:
+        from domain_packs.finance_ashare.subagents.uzi_bonus_inputs import (
+            select_bonus_inputs,
+        )
+
+        owner_items = [item for item in items if item.dimension == "6_fund_holders"]
+        if owner_items:
+            owner_materialized = [
+                _project_quant_input_row(
+                    repository,
+                    repository.require_snapshot(item.snapshot_id),
+                    projection_version=effective_version,
+                    cutoff_at=cutoff_at,
+                    evidence_bindings=evidence_bindings,
+                )
+                for item in owner_items
+            ]
+            selected = select_bonus_inputs(owner_materialized)["fund_managers"]
+            if selected.get("reason") in _OWNER_DECISION_REASONS:
+                return {
+                    "ticker": symbol,
+                    **({"fund_managers": selected["value"]} if selected["present"] else {}),
+                }
+            other_materialized = [
+                _project_quant_input_row(
+                    repository,
+                    repository.require_snapshot(item.snapshot_id),
+                    projection_version=effective_version,
+                    cutoff_at=cutoff_at,
+                    evidence_bindings=evidence_bindings,
+                )
+                for item in items
+                if item.dimension != "6_fund_holders"
+            ]
+            selected = select_bonus_inputs(owner_materialized + other_materialized)[
+                "fund_managers"
+            ]
+            return {
+                "ticker": symbol,
+                **({"fund_managers": selected["value"]} if selected["present"] else {}),
+            }
+    snapshots = [repository.require_snapshot(item.snapshot_id) for item in items]
+    return raw_quant_inputs(
+        repository,
+        symbol=symbol,
+        snapshots=snapshots,
+        projection_version=projection_version,
+        cutoff_at=cutoff_at,
+        evidence_bindings=evidence_bindings,
+    )
+
+
 def raw_quant_inputs(
     repository,
     *,
@@ -678,7 +820,6 @@ def raw_quant_inputs(
     from research_system.market_data.native_projection import (
         PROJECTION_VERSION,
         native_payload,
-        project_native_result,
     )
 
     rows = (
@@ -688,26 +829,41 @@ def raw_quant_inputs(
         if snapshot is not None
         else []
     )
-    if (projection_version or PROJECTION_VERSION) in {"uzi-dim-result-v5", "uzi-dim-result-v6", "uzi-dim-result-v7", "uzi-dim-result-v8"}:
+    if (projection_version or PROJECTION_VERSION) in _OWNED_BONUS_PROJECTIONS:
         from domain_packs.finance_ashare.subagents.uzi_bonus_inputs import (
             select_bonus_inputs,
         )
 
-        materialized = []
-        for row in rows:
-            evidence = (load_bound_evidence(repository, row.id, evidence_bindings)
-                        if evidence_bindings is not None else repository.list_snapshot_evidence(row.id))
-            transport = native_transport_facts(
-                row, evidence=evidence,
-                cutoff_at=_utc(cutoff_at) if cutoff_at else cutoff_at_for_date(row.as_of_date, row.exchange_timezone),
-                projection_version=projection_version or PROJECTION_VERSION,
+        owner_rows = [row for row in rows if row.dimension == "6_fund_holders"]
+        owner_materialized = [
+            _project_quant_input_row(
+                repository,
+                row,
+                projection_version=projection_version,
+                cutoff_at=cutoff_at,
+                evidence_bindings=evidence_bindings,
             )
-            is_owner = row.dimension == "6_fund_holders"
-            materialized.append({"snapshot_id": row.id,
-                "snapshot_type": "fund_holders" if is_owner else "",
-                "facts": {**transport, "_uzi_raw_result": project_native_result(row, version=projection_version or PROJECTION_VERSION)
-                          if is_owner else {}}})
-        selected = select_bonus_inputs(materialized)["fund_managers"]
+            for row in owner_rows
+        ]
+        if owner_materialized:
+            selected = select_bonus_inputs(owner_materialized)["fund_managers"]
+            if selected.get("reason") in _OWNER_DECISION_REASONS:
+                return {
+                    "ticker": symbol,
+                    **({"fund_managers": selected["value"]} if selected["present"] else {}),
+                }
+        other_materialized = [
+            _project_quant_input_row(
+                repository,
+                row,
+                projection_version=projection_version,
+                cutoff_at=cutoff_at,
+                evidence_bindings=evidence_bindings,
+            )
+            for row in rows
+            if row.dimension != "6_fund_holders"
+        ]
+        selected = select_bonus_inputs(owner_materialized + other_materialized)["fund_managers"]
         return {"ticker": symbol, **({"fund_managers": selected["value"]} if selected["present"] else {})}
     # Match build_uzi_raw's ordered first-write semantics, including mixed
     # legacy fallback rows and newer explicitly transported root observations.

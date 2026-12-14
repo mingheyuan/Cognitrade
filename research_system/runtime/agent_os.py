@@ -7,6 +7,7 @@ from typing import Any
 
 from research_system.runtime.domain_packs.registry import DomainPackRegistry
 from research_system.runtime.domain_packs.skill_runtime import PackSkillRuntime
+from research_system.runtime.core.artifact_board import ArtifactBoard
 from research_system.runtime.core.main_agent import MainAgent, MainAgentPlanRole
 from research_system.runtime.core.tool_registry import (
     build_core_tool_registry,
@@ -25,7 +26,10 @@ from research_system.runtime.presentation.display import localize_runtime_error,
 from research_system.runtime.storage.jsonl import read_json, write_json
 from research_system.runtime.core.id_utils import generate_ulid
 from research_system.runtime.event_store import append_canonical_event
-from research_system.runtime.storage.runs.run_store import RunStore
+from research_system.runtime.storage.runs.run_store import (
+    RunStore,
+    compact_persisted_request,
+)
 from research_system.runtime.turn_runner import TurnContext, TurnRunner
 from research_system.schemas.artifacts import ArtifactDraft
 from research_system.schemas.core_runtime import (
@@ -596,7 +600,7 @@ class AgentOS:
             {
                 "run_id": context.run_id,
                 "thread_id": context.thread_id,
-                "request": context.request.model_dump(mode="json"),
+                "request": compact_persisted_request(context.request),
                 "request_intake": context.decision.model_dump(mode="json"),
                 "domain_id": graph.domain_id,
                 "objective": graph.objective,
@@ -650,6 +654,38 @@ class AgentOS:
                     input_payload[key] = request.slots[key]
                 elif key in input_payload:
                     raise ValueError(f"bundle_only nested {key} has no trusted top-level binding")
+            # Avoid duplicating the full 220-snapshot payload a second time
+            # inside report_data_manifest.items[*].snapshots on the user_request
+            # artifact when top-level input_payload["snapshots"] already carries
+            # them. Keep bundle, context, and native_quant_auxiliary_recording.
+            if (
+                input_payload.get("snapshots")
+                and isinstance(input_payload.get("report_data_manifest"), dict)
+            ):
+                dedup_manifest = dict(input_payload["report_data_manifest"])
+                if isinstance(dedup_manifest.get("items"), list):
+                    dedup_manifest["items"] = [
+                        {
+                            k: v
+                            for k, v in item.items()
+                            if k not in {"snapshots", "source_refs"}
+                        }
+                        if isinstance(item, dict)
+                        else item
+                        for item in dedup_manifest["items"]
+                    ]
+                if isinstance(dedup_manifest.get("dependencies"), list):
+                    dedup_manifest["dependencies"] = [
+                        {
+                            k: v
+                            for k, v in dep.items()
+                            if k not in {"snapshots", "source_refs"}
+                        }
+                        if isinstance(dep, dict)
+                        else dep
+                        for dep in dedup_manifest["dependencies"]
+                    ]
+                input_payload["report_data_manifest"] = dedup_manifest
         graph = self._build_initial_graph(request=request, decision=decision)
         effective_run_id, paths, _ = self.run_store.create_run(
             request,
@@ -696,7 +732,12 @@ class AgentOS:
             {
                 "run_id": effective_run_id,
                 "thread_id": thread_id,
-                "request": request.model_dump(mode="json"),
+                "request": compact_persisted_request(request),
+                **(
+                    {"request_intake": decision.model_dump(mode="json")}
+                    if hasattr(decision, "model_dump")
+                    else {}
+                ),
                 "domain_id": graph.domain_id,
                 "objective": graph.objective,
                 "intent": intent,
@@ -935,7 +976,7 @@ class AgentOS:
                 {
                     "run_id": effective_run_id,
                     "thread_id": thread_id,
-                    "request": resolved_request.model_dump(mode="json"),
+                    "request": compact_persisted_request(resolved_request),
                     "mode": execution_mode,
                     "request_intake": decision.model_dump(mode="json"),
                 },
@@ -1180,7 +1221,7 @@ class AgentOS:
             {
                 "run_id": run_id,
                 "thread_id": request.thread_id,
-                "request": request.model_dump(mode="json"),
+                "request": compact_persisted_request(request),
                 "mode": decision.recommended_mode,
                 "request_intake": decision.model_dump(mode="json"),
                 "clarification_pending": True,
@@ -1414,28 +1455,268 @@ class AgentOS:
         )
         return self.plan_agent.build_initial_graph(planning_request)
 
-    def inspect_run(self, run_id: str) -> dict[str, Any]:
+    _HEAVY_INSPECT_ARTIFACT_TYPES = frozenset(
+        {"user_request", "snapshot", "stock_snapshot_bundle", "evidence_set"}
+    )
+    _HEAVY_SOURCE_REF_STRIP_KEYS = frozenset(
+        {"content", "raw_text", "body", "text", "html", "text_extraction", "snippets", "excerpt"}
+    )
+    _HEAVY_SOURCE_REF_CAP = 10
+
+    @classmethod
+    def _compact_uzi_native_analysis_content(cls, content: dict[str, Any]) -> dict[str, Any]:
+        """Strip multi-MB raw market snapshots from uzi_native_analysis in /replay so browsers never freeze."""
+        updated = dict(content)
+        results = updated.get("results")
+        if isinstance(results, list):
+            slim_results = []
+            for item in results:
+                if not isinstance(item, dict):
+                    slim_results.append(item)
+                    continue
+                slim_item = dict(item)
+                raw = slim_item.get("raw")
+                if isinstance(raw, dict):
+                    dims = raw.get("dimensions")
+                    slim_raw: dict[str, Any] = {
+                        "ticker": raw.get("ticker"),
+                        "market": raw.get("market"),
+                        "dimension_count": len(dims) if isinstance(dims, dict) else 0,
+                        "omitted_in_replay": True,
+                    }
+                    basic_dim = dims.get("0_basic") if isinstance(dims, dict) else None
+                    basic_data = basic_dim.get("data") if isinstance(basic_dim, dict) else None
+                    if isinstance(basic_data, dict) and basic_data.get("price") is not None:
+                        slim_raw["dimensions"] = {
+                            "0_basic": {
+                                "data": {
+                                    k: basic_data[k]
+                                    for k in ("code", "name", "price", "currency")
+                                    if k in basic_data
+                                }
+                            }
+                        }
+                    slim_item["raw"] = slim_raw
+                synthesis = slim_item.get("synthesis")
+                if isinstance(synthesis, dict):
+                    slim_item["synthesis"] = {
+                        k: v
+                        for k, v in synthesis.items()
+                        if k not in {"raw", "dimensions", "panel", "source_refs", "evidence_records", "snapshots"}
+                    }
+                rh = slim_item.get("recovery_history")
+                if isinstance(rh, list) and len(rh) > 3:
+                    slim_item["recovery_history"] = [
+                        {"omitted_earlier_entries": len(rh) - 3},
+                        *rh[-3:],
+                    ]
+                slim_results.append(slim_item)
+            updated["results"] = slim_results
+        top_rh = updated.get("recovery_history")
+        if isinstance(top_rh, list) and len(top_rh) > 5:
+            updated["recovery_history"] = [
+                {"omitted_earlier_entries": len(top_rh) - 5},
+                *top_rh[-5:],
+            ]
+        return updated
+
+    @classmethod
+    def _compact_inspect_artifact(cls, row: dict[str, Any]) -> dict[str, Any]:
+        """Keep heavy raw-data artifacts lightweight for /replay polling without touching final reports."""
+        artifact_type = str(row.get("artifact_type") or "")
+        if artifact_type == "uzi_native_analysis":
+            content = row.get("content")
+            if isinstance(content, dict):
+                updated = dict(row)
+                updated["content"] = cls._compact_uzi_native_analysis_content(content)
+                metadata = dict(updated.get("metadata") or {})
+                metadata["replay_compacted"] = True
+                updated["metadata"] = metadata
+                return updated
+            return row
+        if artifact_type not in cls._HEAVY_INSPECT_ARTIFACT_TYPES:
+            return row
+        source_refs = row.get("source_refs")
+        if not isinstance(source_refs, list) or not source_refs:
+            return row
+        orig_len = len(source_refs)
+        compacted_refs: list[Any] = []
+        stripped_any = orig_len > cls._HEAVY_SOURCE_REF_CAP
+        for ref in source_refs[: cls._HEAVY_SOURCE_REF_CAP]:
+            if isinstance(ref, dict):
+                slim = {}
+                for k, v in ref.items():
+                    if k in cls._HEAVY_SOURCE_REF_STRIP_KEYS:
+                        stripped_any = True
+                        continue
+                    slim[k] = v
+                compacted_refs.append(slim)
+            else:
+                compacted_refs.append(ref)
+        if not stripped_any:
+            return row
+        updated = dict(row)
+        updated["source_refs"] = compacted_refs
+        metadata = dict(updated.get("metadata") or {})
+        metadata["source_ref_total_count"] = orig_len
+        metadata["source_refs_compacted"] = True
+        updated["metadata"] = metadata
+        return updated
+
+    @classmethod
+    def _compact_inspect_request_slots(cls, slots: dict[str, Any]) -> dict[str, Any]:
+        changed = False
+        compact = dict(slots)
+        manifest = compact.get("report_data_manifest")
+        if isinstance(manifest, dict):
+            slim_manifest = dict(manifest)
+            items = slim_manifest.get("items")
+            if isinstance(items, list):
+                slim_items = []
+                for item in items:
+                    if isinstance(item, dict):
+                        slim_items.append(
+                            {
+                                k: item[k]
+                                for k in (
+                                    "ordinal",
+                                    "symbol",
+                                    "market",
+                                    "bundle_id",
+                                    "bundle_manifest_hash",
+                                    "weight",
+                                    "contract_version",
+                                )
+                                if k in item
+                            }
+                        )
+                    else:
+                        slim_items.append(item)
+                slim_manifest["items"] = slim_items
+                changed = True
+            preflight = slim_manifest.get("input_preflight")
+            if isinstance(preflight, (list, dict)) and len(preflight) > 0:
+                slim_manifest["input_preflight"] = {
+                    "compacted": True,
+                    "item_count": len(preflight),
+                }
+                changed = True
+            if changed:
+                compact["report_data_manifest"] = slim_manifest
+        bundle = compact.get("market_data_bundle")
+        if isinstance(bundle, dict) and isinstance(bundle.get("bundles"), list):
+            slim_bundles = []
+            for entry in bundle["bundles"]:
+                if isinstance(entry, dict):
+                    slim_entry = {k: v for k, v in entry.items() if k != "items"}
+                    if isinstance(entry.get("items"), list):
+                        slim_entry["item_count"] = len(entry["items"])
+                    slim_bundles.append(slim_entry)
+                else:
+                    slim_bundles.append(entry)
+            compact["market_data_bundle"] = {**bundle, "bundles": slim_bundles}
+            changed = True
+        for heavy_key in ("snapshots", "native_quant_auxiliary_recording"):
+            if heavy_key in compact:
+                compact.pop(heavy_key, None)
+                changed = True
+        return compact if changed else slots
+
+    @classmethod
+    def _compact_inspect_request(cls, raw: Any) -> Any:
+        if not isinstance(raw, dict):
+            return raw
+        updated = dict(raw)
+        if isinstance(updated.get("slots"), dict):
+            updated["slots"] = cls._compact_inspect_request_slots(updated["slots"])
+        for nested_key in ("request", "request_intake"):
+            nested = updated.get(nested_key)
+            if isinstance(nested, dict) and isinstance(nested.get("slots"), dict):
+                updated[nested_key] = {
+                    **nested,
+                    "slots": cls._compact_inspect_request_slots(nested["slots"]),
+                }
+        return updated
+
+    def count_artifacts(self, run_id: str) -> int:
+        root = self.run_store.load_run_paths(run_id).root
+        board_path = root / "artifact_board.jsonl"
+        if not board_path.exists():
+            return 0
+        return ArtifactBoard(board_path).count(thread_id=None)
+
+    def report_artifacts(self, run_id: str) -> list[dict[str, Any]]:
+        """Load only the active artifacts needed to render UZI HTML/PDF reports."""
+        root = self.run_store.load_run_paths(run_id).root
+        board_path = root / "artifact_board.jsonl"
+        if not board_path.exists():
+            return []
+        board = ArtifactBoard(board_path)
+        rows = [
+            artifact.model_dump(mode="json")
+            for artifact in board.list_artifacts(
+                thread_id=None,
+                status="active",
+                artifact_types=frozenset({
+                    "uzi_native_analysis",
+                    "research_report",
+                    "uzi_native_command_result",
+                }),
+            )
+        ]
+        bundle_header = board.read_bundle_collection_header(thread_id=None)
+        if bundle_header is not None:
+            rows.append(bundle_header)
+        return rows
+
+    def inspect_run(
+        self,
+        run_id: str,
+        *,
+        include_artifacts: bool = True,
+        omit_heavy_content: bool = True,
+    ) -> dict[str, Any]:
         root = self.run_store.load_run_paths(run_id).root
         turn_state = read_json(root / "turn_state.json")
         snapshot = read_json(root / "execution_snapshot.json")
+
+        def _load_artifacts() -> list[dict[str, Any]]:
+            if not include_artifacts:
+                return []
+            board_path = root / "artifact_board.jsonl"
+            if not board_path.exists():
+                return []
+            omit = self._HEAVY_INSPECT_ARTIFACT_TYPES if omit_heavy_content else None
+            rows = [
+                artifact.model_dump(mode="json")
+                for artifact in ArtifactBoard(board_path).list_artifacts(
+                    thread_id=None,
+                    omit_content_types=omit,
+                )
+            ]
+            if omit_heavy_content:
+                rows = [self._compact_inspect_artifact(row) for row in rows]
+            return rows
+
+        def _load_request(filename: str) -> Any:
+            payload = read_json(root / filename)
+            return self._compact_inspect_request(payload) if omit_heavy_content else payload
+
         if snapshot is None:
             core_state = read_json(root / "main_agent_state.json")
             if core_state is not None:
                 return {
                     "mode": "core",
-                    "request": read_json(root / "request.json"),
+                    "request": _load_request("request.json"),
                     "snapshot": core_state,
                     "turn": turn_state,
                     "task": read_json(root / "task_state.json"),
-                    "artifacts": [
-                        artifact.model_dump(mode="json")
-                        for artifact in self._runner_board(run_id).list_artifacts(thread_id=None)
-                    ],
+                    "artifacts": _load_artifacts(),
                 }
             if read_json(root / "agent_os_pending.json") is not None:
                 return {
                     "mode": "pending",
-                    "request": read_json(root / "request.json"),
+                    "request": _load_request("request.json"),
                     "snapshot": read_json(root / "run_state.json") or {
                         "run_id": run_id,
                         "status": "received",
@@ -1447,22 +1728,19 @@ class AgentOS:
             raise KeyError(f"run has no canonical execution snapshot: {run_id}")
         return {
             "mode": "graph",
-            "request": read_json(root / "agent_os_request.json"),
+            "request": _load_request("agent_os_request.json"),
             "snapshot": snapshot,
             "turn": turn_state,
             "task": read_json(root / "task_state.json"),
             "main_agent_state": read_json(root / "main_agent_state.json"),
-            "artifacts": [
-                artifact.model_dump(mode="json")
-                for artifact in self._runner(run_id).board.list_artifacts(thread_id=None)
-            ],
+            "artifacts": _load_artifacts(),
         }
 
     def replay(self, run_id: str) -> ExecutionRunSnapshot:
         return self._runner(run_id).replay()
 
     def resume(self, run_id: str) -> ExecutionRunResult:
-        detail = self.inspect_run(run_id)
+        detail = self.inspect_run(run_id, include_artifacts=False)
         if detail.get("mode") == "core":
             state = MainAgentState.model_validate(detail["snapshot"])
             turn_status = str((detail.get("turn") or {}).get("status") or "")
@@ -1507,7 +1785,7 @@ class AgentOS:
         return result
 
     def rerun_from(self, run_id: str, node_id: str) -> ExecutionRunResult:
-        detail = self.inspect_run(run_id)
+        detail = self.inspect_run(run_id, include_artifacts=False)
         if detail.get("mode") == "core":
             raise ValueError("Core Agent Loop runs do not expose graph nodes for partial rerun")
         request, decision = self._load_graph_request(run_id)
@@ -1602,7 +1880,10 @@ class AgentOS:
         if isinstance(request_payload, dict) and isinstance(request_payload.get("request"), dict):
             request_payload = request_payload["request"]
         constraints = request_payload.get("constraints") if isinstance(request_payload, dict) else None
-        frozen_report = isinstance(constraints, dict) and constraints.get("data_source_mode") == "bundle_only"
+        frozen_report = isinstance(constraints, dict) and (
+            constraints.get("data_source_mode") == "bundle_only"
+            or bool(constraints.get("report_manifest_id"))
+        )
         # Frozen reports already emit structured runtime/UZI progress. Avoid
         # extra synchronous model calls for node and tool progress prose only.
         return ExecutionGraphRunner(

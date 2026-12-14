@@ -32,6 +32,7 @@ from research_system.market_data.quant_auxiliary import (
     find_quant_auxiliary_binding,
     load_quant_auxiliary_recording,
     raw_quant_inputs,
+    raw_quant_inputs_from_bundle,
 )
 from research_system.market_data.research_readiness import report_input_readiness
 from research_system.schemas.protocol import RequestEnvelope
@@ -84,12 +85,15 @@ def _materialize_quant_auxiliary(repository, item, *, bundle, projection_version
     independent recording once, not into raw data, model prompts or graph
     snapshots. Loading an old manifest never selects newer responses.
     """
-    snapshots = [repository.require_snapshot(row.snapshot_id)
-                 for row in repository.list_bundle_items(bundle.id) if row.snapshot_id]
-    raw = raw_quant_inputs(repository, symbol=bundle.symbol, snapshots=snapshots,
-                           projection_version=projection_version,
-                           cutoff_at=_aware_utc(bundle.cutoff_at),
-                           evidence_bindings=item["context"].get("evidence_bindings"))
+    bundle_items = repository.list_bundle_items(bundle.id)
+    raw = raw_quant_inputs_from_bundle(
+        repository,
+        symbol=bundle.symbol,
+        bundle_items=bundle_items,
+        projection_version=projection_version,
+        cutoff_at=_aware_utc(bundle.cutoff_at),
+        evidence_bindings=item["context"].get("evidence_bindings"),
+    )
     if freeze:
         binding = find_quant_auxiliary_binding(repository, raw=raw,
             as_of_date=bundle.as_of_date, cutoff_at=_aware_utc(bundle.cutoff_at))
@@ -416,7 +420,14 @@ class DatabaseReportInputGateway:
         owner_tenant = str(tenant_id or "local")
         owner_user = str(user_id or "local_development")
         expected_hash = str(manifest_hash or "").strip().lower()
-        with self.database.session() as session:
+        from contextlib import nullcontext
+
+        in_memory_sqlite = str(getattr(self.database, "database_url", "")) in {
+            "sqlite://",
+            "sqlite:///:memory:",
+        }
+        guard = self._freeze_lock if in_memory_sqlite else nullcontext()
+        with guard, self.database.session() as session:
             repository = MarketDataRepository(session)
             manifest = repository.get_report_manifest(str(manifest_id or "").strip())
             if (
@@ -566,11 +577,29 @@ class DatabaseReportInputGateway:
             materializer = BundleMaterializer(repository)
             frozen_items: list[dict[str, Any]] = []
             legacy_evidence_membership = False
-            projection_version = str((manifest.workflow_pins_json or {}).get(
-                "snapshot_projection_version") or LEGACY_PROJECTION_VERSION)
+            manifest_id_val = manifest.id
+            manifest_hash_val = manifest.manifest_hash
+            manifest_report_kind = manifest.report_kind
+            manifest_status = manifest.status
+            manifest_contract_version = manifest.contract_version
+            manifest_evaluation_at = _aware_utc(manifest.evaluation_at).isoformat()
+            manifest_as_of_date = manifest.as_of_date.isoformat()
+            manifest_frozen_at = manifest.frozen_at
+            workflow_pins = dict(manifest.workflow_pins_json or {})
+            projection_version = str(
+                workflow_pins.get("snapshot_projection_version") or LEGACY_PROJECTION_VERSION
+            )
             if projection_version not in PROJECTION_VERSIONS:
                 raise ReportInputError("snapshot_projection_unsupported", "冻结输入的投影版本不可用")
-            for item, bundle, manifest_item in selected_rows:
+            selected_specs = [(bundle.id, manifest_item) for _, bundle, manifest_item in selected_rows]
+            session.expunge_all()
+            for bundle_id, manifest_item in selected_specs:
+                bundle = repository.get_bundle(bundle_id)
+                if bundle is None:
+                    raise ReportInputError(
+                        "report_manifest_bundle_missing",
+                        "冻结 manifest 指向的股票 Bundle 不存在",
+                    )
                 bundle_items = repository.list_bundle_items(bundle.id)
                 bindings = manifest_item["context"].get("evidence_bindings")
                 if bindings is None:
@@ -581,7 +610,7 @@ class DatabaseReportInputGateway:
                     # append-only links to the original freeze time; never
                     # import evidence associated by subsequent collection.
                     bindings = freeze_evidence_bindings(repository,
-                        (row.snapshot_id for row in bundle_items), known_at=manifest.frozen_at)
+                        (row.snapshot_id for row in bundle_items), known_at=manifest_frozen_at)
                 materialized = materializer.materialize(
                     bundle.id, projection_version=projection_version,
                     evidence_bindings=bindings,
@@ -637,24 +666,25 @@ class DatabaseReportInputGateway:
                         "contract_version": bundle.contract_version,
                     }
                 )
-                if (manifest.workflow_pins_json or {}).get("native_quant_auxiliary_version"):
+                if workflow_pins.get("native_quant_auxiliary_version"):
                     _materialize_quant_auxiliary(
                         repository, frozen_items[-1], bundle=bundle,
                         projection_version=projection_version, freeze=False,
                     )
+                session.expunge_all()
             return {
-                "manifest_id": manifest.id,
-                "manifest_hash": manifest.manifest_hash,
+                "manifest_id": manifest_id_val,
+                "manifest_hash": manifest_hash_val,
                 "kind": "single" if len(frozen_items) == 1 else "portfolio",
-                "report_kind": manifest.report_kind,
-                "status": manifest.status,
-                "contract_version": manifest.contract_version,
-                "evaluation_at": _aware_utc(manifest.evaluation_at).isoformat(),
-                "as_of_date": manifest.as_of_date.isoformat(),
-                "workflow_pins": dict(manifest.workflow_pins_json or {}),
+                "report_kind": manifest_report_kind,
+                "status": manifest_status,
+                "contract_version": manifest_contract_version,
+                "evaluation_at": manifest_evaluation_at,
+                "as_of_date": manifest_as_of_date,
+                "workflow_pins": workflow_pins,
                 "items": frozen_items,
                 "input_preflight": report_input_readiness(frozen_items, {
-                    **(manifest.workflow_pins_json or {}),
+                    **workflow_pins,
                     "snapshot_projection_version": projection_version,
                 }),
                 **({"reproducibility": {
@@ -668,6 +698,30 @@ class DatabaseReportInputGateway:
                     else {}
                 ),
             }
+
+    def validate_frozen_report_manifest_reference(
+        self,
+        *,
+        manifest_id: str,
+        manifest_hash: str,
+        tenant_id: str | None,
+        user_id: str | None,
+        symbols: Sequence[str] | None = None,
+    ) -> Mapping[str, Any]:
+        """Validate a pinned immutable manifest without full snapshot materialization.
+
+        Used during background HTTP intake so invalid/revoked manifests fail
+        synchronously while full snapshot materialization runs once in the
+        background worker.
+        """
+        return self._load_frozen_report_manifest(
+            manifest_id=manifest_id,
+            manifest_hash=manifest_hash,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            symbols=symbols,
+            reference_only=True,
+        )
 
     def validate_fund_report_manifest_reference(
         self, *, manifest_id: str, manifest_hash: str, fund_code: str,
@@ -1146,6 +1200,49 @@ class ReportInputService:
         return dict(resolver(fund_code=fund_code, as_of_date=_parse_date(as_of_date),
             fund_bundle_id=fund_bundle_id, tenant_id=tenant_id, user_id=user_id))
 
+    def validate_pinned_manifest_reference(self, request: RequestEnvelope) -> bool:
+        """Fast-validate a pinned report manifest for background HTTP intake.
+
+        Returns True when the request carries a pinned manifest that passed
+        DB ownership, hash, status, and Bundle reference validation (allowing
+        background intake to defer full snapshot materialization to the worker).
+        Returns False when normal ``freeze_request`` should run instead.
+        """
+        if not self.is_formal_report(request):
+            return False
+        if str(request.intent or "").strip() in _PROFILE_REQUIRED_INTENTS and not _research_profile(
+            request
+        ):
+            return False
+        constraints = dict(request.constraints or {})
+        if str(constraints.get("data_source_mode") or "") == "bundle_only":
+            return False
+        pinned_manifest_id = str(constraints.get("report_manifest_id") or "").strip()
+        pinned_manifest_hash = str(constraints.get("report_manifest_hash") or "").strip()
+        if not (pinned_manifest_id or pinned_manifest_hash):
+            return False
+        if not pinned_manifest_id or not pinned_manifest_hash:
+            raise ReportInputError(
+                "report_manifest_pin_incomplete",
+                "精确报告输入必须同时提供 manifest ID 和 hash",
+            )
+        validator = getattr(self.gateway, "validate_frozen_report_manifest_reference", None)
+        if not callable(validator):
+            return False
+        requested_symbols = self.request_symbols(request)
+        trusted = validator(
+            manifest_id=pinned_manifest_id,
+            manifest_hash=pinned_manifest_hash,
+            tenant_id=request.tenant_id,
+            user_id=request.user_id,
+            symbols=requested_symbols or None,
+        )
+        normalize_manifest(
+            trusted,
+            expected_symbols=requested_symbols or None,
+        )
+        return True
+
     def freeze_request(self, request: RequestEnvelope) -> RequestEnvelope:
         """Return a request whose formal-report inputs are frozen and DB-backed.
 
@@ -1219,7 +1316,7 @@ class ReportInputService:
                 ]
             return request.model_copy(
                 update={"slots": slots, "constraints": constraints},
-                deep=True,
+                deep=False,
             )
         if str((request.constraints or {}).get("data_source_mode") or "") == "bundle_only":
             supplied_manifest = (request.slots or {}).get("report_data_manifest")
@@ -1302,7 +1399,7 @@ class ReportInputService:
                     ]
                 return request.model_copy(
                     update={"slots": slots, "constraints": constraints},
-                    deep=True,
+                    deep=False,
                 )
             return request
         symbols = self.request_symbols(request)
@@ -1349,7 +1446,7 @@ class ReportInputService:
         )
         return request.model_copy(
             update={"slots": slots, "constraints": constraints},
-            deep=True,
+            deep=False,
         )
 
     def freeze_symbols(
@@ -1375,10 +1472,11 @@ class ReportInputService:
             context=dict(context or {}),
         )
         manifest = normalize_manifest(payload, expected_symbols=normalized_symbols)
+        slots = slots_for_manifest(manifest)
         validate_bundle_only_input(
-            snapshots=slots_for_manifest(manifest)["snapshots"],
+            snapshots=slots["snapshots"],
             manifest=manifest,
-            bundle=slots_for_manifest(manifest)["market_data_bundle"],
+            bundle=slots["market_data_bundle"],
             symbols=normalized_symbols,
         )
         return manifest
@@ -1602,7 +1700,7 @@ def slots_for_manifest(
     snapshots = [dict(snapshot) for item in items for snapshot in item.get("snapshots") or []]
     source_refs = _unique_refs(
         [
-            *[dict(ref) for item in items for ref in item.get("source_refs") or []],
+            *(ref for item in items for ref in item.get("source_refs") or []),
             *[
                 {
                     "type": "market_data_bundle",
@@ -1628,9 +1726,27 @@ def slots_for_manifest(
             "bundles": bundles,
         }
     projected_manifest = dict(manifest)
+    # The top-level slots own the materialized rows. Keep the dimension
+    # count on each projected item even when only the snapshots supplied it.
+    for item, bundle in zip(items, bundles, strict=True):
+        count = (
+            item.get("expected_dimension_count")
+            or bundle.get("expected_dimension_count")
+            or len(bundle.get("items") or [])
+            or len(item.get("snapshots") or [])
+        )
+        if count:
+            item["expected_dimension_count"] = count
+        item.pop("snapshots", None)
+        item.pop("source_refs", None)
     projected_manifest["items"] = items
+    if manifest.get("dependencies"):
+        projected_manifest["dependencies"] = [
+            {key: value for key, value in row.items() if key not in {"snapshots", "source_refs"}}
+            for row in manifest["dependencies"]
+        ]
     projected_manifest["kind"] = "single" if len(items) == 1 else "portfolio"
-    if selected and len(items) != len(list(manifest.get("items") or [])):
+    if selected and len(items) != len(manifest["items"]):
         projected_manifest["parent_manifest_hash"] = manifest.get("manifest_hash")
     return {
         "snapshots": snapshots,

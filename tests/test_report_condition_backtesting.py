@@ -1325,3 +1325,240 @@ def test_open_cash_allocation_order_sells_then_pending_buys_then_next_open_marke
         d["date"] == "2026-08-05" and d["symbol"] == sym_factor and d["reason"] == "insufficient_first_tranche_budget"
         for d in ledger["execution_decisions"]
     )
+
+
+def test_dual_site_slimming_preserves_repair_plans_on_failed_and_completed_nodes(tmp_path: Path):
+    from datetime import timedelta
+
+    from research_system.market_data.report_repairs import report_repair_plan
+    from research_system.strategies.factors import extract_uzi_stock_factors
+    from research_system.strategies.models import CanonicalUziAnalysis, OrchestrationJob
+    from research_system.strategies.orchestration import (
+        ReportOrchestrationService,
+        _can_slim_holding_uzi_source,
+        _slim_holding_uzi_source,
+    )
+
+    as_of = date(2026, 8, 3)
+    today = date(2026, 8, 5)
+    failed_content = {
+        "source_commit": "abc123",
+        "profile": "medium",
+        "report_allowed": False,
+        "critical_count": 1,
+        "results": [
+            {
+                "symbol": SYMBOL,
+                "raw": {
+                    "ticker": SYMBOL,
+                    "dimensions": {
+                        "0_basic": {"data": {"code": SYMBOL, "price": 10.0}},
+                        "2_kline": {"_market_data_observation": {"reason_code": "native_empty_input_not_retained"}},
+                    },
+                },
+                "qualitative_execution": {
+                    "pending_evidence": [{"dimension": "15_events", "url": "https://example.com/a.pdf"}],
+                    "input_gaps": ["2_kline:frozen_citations_unavailable"],
+                    "errors": ["7_industry:timeout"],
+                },
+                "self_review": {
+                    "issues": [
+                        {
+                            "severity": "critical",
+                            "category": "data",
+                            "dim": "2_kline",
+                            "issue": "kline_missing",
+                            "evidence": "required_but_unavailable",
+                            "failure_records": [{"stage": "qualitative_deep_dive", "kind": "source_gap"}],
+                        }
+                    ],
+                    "execution_status": {
+                        "failure_records": [{"stage": "synthesis", "kind": "llm_stage_deadline"}],
+                    },
+                },
+            }
+        ],
+        "recovery_history": [{"attempt": 1, "exhausted_reason": "unchanged_recovery_state_after_recompute"}],
+    }
+
+    completed_with_repairs = {
+        **_node().source_json,
+        "source_commit": "abc123",
+        "profile": "medium",
+        "report_allowed": True,
+        "critical_count": 0,
+        "results": [
+            {
+                "symbol": SYMBOL,
+                "report_allowed": True,
+                "raw": {
+                    "ticker": SYMBOL,
+                    "dimensions": {
+                        "0_basic": {"data": {"code": SYMBOL, "name": "中微公司", "price": 10.0, "currency": "CNY"}},
+                        "2_kline": {"_market_data_observation": {"reason_code": "native_empty_input_not_retained"}, "huge_blob": "x" * 1000},
+                    },
+                },
+                "panel": {
+                    "ticker": SYMBOL,
+                    "panel_consensus": 62.5,
+                    "consensus_valid": True,
+                    "long_active": 32,
+                    "short_consensus": 40.0,
+                    "extra_noise": "m" * 1000,
+                },
+                "synthesis": {**_node().source_json["synthesis"], "huge_prose": "y" * 2000},
+                "qualitative_execution": {
+                    "pending_evidence": [{"dimension": "15_events", "url": "https://example.com/b.pdf"}],
+                    "input_gaps": ["8_materials:frozen_citations_unavailable"],
+                    "errors": ["9_futures:minor_warn"],
+                    "huge_transcript": "z" * 2000,
+                },
+                "self_review": {
+                    "issues": [
+                        {
+                            "severity": "warning",
+                            "category": "style",
+                            "dim": "15_events",
+                            "issue": "minor_note",
+                            "failure_records": [{"stage": "events", "kind": "agent_content_invalid"}],
+                        }
+                    ],
+                    "execution_status": {
+                        "failure_records": [{"stage": "qualitative_B", "kind": "agent_content_invalid"}],
+                        "verbose_log": "w" * 2000,
+                    },
+                },
+                "recovery_history": [{"attempt": 1, "exhausted_reason": "max_stage_retries"}],
+            }
+        ],
+        "recovery_history": [{"attempt": 1, "exhausted_reason": "max_stage_retries"}],
+    }
+
+    def _decision_fields(plan: dict[str, Any]) -> dict[str, Any]:
+        out = deepcopy(plan)
+        if isinstance(out.get("recovery"), dict):
+            out["recovery"].pop("input_hash", None)
+        return out
+
+    assert _can_slim_holding_uzi_source("failed", failed_content) is False
+    assert _can_slim_holding_uzi_source("completed", {**failed_content, "report_allowed": False}) is False
+    assert _can_slim_holding_uzi_source("completed", {**completed_with_repairs, "critical_count": 1}) is False
+    assert _can_slim_holding_uzi_source("completed", completed_with_repairs) is True
+
+    # Completed node slimming preserves all repair_plan() decisions & factors
+    before_plan = report_repair_plan(completed_with_repairs, symbol=SYMBOL, as_of=as_of, today=today)
+    slimmed_completed = _slim_holding_uzi_source(completed_with_repairs)
+    assert slimmed_completed["storage_mode"] == "slim_v1"
+    after_plan = report_repair_plan(slimmed_completed, symbol=SYMBOL, as_of=as_of, today=today)
+    assert _decision_fields(before_plan) == _decision_fields(after_plan)
+    assert after_plan["recovery"]["kind"] != "complete"
+    assert extract_uzi_stock_factors(completed_with_repairs) == extract_uzi_stock_factors(slimmed_completed)
+
+    # End-to-end DB persistence check for BOTH DailyReportNode and CanonicalUziAnalysis
+    database = StrategyDatabase(f"sqlite:///{tmp_path / 'slim_dual.db'}")
+    StrategyService(database, workspace_root=tmp_path / "ws", auto_bootstrap=True).close()
+    owner = OwnerScope(tenant_id="default", user_id="u1", actor_id="actor1")
+
+    class StubRunService:
+        def artifacts(self, run_id: str, **_kwargs):
+            content = failed_content if run_id == "run-failed" else completed_with_repairs
+            return {
+                "artifacts": [
+                    {
+                        "artifact_type": "uzi_native_analysis",
+                        "artifact_id": f"art-{run_id}",
+                        "content_hash": "h" * 64,
+                        "confidence": 0.8,
+                        "content": content,
+                        "risk_flags": [],
+                    }
+                ]
+            }
+
+    class DummyHoldingService:
+        pass
+
+    svc = ReportOrchestrationService(
+        database,
+        run_service=StubRunService(),
+        holding_report_service=DummyHoldingService(),
+        workspace_root=tmp_path / "ws",
+        start_scheduler=False,
+    )
+    try:
+        with database.session() as session:
+            session.add(
+                DailyReportSet(
+                    id="rs-slim-test",
+                    tenant_id=owner.tenant_id,
+                    user_id=owner.user_id,
+                    fund_code="020464",
+                    fund_name="测试基金",
+                    as_of_date=as_of,
+                    effective_date=as_of + timedelta(days=1),
+                    revision=1,
+                    pin_set_hash="p" * 64,
+                    status="building",
+                    max_top_n=2,
+                    count_coverage=0.0,
+                    coverage=0.0,
+                    source_hash="s" * 64,
+                    data_gaps_json=[],
+                )
+            )
+            session.add(
+                OrchestrationJob(
+                    id="job-slim",
+                    tenant_id=owner.tenant_id,
+                    user_id=owner.user_id,
+                    job_type="single_day",
+                    idempotency_key="idem-slim-test",
+                    status="running",
+                    request_json={},
+                    progress_json={},
+                )
+            )
+            session.flush()
+            for sym, key in [(SYMBOL, "can-ok"), ("688041.SH", "can-fail")]:
+                session.add(
+                    CanonicalUziAnalysis(
+                        tenant_id=owner.tenant_id,
+                        user_id=owner.user_id,
+                        canonical_key=key,
+                        symbol=sym,
+                        as_of_date=as_of,
+                        pin_set_hash="p" * 64,
+                        status="reserved",
+                        producer_job_id="job-slim",
+                        source_json={},
+                        data_gaps_json=[],
+                    )
+                )
+        batch = {
+            "holdings": [
+                {"symbol": SYMBOL, "name": "中微公司", "rank": 1, "fund_weight_pct": 10.0, "supported": True, "report_available": True, "child_run_id": "run-ok", "status": "completed"},
+                {"symbol": "688041.SH", "name": "海光信息", "rank": 2, "fund_weight_pct": 10.0, "supported": True, "report_available": False, "child_run_id": "run-failed", "status": "failed", "error": "failed"},
+            ]
+        }
+        owned = {SYMBOL: "can-ok", "688041.SH": "can-fail"}
+        svc._publish_canonical_results(owner, job_id="job-slim", owned=owned, batch=batch, as_of=as_of, pin_hash="p" * 64)
+        svc._finalize_report_set(owner, report_set_id="rs-slim-test", batch=batch, frozen={"bundles": []}, pin_hash="p" * 64, as_of=as_of, manifest_hashes={SYMBOL: "m1", "688041.SH": "m2"})
+
+        with database.session() as session:
+            can_ok = session.query(CanonicalUziAnalysis).filter_by(canonical_key="can-ok").one()
+            can_fail = session.query(CanonicalUziAnalysis).filter_by(canonical_key="can-fail").one()
+            node_ok = session.query(DailyReportNode).filter_by(report_set_id="rs-slim-test", subject_code=SYMBOL).one()
+            node_fail = session.query(DailyReportNode).filter_by(report_set_id="rs-slim-test", subject_code="688041.SH").one()
+
+            assert can_ok.source_json.get("storage_mode") == "slim_v1"
+            assert node_ok.source_json.get("storage_mode") == "slim_v1"
+            assert can_fail.source_json.get("storage_mode") is None
+            assert node_fail.source_json.get("storage_mode") is None
+
+            assert _decision_fields(report_repair_plan(can_ok.source_json, symbol=SYMBOL, as_of=as_of, today=today)) == _decision_fields(before_plan)
+            assert _decision_fields(report_repair_plan(node_ok.source_json, symbol=SYMBOL, as_of=as_of, today=today)) == _decision_fields(before_plan)
+            expected_fail_plan = report_repair_plan(failed_content, symbol="688041.SH", as_of=as_of, today=today)
+            assert report_repair_plan(can_fail.source_json, symbol="688041.SH", as_of=as_of, today=today) == expected_fail_plan
+            assert report_repair_plan(node_fail.source_json, symbol="688041.SH", as_of=as_of, today=today) == expected_fail_plan
+    finally:
+        svc.close()

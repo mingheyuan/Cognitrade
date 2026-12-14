@@ -40,6 +40,7 @@ from research_system.market_data.report_inputs import (
     DatabaseReportInputGateway,
     ReportInputError,
     ReportInputService,
+    normalize_manifest,
     slots_for_manifest,
     validate_bundle_only_input,
 )
@@ -297,10 +298,20 @@ class ReportInputServiceTests(unittest.TestCase):
 
     def test_portfolio_projection_gives_each_child_only_its_bundle(self) -> None:
         manifest = _manifest("600519", "000858")
+        del manifest["items"][1]["bundle"]["expected_dimension_count"]
+        manifest["dependencies"] = [{"snapshot_id": "parent", "snapshots": [{}], "source_refs": [{}]}]
         child = slots_for_manifest(manifest, symbols=["000858"])
         self.assertEqual({row["symbol"] for row in child["snapshots"]}, {"000858"})
         self.assertEqual(child["market_data_bundle"]["bundle_id"], "bundle-000858")
         self.assertEqual(len(child["report_data_manifest"]["items"]), 1)
+        item = child["report_data_manifest"]["items"][0]
+        self.assertEqual(item["expected_dimension_count"], 2)
+        self.assertNotIn("snapshots", item)
+        self.assertNotIn("source_refs", item)
+        self.assertEqual(child["report_data_manifest"]["dependencies"], [{"snapshot_id": "parent"}])
+        self.assertEqual(len(manifest["items"][1]["snapshots"]), 2)
+        self.assertIn(manifest["items"][1]["source_refs"][0], child["source_refs"])
+        self.assertIn("snapshots", manifest["dependencies"][0])
         self.assertEqual(
             child["report_data_manifest"]["parent_manifest_hash"], "a" * 64
         )
@@ -310,6 +321,14 @@ class ReportInputServiceTests(unittest.TestCase):
             bundle=child["market_data_bundle"],
             symbols=["000858"],
         )
+
+    def test_projected_counts_survive_normalization_without_embedded_snapshots(self) -> None:
+        manifest = _manifest("600519", "000858")
+        manifest["items"][0]["expected_dimension_count"] = 3
+        manifest["items"][1]["bundle"] = {}
+        projected = slots_for_manifest(manifest)["report_data_manifest"]
+        items = normalize_manifest(projected)["items"]
+        self.assertEqual([row["expected_dimension_count"] for row in items], [3, 2])
 
     def test_hash_mismatch_is_a_hard_failure(self) -> None:
         manifest = _manifest("600519")

@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import ctypes
+import gc
 import hashlib
 import json
 import math
 import sqlite3
 import sys
 import time
+from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
+from copy import deepcopy
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from threading import Event, RLock, Thread
@@ -307,6 +311,160 @@ def frozen_reference_price_evidence(
     )
     proof.pop("suggested_collection", None)
     return proof
+
+
+_SLIM_SYNTHESIS_KEYS = frozenset({
+    "ticker", "name", "overall_score", "verdict_label", "verdict_detail",
+    "fundamental_score", "panel_consensus", "consensus_valid", "school_lock",
+    "school_scores", "short_consensus", "institutional_modeling",
+    "detected_style", "style_label_cn", "style_explanation", "quant_signal",
+    "agent_reviewed", "panel_insights", "debate", "great_divide", "risks",
+    "buy_zones", "friendly", "dashboard", "battle_plan", "summary",
+})
+_SLIM_PANEL_KEYS = frozenset({
+    "ticker", "panel_consensus", "consensus_valid", "hollow_verdicts",
+    "hollow_pct", "hollow_ids", "consensus_warning", "vote_distribution",
+    "signal_distribution", "abstention_distribution", "school_scores",
+    "long_active", "short_consensus", "consensus_formula",
+})
+_SLIM_NODE_KEEP_KEYS = frozenset({
+    "source_commit", "methodology_version", "profile", "agent_workflow_mode",
+    "school", "critical_count", "warning_count", "report_allowed",
+    "quality_status", "holding_context", "uzi_overall_score",
+    "canonical_run_id", "report_stage", "input_preflight", "recovery",
+    "reference_price_evidence", "supported", "canonical_reused",
+    "canonical_artifact_id", "canonical_content_hash",
+    "context_link_artifact_id",
+})
+
+
+def _slim_qualitative_execution(qe: Any) -> dict[str, Any] | None:
+    if not isinstance(qe, dict):
+        return None
+    kept: dict[str, Any] = {}
+    for key in ("pending_evidence", "input_gaps", "errors"):
+        val = qe.get(key)
+        if val:
+            kept[key] = deepcopy(val)
+    return kept or None
+
+
+def _slim_self_review(sr: Any) -> dict[str, Any] | None:
+    if not isinstance(sr, dict):
+        return None
+    kept: dict[str, Any] = {}
+    issues = sr.get("issues")
+    if isinstance(issues, list) and issues:
+        kept["issues"] = deepcopy(issues)
+    exec_status = sr.get("execution_status")
+    if isinstance(exec_status, dict):
+        failure_records = exec_status.get("failure_records")
+        if isinstance(failure_records, list) and failure_records:
+            kept["execution_status"] = {"failure_records": deepcopy(failure_records)}
+    return kept or None
+
+
+def _can_slim_holding_uzi_source(status: str, source: Mapping[str, Any]) -> bool:
+    """Only completed, report-allowed nodes with zero critical issues can be slimmed."""
+    return (
+        status == "completed"
+        and isinstance(source, Mapping)
+        and source.get("report_allowed") is True
+        and int(source.get("critical_count") or 0) == 0
+    )
+
+
+def _slim_result_row(row: Any) -> Any:
+    if not isinstance(row, dict):
+        return row
+    slim: dict[str, Any] = {}
+    for k in ("symbol", "school", "report_allowed", "quality_status", "agent_workflow_mode"):
+        if k in row:
+            slim[k] = row[k]
+    raw = row.get("raw")
+    if isinstance(raw, dict):
+        dims = raw.get("dimensions")
+        slim_dims: dict[str, Any] = {}
+        if isinstance(dims, dict):
+            basic_dim = dims.get("0_basic")
+            basic_data = basic_dim.get("data") if isinstance(basic_dim, dict) else None
+            if isinstance(basic_data, dict) and basic_data.get("price") is not None:
+                slim_dims["0_basic"] = {
+                    "data": {
+                        k: basic_data[k]
+                        for k in ("code", "name", "price", "currency")
+                        if k in basic_data
+                    }
+                }
+            for dim_key, dim_val in dims.items():
+                if not isinstance(dim_val, dict):
+                    continue
+                obs = dim_val.get("_market_data_observation")
+                reason_code = obs.get("reason_code") if isinstance(obs, dict) else None
+                if reason_code:
+                    slim_dims.setdefault(dim_key, {})["_market_data_observation"] = {
+                        "reason_code": reason_code,
+                    }
+        slim_raw: dict[str, Any] = {
+            "ticker": raw.get("ticker"),
+            "market": raw.get("market"),
+            "dimension_count": raw.get("dimension_count") or (len(dims) if isinstance(dims, dict) else 0),
+            "omitted_in_replay": True,
+        }
+        if slim_dims:
+            slim_raw["dimensions"] = slim_dims
+        slim["raw"] = slim_raw
+    if isinstance(row.get("dimensions"), dict):
+        slim["dimensions"] = row["dimensions"]
+    if isinstance(row.get("panel"), dict):
+        slim["panel"] = {
+            k: v for k, v in row["panel"].items() if k in _SLIM_PANEL_KEYS
+        }
+    if isinstance(row.get("synthesis"), dict):
+        slim["synthesis"] = {
+            k: v for k, v in row["synthesis"].items() if k in _SLIM_SYNTHESIS_KEYS
+        }
+    if isinstance(row.get("integrity"), dict):
+        slim["integrity"] = {
+            k: v
+            for k, v in row["integrity"].items()
+            if k in {"status", "quality_status", "report_allowed", "critical_count", "warning_count"}
+        }
+    slim_qe = _slim_qualitative_execution(row.get("qualitative_execution"))
+    if slim_qe:
+        slim["qualitative_execution"] = slim_qe
+    slim_sr = _slim_self_review(row.get("self_review"))
+    if slim_sr:
+        slim["self_review"] = slim_sr
+    if isinstance(row.get("recovery_history"), list) and row["recovery_history"]:
+        slim["recovery_history"] = deepcopy(row["recovery_history"])
+    return slim
+
+
+def _slim_holding_uzi_source(source: dict[str, Any]) -> dict[str, Any]:
+    """Keep hot structured factors and repair metadata; full prose stays in canonical_run_id."""
+    if not isinstance(source, dict) or not source:
+        return source
+    slim: dict[str, Any] = {
+        k: source[k] for k in _SLIM_NODE_KEEP_KEYS if k in source
+    }
+    if isinstance(source.get("recovery_history"), list) and source["recovery_history"]:
+        slim["recovery_history"] = deepcopy(source["recovery_history"])
+    slim_qe = _slim_qualitative_execution(source.get("qualitative_execution"))
+    if slim_qe:
+        slim["qualitative_execution"] = slim_qe
+    slim_sr = _slim_self_review(source.get("self_review"))
+    if slim_sr:
+        slim["self_review"] = slim_sr
+    if isinstance(source.get("results"), list):
+        slim["results"] = [_slim_result_row(row) for row in source["results"]]
+    if any(k in source for k in ("dimensions", "panel", "synthesis", "raw")):
+        row_slim = _slim_result_row(source)
+        for k in ("raw", "dimensions", "panel", "synthesis"):
+            if k in row_slim:
+                slim[k] = row_slim[k]
+    slim["storage_mode"] = "slim_v1"
+    return slim
 
 
 class ReportOrchestrationService:
@@ -1394,6 +1552,9 @@ class ReportOrchestrationService:
             report_set_id,
             strategy_version_id=version.id,
         )
+        gc.collect()
+        if sys.platform.startswith("linux"):
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
         return {
             "report_set_id": report_set_id,
             "batch_id": batch["batch_id"],
@@ -1613,6 +1774,11 @@ class ReportOrchestrationService:
                 status = "completed" if item.get("report_available") and extract_uzi_score(source) is not None else str(item.get("status") or "failed")
                 if status != "completed" and bool(item.get("supported")):
                     failed_symbols.append(symbol)
+                persisted_source = (
+                    _slim_holding_uzi_source(source)
+                    if _can_slim_holding_uzi_source(status, source)
+                    else source
+                )
                 session.add(
                     DailyReportNode(
                         tenant_id=scope.tenant_id,
@@ -1642,7 +1808,7 @@ class ReportOrchestrationService:
                         confidence=confidence,
                         data_gaps_json=gaps,
                         source_json={
-                            **source,
+                            **persisted_source,
                             "supported": bool(item.get("supported")),
                             "canonical_reused": bool(item.get("canonical_reused")),
                             "canonical_artifact_id": artifact_id,
@@ -2112,14 +2278,20 @@ class ReportOrchestrationService:
                 report_manifest=report_manifest,
             )
             completed = bool(item.get("report_available")) and extract_uzi_score(source) is not None
+            canonical_status = "completed" if completed else "failed"
+            canonical_source = (
+                _slim_holding_uzi_source(source)
+                if _can_slim_holding_uzi_source(canonical_status, source)
+                else source
+            )
             results[canonical_key] = {
                 "symbol": symbol,
-                "status": "completed" if completed else "failed",
+                "status": canonical_status,
                 "run_id": str(item.get("child_run_id") or "") or None,
                 "artifact_id": artifact_id,
                 "content_hash": content_hash,
                 "confidence": confidence,
-                "source": source,
+                "source": canonical_source,
                 "gaps": gaps,
                 "error": None if completed else str(item.get("error") or item.get("status") or "failed"),
             }

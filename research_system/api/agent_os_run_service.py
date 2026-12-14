@@ -3,7 +3,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
-from collections import Counter
+from collections import Counter, OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from threading import RLock
@@ -35,6 +35,20 @@ class AgentOSRunService:
 
     identity_scoped = True
     _LEASE_FILE = "agent_os_worker_lease.json"
+    _REPLAY_CACHE_MAX = 16
+    _REPLAY_WATCHED_FILES = (
+        "execution_snapshot.json",
+        "turn_state.json",
+        "task_state.json",
+        "main_agent_state.json",
+        "artifact_board.jsonl",
+        "events.jsonl",
+        "execution_events.jsonl",
+        "agent_os_request.json",
+        "request.json",
+        "run_state.json",
+        "agent_os_pending.json",
+    )
 
     def __init__(self, agent_os: AgentOS) -> None:
         self.agent_os = agent_os
@@ -43,6 +57,8 @@ class AgentOSRunService:
         )
         self._background_futures: dict[str, Future] = {}
         self._background_lock = RLock()
+        self._replay_cache: OrderedDict[str, tuple[tuple[Any, ...], dict[str, Any]]] = OrderedDict()
+        self._replay_cache_lock = RLock()
         self._worker_id = f"api-worker:{generate_ulid()}"
         self._chat_completion_callback = None
         self._fund_holding_reports = None
@@ -106,13 +122,13 @@ class AgentOSRunService:
         )
 
     def run(self, request: RequestEnvelope, *, run_id: str | None = None) -> ResponseEnvelope:
-        request = self._freeze_report_inputs(request)
         if bool((request.constraints or {}).get("background")):
             return self.submit_background(request)
+        request = self._freeze_report_inputs(request)
         return self.agent_os.handle_request(request, run_id=run_id)
 
     def submit_background(self, request: RequestEnvelope) -> ResponseEnvelope:
-        request = self._freeze_report_inputs(request)
+        request = self._prepare_background_report_inputs(request)
         # Reserve once before starting a worker. Otherwise concurrent repeated
         # POSTs create orphan reservations even if execution later deduplicates.
         with self._background_lock:
@@ -150,6 +166,15 @@ class AgentOSRunService:
                 "background": True,
             },
         )
+
+    def _prepare_background_report_inputs(self, request: RequestEnvelope) -> RequestEnvelope:
+        service = self._report_inputs
+        if service is None:
+            return request
+        validator = getattr(service, "validate_pinned_manifest_reference", None)
+        if callable(validator) and validator(request):
+            return request
+        return service.freeze_request(request)
 
     def _freeze_report_inputs(self, request: RequestEnvelope) -> RequestEnvelope:
         service = self._report_inputs
@@ -194,7 +219,13 @@ class AgentOSRunService:
             slots = request_payload.get("slots") if isinstance(request_payload, dict) else None
             if self._report_inputs is None and (
                 (isinstance(slots, dict) and slots.get("report_data_manifest"))
-                or (isinstance(constraints, dict) and constraints.get("data_source_mode") == "bundle_only")
+                or (
+                    isinstance(constraints, dict)
+                    and (
+                        constraints.get("data_source_mode") == "bundle_only"
+                        or bool(constraints.get("report_manifest_id"))
+                    )
+                )
             ):
                 # API construction precedes the report-input binding. Do not
                 # race cached report execution against its safety boundary.
@@ -204,6 +235,22 @@ class AgentOSRunService:
             try:
                 request_payload = read_json(run_root / "request.json")
                 request = RequestEnvelope.model_validate(request_payload or {})
+                # If request.json was compacted for a pinned DB manifest before
+                # the worker started, clear bundle_only so handle_request's
+                # preflight cleanly reloads the exact pinned manifest from DB.
+                req_constraints = dict(request.constraints or {})
+                req_slots = dict(request.slots or {})
+                if (
+                    str(req_constraints.get("data_source_mode") or "") == "bundle_only"
+                    and not req_slots.get("snapshots")
+                    and req_constraints.get("report_manifest_id")
+                    and req_constraints.get("report_manifest_hash")
+                ):
+                    req_constraints.pop("data_source_mode", None)
+                    request = request.model_copy(
+                        update={"constraints": req_constraints},
+                        deep=False,
+                    )
                 self.agent_os.adopt_prepared_run(run_root.name)
                 self._submit_background_worker(run_root.name, request)
             except Exception:
@@ -215,7 +262,7 @@ class AgentOSRunService:
 
     def _run_background(self, run_id: str, request: RequestEnvelope):
         try:
-            detail = self.agent_os.inspect_run(run_id)
+            detail = self.agent_os.inspect_run(run_id, include_artifacts=False)
             if detail.get("mode") == "pending":
                 response = self.agent_os.handle_request(request, run_id=run_id)
                 self._persist_background_response(response)
@@ -478,6 +525,35 @@ class AgentOSRunService:
             ))
         return rows
 
+    def _run_stat_fingerprint(self, run_id: str) -> tuple[Any, ...] | None:
+        run_store = getattr(self.agent_os, "run_store", None)
+        if run_store is None or not hasattr(run_store, "load_run_paths"):
+            return None
+        try:
+            root = run_store.load_run_paths(run_id).root
+        except Exception:
+            return None
+        parts: list[Any] = []
+        for name in self._REPLAY_WATCHED_FILES:
+            path = root / name
+            try:
+                st = path.stat()
+                parts.append((st.st_ino, st.st_size, st.st_mtime_ns))
+            except OSError:
+                parts.append(None)
+        return tuple(parts)
+
+    def _artifact_count(self, run_id: str, detail: dict[str, Any]) -> int:
+        counter = getattr(self.agent_os, "count_artifacts", None)
+        if callable(counter):
+            try:
+                value = counter(run_id)
+                if isinstance(value, int):
+                    return value
+            except Exception:
+                pass
+        return len(detail.get("artifacts") or [])
+
     def replay(
         self,
         run_id: str,
@@ -499,9 +575,16 @@ class AgentOSRunService:
             user_id=user_id,
             tenant_id=tenant_id,
         )
+        fingerprint = self._run_stat_fingerprint(run_id)
+        if fingerprint is not None:
+            with self._replay_cache_lock:
+                cached = self._replay_cache.get(run_id)
+                if cached is not None and cached[0] == fingerprint:
+                    self._replay_cache.move_to_end(run_id)
+                    return dict(cached[1])
         detail = self.agent_os.inspect_run(run_id)
         if detail.get("mode") == "pending":
-            return {
+            payload = {
                 "run_id": run_id,
                 "mode": "pending",
                 "request": detail.get("request"),
@@ -510,8 +593,8 @@ class AgentOSRunService:
                 "task": detail.get("task"),
                 "events": self._execution_events(run_id),
             }
-        if detail.get("mode") == "core":
-            return {
+        elif detail.get("mode") == "core":
+            payload = {
                 "run_id": run_id,
                 "mode": "core",
                 "request": detail.get("request"),
@@ -521,16 +604,24 @@ class AgentOSRunService:
                 "task": detail.get("task"),
                 "events": self._execution_events(run_id),
             }
-        snapshot = self.agent_os.replay(run_id)
-        return {
-            "run_id": run_id,
-            "request": detail.get("request"),
-            "snapshot": snapshot.model_dump(mode="json"),
-            "turn": detail.get("turn"),
-            "task": detail.get("task"),
-            "artifacts": detail.get("artifacts") or [],
-            "events": self._execution_events(run_id),
-        }
+        else:
+            snapshot = self.agent_os.replay(run_id)
+            payload = {
+                "run_id": run_id,
+                "request": detail.get("request"),
+                "snapshot": snapshot.model_dump(mode="json"),
+                "turn": detail.get("turn"),
+                "task": detail.get("task"),
+                "artifacts": detail.get("artifacts") or [],
+                "events": self._execution_events(run_id),
+            }
+        if fingerprint is not None:
+            with self._replay_cache_lock:
+                self._replay_cache[run_id] = (fingerprint, payload)
+                self._replay_cache.move_to_end(run_id)
+                while len(self._replay_cache) > self._REPLAY_CACHE_MAX:
+                    self._replay_cache.popitem(last=False)
+        return dict(payload)
 
     def detail(
         self,
@@ -554,12 +645,37 @@ class AgentOSRunService:
         )
         return self.agent_os.inspect_run(run_id)
 
+    def report_artifacts(
+        self,
+        run_id: str,
+        *,
+        user_id: str | None = None,
+        tenant_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        self._assert_run_scope(run_id, user_id=user_id, tenant_id=tenant_id)
+        holding_reports = self._fund_holding_reports
+        if holding_reports is not None and holding_reports.is_batch(run_id):
+            payload = holding_reports.artifacts(
+                run_id,
+                status="active",
+                user_id=user_id,
+                tenant_id=tenant_id,
+            )
+            return list(payload.get("artifacts") or [])
+        self._require_fund_child_lineage(
+            run_id,
+            user_id=user_id,
+            tenant_id=tenant_id,
+        )
+        return self.agent_os.report_artifacts(run_id)
+
     def artifacts(
         self,
         run_id: str,
         *,
         artifact_type: str | None = None,
         status: str | None = "active",
+        include_heavy_content: bool = False,
         user_id: str | None = None,
         tenant_id: str | None = None,
     ) -> dict[str, Any]:
@@ -578,7 +694,10 @@ class AgentOSRunService:
             user_id=user_id,
             tenant_id=tenant_id,
         )
-        detail = self.agent_os.inspect_run(run_id)
+        detail = self.agent_os.inspect_run(
+            run_id,
+            omit_heavy_content=not (bool(artifact_type) or include_heavy_content),
+        )
         artifacts = list(detail.get("artifacts") or [])
         if artifact_type:
             artifacts = [
@@ -625,7 +744,7 @@ class AgentOSRunService:
                     "distinct_event_types": len({str(event.get("event_type") or "") for event in events}),
                 },
             }
-        detail = self.agent_os.inspect_run(run_id)
+        detail = self.agent_os.inspect_run(run_id, include_artifacts=False)
         events = self._execution_events(run_id)
         turn = detail.get("turn") or {}
         status = (
@@ -718,7 +837,7 @@ class AgentOSRunService:
         holding_reports = self._fund_holding_reports
         if holding_reports is not None and holding_reports.is_batch(run_id):
             return holding_reports.steps(run_id, user_id=user_id, tenant_id=tenant_id)
-        detail = self.agent_os.inspect_run(run_id)
+        detail = self.agent_os.inspect_run(run_id, include_artifacts=False)
         if detail.get("mode") == "pending":
             return {
                 "run_id": run_id,
@@ -865,7 +984,7 @@ class AgentOSRunService:
         holding_reports = self._fund_holding_reports
         if holding_reports is not None and holding_reports.is_batch(run_id):
             return holding_reports.metrics(run_id, user_id=user_id, tenant_id=tenant_id)
-        detail = self.agent_os.inspect_run(run_id)
+        detail = self.agent_os.inspect_run(run_id, include_artifacts=False)
         event_counts = Counter(
             str(event.get("event_type") or "")
             for event in self._execution_events(run_id)
@@ -904,7 +1023,7 @@ class AgentOSRunService:
                     "subagents": 0,
                     "completed_nodes": 0,
                     "failed_nodes": 1 if status == "failed" else 0,
-                    "artifacts": len(detail.get("artifacts") or []),
+                    "artifacts": self._artifact_count(run_id, detail),
                     "gates": 0,
                     "tool_calls": len(state.tool_call_ids),
                 },
@@ -929,7 +1048,7 @@ class AgentOSRunService:
                 ),
                 "completed_nodes": node_status_counts.get("completed", 0),
                 "failed_nodes": node_status_counts.get("failed", 0),
-                "artifacts": len(self.agent_os.inspect_run(run_id).get("artifacts") or []),
+                "artifacts": self._artifact_count(run_id, detail),
                 "gates": len(snapshot.gate_evaluations),
                 "tool_calls": snapshot.tool_call_count,
             },
@@ -1204,7 +1323,7 @@ class AgentOSRunService:
                 "cancellation_requested": True,
             }
         cancelled = self.agent_os.cancel(run_id)
-        detail = self.agent_os.inspect_run(run_id)
+        detail = self.agent_os.inspect_run(run_id, include_artifacts=False)
         if detail.get("mode") == "core":
             state = MainAgentState.model_validate(detail["snapshot"])
             return {
@@ -1231,7 +1350,7 @@ class AgentOSRunService:
     ) -> dict[str, Any]:
         self._assert_run_scope(run_id, user_id=user_id, tenant_id=tenant_id)
         paused = self.agent_os.pause(run_id)
-        detail = self.agent_os.inspect_run(run_id)
+        detail = self.agent_os.inspect_run(run_id, include_artifacts=False)
         turn = detail.get("turn") or {}
         return {
             "run_id": run_id,

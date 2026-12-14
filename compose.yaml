@@ -14,6 +14,7 @@ services:
     env_file:
       - ${COGNITRADE_ENV_FILE:-.env}
     environment:
+      MALLOC_ARENA_MAX: "2"
       COGNITRADE_API_TOKEN: ${COGNITRADE_API_TOKEN:?COGNITRADE_API_TOKEN is required}
       COGNITRADE_API_ALLOW_UNAUTHENTICATED: "false"
       COGNITRADE_API_HOST: 0.0.0.0
