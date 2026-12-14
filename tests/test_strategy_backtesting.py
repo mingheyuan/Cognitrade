@@ -15,10 +15,15 @@ from research_system.strategies.backtesting.adapters import (
 from research_system.strategies.backtesting.instruments import InstrumentResolver
 from research_system.strategies.backtesting.market_data_gateway import MarketDataGateway
 from research_system.strategies.backtesting.portfolio_ledger import (
+    _latest_effective,
+    _latest_signal,
     run_holdings_portfolio,
     run_otc_single_asset,
 )
-from research_system.strategies.backtesting.service import StrategyBacktestService
+from research_system.strategies.backtesting.service import (
+    StrategyBacktestService,
+    _prune_dominated_signals,
+)
 from research_system.strategies.contracts import BacktestMode, StrategyDocumentV1
 from research_system.strategies.database import StrategyDatabase
 from research_system.strategies.errors import StrategyConflict, StrategyDomainError
@@ -26,6 +31,7 @@ from research_system.strategies.models import (
     BacktestRun,
     DailyReportNode,
     DailyReportSet,
+    TradeSignal,
 )
 from research_system.strategies.service import OwnerScope, StrategyService
 from research_system.strategies.signals import SignalEngineService
@@ -91,6 +97,43 @@ def _series_loader(_instrument, start_date: date, end_date: date, _as_of: date):
     return rows
 
 
+class BacktestSelectionTests(unittest.TestCase):
+    def test_portfolio_prefers_newer_report_over_late_revision(self) -> None:
+        for select, field in ((_latest_signal, "effective_from"), (_latest_effective, "effective_date")):
+            with self.subTest(field=field):
+                newer = {"as_of_date": "2026-11-27", "revision": 1, "state": "ALLOW_BUY", field: "2026-11-30"}
+                older = {"as_of_date": "2026-11-26", "revision": 4, "state": "WATCH", field: "2026-11-30"}
+                future = {**older, "as_of_date": "2026-11-30", field: "2026-12-01"}
+                self.assertIs(select([future, newer, older], "2026-11-30"), newer)
+                revised = {**newer, "revision": 2, field: "2026-11-30"}
+                deferred = {**newer, field: "2026-12-01"}
+                self.assertIs(select([revised, deferred], "2026-12-01"), revised)
+
+    def test_portfolio_requires_as_of_date_once_effective(self) -> None:
+        for select, field in ((_latest_signal, "effective_from"), (_latest_effective, "effective_date")):
+            for invalid in ({}, {"as_of_date": ""}, {"as_of_date": None}):
+                with self.subTest(field=field, invalid=invalid):
+                    rows = [{field: "2026-11-30", **invalid}]
+                    self.assertIsNone(select(rows, "2026-11-27"))
+                    with self.assertRaisesRegex(ValueError, "^signal/report missing required as_of_date$"):
+                        select(rows, "2026-11-30")
+
+    def test_prune_only_revisions_superseded_by_their_effective_day(self) -> None:
+        def signal(revision, effective_day, symbol="600000", as_of=3):
+            return TradeSignal(
+                subject_code=symbol, as_of_date=date(2026, 8, as_of),
+                revision=revision, effective_from=date(2026, 8, effective_day),
+            )
+
+        first, second = signal(1, 4), signal(2, 5)
+        self.assertEqual(_prune_dominated_signals([first, second]), [first, second])
+        fourth = signal(4, 4)
+        other_stock = signal(1, 5, symbol="600001")
+        other_day = signal(1, 5, as_of=4)
+        rows = [first, second, other_stock, fourth, signal(3, 5), other_day]
+        self.assertEqual(_prune_dominated_signals(rows), [other_stock, fourth, other_day])
+
+
 class StrategyBacktestTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = TemporaryDirectory()
@@ -144,7 +187,7 @@ class StrategyBacktestTests(unittest.TestCase):
         self.strategy_service.close()
         self.temporary.cleanup()
 
-    def _report(self) -> str:
+    def _report(self, *, revision: int = 1) -> str:
         with self.database.session() as session:
             report = DailyReportSet(
                 tenant_id=self.owner.tenant_id,
@@ -155,7 +198,7 @@ class StrategyBacktestTests(unittest.TestCase):
                 as_of_date=date(2026, 8, 3),
                 effective_date=date(2026, 8, 4),
                 pin_set_hash="a" * 64,
-                revision=1,
+                revision=revision,
                 status="final",
                 max_top_n=10,
                 count_coverage=1.0,
@@ -318,6 +361,36 @@ class StrategyBacktestTests(unittest.TestCase):
 
         self.assertEqual([row["id"] for row in scoped["backtests"]], [fund["id"]])
         self.assertNotEqual(fund["id"], holdings["id"])
+
+    def test_fund_backtest_filters_report_status_before_pruning_revisions(self) -> None:
+        revised = self._report(revision=2)
+        SignalEngineService(self.database).recompute(
+            self.owner, assignment_id=self.fund_assignment["id"], report_set_id=revised,
+        )
+        request = {
+            "strategy_version_id": self.version["id"], "fund_code": "510300",
+            "mode": BacktestMode.FUND_ONLY, "start_date": date(2026, 8, 3), "end_date": date(2026, 8, 4),
+        }
+        for status in ("final_partial", "building", "failed", "blocked"):
+            with self.subTest(status=status):
+                with self.database.session() as session:
+                    session.get(DailyReportSet, revised).status = status
+                expected = revised if status == "final_partial" else self.report_id
+                preflight = self.backtests.preflight(self.owner, **request)
+                self.assertEqual(preflight["signal_count"], 1)
+                self.assertEqual(preflight["available_report_count"], 1)
+                inputs = self.backtests._load_inputs(self.owner, request)
+                self.assertEqual({row.source_report_set_id for row in inputs.signals}, {expected})
+                self.assertEqual([row.id for row in inputs.reports], [expected])
+
+        with self.database.session() as session:
+            session.get(DailyReportSet, self.report_id).status = "blocked"
+        preflight = self.backtests.preflight(self.owner, **request)
+        self.assertEqual(preflight["signal_count"], 0)
+        self.assertEqual(preflight["available_report_count"], 0)
+        with self.assertRaises(StrategyConflict) as missing:
+            self.backtests._load_inputs(self.owner, request)
+        self.assertEqual(missing.exception.code, "backtest_signals_missing")
 
     def test_fund_only_loads_final_day_report_for_valuation_without_trading_its_future_signal(self) -> None:
         with self.database.session() as session:
@@ -734,9 +807,18 @@ class OTCFundLedgerTests(unittest.TestCase):
             instruments={"600000": instrument},
             bars_by_symbol=bars,
             events_by_symbol={"600000": [{"date": "2026-08-03", "side": "buy", "signal_id": "stock-1", "source_report_set_id": "report-1", "technical_reason": "ma_cross"}]},
-            stock_signals={"600000": [{"id": "stock-1", "state": "ALLOW_BUY", "effective_from": "2026-08-03", "source_report_set_id": "report-1"}]},
-            fund_signals=[{"id": "fund-1", "state": "ALLOW_BUY", "effective_from": "2026-08-03", "expires_after": "2026-08-04", "source_report_set_id": "report-1"}],
-            report_schedule=[{"id": "report-1", "effective_date": "2026-08-03", "revision": 1, "target_weights": {"600000": 0.2}}],
+            stock_signals={"600000": [{
+                "id": "stock-1", "state": "ALLOW_BUY", "as_of_date": "2026-07-31",
+                "effective_from": "2026-08-03", "source_report_set_id": "report-1",
+            }]},
+            fund_signals=[{
+                "id": "fund-1", "state": "ALLOW_BUY", "as_of_date": "2026-07-31",
+                "effective_from": "2026-08-03", "expires_after": "2026-08-04", "source_report_set_id": "report-1",
+            }],
+            report_schedule=[{
+                "id": "report-1", "as_of_date": "2026-07-31", "effective_date": "2026-08-03",
+                "revision": 1, "target_weights": {"600000": 0.2},
+            }],
             adapter=ExchangeExecutionAdapter.stock(blank_strategy_document()),
             initial_cash=100_000,
             start_date=date(2026, 8, 3),
@@ -759,6 +841,7 @@ class OTCFundLedgerTests(unittest.TestCase):
                 {
                     "id": "fund-blocked",
                     "state": "BLOCKED",
+                    "as_of_date": "2026-07-31",
                     "effective_from": "2026-08-03",
                     "expires_after": "2026-08-05",
                     "source_report_set_id": "report-partial",
@@ -767,6 +850,7 @@ class OTCFundLedgerTests(unittest.TestCase):
             report_schedule=[
                 {
                     "id": "report-partial",
+                    "as_of_date": "2026-07-31",
                     "effective_date": "2026-08-03",
                     "revision": 1,
                     "target_weights": {},
@@ -1015,18 +1099,21 @@ class OTCFundLedgerTests(unittest.TestCase):
                 {
                     "id": "allow-1",
                     "state": "ALLOW_BUY",
+                    "as_of_date": "2026-07-31",
                     "effective_from": "2026-08-03",
                     "source_report_set_id": "report-1",
                 },
                 {
                     "id": "watch-1",
                     "state": "WATCH",
+                    "as_of_date": "2026-08-04",
                     "effective_from": "2026-08-05",
                     "source_report_set_id": "report-2",
                 },
                 {
                     "id": "allow-2",
                     "state": "ALLOW_BUY",
+                    "as_of_date": "2026-08-06",
                     "effective_from": "2026-08-07",
                     "source_report_set_id": "report-3",
                 },

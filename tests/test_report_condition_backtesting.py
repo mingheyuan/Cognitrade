@@ -12,6 +12,7 @@ from research_system.strategies.backtesting.adapters import ExchangeExecutionAda
 from research_system.strategies.backtesting.instruments import InstrumentResolver
 from research_system.strategies.backtesting.market_data_gateway import MarketSeries
 from research_system.strategies.backtesting.report_condition_ledger import (
+    _latest,
     run_report_conditions,
 )
 from research_system.strategies.backtesting.result_store import json_content_hash
@@ -100,6 +101,7 @@ def _signal(verdict="可以蹲（偏弱）"):
         "id": "signal",
         "kind": "holding_stock",
         "source_report_set_id": "report",
+        "as_of_date": "2026-08-03",
         "effective_from": "2026-08-04",
         "expires_after": "2026-08-06",
         "revision": 1,
@@ -298,7 +300,7 @@ def test_real_native_results_and_context_link_use_canonical_artifact_lineage():
 def test_first_half_budget_once_and_locked_exit_after_expiration_and_new_negative_report():
     replacement = deepcopy(_signal("回避"))
     replacement.update(
-        id="new-negative", effective_from="2026-08-06", expires_after="2026-08-10"
+        id="new-negative", as_of_date="2026-08-05", effective_from="2026-08-06", expires_after="2026-08-10"
     )
     replacement["execution_plan"]["prices"] = {
         "entry": 14.0,
@@ -350,7 +352,7 @@ def test_opening_gap_cancels_entry_and_missing_open_does_not_fill_at_close():
 def test_nonpositive_new_report_cancels_unfilled_entry_and_never_uses_ma():
     replacement = deepcopy(_signal("谨慎"))
     replacement.update(
-        id="new", effective_from="2026-08-05", expires_after="2026-08-07"
+        id="new", as_of_date="2026-08-04", effective_from="2026-08-05", expires_after="2026-08-07"
     )
     result = _run([_signal(), replacement])
     assert not result["trades"]
@@ -671,6 +673,35 @@ def test_preflight_distinguishes_ten_blocked_plans_from_legal_watch_cash_replay(
         backtests.close()
 
 
+def test_ledger_and_readiness_prefer_newer_report_over_late_revision():
+    day = date(2026, 11, 30)
+    newer = {
+        **_signal(), "id": "friday", "as_of_date": "2026-11-27", "revision": 1,
+        "effective_from": "2026-11-30", "expires_after": "2026-12-02", "state": "ALLOW_BUY",
+    }
+    older = {
+        **newer, "id": "thursday", "as_of_date": "2026-11-26", "revision": 4, "state": "WATCH",
+        "execution_plan": {**newer["execution_plan"], "executable": False},
+    }
+    future = {**older, "id": "monday", "as_of_date": "2026-11-30", "effective_from": "2026-12-01"}
+    rows = [future, newer, older]
+    assert _latest(rows, day.isoformat()) is newer
+    assert _native_plan_readiness(rows, [day])["executable_plan_covered_dates"] == [day]
+
+
+@pytest.mark.parametrize("invalid", [{}, {"as_of_date": ""}, {"as_of_date": None}])
+def test_report_condition_selection_requires_as_of_date_once_effective(invalid):
+    row = _signal()
+    del row["as_of_date"]
+    row.update(invalid)
+    assert _latest([row], "2026-08-03") is None
+    assert not _native_plan_readiness([row], [date(2026, 8, 3)])["executable_plan_covered_dates"]
+    with pytest.raises(ValueError, match="missing required as_of_date"):
+        _latest([row], "2026-08-04")
+    with pytest.raises(ValueError, match="missing required as_of_date"):
+        _native_plan_readiness([row], [date(2026, 8, 4)])
+
+
 def test_executable_coverage_does_not_count_a_blocked_plan_or_superseded_permission():
     old = _signal()
     blocked = deepcopy(old)
@@ -861,3 +892,436 @@ def test_service_freezes_market_manifest_and_runs_without_fund_gate_or_failed_st
     finally:
         backtests.close()
         service.close()
+
+
+@pytest.fixture
+def native_backtest(tmp_path: Path):
+    from datetime import timedelta
+
+    database = StrategyDatabase("sqlite:///:memory:")
+    service = StrategyService(database, workspace_root=tmp_path)
+    owner = OwnerScope("tenant", "user", "actor")
+    strategy = service.create_strategy(owner, name="require complete t+1")
+    version = service.publish(owner, strategy["id"])
+    assignment = service.create_assignment(
+        owner,
+        strategy_id=strategy["id"],
+        fund_code="020464",
+        fund_name="测试基金",
+        mode=BacktestMode.HOLDINGS_PORTFOLIO,
+    )
+
+    def add_report(day, *, revision=1, delay=1, status="final"):
+        with database.session() as session:
+            report = DailyReportSet(
+                tenant_id=owner.tenant_id,
+                user_id=owner.user_id,
+                assignment_id=assignment["id"],
+                fund_code="020464",
+                as_of_date=day,
+                effective_date=day + timedelta(days=delay),
+                pin_set_hash="b" * 64,
+                revision=revision,
+                status="final",
+                max_top_n=10,
+                count_coverage=1.0,
+                coverage=1.0,
+                source_hash="c" * 64,
+                finalized_at=datetime.now(UTC),
+            )
+            session.add(report)
+            session.flush()
+            report_id = report.id
+            source = _node().source_json
+            source["reference_price_evidence"]["as_of_date"] = day.isoformat()
+            source["reference_price_evidence"]["trade_date"] = day.isoformat()
+            source["synthesis"]["ticker"] = SYMBOL
+            session.add(
+                DailyReportNode(
+                    tenant_id=owner.tenant_id,
+                    user_id=owner.user_id,
+                    report_set_id=report_id,
+                    node_type="holding_uzi",
+                    subject_code=SYMBOL,
+                    status="completed",
+                    rank=1,
+                    confidence=0.8,
+                    disclosed_weight_pct=10.0,
+                    effective_weight_pct=100.0,
+                    canonical_key=f"report:{SYMBOL}:{day.isoformat()}",
+                    artifact_id=f"artifact:{SYMBOL}:{day.isoformat()}",
+                    content_hash="a" * 64,
+                    source_json=source,
+                    data_gaps_json=[],
+                )
+            )
+        SignalEngineService(database).recompute(
+            owner, assignment_id=assignment["id"], report_set_id=report_id
+        )
+        if status != "final":
+            with database.session() as session:
+                session.get(DailyReportSet, report_id).status = status
+        return report_id
+
+    gateway = FrozenGateway()
+    backtests = StrategyBacktestService(
+        database,
+        market_data_gateway=gateway,
+        object_store_root=tmp_path / "objects",
+        signal_core=NoTechnicalSignals(),
+        recover=False,
+    )
+    request = {
+        "strategy_version_id": version["id"], "fund_code": "020464",
+        "mode": BacktestMode.HOLDINGS_PORTFOLIO, "start_date": date(2026, 8, 3),
+    }
+    try:
+        yield owner, backtests, request, add_report
+    finally:
+        backtests.close()
+        service.close()
+
+
+def test_preflight_and_require_complete_count_end_date_report_with_next_day_signal(native_backtest):
+    owner, backtests, request, add_report = native_backtest
+    request["end_date"] = date(2026, 8, 4)
+    first = add_report(request["start_date"])
+    add_report(request["end_date"])
+    preflight = backtests.preflight(owner, **request)
+    assert preflight["available_report_count"] == 2
+    assert preflight["missing_report_dates"] == []
+    assert preflight["report_coverage"] == 1.0
+    assert preflight["signal_count"] == 1
+    row = backtests.create(
+        owner, **request, initial_cash=1_000_000, benchmark={"hs300": False},
+        report_policy="require_complete",
+    )
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        res = backtests.get(owner, row["id"])
+        if res["status"] not in {"queued", "running"}:
+            break
+        time.sleep(0.02)
+    assert res["status"] == "completed", res
+    assert res["result"]["report_set_ids"] == [first]
+
+
+def test_native_backtest_counts_dates_and_prunes_only_final_revisions(native_backtest):
+    owner, backtests, request, add_report = native_backtest
+    request["end_date"] = date(2026, 8, 7)
+    monday = request["start_date"]
+    first = add_report(monday)
+    deferred = add_report(monday, revision=2, delay=2)
+    for day, status in enumerate(("building", "failed", "blocked"), start=4):
+        add_report(date(2026, 8, day), status=status)
+
+    preflight = backtests.preflight(owner, **request)
+    assert preflight["available_report_count"] == 1
+    assert preflight["signal_count"] == 2
+    assert preflight["missing_report_dates"] == [date(2026, 8, day) for day in range(4, 8)]
+    with pytest.raises(StrategyConflict, match="日报不完整"):
+        backtests.create(owner, **request, initial_cash=1_000_000, report_policy="require_complete")
+    inputs = backtests._load_inputs(owner, request)
+    assert [row.id for row in inputs.reports] == [first, deferred]
+
+    add_report(monday, revision=3, delay=2)
+    latest = add_report(monday, revision=4, status="final_partial")
+    assert backtests.preflight(owner, **request)["signal_count"] == 1
+    inputs = backtests._load_inputs(owner, request)
+    assert [row.source_report_set_id for row in inputs.signals] == [latest]
+    assert [row.id for row in inputs.reports] == [latest]
+
+
+def test_factor_entry_policy_hash_compat_validation_and_next_open_execution():
+    from research_system.strategies.contracts import (
+        FactorEntryPolicy,
+        FactorEntryRule,
+        ReportConditionRules,
+    )
+
+    baseline = StrategyDocumentV2()
+    explicit_none = StrategyDocumentV2(report_signal=ReportConditionRules(factor_entry=None))
+    assert strategy_content_hash(baseline) == strategy_content_hash(explicit_none)
+
+    with pytest.raises(ValueError, match="未知的正式 UZI 持仓因子"):
+        FactorEntryRule(factor_id="unknown_factor", op=">=", threshold=50.0)
+    with pytest.raises(ValueError, match="因子入场模式至少需要 1 条"):
+        FactorEntryPolicy(mode="factor_all", rules=[])
+
+    factor_doc = StrategyDocumentV2(
+        report_signal=ReportConditionRules(
+            factor_entry=FactorEntryPolicy(
+                mode="factor_all",
+                rules=[
+                    FactorEntryRule(factor_id="uzi_overall_score", op=">=", threshold=60.0),
+                    FactorEntryRule(factor_id="uzi_panel_net_sentiment", op=">=", threshold=50.0),
+                ],
+                min_active_panel_ratio=60.0,
+                entry_price_mode="next_open_market",
+            )
+        )
+    )
+    node = _node(verdict="观望偏多")
+    node.source_json["panel"] = {
+        "panel_consensus": 58.0,
+        "signal_distribution": {"bullish": 20, "neutral": 20, "bearish": 5, "skip": 6},
+    }
+    node.source_json["synthesis"]["overall_score"] = 65.0
+    report = SimpleNamespace(
+        id="rep-1", revision=1, as_of_date=date(2026, 8, 3), data_gaps_json=[]
+    )
+    calc = report_condition_calculation(node, report, factor_doc)
+    assert calc["state"] == "ALLOW_BUY"
+    assert calc["reasons"] == ["factor_entry_rules_met"]
+    assert calc["execution_plan"]["entry_permitted"] is True
+    assert calc["execution_plan"]["entry_price_mode"] == "next_open_market"
+    assert calc["execution_plan"]["factor_evaluation"]["passed"] is True
+
+    # Low active ratio must reject entry
+    low_active_doc = StrategyDocumentV2(
+        report_signal=ReportConditionRules(
+            factor_entry=FactorEntryPolicy(
+                mode="factor_all",
+                rules=[FactorEntryRule(factor_id="uzi_overall_score", op=">=", threshold=60.0)],
+                min_active_panel_ratio=95.0,
+                entry_price_mode="next_open_market",
+            )
+        )
+    )
+    rejected = report_condition_calculation(node, report, low_active_doc)
+    assert rejected["state"] == "WATCH"
+    assert rejected["reasons"] == ["factor_entry_rules_not_met"]
+    assert rejected["execution_plan"]["entry_permitted"] is False
+
+    # Confirm next_open_market triggers real buy trade in run_report_conditions even when close > battle_plan.entry (9.20)
+    instrument = InstrumentResolver.resolve_stock(SYMBOL.split(".")[0], "中微公司")
+    bars = {
+        SYMBOL: [
+            {"date": "2026-08-03", "open": 10.0, "high": 10.2, "low": 9.8, "close": 10.0},
+            {"date": "2026-08-04", "open": 9.9, "high": 10.5, "low": 9.8, "close": 10.2},
+            {"date": "2026-08-05", "open": 10.5, "high": 10.8, "low": 10.3, "close": 10.6},
+        ]
+    }
+    signals = {
+        SYMBOL: [
+            {
+                "id": "sig-factor-1",
+                "as_of_date": "2026-08-03",
+                "effective_from": "2026-08-04",
+                "expires_after": "2026-08-06",
+                "source_report_set_id": "rep-1",
+                **calc,
+            }
+        ]
+    }
+    ledger = run_report_conditions(
+        instruments={SYMBOL: instrument},
+        bars_by_symbol=bars,
+        stock_signals=signals,
+        adapter=ExchangeExecutionAdapter.stock(factor_doc),
+        initial_cash=1_000_000,
+        start_date=date(2026, 8, 3),
+        end_date=date(2026, 8, 5),
+    )
+    assert ledger["metrics"]["trade_count"] == 1
+    assert ledger["trades"][0]["side"] == "buy"
+    assert ledger["trades"][0]["date"] == "2026-08-04"
+    assert ledger["trades"][0]["price"] == 9.9
+    assert "next_open_market_assumes_report_ready_before_open_live_late_report_defers_to_next_open" in ledger["execution_limitations"]
+
+    # Suspended / missing T+1 open defers within validity window to T+2 open
+    bars_suspended = deepcopy(bars)
+    bars_suspended[SYMBOL][1]["open"] = None
+    ledger_deferred = run_report_conditions(
+        instruments={SYMBOL: instrument},
+        bars_by_symbol=bars_suspended,
+        stock_signals=signals,
+        adapter=ExchangeExecutionAdapter.stock(factor_doc),
+        initial_cash=1_000_000,
+        start_date=date(2026, 8, 3),
+        end_date=date(2026, 8, 5),
+    )
+    assert ledger_deferred["metrics"]["trade_count"] == 1
+    assert ledger_deferred["trades"][0]["date"] == "2026-08-05"
+    assert ledger_deferred["trades"][0]["price"] == 10.5
+    assert any(
+        d["date"] == "2026-08-04" and d["reason"] == "real_open_unavailable"
+        for d in ledger_deferred["execution_decisions"]
+    )
+
+
+def test_rolling_overnight_buy_condition_budget_audit_and_rejection():
+    instrument = InstrumentResolver.resolve_stock(SYMBOL.split(".")[0], "中微公司")
+    bars = {
+        SYMBOL: [
+            {"date": "2026-08-03", "open": 9.5, "high": 9.6, "low": 9.0, "close": 9.5},
+            {"date": "2026-08-04", "open": 9.4, "high": 9.5, "low": 9.0, "close": 9.15},
+            {"date": "2026-08-05", "open": 9.2, "high": 14.0, "low": 9.1, "close": 13.5},
+            {"date": "2026-08-06", "open": 13.5, "high": 13.8, "low": 13.2, "close": 13.4},
+        ]
+    }
+    sig_old = _signal()
+    sig_old["id"] = "sig-old"
+    sig_old["effective_from"] = "2026-08-04"
+    sig_old["expires_after"] = "2026-08-06"
+    sig_old["execution_plan"]["original_disclosed_weight_pct"] = 10.0  # budget = 50,000
+
+    sig_new_ok = _signal()
+    sig_new_ok["id"] = "sig-new-ok"
+    sig_new_ok["as_of_date"] = "2026-08-04"
+    sig_new_ok["effective_from"] = "2026-08-05"
+    sig_new_ok["expires_after"] = "2026-08-07"
+    sig_new_ok["execution_plan"]["original_disclosed_weight_pct"] = 20.0  # budget = 100,000
+    sig_new_ok["execution_plan"]["prices"] = {"entry": 9.30, "stop": 8.60, "target": 13.0}
+
+    # Case 1: trigger close (9.15) <= new entry (9.30) -> rolls cleanly with new weight & target/stop
+    res_roll = run_report_conditions(
+        instruments={SYMBOL: instrument},
+        bars_by_symbol=bars,
+        stock_signals={SYMBOL: [sig_old, sig_new_ok]},
+        adapter=ExchangeExecutionAdapter.stock(StrategyDocumentV2()),
+        initial_cash=1_000_000,
+        start_date=date(2026, 8, 3),
+        end_date=date(2026, 8, 6),
+    )
+    assert [(t["date"], t["side"]) for t in res_roll["trades"]] == [
+        ("2026-08-05", "buy"),
+        ("2026-08-06", "sell"),
+    ]
+    buy_trade, sell_trade = res_roll["trades"]
+    assert buy_trade["rolled_from_signal_id"] == "sig-old"
+    assert buy_trade["locked_plan_signal_id"] == "sig-new-ok"
+    assert buy_trade["gross_value"] > 50_000  # recalculated from 20% new disclosed weight
+    assert sell_trade["locked_plan_signal_id"] == "sig-new-ok"
+    assert sell_trade["condition"] == "target"
+    assert "sig-new-ok" in res_roll["consumed_plan_ids"]
+    assert any(
+        d.get("status") == "filled" and d.get("rolled_from_signal_id") == "sig-old"
+        for d in res_roll["execution_decisions"]
+    )
+
+    # Case 2: trigger close (9.15) > new entry (9.05) -> roll rejected
+    sig_new_lower = _signal()
+    sig_new_lower["id"] = "sig-new-low"
+    sig_new_lower["as_of_date"] = "2026-08-04"
+    sig_new_lower["effective_from"] = "2026-08-05"
+    sig_new_lower["expires_after"] = "2026-08-07"
+    sig_new_lower["execution_plan"]["prices"] = {"entry": 9.05, "stop": 8.40, "target": 12.5}
+    res_reject = run_report_conditions(
+        instruments={SYMBOL: instrument},
+        bars_by_symbol=bars,
+        stock_signals={SYMBOL: [sig_old, sig_new_lower]},
+        adapter=ExchangeExecutionAdapter.stock(StrategyDocumentV2()),
+        initial_cash=1_000_000,
+        start_date=date(2026, 8, 3),
+        end_date=date(2026, 8, 6),
+    )
+    assert res_reject["trades"] == []
+    assert any(
+        d["date"] == "2026-08-05" and d["reason"] == "entry_plan_replaced_condition_not_met"
+        for d in res_reject["execution_decisions"]
+    )
+
+
+def test_open_cash_allocation_order_sells_then_pending_buys_then_next_open_market():
+    from research_system.strategies.contracts import FactorEntryPolicy, FactorEntryRule, ReportConditionRules
+
+    # Sells on 08-04 free cash first, overnight pending buy on 688041 consumes freed cash before 688012 Option-A buy
+    sym_sell = "002371.SZ"
+    sym_overnight = "688041.SH"
+    sym_factor = "688012.SH"
+    instruments = {
+        s: InstrumentResolver.resolve_stock(s.split(".")[0], s)
+        for s in (sym_sell, sym_overnight, sym_factor)
+    }
+    bars = {
+        sym_sell: [
+            {"date": "2026-08-03", "open": 10.0, "high": 10.2, "low": 9.8, "close": 10.0},
+            {"date": "2026-08-04", "open": 10.0, "high": 10.0, "low": 8.0, "close": 8.0},
+            {"date": "2026-08-05", "open": 8.2, "high": 8.5, "low": 8.0, "close": 8.4},
+        ],
+        sym_overnight: [
+            {"date": "2026-08-03", "open": 10.0, "high": 10.2, "low": 9.8, "close": 10.0},
+            {"date": "2026-08-04", "open": 10.0, "high": 10.0, "low": 9.0, "close": 9.1},
+            {"date": "2026-08-05", "open": 9.1, "high": 9.5, "low": 9.0, "close": 9.4},
+        ],
+        sym_factor: [
+            {"date": "2026-08-03", "open": 10.0, "high": 10.2, "low": 9.8, "close": 10.0},
+            {"date": "2026-08-04", "open": 10.0, "high": 10.2, "low": 9.8, "close": 10.0},
+            {"date": "2026-08-05", "open": 9.9, "high": 10.2, "low": 9.8, "close": 10.1},
+        ],
+    }
+    sig_sell_buy = _signal()
+    sig_sell_buy["id"] = "sig-sell"
+    sig_sell_buy["as_of_date"] = "2026-07-31"
+    sig_sell_buy["effective_from"] = "2026-08-03"
+    sig_sell_buy["expires_after"] = "2026-08-05"
+    sig_sell_buy["execution_plan"]["subject_code"] = "002371"
+    sig_sell_buy["execution_plan"]["original_disclosed_weight_pct"] = 80.0
+    sig_sell_buy["execution_plan"]["max_single_stock_pct"] = 80.0
+    sig_sell_buy["execution_plan"]["entry_fraction"] = 1.0
+    sig_sell_buy["execution_plan"]["prices"] = {"entry": 10.2, "stop": 8.5, "target": 15.0}
+
+    sig_overnight = _signal()
+    sig_overnight["id"] = "sig-ov"
+    sig_overnight["effective_from"] = "2026-08-04"
+    sig_overnight["expires_after"] = "2026-08-06"
+    sig_overnight["execution_plan"]["subject_code"] = "688041"
+    sig_overnight["execution_plan"]["original_disclosed_weight_pct"] = 80.0
+    sig_overnight["execution_plan"]["max_single_stock_pct"] = 80.0
+    sig_overnight["execution_plan"]["entry_fraction"] = 1.0
+
+    factor_doc = StrategyDocumentV2(
+        report_signal=ReportConditionRules(
+            factor_entry=FactorEntryPolicy(
+                mode="factor_all",
+                rules=[FactorEntryRule(factor_id="uzi_overall_score", op=">=", threshold=60.0)],
+                min_active_panel_ratio=60.0,
+                entry_price_mode="next_open_market",
+            )
+        )
+    )
+    fac_node = _node(verdict="观望偏多")
+    fac_node.source_json["panel"] = {
+        "panel_consensus": 58.0,
+        "signal_distribution": {"bullish": 20, "neutral": 20, "bearish": 5, "skip": 6},
+    }
+    fac_node.source_json["synthesis"]["overall_score"] = 65.0
+    sig_factor = {
+        **report_condition_calculation(fac_node, _report(), factor_doc),
+        "id": "sig-fac",
+        "as_of_date": "2026-08-04",
+        "effective_from": "2026-08-05",
+        "expires_after": "2026-08-07",
+        "source_report_set_id": "rep-2",
+    }
+    assert sig_factor["execution_plan"]["entry_permitted"] is True
+    sig_factor["execution_plan"]["original_disclosed_weight_pct"] = 80.0
+    sig_factor["execution_plan"]["max_single_stock_pct"] = 80.0
+    sig_factor["execution_plan"]["entry_fraction"] = 1.0
+
+    # On 08-05: 002371 sells freeing cash -> 688041 overnight pending buy runs -> 688012 Option-A runs last
+    ledger = run_report_conditions(
+        instruments=instruments,
+        bars_by_symbol=bars,
+        stock_signals={
+            sym_sell: [sig_sell_buy],
+            sym_overnight: [sig_overnight],
+            sym_factor: [sig_factor],
+        },
+        adapter=ExchangeExecutionAdapter.stock(factor_doc),
+        initial_cash=1_500,
+        start_date=date(2026, 8, 3),
+        end_date=date(2026, 8, 5),
+    )
+    # 2,000 cash -> 002371 buys 100 @ 10.0 on 08-04 (leaves ~995 cash), sells @ 8.2 on 08-05 (cash ~1813),
+    # then 688041 buys 100 @ 9.1 on 08-05 (leaves ~901 cash), leaving < 990 so 688012 Option-A gets insufficient budget!
+    assert [(t["date"], t["symbol"], t["side"]) for t in ledger["trades"]] == [
+        ("2026-08-04", "002371", "buy"),
+        ("2026-08-05", "002371", "sell"),
+        ("2026-08-05", "688041", "buy"),
+    ]
+    assert any(
+        d["date"] == "2026-08-05" and d["symbol"] == sym_factor and d["reason"] == "insufficient_first_tranche_budget"
+        for d in ledger["execution_decisions"]
+    )

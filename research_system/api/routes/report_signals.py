@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from datetime import date, datetime
-from typing import Annotated, Any
+import json
+from pathlib import Path
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Query, status
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -10,11 +12,16 @@ from starlette.concurrency import run_in_threadpool
 from research_system.api.dependencies import (
     ApiPrincipal,
     get_report_orchestration,
+    get_settings,
     get_signal_engine,
     require_principal,
     require_role,
 )
+from research_system.api.errors import ApiError
 from research_system.api.route_support import call_strategy_service as _call
+from research_system.runtime.platform.settings import Settings
+from research_system.strategies.contracts import FORMAL_FACTOR_CATALOG
+from research_system.strategies.factors import summarize_uzi_factor_collection
 
 router = APIRouter(prefix="/finance", tags=["strategy reports and signals"])
 
@@ -29,6 +36,7 @@ class ReportJobRequest(BaseModel):
     end_date: date | None = None
     source_run_id: str | None = Field(default=None, max_length=64)
     fund_bundle_id: str | None = Field(default=None, min_length=1, max_length=64)
+    effective_date_policy: Literal["live_cutoff", "backfill_next_trading_day"] = "live_cutoff"
 
     @model_validator(mode="after")
     def valid_dates(self) -> "ReportJobRequest":
@@ -122,6 +130,7 @@ async def create_report_job(
         end_date=end_date,
         source_run_id=payload.source_run_id,
         fund_bundle_id=payload.fund_bundle_id,
+        effective_date_policy=payload.effective_date_policy,
         manual=True,
     )
 

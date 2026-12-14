@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import sqlite3
 import time
 import unittest
 from datetime import UTC, date, datetime, timedelta
@@ -11,6 +13,10 @@ from typing import Any
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
+from pydantic import ValidationError
+from sqlalchemy.exc import OperationalError
+
+from research_system.api.routes.report_signals import ReportJobRequest, create_report_job
 from research_system.runtime.core.artifact_board import ArtifactBoard
 from research_system.strategies.contracts import BacktestMode, StrategyDocumentV1
 from research_system.strategies.database import StrategyDatabase
@@ -593,6 +599,49 @@ class ReportOrchestrationTests(unittest.TestCase):
                 assignment_id=assignment["id"],
             )["signals"]
         )
+
+    def test_effective_date_policy_validation_and_job_identity(self) -> None:
+        assignment_id = self._assignment("110011")["id"]
+        day = date(2026, 8, 3)
+        params = dict(assignment_id=assignment_id, start_date=day, end_date=day)
+        self.assertEqual(ReportJobRequest(**params).effective_date_policy, "live_cutoff")
+        with self.assertRaises(ValidationError):
+            ReportJobRequest(**params, effective_date_policy="auto")
+        with self.assertRaises(StrategyDomainError) as invalid:
+            self.orchestration.create_job(self.owner, **params, effective_date_policy="auto")
+        self.assertEqual(invalid.exception.code, "invalid_effective_date_policy")
+
+        with patch.object(self.orchestration, "_submit"):
+            live = self.orchestration.create_job(self.owner, **params)
+            same = self.orchestration.create_job(self.owner, **params, effective_date_policy="live_cutoff")
+            payload = ReportJobRequest(**params, effective_date_policy="backfill_next_trading_day")
+            backfill = asyncio.run(create_report_job(payload, self.owner, self.orchestration))
+            multi = self.orchestration.create_job(
+                self.owner, assignment_id=assignment_id, start_date=day, end_date=date(2026, 8, 4),
+            )
+        self.assertEqual(live["id"], same["id"])
+        self.assertNotEqual(live["id"], backfill["id"])
+        self.assertEqual(live["request"]["effective_date_policy"], "live_cutoff")
+        self.assertEqual(multi["request"]["effective_date_policy"], "live_cutoff")
+        self.assertEqual(backfill["request"]["effective_date_policy"], "backfill_next_trading_day")
+
+    def test_retry_preserves_explicit_backfill_effective_date(self) -> None:
+        self.holding_service.fail_once_symbols.add("600003")
+        job = self.orchestration.create_job(
+            self.owner, assignment_id=self._assignment("110011")["id"],
+            start_date=date(2026, 8, 3), end_date=date(2026, 8, 3), source_run_id="source-a",
+            effective_date_policy="backfill_next_trading_day",
+        )
+        first = self._wait_job(job["id"])
+        self.assertEqual(first["status"], "completed_partial")
+        self.orchestration.retry(self.owner, job["id"])
+        retried = self._wait_job(job["id"])
+        self.assertEqual(retried["status"], "completed")
+        self.assertEqual(retried["request"]["effective_date_policy"], "backfill_next_trading_day")
+        reports = [self.orchestration.get_report_set(self.owner, report_id)
+                   for report_id in retried["progress"]["report_set_ids"]]
+        self.assertEqual([(row["revision"], row["effective_date"]) for row in reports],
+                         [(1, date(2026, 8, 4)), (2, date(2026, 8, 4))])
 
     def test_backfill_uses_explicit_selected_strategy_version(self) -> None:
         assignment = self._assignment("110011")

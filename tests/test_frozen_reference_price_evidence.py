@@ -341,3 +341,82 @@ def test_fixed_original_price_proof_reaches_native_signal_without_price_rewrite(
     assert result["execution_plan"]["entry_permitted"] is True
     assert result["execution_plan"]["reference_price_evidence"]["price"] == anchor
     assert result["execution_plan"]["native_battle_plan"] == battle_plan
+
+
+def test_compact_uzi_native_analysis_content_preserves_basic_price_anchor():
+    from research_system.runtime.agent_os import AgentOS
+
+    manifest, content = fixture_input()
+    content["results"][0]["raw"]["dimensions"]["1_financials"] = {"data": {"revenue": 999}}
+    compacted = AgentOS._compact_uzi_native_analysis_content(content)
+    raw = compacted["results"][0]["raw"]
+    assert raw["omitted_in_replay"] is True
+    assert raw["dimension_count"] == 2
+    assert "1_financials" not in raw["dimensions"]
+    assert raw["dimensions"]["0_basic"]["data"]["price"] == 180.25
+    proof = frozen_reference_price_evidence(manifest, "688012", compacted)
+    assert proof["status"] == "verified"
+    assert proof["price"] == 180.25
+
+
+def test_slim_holding_uzi_source_preserves_factors_and_price_proof_identically():
+    from research_system.strategies.factors import extract_uzi_stock_factors
+    from research_system.strategies.orchestration import _slim_holding_uzi_source
+
+    manifest, content = fixture_input()
+    anchor = 180.25
+    battle_plan = {
+        key: f"¥{round(anchor * factor, 2):.2f}"
+        for key, factor in (("entry", 0.92), ("stop", 0.85), ("target", 1.25))
+    }
+    content["results"][0]["dimensions"] = {
+        "fundamental_score": 68.5,
+        "dimensions": {
+            "1_financials": {"score": 8, "weight": 5, "label": "财务稳健"},
+            "14_moat": {"score": 7, "weight": 5, "label": "宽护城河"},
+        },
+    }
+    content["results"][0]["panel"] = {
+        "panel_consensus": 52.0,
+        "consensus_valid": True,
+        "signal_distribution": {"bullish": 20, "neutral": 20, "bearish": 5, "skip": 6},
+        "school_scores": {"A_value": {"consensus": 60.0, "n_active": 4, "n_members": 5}},
+        "investors": [{"name": f"judge_{i}", "thesis": "x" * 2000} for i in range(51)],
+    }
+    content["results"][0]["synthesis"] = {
+        "ticker": "688012.SH",
+        "verdict_label": "观望偏多",
+        "overall_score": 64.5,
+        "fundamental_score": 68.5,
+        "panel_consensus": 52.0,
+        "school_scores": {"A_value": {"consensus": 60.0, "n_active": 4, "n_members": 5}},
+        "dashboard": {"battle_plan": battle_plan},
+        "fund_managers": [{"bio": "y" * 50000}],
+    }
+    content["results"][0]["agent_analysis"] = {"essay": "z" * 100000}
+    content["results"][0]["self_review"] = {"log": "w" * 50000}
+    content["reference_price_evidence"] = frozen_reference_price_evidence(manifest, "688012", content)
+    content["report_allowed"] = True
+    content["critical_count"] = 0
+
+    before_factors = extract_uzi_stock_factors(content)["factor_values"]
+    slim = _slim_holding_uzi_source(content)
+    assert slim["storage_mode"] == "slim_v1"
+    assert "agent_analysis" not in slim["results"][0]
+    assert "self_review" not in slim["results"][0]
+    assert "investors" not in slim["results"][0]["panel"]
+    assert "fund_managers" not in slim["results"][0]["synthesis"]
+
+    after_factors = extract_uzi_stock_factors(slim)["factor_values"]
+    assert after_factors == before_factors
+    after_proof = frozen_reference_price_evidence(manifest, "688012", slim)
+    assert after_proof["status"] == "verified"
+    assert after_proof["price"] == anchor
+    report = SimpleNamespace(id="report", revision=1, as_of_date=date(2026, 9, 2), data_gaps_json=[])
+    node = SimpleNamespace(
+        id="node", subject_code="688012", status="completed", confidence=0.8,
+        disclosed_weight_pct=10, data_gaps_json=[], artifact_id="a1",
+        content_hash="d" * 64, source_json=slim,
+    )
+    calc = report_condition_calculation(node, report, StrategyDocumentV2())
+    assert calc["execution_plan"]["price_basis_verified"] is True

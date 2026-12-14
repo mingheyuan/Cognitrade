@@ -8,7 +8,11 @@ from copy import deepcopy
 from datetime import date
 from typing import Any
 
-from research_system.strategies.contracts import StrategyDocumentV2
+from research_system.strategies.contracts import (
+    FactorEntryPolicy,
+    StrategyDocumentV2,
+)
+from research_system.strategies.factors import extract_uzi_stock_factors
 
 POSITIVE_VERDICTS = frozenset({"值得重仓", "可以蹲一蹲", "可以蹲（偏弱）"})
 NATIVE_VERDICTS = POSITIVE_VERDICTS | {
@@ -65,6 +69,63 @@ def native_synthesis(source: dict[str, Any], symbol: str) -> tuple[dict[str, Any
     if "verdict_label" in source and "dashboard" in source:
         return source, "$"
     return {}, "synthesis"
+
+
+def _compare_threshold(value: float, op: str, threshold: float) -> bool:
+    if op == ">=":
+        return value >= threshold
+    if op == ">":
+        return value > threshold
+    if op == "<=":
+        return value <= threshold
+    if op == "<":
+        return value < threshold
+    return False
+
+
+def _evaluate_factor_entry(source: dict[str, Any], policy: FactorEntryPolicy) -> dict[str, Any]:
+    extracted = extract_uzi_stock_factors(source)
+    values = dict(extracted.get("factor_values") or {})
+    matched_rules: list[dict[str, Any]] = []
+    failed_rules: list[dict[str, Any]] = []
+    observed_factors: dict[str, float | None] = {}
+
+    active_ratio = _number(values.get("uzi_panel_active_ratio"))
+    if policy.min_active_panel_ratio is not None:
+        observed_factors["uzi_panel_active_ratio"] = active_ratio
+        ratio_entry = {
+            "factor_id": "uzi_panel_active_ratio",
+            "op": ">=",
+            "threshold": policy.min_active_panel_ratio,
+            "actual": active_ratio,
+        }
+        if active_ratio is not None and active_ratio >= policy.min_active_panel_ratio:
+            matched_rules.append(ratio_entry)
+        else:
+            failed_rules.append({**ratio_entry, "reason": "missing" if active_ratio is None else "below_min_active_ratio"})
+
+    for rule in policy.rules:
+        actual = _number(values.get(rule.factor_id))
+        observed_factors[rule.factor_id] = actual
+        entry = {
+            "factor_id": rule.factor_id,
+            "op": rule.op,
+            "threshold": rule.threshold,
+            "actual": actual,
+        }
+        if actual is not None and _compare_threshold(actual, rule.op, rule.threshold):
+            matched_rules.append(entry)
+        else:
+            failed_rules.append({**entry, "reason": "missing" if actual is None else "threshold_not_met"})
+
+    return {
+        "mode": policy.mode,
+        "passed": len(matched_rules) > 0 and len(failed_rules) == 0,
+        "matched_rules": matched_rules,
+        "failed_rules": failed_rules,
+        "observed_factors": observed_factors,
+        "active_panel_ratio": active_ratio,
+    }
 
 
 def _reference_price_errors(
@@ -179,6 +240,19 @@ def report_condition_calculation(
     weight = _number(node.disclosed_weight_pct)
     if weight is None or not 0 <= weight <= 100:
         errors.append("original_disclosed_weight_unavailable")
+    policy = document.report_signal.factor_entry
+    native_ok = verdict in NATIVE_VERDICTS and verdict in POSITIVE_VERDICTS
+    if policy is not None and policy.mode != "native_verdict":
+        factor_eval = _evaluate_factor_entry(source, policy)
+        if policy.mode == "factor_all":
+            permitted_by_rule = factor_eval["passed"]
+        else:
+            permitted_by_rule = native_ok or factor_eval["passed"]
+        entry_price_mode = policy.entry_price_mode
+    else:
+        factor_eval = None
+        permitted_by_rule = native_ok
+        entry_price_mode = "battle_plan_entry"
     plan = {
         "schema_version": "1",
         "model": document.report_signal.model,
@@ -216,13 +290,25 @@ def report_condition_calculation(
         "original_disclosed_weight_pct": weight,
         "entry_fraction": document.report_signal.entry_fraction,
         "max_single_stock_pct": document.execution.max_single_stock_pct,
-        "entry_permitted": not errors and verdict in POSITIVE_VERDICTS,
+        "entry_price_mode": entry_price_mode,
+        "entry_permitted": not errors and permitted_by_rule,
         "executable": not errors,
         "errors": errors,
         "execution_rules": document.report_signal.model_dump(mode="json"),
+        **({"factor_evaluation": factor_eval} if factor_eval is not None else {}),
     }
     score = _number(synthesis.get("overall_score"))
     state = "BLOCKED" if errors else "ALLOW_BUY" if plan["entry_permitted"] else "WATCH"
+    if factor_eval is not None:
+        reason_ok = (
+            "native_positive_verdict"
+            if (policy is not None and policy.mode == "native_or_factor" and native_ok and not factor_eval["passed"])
+            else "factor_entry_rules_met"
+        )
+        reason_reject = "factor_entry_rules_not_met"
+    else:
+        reason_ok = "native_positive_verdict"
+        reason_reject = "native_verdict_no_new_entry"
     return {
         "subject_code": node.subject_code,
         "state": state,
@@ -231,10 +317,6 @@ def report_condition_calculation(
         "confidence": float(node.confidence or 0.0),
         "coverage": 0.0 if errors else 1.0,
         "reasons": errors
-        or [
-            "native_positive_verdict"
-            if plan["entry_permitted"]
-            else "native_verdict_no_new_entry"
-        ],
+        or [reason_ok if plan["entry_permitted"] else reason_reject],
         "execution_plan": plan,
     }

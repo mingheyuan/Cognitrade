@@ -334,6 +334,32 @@ class StrategyPersistenceTests(unittest.TestCase):
         self.assertEqual(before, date(2026, 8, 4))
         self.assertEqual(after, date(2026, 8, 5))
 
+    def test_backfill_only_bypasses_cutoff_after_the_first_effective_day(self) -> None:
+        monday = date(2026, 8, 3)
+        tuesday = date(2026, 8, 4)
+        wednesday = date(2026, 8, 5)
+        shanghai = ZoneInfo("Asia/Shanghai")
+        inputs = {
+            "assignment": SimpleNamespace(schedule_json={"settlement_cutoff": "08:30"}),
+            "version": SimpleNamespace(document_json=StrategyDocumentV1().model_dump(mode="json")),
+            "as_of": monday,
+        }
+        effective = ReportOrchestrationService._report_effective_date
+        self.assertEqual(effective(
+            **inputs, revision=2, effective_date_policy="live_cutoff",
+            now=datetime(2026, 8, 4, 8, 30, tzinfo=shanghai),
+        ), wednesday)
+        self.assertEqual(effective(
+            **inputs, revision=2, effective_date_policy="backfill_next_trading_day",
+            now=datetime(2026, 8, 4, 10, tzinfo=shanghai),
+        ), wednesday)
+        # Wednesday midnight in Shanghai is still Tuesday in UTC.
+        for revision in range(1, 5):
+            self.assertEqual(effective(
+                **inputs, revision=revision, effective_date_policy="backfill_next_trading_day",
+                now=datetime(2026, 8, 4, 16, tzinfo=UTC),
+            ), tuesday)
+
 
 if __name__ == "__main__":
     unittest.main()

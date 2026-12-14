@@ -4,7 +4,12 @@ from dataclasses import dataclass
 from datetime import date
 from typing import Any, Iterable
 
-from research_system.strategies.contracts import StrategyDocumentV1
+from research_system.strategies.contracts import (
+    REGISTERED_HOLDING_FACTORS,
+    UZI_DIMENSION_FACTOR_SPECS,
+    UZI_SCHOOL_FACTOR_SPECS,
+    StrategyDocumentV1,
+)
 
 
 @dataclass(frozen=True)
@@ -66,8 +71,7 @@ def score_registered_factor(name: str, raw_value: Any) -> float | None:
         value *= 100
     points = _BREAKPOINTS.get(name)
     if points is None:
-        if name in {
-            "uzi_overall_score",
+        if name in REGISTERED_HOLDING_FACTORS or name in {
             "count_coverage",
             "weight_coverage",
             "disclosure_freshness",
@@ -173,10 +177,19 @@ def holding_stock_quality_score(
     holdings: Iterable[dict[str, Any]],
     *,
     expected_count: int,
+    factor_weights: dict[str, float] | None = None,
 ) -> ScoreBounds:
     rows = [dict(row) for row in holdings]
+    weights_map = dict(factor_weights or {"uzi_overall_score": 1.0})
     if expected_count <= 0:
-        return ScoreBounds(0, 100, 0, 0, {"uzi_overall_score": None}, ("uzi_overall_score",))
+        return ScoreBounds(
+            0,
+            100,
+            0,
+            0,
+            {key: None for key in weights_map},
+            tuple(weights_map.keys()),
+        )
 
     raw_weights = [_first_number(row.get("effective_weight_pct"), row.get("fund_weight_pct")) for row in rows]
     reliable_weights = all(value is not None and value >= 0 for value in raw_weights) and sum(
@@ -194,31 +207,66 @@ def holding_stock_quality_score(
     else:
         normalized_weights = [1.0 / expected_count for _ in rows]
 
+    is_legacy_single = set(weights_map) == {"uzi_overall_score"}
     lower = 0.0
     observed_weight = 0.0
     observed_count = 0
     confidences: list[float] = []
+    factor_weighted_sums: dict[str, float] = {key: 0.0 for key in weights_map}
+    factor_observed_weights: dict[str, float] = {key: 0.0 for key in weights_map}
+
     for row, weight in zip(rows, normalized_weights):
-        score = extract_uzi_score(row)
-        if score is None or str(row.get("status") or "") not in {"completed", "available", "final"}:
+        if str(row.get("status") or "") not in {"completed", "available", "final"}:
             continue
-        lower += score * weight
+        if is_legacy_single:
+            score = extract_uzi_score(row)
+            if score is None:
+                continue
+            lower += score * weight
+            factor_weighted_sums["uzi_overall_score"] += score * weight
+            factor_observed_weights["uzi_overall_score"] += weight
+        else:
+            extracted = extract_uzi_stock_factors(row)["factor_values"]
+            row_score = 0.0
+            row_obs_w = 0.0
+            for fkey, fweight in weights_map.items():
+                fval = _number(extracted.get(fkey))
+                if fval is None:
+                    continue
+                clamped = _clamp(fval)
+                row_score += clamped * float(fweight)
+                row_obs_w += float(fweight)
+                factor_weighted_sums[fkey] += clamped * weight
+                factor_observed_weights[fkey] += weight
+            if row_obs_w <= 0:
+                continue
+            lower += row_score * weight
         observed_weight += weight
         observed_count += 1
         confidences.append(_unit(_first_number(row.get("confidence"), 1.0) or 0.0))
+
     count_coverage = min(1.0, observed_count / expected_count)
     weight_coverage = min(1.0, observed_weight)
     coverage = min(count_coverage, weight_coverage) if reliable_weights else count_coverage
     missing_weight = max(0.0, 1.0 - observed_weight)
     confidence = min(confidences, default=0.0)
     confidence = min(confidence, coverage)
+    values_out: dict[str, float | None] = {}
+    missing_out: list[str] = []
+    for fkey in weights_map:
+        if factor_observed_weights[fkey] > 0:
+            values_out[fkey] = round(factor_weighted_sums[fkey], 6)
+        else:
+            values_out[fkey] = None
+        if observed_count != expected_count or factor_observed_weights[fkey] <= 0:
+            missing_out.append(fkey)
     return ScoreBounds(
         lower=_clamp(lower),
         upper=_clamp(lower + missing_weight * 100.0),
         coverage=_unit(coverage),
         confidence=_unit(confidence),
-        values={"uzi_overall_score": round(lower, 6) if observed_count else None},
-        missing=() if observed_count == expected_count else ("uzi_overall_score",),
+        values=values_out,
+        missing=tuple(dict.fromkeys(missing_out)),
     )
 
 
@@ -283,6 +331,7 @@ def composite_fund_score(
         "holding_stock_quality": holding_stock_quality_score(
             holdings,
             expected_count=expected_count,
+            factor_weights=document.factor_weights.holding_stock_quality,
         ),
         "holding_structure_quality": holding_structure_score(
             holdings=holdings,
@@ -400,16 +449,200 @@ def _unit(value: float) -> float:
     return min(1.0, max(0.0, float(value)))
 
 
+def extract_uzi_stock_factors(payload: dict[str, Any]) -> dict[str, Any]:
+    """Extract formal 0-100 quantitative factors from a stock's UZI analysis output."""
+
+    root = _unwrap_uzi_stock_result(payload)
+    synthesis = _record(root.get("synthesis"))
+    panel = _record(root.get("panel"))
+    dims_outer = _record(root.get("dimensions"))
+    dims_inner = _record(dims_outer.get("dimensions")) or dims_outer
+
+    factor_values: dict[str, float | None] = {}
+    dimensions_detail: list[dict[str, Any]] = []
+    for factor_key, dim_key, label_cn in UZI_DIMENSION_FACTOR_SPECS:
+        entry = _record(dims_inner.get(dim_key))
+        raw_score = _number(entry.get("score"))
+        norm_score = _clamp(round(raw_score * 10.0, 2)) if raw_score is not None else None
+        factor_values[factor_key] = norm_score
+        dimensions_detail.append(
+            {
+                "factor_key": factor_key,
+                "dimension_key": dim_key,
+                "label": label_cn,
+                "raw_score": raw_score,
+                "score": norm_score,
+                "weight": _number(entry.get("weight")),
+                "summary": str(entry.get("label") or ""),
+            }
+        )
+
+    overall_score = extract_uzi_score(root)
+    fundamental_score = _first_number(
+        synthesis.get("fundamental_score"),
+        dims_outer.get("fundamental_score"),
+    )
+    panel_consensus = _first_number(
+        synthesis.get("panel_consensus"),
+        panel.get("panel_consensus"),
+    )
+    factor_values["uzi_overall_score"] = round(_clamp(overall_score), 2) if overall_score is not None else None
+    factor_values["uzi_fundamental_score"] = round(_clamp(fundamental_score), 2) if fundamental_score is not None else None
+    factor_values["uzi_panel_consensus"] = round(_clamp(panel_consensus), 2) if panel_consensus is not None else None
+
+    signal_dist = _record(panel.get("signal_distribution"))
+    bullish = int(_number(signal_dist.get("bullish")) or 0)
+    neutral = int(_number(signal_dist.get("neutral")) or 0)
+    bearish = int(_number(signal_dist.get("bearish")) or 0)
+    skip = int(_number(signal_dist.get("skip")) or 0)
+    active = bullish + neutral + bearish
+    total_votes = active + skip
+    if active == 0:
+        # Fallback to school_scores counts if signal_distribution is missing.
+        school_src = _record(synthesis.get("school_scores")) or _record(panel.get("school_scores"))
+        for sc in school_src.values():
+            if not isinstance(sc, dict):
+                continue
+            bullish += int(_number(sc.get("bullish")) or 0)
+            neutral += int(_number(sc.get("neutral")) or 0)
+            bearish += int(_number(sc.get("bearish")) or 0)
+            skip += int(_number(sc.get("skip")) or 0)
+        active = bullish + neutral + bearish
+        total_votes = active + skip
+
+    factor_values["uzi_panel_bullish_ratio"] = round(bullish / active * 100.0, 2) if active > 0 else None
+    factor_values["uzi_panel_bearish_ratio"] = round(bearish / active * 100.0, 2) if active > 0 else None
+    factor_values["uzi_panel_net_sentiment"] = (
+        round(_clamp(50.0 + ((bullish - bearish) / active) * 50.0), 2) if active > 0 else None
+    )
+    factor_values["uzi_panel_active_ratio"] = round(active / total_votes * 100.0, 2) if total_votes > 0 else None
+
+    school_scores = _record(synthesis.get("school_scores")) or _record(panel.get("school_scores"))
+    schools_detail: list[dict[str, Any]] = []
+    for factor_key, sid, label_cn in UZI_SCHOOL_FACTOR_SPECS:
+        sc = _record(school_scores.get(sid))
+        consensus = _number(sc.get("consensus"))
+        avg_score = _number(sc.get("avg_score"))
+        s_active = int(_number(sc.get("n_active")) or 0)
+        s_members = int(_number(sc.get("n_members")) or 0)
+        # Skip schools (n_active == 0 with members present) carry 0.0 placeholder in raw JSON; map them to None so factors are not skewed.
+        norm_val = (
+            round(_clamp(consensus), 2)
+            if (consensus is not None and (s_active > 0 or s_members == 0))
+            else None
+        )
+        factor_values[factor_key] = norm_val
+        schools_detail.append(
+            {
+                "factor_key": factor_key,
+                "school_id": sid,
+                "label": str(sc.get("label") or label_cn),
+                "consensus": round(_clamp(consensus), 2) if consensus is not None else None,
+                "avg_score": round(_clamp(avg_score), 2) if avg_score is not None else None,
+                "verdict": str(sc.get("verdict") or ""),
+                "dominant_signal": str(sc.get("dominant_signal") or ""),
+                "bullish": int(_number(sc.get("bullish")) or 0),
+                "neutral": int(_number(sc.get("neutral")) or 0),
+                "bearish": int(_number(sc.get("bearish")) or 0),
+                "skip": int(_number(sc.get("skip")) or 0),
+                "active": s_active,
+                "members": s_members,
+            }
+        )
+
+    return {
+        "symbol": str(root.get("symbol") or synthesis.get("ticker") or ""),
+        "name": str(synthesis.get("name") or root.get("name") or ""),
+        "verdict_label": str(synthesis.get("verdict_label") or ""),
+        "report_allowed": root.get("report_allowed"),
+        "quality_status": str(root.get("quality_status") or ""),
+        "factor_values": factor_values,
+        "dimensions": dimensions_detail,
+        "panel_summary": {
+            "consensus": factor_values["uzi_panel_consensus"],
+            "consensus_valid": bool(synthesis.get("consensus_valid") if synthesis.get("consensus_valid") is not None else panel.get("consensus_valid")),
+            "bullish": bullish,
+            "neutral": neutral,
+            "bearish": bearish,
+            "skip": skip,
+            "active": active,
+            "total": total_votes,
+            "vote_distribution": _record(panel.get("vote_distribution")),
+            "abstention_distribution": _record(panel.get("abstention_distribution")),
+        },
+        "schools": schools_detail,
+    }
+
+
+def summarize_uzi_factor_collection(
+    items: Iterable[dict[str, Any]],
+) -> dict[str, Any]:
+    """Build stock-level factor list and weight-averaged portfolio factors from UZI results."""
+
+    stocks: list[dict[str, Any]] = []
+    for item in items:
+        row = _record(item)
+        extracted = extract_uzi_stock_factors(row)
+        sym = str(extracted.get("symbol") or row.get("symbol") or "").strip()
+        if not sym:
+            continue
+        weight = _first_number(row.get("weight"), row.get("effective_weight_pct"), row.get("fund_weight_pct"))
+        weight_pct = round(weight * 100.0, 4) if (weight is not None and weight <= 1.0 and row.get("weight") is not None) else weight
+        stocks.append(
+            {
+                **extracted,
+                "symbol": sym,
+                "name": str(row.get("name") or extracted.get("name") or sym),
+                "weight_pct": round(float(weight_pct), 4) if weight_pct is not None else None,
+            }
+        )
+
+    all_keys = list(stocks[0]["factor_values"].keys()) if stocks else []
+    portfolio_factors: dict[str, float | None] = {}
+    for key in all_keys:
+        num = 0.0
+        den = 0.0
+        for st in stocks:
+            val = _number(st["factor_values"].get(key))
+            if val is None:
+                continue
+            w = _number(st.get("weight_pct"))
+            eff_w = float(w) if (w is not None and w > 0) else 1.0
+            num += val * eff_w
+            den += eff_w
+        portfolio_factors[key] = round(num / den, 2) if den > 0 else None
+
+    return {
+        "stocks": stocks,
+        "portfolio_factors": portfolio_factors,
+    }
+
+
+def _unwrap_uzi_stock_result(payload: dict[str, Any]) -> dict[str, Any]:
+    record = _record(payload)
+    if _record(record.get("dimensions")) or _record(record.get("synthesis")) or _record(record.get("panel")):
+        return record
+    source = _record(record.get("source")) or _record(record.get("source_json"))
+    if _record(source.get("dimensions")) or _record(source.get("synthesis")) or _record(source.get("panel")):
+        return source
+    results = source.get("results") or record.get("results")
+    if isinstance(results, list) and results and isinstance(results[0], dict):
+        return _record(results[0])
+    return record
+
+
 __all__ = [
     "CompositeScore",
     "ScoreBounds",
     "composite_fund_score",
     "extract_fund_factor_values",
     "extract_uzi_score",
+    "extract_uzi_stock_factors",
     "fund_performance_score",
     "holding_stock_quality_score",
     "holding_structure_score",
     "point_in_time_available",
     "score_registered_factor",
+    "summarize_uzi_factor_collection",
     "weighted_bounds",
 ]

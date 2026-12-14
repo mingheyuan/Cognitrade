@@ -700,13 +700,23 @@ def _result(
     }
 
 
+def _require_as_of_date(row: dict[str, Any], source: str) -> str:
+    value = row.get("as_of_date")
+    if not value:
+        raise ValueError(f"{source} missing required as_of_date")
+    return str(value)
+
+
 def _latest_signal(rows: list[dict[str, Any]], day: str) -> dict[str, Any] | None:
-    latest = None
-    for row in sorted(rows, key=lambda value: (str(value.get("effective_from") or ""), int(value.get("revision") or 0))):
-        if str(row.get("effective_from") or "9999-12-31") <= day:
-            latest = row
-        else:
-            break
+    latest = max(
+        (row for row in rows if str(row["effective_from"]) <= day),
+        key=lambda row: (
+            _require_as_of_date(row, "signal/report"),
+            int(row.get("revision") or 0),
+            str(row["effective_from"]),
+        ),
+        default=None,
+    )
     if latest is None:
         return None
     if latest.get("expires_after") and day > str(latest["expires_after"]):
@@ -715,13 +725,15 @@ def _latest_signal(rows: list[dict[str, Any]], day: str) -> dict[str, Any] | Non
 
 
 def _latest_effective(rows: list[dict[str, Any]], day: str) -> dict[str, Any] | None:
-    latest = None
-    for row in sorted(rows, key=lambda value: (str(value.get("effective_date") or ""), int(value.get("revision") or 0))):
-        if str(row.get("effective_date") or "9999-12-31") <= day:
-            latest = row
-        else:
-            break
-    return latest
+    return max(
+        (row for row in rows if str(row["effective_date"]) <= day),
+        key=lambda row: (
+            _require_as_of_date(row, "signal/report"),
+            int(row.get("revision") or 0),
+            str(row["effective_date"]),
+        ),
+        default=None,
+    )
 
 
 __all__ = [

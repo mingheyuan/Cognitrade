@@ -11,6 +11,7 @@ from typing import Any
 from research_system.strategies.backtesting.adapters import ExchangeExecutionAdapter
 from research_system.strategies.backtesting.instruments import TradableInstrument
 from research_system.strategies.backtesting.portfolio_ledger import (
+    _require_as_of_date,
     _result,
     _trade_payload,
 )
@@ -29,10 +30,13 @@ def _price(value: Any) -> float | None:
 
 
 def _latest(rows: list[dict[str, Any]], day: str) -> dict[str, Any] | None:
-    available = [row for row in rows if str(row["effective_from"]) <= day]
     return max(
-        available,
-        key=lambda row: (str(row["effective_from"]), int(row.get("revision") or 0)),
+        (row for row in rows if str(row["effective_from"]) <= day),
+        key=lambda row: (
+            _require_as_of_date(row, "report_condition_signal"),
+            int(row.get("revision") or 0),
+            str(row["effective_from"]),
+        ),
         default=None,
     )
 
@@ -64,6 +68,7 @@ def run_report_conditions(
         for symbol, rows in bars_by_symbol.items()
     }
     cash = float(initial_cash)
+    latest_equity = float(initial_cash)
     holdings: dict[str, dict[str, Any]] = {}
     pending: dict[str, dict[str, Any]] = {}
     consumed: set[str] = set()
@@ -115,7 +120,8 @@ def run_report_conditions(
             for symbol in instruments
         }
         closed_today: set[str] = set()
-        # Stable ordering and sells first make finite-cash allocation reproducible.
+        # Stable ordering and sells first make finite-cash allocation reproducible:
+        # 1) pending sells -> 2) overnight pending buys -> 3) Option-A next_open_market buys.
         for symbol in sorted(
             pending, key=lambda key: (pending[key]["side"] != "sell", key)
         ):
@@ -123,22 +129,99 @@ def run_report_conditions(
             signal = order["signal"]
             plan = signal["execution_plan"]
             side = order["side"]
-            if side == "buy" and (
-                not _entry_valid(signal, day_text)
-                or (current_signals[symbol] or {}).get("id") != signal["id"]
-            ):
-                record_decision(
-                    symbol=symbol,
-                    day=day_text,
-                    signal=signal,
-                    phase="open",
-                    status="cancelled",
-                    reason="entry_plan_expired_or_replaced",
-                    permission_valid=_entry_valid(signal, day_text),
-                    active_signal_id=(current_signals[symbol] or {}).get("id"),
-                )
-                del pending[symbol]
-                continue
+            rolled_from = order.get("rolled_from_signal_id")
+            if side == "buy":
+                if symbol in holdings or symbol in closed_today:
+                    record_decision(
+                        symbol=symbol,
+                        day=day_text,
+                        signal=signal,
+                        phase="open",
+                        condition=order["condition"],
+                        status="cancelled",
+                        reason="position_or_same_day_exit_conflict",
+                    )
+                    del pending[symbol]
+                    continue
+                active = current_signals[symbol]
+                active_id = (active or {}).get("id")
+                if active_id != signal["id"]:
+                    active_plan = (active or {}).get("execution_plan") or {}
+                    if (
+                        not active
+                        or not _entry_valid(active, day_text)
+                        or active_id in consumed
+                        or not active_plan.get("executable")
+                    ):
+                        record_decision(
+                            symbol=symbol,
+                            day=day_text,
+                            signal=signal,
+                            phase="open",
+                            status="cancelled",
+                            reason="entry_plan_expired_or_replaced",
+                            permission_valid=_entry_valid(signal, day_text),
+                            active_signal_id=active_id,
+                        )
+                        del pending[symbol]
+                        continue
+                    trigger_close = _price(order.get("observed_price"))
+                    new_prices = active_plan.get("prices") or {}
+                    new_mode = str(active_plan.get("entry_price_mode") or "battle_plan_entry")
+                    if new_mode == "next_open_market":
+                        cond_ok = bool(
+                            trigger_close is not None
+                            and new_prices["stop"] < trigger_close < new_prices["target"]
+                        )
+                    else:
+                        cond_ok = bool(
+                            trigger_close is not None
+                            and new_prices["stop"] < trigger_close <= new_prices["entry"]
+                        )
+                    if not cond_ok:
+                        record_decision(
+                            symbol=symbol,
+                            day=day_text,
+                            signal=signal,
+                            phase="open",
+                            status="cancelled",
+                            reason="entry_plan_replaced_condition_not_met",
+                            observed_price=trigger_close,
+                            active_signal_id=active_id,
+                        )
+                        del pending[symbol]
+                        continue
+                    rolled_from = signal["id"]
+                    signal = deepcopy(active)
+                    plan = signal["execution_plan"]
+                    new_weight = (
+                        min(
+                            plan["original_disclosed_weight_pct"],
+                            plan["max_single_stock_pct"],
+                        )
+                        / 100.0
+                    )
+                    order["signal"] = signal
+                    order["rolled_from_signal_id"] = rolled_from
+                    order["condition"] = "factor_entry" if new_mode == "next_open_market" else "entry"
+                    order["budget"] = (
+                        float(order.get("trigger_equity", latest_equity))
+                        * new_weight
+                        * plan["entry_fraction"]
+                    )
+                elif not _entry_valid(signal, day_text):
+                    record_decision(
+                        symbol=symbol,
+                        day=day_text,
+                        signal=signal,
+                        phase="open",
+                        status="cancelled",
+                        reason="entry_plan_expired_or_replaced",
+                        permission_valid=False,
+                        active_signal_id=active_id,
+                    )
+                    del pending[symbol]
+                    continue
             opening = _price(bars.get(symbol, {}).get(day_text, {}).get("open"))
             if opening is None:
                 record_decision(
@@ -149,6 +232,7 @@ def run_report_conditions(
                     condition=order["condition"],
                     status="waiting",
                     reason="real_open_unavailable",
+                    **({"rolled_from_signal_id": rolled_from} if rolled_from else {}),
                 )
                 continue
             if side == "buy":
@@ -161,6 +245,7 @@ def run_report_conditions(
                         status="cancelled",
                         reason="opening_gap_outside_stop_target",
                         observed_price=opening,
+                        **({"rolled_from_signal_id": rolled_from} if rolled_from else {}),
                     )
                     del pending[symbol]
                     continue
@@ -178,6 +263,7 @@ def run_report_conditions(
                         observed_price=opening,
                         budget=order["budget"],
                         cash=cash,
+                        **({"rolled_from_signal_id": rolled_from} if rolled_from else {}),
                     )
                     del pending[symbol]
                     continue
@@ -246,6 +332,7 @@ def run_report_conditions(
                     "locked_plan_signal_id": signal["id"],
                     "entry_tranche_index": 1,
                     "entry_tranche_limit": 1,
+                    **({"rolled_from_signal_id": rolled_from} if rolled_from else {}),
                 }
             )
             trades.append(trade)
@@ -260,8 +347,132 @@ def run_report_conditions(
                 observed_price=opening,
                 quantity=quantity,
                 triggered_at=order["triggered_at"],
+                **({"rolled_from_signal_id": rolled_from} if rolled_from else {}),
             )
             del pending[symbol]
+
+        # Option-A next_open_market entries execute at active T+1 open after sells
+        # and overnight pending buys, sorted deterministically by symbol code.
+        for symbol in sorted(instruments):
+            if symbol in holdings or symbol in closed_today or symbol in pending:
+                continue
+            signal = current_signals[symbol]
+            if not signal:
+                continue
+            plan = signal.get("execution_plan") or {}
+            if str(plan.get("entry_price_mode") or "battle_plan_entry") != "next_open_market":
+                continue
+            if (
+                not plan.get("executable")
+                or plan.get("price_basis_verified") is not True
+                or not plan.get("entry_permitted")
+                or signal["id"] in consumed
+                or not _entry_valid(signal, day_text)
+            ):
+                continue
+            opening = _price(bars.get(symbol, {}).get(day_text, {}).get("open"))
+            if opening is None:
+                record_decision(
+                    symbol=symbol,
+                    day=day_text,
+                    signal=signal,
+                    phase="open",
+                    condition="factor_entry",
+                    status="waiting",
+                    reason="real_open_unavailable",
+                )
+                continue
+            prices = plan["prices"]
+            if not prices["stop"] < opening < prices["target"]:
+                record_decision(
+                    symbol=symbol,
+                    day=day_text,
+                    signal=signal,
+                    phase="open",
+                    condition="factor_entry",
+                    status="cancelled",
+                    reason="opening_gap_outside_stop_target",
+                    observed_price=opening,
+                )
+                continue
+            weight = (
+                min(
+                    plan["original_disclosed_weight_pct"],
+                    plan["max_single_stock_pct"],
+                )
+                / 100.0
+            )
+            budget = latest_equity * weight * plan["entry_fraction"]
+            quantity = adapter.affordable_quantity(min(cash, budget), opening)
+            if quantity <= 0:
+                record_decision(
+                    symbol=symbol,
+                    day=day_text,
+                    signal=signal,
+                    phase="open",
+                    condition="factor_entry",
+                    status="cancelled",
+                    reason="insufficient_first_tranche_budget",
+                    observed_price=opening,
+                    budget=budget,
+                    cash=cash,
+                )
+                continue
+            gross = quantity * opening
+            fees = adapter.fees("buy", gross)
+            cash -= gross + fees.total
+            holdings[symbol] = {
+                "quantity": quantity,
+                "last_buy_date": day,
+                "signal": deepcopy(signal),
+                "entry_budget": budget,
+            }
+            last_close[symbol] = opening
+            consumed.add(signal["id"])
+            fees_total += fees.total
+            turnover += gross
+            order_date = str(signal.get("as_of_date") or signal["effective_from"])
+            trade = _trade_payload(
+                instrument=instruments[symbol],
+                day=day,
+                side="buy",
+                price=opening,
+                quantity=quantity,
+                gross=gross,
+                fees=fees.payload(),
+                cash_after=cash,
+                order_date=order_date,
+                event={
+                    "signal_id": signal["id"],
+                    "source_report_set_id": signal["source_report_set_id"],
+                    "technical_reason": "factor_entry",
+                },
+            )
+            trade.update(
+                {
+                    "condition": "factor_entry",
+                    "condition_observed_price": opening,
+                    "source_field": plan["source_field"],
+                    "source_artifact_id": plan["source_artifact_id"],
+                    "source_content_hash": plan["source_content_hash"],
+                    "locked_plan_signal_id": signal["id"],
+                    "entry_tranche_index": 1,
+                    "entry_tranche_limit": 1,
+                }
+            )
+            trades.append(trade)
+            record_decision(
+                symbol=symbol,
+                day=day_text,
+                signal=signal,
+                phase="open",
+                condition="factor_entry",
+                status="filled",
+                reason="next_open_market_fill",
+                observed_price=opening,
+                quantity=quantity,
+                triggered_at=order_date,
+            )
 
         for symbol in instruments:
             closing = _price(bars.get(symbol, {}).get(day_text, {}).get("close"))
@@ -283,6 +494,7 @@ def run_report_conditions(
         equity = cash + sum(
             row["quantity"] * last_close[symbol] for symbol, row in holdings.items()
         )
+        latest_equity = equity
         curve.append(
             {
                 "date": day_text,
@@ -376,7 +588,7 @@ def run_report_conditions(
                 record_decision(
                     **audit,
                     status="not_permitted",
-                    reason="native_verdict_no_new_entry",
+                    reason=(signal.get("reasons") or ["native_verdict_no_new_entry"])[0],
                     native_verdict=plan.get("native_verdict"),
                 )
             elif signal["id"] in consumed:
@@ -390,7 +602,14 @@ def run_report_conditions(
                     **audit, status="not_permitted", reason="entry_permission_expired"
                 )
             else:
-                if closing <= prices["stop"]:
+                entry_price_mode = str(plan.get("entry_price_mode") or "battle_plan_entry")
+                if entry_price_mode == "next_open_market":
+                    record_decision(
+                        **{**audit, "condition": "factor_entry"},
+                        status="not_queued",
+                        reason="next_open_market_evaluated_at_open",
+                    )
+                elif closing <= prices["stop"]:
                     record_decision(
                         **audit, status="not_triggered", reason="close_at_or_below_stop"
                     )
@@ -414,6 +633,7 @@ def run_report_conditions(
                         "condition": "entry",
                         "triggered_at": day_text,
                         "observed_price": closing,
+                        "trigger_equity": equity,
                         "budget": equity * weight * plan["entry_fraction"],
                     }
                     record_decision(
@@ -451,6 +671,7 @@ def run_report_conditions(
             "execution_limitations": [
                 "daily_close_conditions_next_open_market_fill",
                 "no_intraday_path_simulation",
+                "next_open_market_assumes_report_ready_before_open_live_late_report_defers_to_next_open",
             ],
         }
     )

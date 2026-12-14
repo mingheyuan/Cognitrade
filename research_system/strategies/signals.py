@@ -18,7 +18,11 @@ from research_system.strategies.contracts import (
 )
 from research_system.strategies.database import StrategyDatabase
 from research_system.strategies.errors import StrategyConflict, StrategyDomainError
-from research_system.strategies.factors import composite_fund_score, extract_uzi_score
+from research_system.strategies.factors import (
+    composite_fund_score,
+    extract_uzi_score,
+    summarize_uzi_factor_collection,
+)
 from research_system.strategies.models import (
     DailyReportNode,
     FactorSnapshot,
@@ -433,12 +437,14 @@ class SignalEngineService:
             )
             for node in holding_nodes[: document.report_inputs.top_n]
         ]
+        holding_factor_summary = summarize_uzi_factor_collection(holdings[: document.report_inputs.top_n])
         return {
             "strategy_version_id": strategy_version.id,
             "strategy_content_hash": strategy_version.content_hash,
             "assignment_id": assignment.id,
             "report_set_id": report_set.id,
             "composite": composite.payload(),
+            "holding_factors": holding_factor_summary["stocks"],
             "fund_signal": {
                 "state": fund_state.value,
                 "score_lower_bound": composite.lower,
@@ -541,7 +547,17 @@ class SignalEngineService:
         )
         if existing is not None:
             return existing
-        composite = result["composite"]
+        composite = dict(result["composite"])
+        if result.get("holding_factors"):
+            composite["holding_factors"] = [
+                {
+                    "symbol": item["symbol"],
+                    "name": item.get("name"),
+                    "weight_pct": item.get("weight_pct"),
+                    "factor_values": item["factor_values"],
+                }
+                for item in result["holding_factors"]
+            ]
         missing = sorted(
             {
                 factor
@@ -694,6 +710,48 @@ class SignalEngineService:
             "carried_from_signal_id": row.carried_from_signal_id,
             "content_hash": row.content_hash,
             "created_at": row.created_at,
+        }
+
+    def extract_uzi_factors_from_report_set(
+        self,
+        scope: OwnerScope,
+        report_set_id: str,
+        *,
+        symbol: str | None = None,
+    ) -> dict[str, Any]:
+        with self.database.session() as session:
+            report_set = self.repository.get_report_set(
+                session,
+                report_set_id,
+                tenant_id=scope.tenant_id,
+                user_id=scope.user_id,
+            )
+            if report_set is None:
+                raise StrategyDomainError("daily_report_set_not_found", "未找到日报版本", status_code=404)
+            nodes = self.repository.list_report_nodes(session, report_set.id)
+            holding_nodes = [
+                self._holding_input(node)
+                for node in nodes
+                if node.node_type == "holding_uzi"
+            ]
+        if symbol:
+            target = symbol.strip().upper()
+            holding_nodes = [
+                row for row in holding_nodes
+                if str(row.get("subject_code") or "").upper() in {target, target.split(".")[0]}
+                or str(row.get("subject_code") or "").upper().startswith(f"{target.split('.')[0]}.")
+            ]
+        summary = summarize_uzi_factor_collection(holding_nodes)
+        return {
+            "source": {
+                "kind": "daily_report_set",
+                "report_set_id": report_set.id,
+                "fund_code": report_set.fund_code,
+                "fund_name": report_set.fund_name,
+                "as_of_date": report_set.as_of_date.isoformat(),
+            },
+            "portfolio_factors": summary["portfolio_factors"],
+            "stocks": summary["stocks"],
         }
 
     @staticmethod

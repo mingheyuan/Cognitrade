@@ -67,7 +67,56 @@ REGISTERED_FUND_FACTORS = frozenset(
         "return_consistency",
     }
 )
-REGISTERED_HOLDING_FACTORS = frozenset({"uzi_overall_score"})
+UZI_DIMENSION_FACTOR_SPECS: tuple[tuple[str, str, str], ...] = (
+    ("uzi_dim_1_financials", "1_financials", "财务质量"),
+    ("uzi_dim_2_kline", "2_kline", "技术形态"),
+    ("uzi_dim_3_macro", "3_macro", "宏观周期"),
+    ("uzi_dim_4_peers", "4_peers", "同业对比"),
+    ("uzi_dim_5_chain", "5_chain", "产业链位势"),
+    ("uzi_dim_6_research", "6_research", "卖方研报"),
+    ("uzi_dim_7_industry", "7_industry", "行业景气"),
+    ("uzi_dim_8_materials", "8_materials", "原材料成本"),
+    ("uzi_dim_9_futures", "9_futures", "期货关联"),
+    ("uzi_dim_10_valuation", "10_valuation", "估值分位"),
+    ("uzi_dim_11_governance", "11_governance", "公司治理"),
+    ("uzi_dim_12_capital_flow", "12_capital_flow", "资金流向"),
+    ("uzi_dim_13_policy", "13_policy", "政策导向"),
+    ("uzi_dim_14_moat", "14_moat", "护城河壁垒"),
+    ("uzi_dim_15_events", "15_events", "事件催化"),
+    ("uzi_dim_16_lhb", "16_lhb", "龙虎榜资金"),
+    ("uzi_dim_17_sentiment", "17_sentiment", "市场情绪"),
+    ("uzi_dim_18_trap", "18_trap", "防雷排雷"),
+    ("uzi_dim_19_contests", "19_contests", "实盘组合热度"),
+)
+UZI_DIMENSION_FACTORS = frozenset(item[0] for item in UZI_DIMENSION_FACTOR_SPECS)
+
+UZI_PANEL_FACTOR_SPECS: tuple[tuple[str, str], ...] = (
+    ("uzi_overall_score", "UZI 综合总评"),
+    ("uzi_fundamental_score", "基本面综合分"),
+    ("uzi_panel_consensus", "51 评委共识分"),
+    ("uzi_panel_bullish_ratio", "评委看多占比"),
+    ("uzi_panel_bearish_ratio", "评委看空占比"),
+    ("uzi_panel_net_sentiment", "评委净多空情绪"),
+    ("uzi_panel_active_ratio", "评委有效表态率"),
+)
+UZI_PANEL_FACTORS = frozenset(item[0] for item in UZI_PANEL_FACTOR_SPECS)
+
+UZI_SCHOOL_FACTOR_SPECS: tuple[tuple[str, str, str], ...] = (
+    ("uzi_school_A_value", "A", "经典价值派共识"),
+    ("uzi_school_B_growth", "B", "成长派共识"),
+    ("uzi_school_C_macro", "C", "宏观派共识"),
+    ("uzi_school_D_technical", "D", "技术派共识"),
+    ("uzi_school_E_cn_value", "E", "中式价投共识"),
+    ("uzi_school_F_youzi", "F", "A 股游资共识"),
+    ("uzi_school_G_quant", "G", "量化派共识"),
+    ("uzi_school_H_tech_leader", "H", "科技领袖派共识"),
+    ("uzi_school_I_ai_bottleneck", "I", "AI 卡位/瓶颈共识"),
+)
+UZI_SCHOOL_FACTORS = frozenset(item[0] for item in UZI_SCHOOL_FACTOR_SPECS)
+
+REGISTERED_HOLDING_FACTORS = (
+    UZI_PANEL_FACTORS | UZI_DIMENSION_FACTORS | UZI_SCHOOL_FACTORS
+)
 REGISTERED_STRUCTURE_FACTORS = frozenset(
     {
         "count_coverage",
@@ -77,6 +126,64 @@ REGISTERED_STRUCTURE_FACTORS = frozenset(
         "lookthrough_completeness",
         "unsupported_weight",
     }
+)
+
+FORMAL_FACTOR_CATALOG: tuple[dict[str, str], ...] = (
+    *(
+        {
+            "key": key,
+            "label": label,
+            "group": "uzi_core",
+            "group_label": "UZI 核心与 51 评委共识",
+            "scale": "0-100",
+            "source": "synthesis / panel",
+        }
+        for key, label in UZI_PANEL_FACTOR_SPECS
+    ),
+    *(
+        {
+            "key": key,
+            "raw_key": dim_key,
+            "label": f"{dim_key.split('_', 1)[0]}·{label}",
+            "group": "uzi_dimension",
+            "group_label": "UZI 22 维定量打分",
+            "scale": "0-100 (原始 0-10 × 10)",
+            "source": f"dimensions.dimensions.{dim_key}",
+        }
+        for key, dim_key, label in UZI_DIMENSION_FACTOR_SPECS
+    ),
+    *(
+        {
+            "key": key,
+            "school_id": sid,
+            "label": label,
+            "group": "uzi_school",
+            "group_label": "UZI 9 大投资流派共识",
+            "scale": "0-100",
+            "source": f"synthesis.school_scores.{sid}",
+        }
+        for key, sid, label in UZI_SCHOOL_FACTOR_SPECS
+    ),
+    {"key": "year_1_return", "label": "基金近1年收益", "group": "fund_performance_risk", "group_label": "基金绩效与风险", "scale": "0-100", "source": "fund_report.returns_pct.year_1"},
+    {"key": "since_inception_annualized", "label": "成立以来年化收益", "group": "fund_performance_risk", "group_label": "基金绩效与风险", "scale": "0-100", "source": "fund_report.risk.annualized_return_pct"},
+    {"key": "benchmark_excess_year_1", "label": "近1年基准超额", "group": "fund_performance_risk", "group_label": "基金绩效与风险", "scale": "0-100", "source": "fund_report.benchmark.excess_return_year_1_pct"},
+    {"key": "max_drawdown", "label": "最大回撤控制", "group": "fund_performance_risk", "group_label": "基金绩效与风险", "scale": "0-100", "source": "fund_report.risk.max_drawdown_pct"},
+    {"key": "volatility", "label": "波动率控制", "group": "fund_performance_risk", "group_label": "基金绩效与风险", "scale": "0-100", "source": "fund_report.risk.annualized_volatility_pct"},
+    {"key": "fee", "label": "费率优势", "group": "fund_performance_risk", "group_label": "基金绩效与风险", "scale": "0-100", "source": "fund_report.fee_pct"},
+    {"key": "return_consistency", "label": "收益稳定性", "group": "fund_performance_risk", "group_label": "基金绩效与风险", "scale": "0-100", "source": "fund_report.risk.positive_period_ratio"},
+    {"key": "count_coverage", "label": "持仓数量覆盖度", "group": "holding_structure_quality", "group_label": "持仓结构与披露质量", "scale": "0-100", "source": "holdings.count"},
+    {"key": "weight_coverage", "label": "持仓权重覆盖度", "group": "holding_structure_quality", "group_label": "持仓结构与披露质量", "scale": "0-100", "source": "holdings.weight"},
+    {"key": "disclosure_freshness", "label": "披露新鲜度", "group": "holding_structure_quality", "group_label": "持仓结构与披露质量", "scale": "0-100", "source": "fund_report.disclosure_age_days"},
+    {"key": "concentration_risk", "label": "集中度风险控制", "group": "holding_structure_quality", "group_label": "持仓结构与披露质量", "scale": "0-100", "source": "holdings.max_weight"},
+    {"key": "lookthrough_completeness", "label": "穿透完整度", "group": "holding_structure_quality", "group_label": "持仓结构与披露质量", "scale": "0-100", "source": "fund_report.holding_source"},
+    {"key": "unsupported_weight", "label": "可覆盖权重占比", "group": "holding_structure_quality", "group_label": "持仓结构与披露质量", "scale": "0-100", "source": "holdings.supported"},
+)
+
+FORMAL_FACTOR_KEYS: frozenset[str] = frozenset(spec["key"] for spec in FORMAL_FACTOR_CATALOG)
+UZI_STOCK_FACTOR_KEYS: frozenset[str] = frozenset(
+    spec["key"]
+    for spec in FORMAL_FACTOR_CATALOG
+    if spec["group"] in {"uzi_core", "uzi_dimension", "uzi_school"}
 )
 
 
@@ -343,6 +450,41 @@ class StrategyMetadataV2(StrategyMetadata):
     schema_version: Literal["2"] = "2"
 
 
+class FactorEntryRule(BaseModel):
+    """Formal UZI stock factor threshold rule for V2 entry permission."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    factor_id: str = Field(min_length=1, max_length=64)
+    op: Literal[">=", ">", "<=", "<"] = ">="
+    threshold: float
+
+    @field_validator("factor_id")
+    @classmethod
+    def validate_factor_id(cls, value: str) -> str:
+        cleaned = str(value or "").strip()
+        if cleaned not in UZI_STOCK_FACTOR_KEYS:
+            raise ValueError(f"未知的正式 UZI 持仓因子: {cleaned}")
+        return cleaned
+
+
+class FactorEntryPolicy(BaseModel):
+    """Optional factor-driven entry evaluation policy for V2 report conditions."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["native_verdict", "factor_all", "native_or_factor"] = "native_verdict"
+    rules: list[FactorEntryRule] = Field(default_factory=list, max_length=8)
+    min_active_panel_ratio: float | None = Field(default=50.0, ge=0.0, le=100.0)
+    entry_price_mode: Literal["battle_plan_entry", "next_open_market"] = "battle_plan_entry"
+
+    @model_validator(mode="after")
+    def validate_rules_required(self) -> "FactorEntryPolicy":
+        if self.mode in {"factor_all", "native_or_factor"} and not self.rules:
+            raise ValueError("因子入场模式至少需要 1 条正式因子规则")
+        return self
+
+
 class ReportConditionRules(BaseModel):
     """Versioned execution interpretation; the UZI research verdict is immutable."""
 
@@ -357,6 +499,7 @@ class ReportConditionRules(BaseModel):
     position_plan: Literal["lock_on_entry"] = "lock_on_entry"
     gap_policy: Literal["cancel_outside_stop_target"] = "cancel_outside_stop_target"
     weight_policy: Literal["original_disclosed_no_normalization"] = "original_disclosed_no_normalization"
+    factor_entry: FactorEntryPolicy | None = None
 
 
 class ReportExecutionRules(BaseModel):
@@ -425,6 +568,29 @@ def report_conditions_template_document() -> StrategyDocumentV2:
     ))
 
 
+FACTOR_CONDITIONS_TEMPLATE_KEY = "uzi_factor_conditions_v2"
+FACTOR_CONDITIONS_TEMPLATE_NAME = "UZI 量化因子条件回放 V2"
+
+
+def factor_conditions_template_document() -> StrategyDocumentV2:
+    return StrategyDocumentV2(
+        metadata=StrategyMetadataV2(
+            description="基于 UZI 正式量化因子阈值触发入场（默认综合分 ≥ 60、多空净情绪 ≥ 50、有效评委占比 ≥ 60%），次日开盘成交并沿用止损/止盈计划。",
+        ),
+        report_signal=ReportConditionRules(
+            factor_entry=FactorEntryPolicy(
+                mode="factor_all",
+                rules=[
+                    FactorEntryRule(factor_id="uzi_overall_score", op=">=", threshold=60.0),
+                    FactorEntryRule(factor_id="uzi_panel_net_sentiment", op=">=", threshold=50.0),
+                ],
+                min_active_panel_ratio=60.0,
+                entry_price_mode="next_open_market",
+            )
+        ),
+    )
+
+
 SYSTEM_TEMPLATE_KEY = "equity_fund_report_v1"
 SYSTEM_TEMPLATE_NAME = "权益基金日报复合策略 V1"
 
@@ -442,8 +608,13 @@ def system_template_document() -> StrategyDocumentV1:
 def canonical_strategy_json(document: StrategyDocument | dict) -> str:
     # V1 model/serialization are intentionally unchanged: published hashes are immutable.
     validated = parse_strategy_document(document)
+    payload = validated.model_dump(mode="json", exclude_none=False)
+    if isinstance(validated, StrategyDocumentV2):
+        report_signal = payload.get("report_signal")
+        if isinstance(report_signal, dict) and report_signal.get("factor_entry") is None:
+            report_signal.pop("factor_entry", None)
     return json.dumps(
-        validated.model_dump(mode="json", exclude_none=False),
+        payload,
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),
@@ -462,6 +633,11 @@ def next_weekday(value: date) -> date:
 
 __all__ = [
     "BacktestMode",
+    "FACTOR_CONDITIONS_TEMPLATE_KEY",
+    "FACTOR_CONDITIONS_TEMPLATE_NAME",
+    "FORMAL_FACTOR_KEYS",
+    "FactorEntryPolicy",
+    "FactorEntryRule",
     "GovernanceState",
     "JobStatus",
     "REGISTERED_FUND_FACTORS",
@@ -475,8 +651,10 @@ __all__ = [
     "StrategyDocumentV2",
     "StrategyDocument",
     "StrategyLifecycle",
+    "UZI_STOCK_FACTOR_KEYS",
     "blank_strategy_document",
     "canonical_strategy_json",
+    "factor_conditions_template_document",
     "next_weekday",
     "parse_strategy_document",
     "is_report_conditions",

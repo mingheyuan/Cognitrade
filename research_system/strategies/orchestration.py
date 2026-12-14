@@ -9,7 +9,7 @@ from contextlib import nullcontext
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from threading import Event, RLock, Thread
-from typing import Any, Iterable
+from typing import Any, Iterable, Literal
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
@@ -448,9 +448,12 @@ class ReportOrchestrationService:
         end_date: date,
         source_run_id: str | None = None,
         fund_bundle_id: str | None = None,
+        effective_date_policy: Literal["live_cutoff", "backfill_next_trading_day"] = "live_cutoff",
         manual: bool = True,
         force_new: bool = False,
     ) -> dict[str, Any]:
+        if effective_date_policy not in {"live_cutoff", "backfill_next_trading_day"}:
+            raise StrategyDomainError("invalid_effective_date_policy", "不支持的报告生效日期策略")
         dates = self._trading_dates(start_date, end_date)
         if fund_bundle_id and start_date != end_date:
             raise StrategyDomainError("fund_bundle_single_date_required", "指定基金 Bundle 仅支持单日任务")
@@ -483,6 +486,7 @@ class ReportOrchestrationService:
                 "end_date": end_date.isoformat(),
                 "source_run_id": source_run_id,
                 "fund_bundle_id": fund_bundle_id,
+                "effective_date_policy": effective_date_policy,
                 "manual": manual,
             }
             idempotency_key = f"daily-report:{_hash(key_payload)}"
@@ -506,6 +510,7 @@ class ReportOrchestrationService:
                 "dates": [value.isoformat() for value in dates],
                 "source_run_id": source_run_id,
                 "fund_bundle_id": fund_bundle_id,
+                "effective_date_policy": effective_date_policy,
                 "manual": manual,
                 "top_n": document.report_inputs.top_n,
                 "research_profile": document.report_inputs.research_profile,
@@ -1017,6 +1022,7 @@ class ReportOrchestrationService:
     ) -> dict[str, Any]:
         scope = self._job_scope(job_id)
         assignment_id = str(request["assignment_id"])
+        effective_date_policy = str(request.get("effective_date_policy") or "live_cutoff")
         strategy_version_id = str(request.get("strategy_version_id") or "").strip() or None
         has_bundle_boundary = bool(
             getattr(self.holding_report_service, "_has_fund_report_lineage", lambda: False)()
@@ -1115,6 +1121,7 @@ class ReportOrchestrationService:
                 as_of=as_of,
                 reason="point_in_time_fund_report_unavailable",
                 pin_hash=pin_hash,
+                effective_date_policy=effective_date_policy,
             )
             self._recompute_or_carry(
                 scope,
@@ -1176,6 +1183,7 @@ class ReportOrchestrationService:
                     fund_payload=fund_payload,
                     top_n=document.report_inputs.top_n,
                     initial_gaps=[] if pit_verified else ["point_in_time_unverified"],
+                    effective_date_policy=effective_date_policy,
                 )
             except IntegrityError:
                 report_set_id = self._latest_report_set_id(
@@ -1388,6 +1396,7 @@ class ReportOrchestrationService:
         fund_payload: dict[str, Any],
         top_n: int,
         initial_gaps: list[str],
+        effective_date_policy: str,
     ) -> str:
         with self.database.session() as session:
             latest_revision = int(
@@ -1415,6 +1424,7 @@ class ReportOrchestrationService:
                     version=version,
                     as_of=as_of,
                     revision=revision,
+                    effective_date_policy=effective_date_policy,
                 ),
                 pin_set_hash=pin_hash,
                 revision=revision,
@@ -1460,6 +1470,7 @@ class ReportOrchestrationService:
         as_of: date,
         reason: str,
         pin_hash: str,
+        effective_date_policy: str,
     ) -> str:
         report_set_id = self._begin_report_set(
             scope,
@@ -1478,6 +1489,7 @@ class ReportOrchestrationService:
             },
             top_n=int(parse_strategy_document(version.document_json).report_inputs.top_n),
             initial_gaps=[reason, "point_in_time_unverified"],
+            effective_date_policy=effective_date_policy,
         )
         self._finalize_blocked_existing(report_set_id, reason=reason)
         return report_set_id
@@ -2686,6 +2698,7 @@ class ReportOrchestrationService:
         version: StrategyVersion,
         as_of: date,
         revision: int,
+        effective_date_policy: str = "live_cutoff",
         now: datetime | None = None,
     ) -> date:
         first_effective = next_weekday(as_of)
@@ -2711,6 +2724,8 @@ class ReportOrchestrationService:
             current = current.replace(tzinfo=timezone)
         else:
             current = current.astimezone(timezone)
+        if effective_date_policy == "backfill_next_trading_day" and first_effective < current.date():
+            return first_effective
         return next_weekday(first_effective) if current >= cutoff else first_effective
 
     @staticmethod

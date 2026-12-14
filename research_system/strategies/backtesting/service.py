@@ -32,6 +32,7 @@ from research_system.strategies.backtesting.report_condition_ledger import (
     ENGINE_VERSION as REPORT_CONDITION_ENGINE,
 )
 from research_system.strategies.backtesting.report_condition_ledger import (
+    _latest as _latest_report_condition_signal,
     run_report_conditions,
 )
 from research_system.strategies.backtesting.result_store import (
@@ -64,6 +65,8 @@ from research_system.strategies.models import (
 from research_system.strategies.repository import StrategyRepository
 from research_system.strategies.service import OwnerScope
 from research_system.strategies.trading_calendar import trading_dates
+
+_FINAL_REPORT_STATUSES = ("final", "final_partial")
 
 
 class _BacktestControlRequested(RuntimeError):
@@ -155,40 +158,30 @@ class StrategyBacktestService:
                 fund_code=fund_code,
                 mode=mode,
             )
-            available_reports = list(
-                session.scalars(
-                    select(DailyReportSet).where(
-                        DailyReportSet.tenant_id == scope.tenant_id,
-                        DailyReportSet.user_id == scope.user_id,
-                        DailyReportSet.fund_code == fund_code,
-                        DailyReportSet.as_of_date >= start_date,
-                        DailyReportSet.as_of_date <= end_date,
-                        DailyReportSet.status.in_(["final", "final_partial", "blocked"]),
-                    )
-                )
+            native_conditions = is_report_conditions(document)
+            candidates = _backtest_signals(
+                session, assignment=assignment, version=version, start_date=start_date,
+                end_date=end_date, native_conditions=native_conditions, preflight=True,
             )
-            signals = list(
-                session.scalars(
-                    select(TradeSignal).where(
-                        TradeSignal.tenant_id == scope.tenant_id,
-                        TradeSignal.user_id == scope.user_id,
-                        TradeSignal.assignment_id == assignment.id,
-                        TradeSignal.strategy_version_id == version.id,
-                        TradeSignal.kind == ("holding_stock" if is_report_conditions(document) else "fund"),
-                        TradeSignal.effective_from <= end_date,
-                    )
-                )
+            signals = [row for row in candidates if row.effective_from <= end_date]
+            reports = select(DailyReportSet).where(
+                DailyReportSet.tenant_id == scope.tenant_id,
+                DailyReportSet.user_id == scope.user_id,
+                DailyReportSet.fund_code == fund_code,
+                DailyReportSet.as_of_date >= start_date,
+                DailyReportSet.as_of_date <= end_date,
+                DailyReportSet.status.in_(_FINAL_REPORT_STATUSES),
             )
-            if is_report_conditions(document):
-                signals = [row for row in signals if row.expires_after is not None and row.expires_after >= start_date]
+            if native_conditions:
+                reports = reports.where(
+                    DailyReportSet.id.in_({row.source_report_set_id for row in candidates})
+                )
+            available_reports = list(session.scalars(reports))
             native_symbols = sorted(set(session.scalars(select(DailyReportNode.subject_code).where(
                 DailyReportNode.report_set_id.in_({row.source_report_set_id for row in signals}),
                 DailyReportNode.node_type == "holding_uzi",
-            )))) if is_report_conditions(document) else []
+            )))) if native_conditions else []
         expected = _trading_dates(start_date, end_date)
-        if is_report_conditions(document):
-            linked_reports = {row.source_report_set_id for row in signals}
-            available_reports = [row for row in available_reports if row.id in linked_reports]
         report_dates = {row.as_of_date for row in available_reports}
         missing = [value for value in expected if value not in report_dates]
         payload = {
@@ -207,9 +200,9 @@ class StrategyBacktestService:
             "ready": bool(signals) and not missing,
             "carry_days": document.signal_thresholds.missing_report_carry_days,
         }
-        if is_report_conditions(document):
+        if native_conditions:
             covered_days = [day for day in expected if any(
-                row.effective_from <= day and row.expires_after is not None and day <= row.expires_after
+                row.effective_from <= day <= row.expires_after
                 for row in signals
             )]
             plan_readiness = _native_plan_readiness(
@@ -1002,40 +995,21 @@ class StrategyBacktestService:
                 fund_code=str(request["fund_code"]),
                 mode=mode,
             )
-            signals = list(
-                session.scalars(
-                    select(TradeSignal).where(
-                        TradeSignal.tenant_id == scope.tenant_id,
-                        TradeSignal.user_id == scope.user_id,
-                        TradeSignal.assignment_id == assignment.id,
-                        TradeSignal.strategy_version_id == version.id,
-                        TradeSignal.effective_from <= end_date,
-                    ).order_by(
-                        TradeSignal.effective_from.asc(),
-                        TradeSignal.revision.asc(),
-                    )
-                )
+            native_conditions = is_report_conditions(document)
+            candidates = _backtest_signals(
+                session, assignment=assignment, version=version, start_date=start_date,
+                end_date=end_date, native_conditions=native_conditions,
             )
-            if is_report_conditions(document):
-                signals = [row for row in signals if row.kind == "holding_stock" and row.expires_after is not None and row.expires_after >= start_date]
+            signals = [row for row in candidates if row.effective_from <= end_date]
             if not signals:
                 raise StrategyConflict("backtest_signals_missing", "回测信号不存在")
-            report_ids = self._report_ids_for_valuation(
-                session,
-                scope=scope,
-                assignment=assignment,
-                version=version,
-                signals=signals,
-                end_date=end_date,
-            )
-            if is_report_conditions(document):
-                # Initial holdings are empty. Old expired permissions cannot
-                # contribute positions and must not require years of prices.
-                report_ids = list({row.source_report_set_id for row in signals})
+            # A final-session report can supply NAV before its signal is actionable.
+            report_sources = signals if native_conditions else candidates
+            report_ids = list({row.source_report_set_id for row in report_sources})
             reports = list(
                 session.scalars(
                     select(DailyReportSet)
-                    .where(DailyReportSet.id.in_(report_ids))
+                    .where(DailyReportSet.id.in_(report_ids), DailyReportSet.status.in_(_FINAL_REPORT_STATUSES))
                     .order_by(
                         DailyReportSet.effective_date.asc(),
                         DailyReportSet.revision.asc(),
@@ -1064,38 +1038,6 @@ class StrategyBacktestService:
             signals=signals,
             reports=reports,
             nodes_by_report=nodes_by_report,
-        )
-
-    @staticmethod
-    def _report_ids_for_valuation(
-        session,
-        *,
-        scope: OwnerScope,
-        assignment: StrategyAssignment,
-        version: StrategyVersion,
-        signals: list[TradeSignal],
-        end_date: date,
-    ) -> list[str]:
-        # A final-session report is valid NAV evidence even when its signal is
-        # only actionable on T+1. Keep those reports out of execution signals.
-        valuation_report_ids = list(
-            session.scalars(
-                select(TradeSignal.source_report_set_id)
-                .where(
-                    TradeSignal.tenant_id == scope.tenant_id,
-                    TradeSignal.user_id == scope.user_id,
-                    TradeSignal.assignment_id == assignment.id,
-                    TradeSignal.strategy_version_id == version.id,
-                    TradeSignal.as_of_date <= end_date,
-                )
-                .distinct()
-            )
-        )
-        return list(
-            dict.fromkeys(
-                [signal.source_report_set_id for signal in signals]
-                + valuation_report_ids
-            )
         )
 
     def _claim(self, backtest_id: str) -> tuple[OwnerScope | None, dict[str, Any] | None]:
@@ -1382,6 +1324,44 @@ def _category_benchmark(payload: dict[str, Any]) -> tuple[str | None, str]:
     return None, name or "类别指数"
 
 
+def _prune_dominated_signals(signals: list[TradeSignal]) -> list[TradeSignal]:
+    groups: dict[tuple[str, date], list[TradeSignal]] = {}
+    for row in signals:
+        groups.setdefault((row.subject_code, row.as_of_date), []).append(row)
+    return [
+        row for row in signals
+        if not any(
+            other.revision > row.revision and other.effective_from <= row.effective_from
+            for other in groups[(row.subject_code, row.as_of_date)]
+        )
+    ]
+
+
+def _backtest_signals(
+    session, *, assignment: StrategyAssignment, version: StrategyVersion,
+    start_date: date, end_date: date, native_conditions: bool, preflight: bool = False,
+) -> list[TradeSignal]:
+    # Coverage and NAV include reports through the last day, even when they take effect later.
+    query = (
+        select(TradeSignal)
+        .join(DailyReportSet, DailyReportSet.id == TradeSignal.source_report_set_id)
+        .where(
+            TradeSignal.tenant_id == assignment.tenant_id,
+            TradeSignal.user_id == assignment.user_id,
+            TradeSignal.assignment_id == assignment.id,
+            TradeSignal.strategy_version_id == version.id,
+            TradeSignal.as_of_date <= end_date,
+            DailyReportSet.status.in_(_FINAL_REPORT_STATUSES),
+        )
+        .order_by(TradeSignal.effective_from, TradeSignal.revision)
+    )
+    if native_conditions:
+        query = query.where(TradeSignal.kind == "holding_stock", TradeSignal.expires_after >= start_date)
+    elif preflight:
+        query = query.where(TradeSignal.kind == "fund")
+    return _prune_dominated_signals(list(session.scalars(query)))
+
+
 def _signal_payload(row: TradeSignal) -> dict[str, Any]:
     return {
         "id": row.id,
@@ -1431,15 +1411,12 @@ def _native_plan_readiness(signals: list[dict[str, Any]], expected: list[date]) 
     covered_dates = []
     for day in expected:
         day_text = day.isoformat()
-        for rows in by_symbol.values():
-            latest = max(
-                (row for row in rows if str(row["effective_from"]) <= day_text),
-                key=lambda row: (str(row["effective_from"]), int(row.get("revision") or 0)),
-                default=None,
-            )
-            if latest and latest["id"] in executable_ids and day_text <= str(latest.get("expires_after") or ""):
-                covered_dates.append(day)
-                break
+        latest = [_latest_report_condition_signal(rows, day_text) for rows in by_symbol.values()]
+        if any(
+            row and row["id"] in executable_ids and day_text <= str(row.get("expires_after") or "")
+            for row in latest
+        ):
+            covered_dates.append(day)
     return {
         "executable_plan_count": len(executable_ids),
         "blocked_plan_count": len(blockers),
@@ -1466,6 +1443,7 @@ def _report_schedule(
         rows.append(
             {
                 "id": report.id,
+                "as_of_date": report.as_of_date.isoformat(),
                 "effective_date": report.effective_date.isoformat(),
                 "revision": report.revision,
                 "target_weights": targets,

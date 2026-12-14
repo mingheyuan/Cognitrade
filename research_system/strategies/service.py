@@ -13,6 +13,8 @@ from research_system.runtime.core.artifact_board import ArtifactBoard
 from research_system.runtime.core.id_utils import generate_ulid
 from research_system.schemas.artifacts import ArtifactProducer, ArtifactRecord
 from research_system.strategies.contracts import (
+    FACTOR_CONDITIONS_TEMPLATE_KEY,
+    FACTOR_CONDITIONS_TEMPLATE_NAME,
     REPORT_CONDITIONS_TEMPLATE_KEY,
     REPORT_CONDITIONS_TEMPLATE_NAME,
     SYSTEM_TEMPLATE_KEY,
@@ -22,6 +24,7 @@ from research_system.strategies.contracts import (
     StrategyDocument,
     StrategyLifecycle,
     canonical_strategy_json,
+    factor_conditions_template_document,
     next_weekday,
     parse_strategy_document,
     report_conditions_template_document,
@@ -84,6 +87,11 @@ class StrategyService:
             REPORT_CONDITIONS_TEMPLATE_KEY,
             REPORT_CONDITIONS_TEMPLATE_NAME,
             report_conditions_template_document(),
+        )
+        self._seed_template(
+            FACTOR_CONDITIONS_TEMPLATE_KEY,
+            FACTOR_CONDITIONS_TEMPLATE_NAME,
+            factor_conditions_template_document(),
         )
 
     def close(self) -> None:
