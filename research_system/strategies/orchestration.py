@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import sqlite3
+import sys
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
@@ -53,6 +55,26 @@ class _JobControlRequested(RuntimeError):
     def __init__(self, status: str) -> None:
         super().__init__(status)
         self.status = status
+
+
+def _job_error(exc: Exception, as_of_date: str | None) -> dict[str, Any]:
+    return {
+        "as_of_date": as_of_date,
+        "type": type(exc).__name__,
+        "message": str(exc),
+        "failure_reason_code": (
+            "timeout" if isinstance(exc, TimeoutError) else getattr(exc, "code", None) or type(exc).__name__
+        ),
+    }
+
+
+def _holding_failures(item: dict[str, Any]) -> Iterable[dict[str, Any]]:
+    yield from item.get("retry_history", ())
+    if item["status"] == "failed":
+        yield {
+            "child_run_id": item.get("child_run_id"),
+            "failure_reason_code": item.get("failure_reason_code") or "holding_stock_report_failed",
+        }
 
 
 def frozen_analysis_input_hashes(manifest: dict | None, symbols: Iterable[str]) -> dict[str, str]:
@@ -884,13 +906,7 @@ class ReportOrchestrationService:
                     raise
                 except Exception as exc:
                     failed += 1
-                    errors.append(
-                        {
-                            "as_of_date": as_of.isoformat(),
-                            "type": exc.__class__.__name__,
-                            "message": str(exc),
-                        }
-                    )
+                    errors.append(_job_error(exc, as_of.isoformat()))
                 with self.database.session() as session:
                     job = session.get(OrchestrationJob, job_id)
                     if job is not None:
@@ -952,6 +968,11 @@ class ReportOrchestrationService:
                 if job is not None:
                     job.status = JobStatus.FAILED.value
                     job.error_summary = str(exc)
+                    progress = dict(job.progress_json)
+                    progress["errors"] = [
+                        *progress.get("errors", []), _job_error(exc, progress.get("current_date"))
+                    ]
+                    job.progress_json = progress
                     job.completed_at = datetime.now(UTC)
                     job.lease_owner = None
                     job.lease_until = None
@@ -994,7 +1015,7 @@ class ReportOrchestrationService:
             return dict(job.request_json or {}), dict(job.progress_json or {})
 
     def _heartbeat(self, job_id: str) -> str:
-        with self.database.session() as session:
+        with self.database.write_session() as session:
             job = session.get(OrchestrationJob, job_id)
             if job is None:
                 return JobStatus.CANCELLED.value
@@ -2048,7 +2069,7 @@ class ReportOrchestrationService:
     def _heartbeat_canonical(self, job_id: str, canonical_keys: set[str]) -> None:
         if not canonical_keys:
             return
-        with self.database.session() as session:
+        with self.database.write_session() as session:
             rows = list(
                 session.scalars(
                     select(CanonicalUziAnalysis).where(
@@ -2197,6 +2218,18 @@ class ReportOrchestrationService:
         canonical_keys: set[str] | None = None,
         timeout_seconds: int | None = None,
     ) -> dict[str, Any]:
+        def poll(operation, *args, **kwargs):
+            for attempt in range(5):
+                try:
+                    return operation(*args, **kwargs)
+                except (OperationalError, sqlite3.OperationalError) as exc:
+                    message = str(exc.orig if isinstance(exc, OperationalError) else exc).lower()
+                    if attempt == 4 or not self.database.is_sqlite or not (
+                        "database is locked" in message or "database table is locked" in message
+                    ):
+                        raise
+                    time.sleep(0.05 * 2**attempt)
+
         timeout_seconds = int(
             timeout_seconds
             if timeout_seconds is not None
@@ -2216,13 +2249,13 @@ class ReportOrchestrationService:
             if refresh_due:
                 if not timed_out:
                     try:
-                        control = self._heartbeat(job_id)
+                        control = poll(self._heartbeat, job_id)
                         if control != JobStatus.RUNNING.value:
                             pending_control = control
                     except Exception as exc:
                         observation_error = observation_error or exc
                 try:
-                    self._heartbeat_canonical(job_id, set(canonical_keys or set()))
+                    poll(self._heartbeat_canonical, job_id, canonical_keys or set())
                 except Exception as exc:
                     observation_error = observation_error or exc
                 next_heartbeat = time.monotonic() + 3.0
@@ -2236,29 +2269,24 @@ class ReportOrchestrationService:
                     # Keep ownership while the child is still active. A
                     # control failure is not evidence that transport exited.
                     cancel_error = f"{exc.__class__.__name__}: {exc}"
-            if refresh_due:
-                try:
-                    state = self.holding_report_service.detail(batch_id, **self._runtime_scope(scope))
-                except Exception as exc:
-                    observation_error = observation_error or exc
-                try:
-                    self._record_batch_execution_progress(
-                        job_id, state, stopping=bool(pending_control or timed_out or observation_error),
-                        cancel_error=cancel_error, observation_error=str(observation_error) if observation_error else None,
-                    )
-                except Exception as exc:
-                    observation_error = observation_error or exc
-            terminal_holding_statuses = {"completed", "completed_partial", "failed", "cancelled", "unsupported"}
-            active_holdings = any(row.get("status") not in terminal_holding_statuses
-                                  for row in state.get("holdings") or [] if isinstance(row, dict))
-            if state.get("status") in {"completed", "completed_partial", "failed", "cancelled"} and not active_holdings:
-                try:
-                    self._record_batch_execution_progress(
-                        job_id, state, stopping=False,
-                        observation_error=str(observation_error) if observation_error else None,
-                    )
-                except Exception as exc:
-                    observation_error = observation_error or exc
+            if not refresh_due:
+                time.sleep(0.25)
+                continue
+            try:
+                state = poll(self.holding_report_service.detail, batch_id, **self._runtime_scope(scope))
+            except Exception as exc:
+                observation_error = observation_error or exc
+            terminal = self._batch_terminal(state)
+            try:
+                poll(
+                    self._record_batch_execution_progress,
+                    job_id, state, stopping=not terminal and bool(pending_control or timed_out or observation_error),
+                    cancel_error=None if terminal else cancel_error,
+                    observation_error=str(observation_error) if observation_error else None,
+                )
+            except Exception as exc:
+                observation_error = observation_error or exc
+            if terminal:
                 # Observation failure is not proof of child termination. Only
                 # this observed terminal state permits the parent to release
                 # ownership and re-raise the original failure (never rerun).
@@ -2290,7 +2318,7 @@ class ReportOrchestrationService:
         action = "正在取消并等待持仓请求退出" if stopping else str(stage_progress.get("current_action") or (
             f"正在执行持仓 {running.get('symbol')}" if running else f"持仓批次 {state.get('status')}"
         ))
-        with self.database.session() as session:
+        with self.database.write_session() as session:
             job = session.get(OrchestrationJob, job_id)
             if job is None:
                 return
@@ -2322,6 +2350,19 @@ class ReportOrchestrationService:
                 progress.pop("cancellation_error", None)
             if observation_error:
                 progress["observation_error"] = observation_error
+            if self._batch_terminal(state):
+                # Recovery can observe the same terminal batch again before
+                # submitting a replacement. Keep each failed attempt once.
+                history = list(progress.get("retry_history", []))
+                for item in holdings:
+                    for failure in _holding_failures(item):
+                        entry = {
+                            "as_of_date": progress["current_date"], "batch_id": state["batch_id"],
+                            "symbol": item["symbol"], **failure,
+                        }
+                        if entry not in history:
+                            history.append(entry)
+                progress["retry_history"] = history
             job.progress_json = progress
             if job.lease_owner == self._worker_id:
                 job.lease_until = datetime.now(UTC) + timedelta(seconds=60)
@@ -2564,6 +2605,18 @@ class ReportOrchestrationService:
         selected_nodes: list[str],
     ) -> JobAttempt:
         attempts = self.repository.list_attempts(session, job.id)
+        progress = dict(job.progress_json)
+        history = list(progress.get("retry_history", []))
+        if attempts:
+            previous = attempts[-1]
+            if previous.error_summary == "worker_lease_expired":
+                history.append({"attempt_id": previous.id, "failure_reason_code": "worker_lease_expired"})
+            for error in progress.get("errors", []):
+                history.append({
+                    "attempt_id": previous.id, "as_of_date": error["as_of_date"],
+                    "failure_reason_code": error.get("failure_reason_code") or error["type"],
+                })
+        job.progress_json = {**progress, "retry_history": history}
         attempt = JobAttempt(
             job_id=job.id,
             parent_attempt_id=attempts[-1].id if attempts else None,

@@ -561,6 +561,31 @@ class FundHoldingReportServiceTests(unittest.TestCase):
         self.assertEqual(len(regenerated_item["attempt_run_ids"]), 2)
         self.assertEqual(len(untouched_item["attempt_run_ids"]), 1)
 
+    def test_failed_child_reason_survives_successful_retry(self) -> None:
+        self.run_service.source_artifacts = [snapshot_artifact(funds=[equity_fund(count=1)])]
+
+        def invalid_output(_request, *, run_id):
+            review = {"execution_status": {"failure_records": [
+                {"stage": "roleplay", "kind": "agent_content_invalid"}
+            ]}}
+            self.agent_os.details[run_id] = {
+                "mode": "graph", "snapshot": {"status": "gated"},
+                "artifacts": [{"artifact_type": "uzi_native_analysis",
+                               "content": {"results": [{"self_review": review}]}}],
+            }
+
+        with patch.object(self.agent_os, "handle_request", side_effect=invalid_output):
+            batch = self.service.create_batch("source-run", fund_code="110011", profile="lite")
+            failed = self.wait_terminal(batch["batch_id"])["holdings"][0]
+        self.assertEqual(failed["failure_reason_code"], "agent_content_invalid")
+        self.service.retry(batch["batch_id"])
+        recovered = self.wait_terminal(batch["batch_id"])["holdings"][0]
+        self.assertEqual(recovered["status"], "completed")
+        self.assertNotIn("failure_reason_code", recovered)
+        self.assertEqual(recovered["retry_history"], [
+            {"child_run_id": failed["child_run_id"], "failure_reason_code": "agent_content_invalid"}
+        ])
+
     def test_auto_recovery_has_a_persisted_retry_limit(self) -> None:
         self.run_service.source_artifacts = [
             snapshot_artifact(funds=[equity_fund(count=1)])
@@ -590,6 +615,9 @@ class FundHoldingReportServiceTests(unittest.TestCase):
         self.assertEqual(final["max_auto_retries"], 2)
         self.assertEqual(item["retry_count"], 2)
         self.assertEqual(item["status"], "failed")
+        self.assertEqual(item["failure_reason_code"], "worker_interrupted")
+        self.assertEqual([row["failure_reason_code"] for row in item["retry_history"]],
+                         ["worker_interrupted", "worker_interrupted"])
         self.assertIn("holding_stock_report_retry_exhausted", item["data_gap"])
         self.assertIn("自动恢复已达到上限", item["error"])
 

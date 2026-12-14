@@ -196,7 +196,7 @@ class FakeHoldingReportService:
                         self.fail_once_symbols.remove(symbol)
                         item_status = "failed"
                         report_available = False
-                        data_gap = ["model_failed"]
+                        data_gap = ["agent_content_invalid"]
                         error = "model failed"
                     else:
                         self.run_service.add_child(child_run_id, symbol)
@@ -217,6 +217,7 @@ class FakeHoldingReportService:
                         "child_run_id": child_run_id,
                         "data_gap": data_gap,
                         "error": error,
+                        "failure_reason_code": data_gap[0] if data_gap else None,
                     }
                 )
             state = {
@@ -382,6 +383,30 @@ class ReportOrchestrationTests(unittest.TestCase):
                 self.orchestration._wait_batch("batch-cancel", self.owner, job_id="test-control", timeout_seconds=30)
         cancel.assert_called_once()
         self.assertEqual(detail.call_count, 2)
+
+    def test_batch_heartbeat_retries_transient_sqlite_locks_without_cancelling(self) -> None:
+        self.holding_service.batches["batch"] = {"status": "completed"}
+        locked = OperationalError("BEGIN IMMEDIATE", (), sqlite3.OperationalError("database is locked"))
+        with patch.object(self.orchestration, "_heartbeat", side_effect=[locked, locked, "running"]) as heartbeat, \
+                patch("research_system.strategies.orchestration.time.sleep") as sleep:
+            result = self.orchestration._wait_batch("batch", self.owner, job_id="job")
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(heartbeat.call_count, 3)
+        self.assertEqual([entry.args[0] for entry in sleep.call_args_list], [0.05, 0.1])
+        self.assertEqual(self.holding_service.cancelled_batches, [])
+
+    def test_batch_heartbeat_retries_only_sqlite_locks_and_stops_after_five_attempts(self) -> None:
+        for message, attempts in (("database table is locked: jobs", 5), ("no such table: jobs", 1)):
+            self.holding_service.batches[message] = {"status": "running"}
+            error = sqlite3.OperationalError(message)
+            with self.subTest(message=message), \
+                    patch.object(self.orchestration, "_heartbeat", side_effect=error) as heartbeat, \
+                    patch("research_system.strategies.orchestration.time.sleep"), \
+                    self.assertRaises(sqlite3.OperationalError) as raised:
+                self.orchestration._wait_batch(message, self.owner, job_id="job")
+            self.assertIs(raised.exception, error)
+            self.assertEqual(heartbeat.call_count, attempts)
+            self.assertEqual(self.holding_service.cancelled_batches.count(message), 1)
 
     def test_batch_observation_failure_cancels_and_waits_before_raising_original(self) -> None:
         for operation in ("heartbeat", "canonical_heartbeat", "detail", "progress"):
@@ -752,12 +777,29 @@ class ReportOrchestrationTests(unittest.TestCase):
         ]
         self.assertEqual(len(reused), 10)
 
+    def test_retry_archives_batch_timeout_reason_after_success(self) -> None:
+        assignment = self._assignment("110011")
+        with patch.object(self.orchestration, "_process_date", side_effect=TimeoutError("batch timed out")):
+            failed = self._run_job(assignment["id"], "source-a")
+        self.assertEqual(failed["progress"]["errors"][0]["failure_reason_code"], "timeout")
+        self.orchestration.retry(self.owner, failed["id"], full_rerun=True, confirmed=True)
+        recovered = self._wait_job(failed["id"])
+        self.assertEqual(recovered["status"], "completed")
+        self.assertEqual(recovered["progress"]["errors"], [])
+        self.assertEqual(recovered["progress"]["retry_history"], [{
+            "attempt_id": failed["attempts"][0]["id"], "as_of_date": "2026-08-03",
+            "failure_reason_code": "timeout",
+        }])
+
     def test_failed_symbol_retry_creates_new_attempt_and_late_report_revision(self) -> None:
         assignment = self._assignment("110011")
         self.holding_service.fail_once_symbols.add("600003")
         first = self._run_job(assignment["id"], "source-a")
         self.assertEqual(first["status"], "completed_partial")
         self.assertEqual(first["progress"]["failed_symbols"], ["600003"])
+        failure, = first["progress"]["retry_history"]
+        self.assertEqual(failure["symbol"], "600003")
+        self.assertEqual(failure["failure_reason_code"], "agent_content_invalid")
         first_report = self.orchestration.get_report_set(
             self.owner,
             first["progress"]["report_set_ids"][-1],
@@ -791,6 +833,7 @@ class ReportOrchestrationTests(unittest.TestCase):
         self.assertEqual(second["status"], "completed")
         self.assertEqual(second["progress"]["failed_symbols"], [])
         self.assertEqual(second["progress"]["errors"], [])
+        self.assertEqual(second["progress"]["retry_history"].count(failure), 1)
         self.assertIsNone(second["error_summary"])
         self.assertEqual(self.holding_service.model_calls, 11)
         self.assertEqual(len(second["attempts"]), 2)
@@ -956,6 +999,7 @@ class ReportOrchestrationTests(unittest.TestCase):
         self.assertEqual(completed["status"], "completed")
         self.assertEqual(len(completed["attempts"]), 2)
         self.assertEqual(completed["attempts"][0]["error_summary"], "worker_lease_expired")
+        self.assertEqual(completed["progress"]["retry_history"][0]["failure_reason_code"], "worker_lease_expired")
         self.assertEqual(completed["attempts"][1]["status"], "completed")
 
     def _interrupt_job(self, *, before_submission=False, end_date=date(2026, 8, 3)):

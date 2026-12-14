@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
+from threading import RLock, local
 from typing import Iterator
 
 from sqlalchemy import Engine, create_engine, event, inspect
@@ -20,6 +21,11 @@ REQUIRED_STRATEGY_TABLES = frozenset(
 
 class StrategyDatabaseError(RuntimeError):
     pass
+
+
+class _SessionState(local):
+    write_depth = 0
+    parent: Session | None = None
 
 
 def resolve_database_url(settings) -> str:
@@ -41,28 +47,42 @@ class StrategyDatabase:
         if self.database_url.startswith("sqlite"):
             engine_options["connect_args"] = {
                 "check_same_thread": False,
-                "timeout": 30,
+                "timeout": 60,
             }
             if self.database_url in {"sqlite://", "sqlite:///:memory:"}:
                 engine_options["poolclass"] = StaticPool
         self.engine: Engine = create_engine(self.database_url, **engine_options)
-        if self.database_url.startswith("sqlite"):
+        self._state = _SessionState()
+        self._shared_connection = isinstance(self.engine.pool, StaticPool)
+        self._session_guard = RLock() if self._shared_connection else nullcontext()
+        if self.is_sqlite:
             event.listen(self.engine, "connect", self._configure_sqlite)
-        self._sessions = sessionmaker(
-            bind=self.engine,
-            class_=Session,
-            expire_on_commit=False,
-            autoflush=False,
-        )
+        session_options = dict(class_=Session, expire_on_commit=False, autoflush=False)
+        self._sessions = sessionmaker(bind=self.engine, **session_options)
+        if self.is_sqlite and not self._shared_connection:
+            # Keep pysqlite's default transaction behavior on the regular pool.
+            self._write_engine = create_engine(self.database_url, **engine_options)
+            event.listen(self._write_engine, "connect", self._configure_sqlite_writer)
+            event.listen(self._write_engine, "begin", lambda conn: conn.exec_driver_sql("BEGIN IMMEDIATE"))
+            self._write_sessions = sessionmaker(bind=self._write_engine, **session_options)
+        else:
+            self._write_engine = self.engine
+            self._write_sessions = self._sessions
 
     @staticmethod
     def _configure_sqlite(connection, _record) -> None:
         cursor = connection.cursor()
         cursor.execute("PRAGMA foreign_keys=ON")
-        cursor.execute("PRAGMA busy_timeout=30000")
+        cursor.execute("PRAGMA busy_timeout=60000")
         if str(cursor.execute("PRAGMA database_list").fetchone()[2] or "") not in {"", ":memory:"}:
             cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA synchronous=NORMAL")
+            cursor.execute("PRAGMA cache_size=-32000")
         cursor.close()
+
+    def _configure_sqlite_writer(self, connection, record) -> None:
+        self._configure_sqlite(connection, record)
+        connection.isolation_level = None
 
     @property
     def is_sqlite(self) -> bool:
@@ -109,18 +129,51 @@ class StrategyDatabase:
 
     @contextmanager
     def session(self) -> Iterator[Session]:
-        session = self._sessions()
+        # Keep nested work on the current writer or shared StaticPool connection.
+        with self._session_guard:
+            parent = self._state.parent
+            if parent is not None and parent.in_transaction():
+                connection = parent.connection()
+                # In-memory pysqlite can defer BEGIN until the first DML. A
+                # savepoint released before then would commit independently.
+                if (
+                    self._shared_connection and self._state.write_depth
+                    and not connection.connection.driver_connection.in_transaction
+                ):
+                    connection.exec_driver_sql("BEGIN")
+                session = self._sessions(bind=connection, join_transaction_mode="create_savepoint")
+            elif self._state.write_depth:
+                session = self._write_sessions()
+            else:
+                session = self._sessions()
+            if self._shared_connection or self._state.write_depth:
+                self._state.parent = session
+            try:
+                if self._state.write_depth:
+                    # A nested session may issue the writer's first statement.
+                    session.begin()
+                yield session
+                session.commit()
+            except Exception:
+                session.rollback()
+                raise
+            finally:
+                self._state.parent = parent
+                session.close()
+
+    @contextmanager
+    def write_session(self) -> Iterator[Session]:
+        self._state.write_depth += 1
         try:
-            yield session
-            session.commit()
-        except Exception:
-            session.rollback()
-            raise
+            with self.session() as session:
+                yield session
         finally:
-            session.close()
+            self._state.write_depth -= 1
 
     def close(self) -> None:
         self.engine.dispose()
+        if self._write_engine is not self.engine:
+            self._write_engine.dispose()
 
 
 __all__ = [

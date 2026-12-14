@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import unittest
+from contextlib import closing
 from datetime import UTC, date, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
+import pytest
 from pydantic import ValidationError
+from sqlalchemy import event, text
 
 from research_system.strategies.contracts import (
     BacktestMode,
@@ -146,6 +149,38 @@ class StrategyContractTests(unittest.TestCase):
                 first_seen_at=None,
             )
         )
+
+
+def test_sqlite_write_session_uses_immediate_and_restores_read_mode(tmp_path: Path) -> None:
+    with closing(StrategyDatabase(f"sqlite:///{tmp_path / 'strategy.db'}")) as database:
+        begins = []
+
+        @event.listens_for(database.engine, "before_cursor_execute")
+        @event.listens_for(database._write_engine, "before_cursor_execute")
+        def capture(conn, _cursor, statement, *_args):
+            if statement.startswith("BEGIN"):
+                begins.append((conn.engine, statement))
+
+        with database.write_session() as outer:
+            outer.execute(text("CREATE TABLE example (value INTEGER)"))
+            outer.execute(text("INSERT INTO example VALUES (2)"))
+            with pytest.raises(ValueError), database.write_session() as inner:
+                inner.execute(text("INSERT INTO example VALUES (1)"))
+                raise ValueError("roll back savepoint")
+            with database.session() as nested:
+                assert nested.scalars(text("SELECT value FROM example")).all() == [2]
+
+        with pytest.raises(ValueError), database.write_session():
+            with database.session() as nested:
+                nested.execute(text("INSERT INTO example VALUES (3)"))
+            raise ValueError("roll back writer")
+
+        with database.session() as session:
+            assert session.scalars(text("SELECT value FROM example")).all() == [2]
+            connection = session.connection().connection.driver_connection
+            assert connection.isolation_level is not None
+            assert not connection.in_transaction
+        assert begins == [(database._write_engine, "BEGIN IMMEDIATE")] * 2
 
 
 class StrategyPersistenceTests(unittest.TestCase):

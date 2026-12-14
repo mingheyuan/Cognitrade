@@ -581,6 +581,7 @@ class FundHoldingReportService:
                         item["completed_at"] = now
                     elif selected is not None and str(item["symbol"]) not in selected:
                         item["status"] = "failed"
+                        item["failure_reason_code"] = "not_selected_for_retry"
                         item["canonical_reused"] = False
                         item["data_gap"] = ["not_selected_for_retry"]
                         item["error"] = "该节点未包含在本次手动重试范围内"
@@ -899,6 +900,11 @@ class FundHoldingReportService:
                 if item["status"] not in allowed or (selected and item["symbol"] not in selected):
                     continue
                 child_run_id = self._prepare_child(state, item)
+                if item["status"] == "failed":
+                    item.setdefault("retry_history", []).append({
+                        "child_run_id": item["child_run_id"],
+                        "failure_reason_code": item.pop("failure_reason_code", "holding_stock_report_failed"),
+                    })
                 item["child_run_id"] = child_run_id
                 item.setdefault("attempt_run_ids", []).append(child_run_id)
                 item["status"] = "queued"
@@ -1141,7 +1147,7 @@ class FundHoldingReportService:
             except ReportInputError as exc:
                 item.update({
                     "status": "failed", "report_available": False, "completed_at": self._now(),
-                    "error": str(exc), "data_gap": [exc.code],
+                    "error": str(exc), "data_gap": [exc.code], "failure_reason_code": exc.code,
                     "recovery": {"schema_version": "uzi-recovery-v1", "kind": "input_integrity",
                                  "action": "restore_frozen_input", "retryable": False, "manual_retryable": False,
                                  "dimensions": [], "stages": ["report_input"],
@@ -1166,6 +1172,7 @@ class FundHoldingReportService:
                 item.update({
                     "status": "failed", "report_available": False, "completed_at": self._now(),
                     "data_gap": ["input_preflight_blocked", *dimensions],
+                    "failure_reason_code": reasons[0] if reasons else "input_preflight_blocked",
                     "error": "冻结报告输入不可安全读取，请修复输入引用：" + "、".join(reasons),
                     "input_preflight": preflight,
                     "recovery": {"schema_version": "uzi-recovery-v1", "kind": "input_integrity", "action": "restore_frozen_input",
@@ -1190,6 +1197,7 @@ class FundHoldingReportService:
         report_available = False
         data_gap: list[str] = []
         error: str | None = None
+        failure_reason_code: str | None = None
         terminal_detail: dict[str, Any] = {}
         recovery_override: dict[str, Any] | None = None
         try:
@@ -1272,9 +1280,16 @@ class FundHoldingReportService:
                     if item is None or state.get("cancel_requested"):
                         break
                     item["retry_count"] = retry_count
+                    item.setdefault("retry_history", []).append({
+                        "child_run_id": child_run_id, "retry_count": retry_count,
+                        "failure_reason_code": self._failure_reason_code(detail, recovery),
+                    })
                     self._write_batch(state, event_type="fund_holding_child_auto_retry")
         except Exception as exc:
-            if getattr(exc, "code", None) == "report_workflow_version_mismatch":
+            failure_reason_code = (
+                "timeout" if isinstance(exc, TimeoutError) else getattr(exc, "code", None) or type(exc).__name__
+            )
+            if failure_reason_code == "report_workflow_version_mismatch":
                 from domain_packs.finance_ashare.subagents.uzi_recovery import (
                     content_hash,
                 )
@@ -1338,6 +1353,9 @@ class FundHoldingReportService:
                 item["status"] = "cancelled"
             else:
                 item["status"] = "failed"
+                item["failure_reason_code"] = failure_reason_code or self._failure_reason_code(
+                    terminal_detail, item["recovery"]
+                )
                 item["error"] = item["error"] or f"子运行以 {final_status} 状态结束，未生成完整报告"
             item["completed_at"] = self._now()
             self._refresh_parent_status(state)
@@ -1696,6 +1714,18 @@ class FundHoldingReportService:
         return re.sub(r"\b[A-Z][A-Za-z0-9_]*(?:Error|Exception)\b", "运行异常", text)
 
     @staticmethod
+    def _failure_reason_code(detail: dict[str, Any], recovery: dict[str, Any]) -> str:
+        kind = recovery["kind"]
+        if kind == "deadline_exceeded" or FundHoldingReportService._detail_status(detail) == "timed_out":
+            return "timeout"
+        for record in recovery.get("failure_records", ()):
+            if record.get("kind"):
+                return record["kind"]
+        if kind == "complete":
+            return "holding_stock_report_incomplete"
+        return kind if kind != "unknown" else "holding_stock_report_failed"
+
+    @staticmethod
     def _recovery_decision(detail: dict[str, Any]) -> dict[str, Any]:
         from domain_packs.finance_ashare.subagents.uzi_recovery import native_recovery
 
@@ -1972,6 +2002,7 @@ class FundHoldingReportService:
                 item = dict(source)
                 if item.get("supported"):
                     item["status"] = "failed"
+                    item["failure_reason_code"] = exc.code
                     item["report_available"] = False
                     item["error"] = "父基金 PIT Bundle 或冻结报告 manifest 已失效"
                     item["data_gap"] = list(
