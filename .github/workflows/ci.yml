@@ -13,6 +13,68 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  python-lint:
+    name: Ruff and legacy exemptions
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install ruff==0.17.7
+      - run: ruff check .
+      - name: Prevent new exemptions and violations on changed lines
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import tomllib
+          from pathlib import Path
+
+          def git(*args: str) -> str:
+              return subprocess.check_output(["git", *args], text=True)
+
+          def exemptions(config: str) -> set[tuple[str, str]]:
+              entries = tomllib.loads(config)["lint"]["per-file-ignores"]
+              return {(path, rule) for path, rules in entries.items() for rule in rules}
+
+          base = os.environ["BASE"]
+          if base in ("", "0" * 40):
+              base = "origin/main"
+          if not git("ls-tree", base, "--", "ruff.toml"):
+              # The initial import establishes the allowlist.
+              raise SystemExit(0)
+          previous = exemptions(git("show", f"{base}:ruff.toml"))
+          added = exemptions(Path("ruff.toml").read_text()) - previous
+          if added:
+              raise SystemExit(f"New Ruff exemptions: {sorted(added)}")
+
+          # A file-level exemption must not hide the same error in new code.
+          diagnostics = json.loads(subprocess.check_output([
+              "ruff", "check", "--exit-zero", "--output-format=json",
+              "--config", "lint.per-file-ignores = {}", ".",
+          ]))
+          changed: dict[str, set[int]] = {}
+          for line in git("-c", "core.quotePath=false", "diff", "-U0", "--diff-filter=ACMR", base, "HEAD", "--", "*.py").splitlines():
+              if line.startswith("+++ b/"):
+                  rows = changed[line[6:]] = set()
+              elif hunk := re.match(r"^@@ -[0-9,]+ \+(\d+)(?:,(\d+))? @@", line):
+                  first, size = hunk.groups()
+                  rows.update(range(int(first), int(first) + int(size or 1)))
+          for issue in diagnostics:
+              path = str(Path(issue["filename"]).relative_to(Path.cwd()))
+              row = issue["location"]["row"]
+              if path in changed and row in changed[path]:
+                  raise SystemExit(f"{path}:{row} {issue['code']} {issue['message']}")
+          PY
+
   strategy-contracts:
     name: Strategy SQLite/PostgreSQL contracts and migrations
     runs-on: ubuntu-latest
