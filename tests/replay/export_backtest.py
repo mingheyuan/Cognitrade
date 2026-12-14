@@ -10,7 +10,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Json
+from pydantic import BaseModel, Json
 
 from research_system.strategies.backtesting.result_store import (
     ContentAddressedResultStore,
@@ -18,6 +18,12 @@ from research_system.strategies.backtesting.result_store import (
     json_content_hash,
 )
 from research_system.strategies.contracts import strategy_content_hash
+from tests.replay.frozen import (
+    ExecutionPlan,
+    offline_path,
+    open_snapshot,
+    write_fixture,
+)
 
 
 class BacktestColumns(BaseModel):
@@ -31,13 +37,6 @@ class BacktestColumns(BaseModel):
         return cls(
             schema_version="0", request=row["request_json"], metrics=row["metrics_json"]
         )
-
-
-class ExecutionPlan(BaseModel):
-    model_config = ConfigDict(extra="allow")
-    schema_version: Literal["1"]
-    subject_code: str
-    source_report_set_id: str
 
 
 class BacktestResult(BaseModel):
@@ -63,15 +62,6 @@ class PriceManifest(BaseModel):
     user_id: str
     period: dict[str, str]
     observations: dict[str, dict[str, Any]]
-
-
-def offline_path(path: Path) -> Path:
-    if any(part.casefold() == "workspace" for part in path.parts):
-        raise ValueError("Use detached files outside workspace")
-    resolved = path.resolve()
-    if any(part.casefold() == "workspace" for part in resolved.parts):
-        raise ValueError("Path resolves inside workspace")
-    return resolved
 
 
 def read_object(root: Path, digest: str) -> dict[str, Any]:
@@ -252,10 +242,8 @@ def verify_inputs(
 
 
 def export_backtest(backup: Path, objects: Path, prefix: str, output: Path) -> None:
-    database, root, target = map(offline_path, (backup, objects, output))
-    uri = f"{database.as_uri()}?mode=ro&immutable=1"
-    with closing(sqlite3.connect(uri, uri=True)) as db:
-        db.row_factory = sqlite3.Row
+    root = offline_path(objects)
+    with closing(open_snapshot(backup)) as db:
         run = select_run(db, prefix)
         result = BacktestResult.model_validate(
             read_object(root, run["result_content_hash"])
@@ -280,10 +268,7 @@ def export_backtest(backup: Path, objects: Path, prefix: str, output: Path) -> N
         "signals": signals,
         "expected": {"trades": result.trades, "metrics": result.metrics},
     }
-    payload = canonical_json_bytes(fixture)
-    with target.open("xb") as stream:
-        stream.write(payload)
-    target.chmod(0o400)
+    write_fixture(output, canonical_json_bytes(fixture))
 
 
 def main() -> None:
