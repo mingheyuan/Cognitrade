@@ -523,7 +523,10 @@ class FundHoldingCollectionCoordinator:
     ) -> None:
         started_at = self._collection_time()
         worker_id = f"fund-holding-agent:{generate_ulid()}"
-        lease_state = {"until": started_at + fund_collection_leases.LEASE_DURATION}
+        lease = fund_collection_leases.FundRecoveryLease(
+            self.database, self._collection_time, job_id, worker_id, cancellation,
+            started_at + fund_collection_leases.LEASE_DURATION,
+        )
         child_summaries: list[dict[str, Any]] = []
         if cancellation.is_set():
             return
@@ -557,7 +560,7 @@ class FundHoldingCollectionCoordinator:
                             else int(recovery.get("attempt") or 0) + 1
                         ),
                         "lease_owner": worker_id,
-                        "lease_until": iso(lease_state["until"]),
+                        "lease_until": iso(lease.until),
                         "children": child_summaries,
                         "message": "正在逐只补采前十大持仓的 UZI 数据缺口",
                     }
@@ -571,19 +574,10 @@ class FundHoldingCollectionCoordinator:
             for child_id in child_ids:
                 if child_id in completed_child_ids:
                     continue
-                if self._agent_recovery_cancel_requested(
-                    job_id,
-                    cancellation,
-                    lease_owner=worker_id,
-                ):
-                    self._cancel_agent_recovery(job_id, lease_owner=worker_id)
+                if lease.cancel_requested():
+                    lease.cancel()
                     return
-                if not self._maintain_agent_recovery_lease(
-                    job_id,
-                    worker_id,
-                    cancellation=cancellation,
-                    lease_state=lease_state,
-                ):
+                if not lease.maintain():
                     raise _FundAgentRecoveryLeaseLost()
                 try:
                     child = self.equity_collection.get_job(
@@ -608,10 +602,7 @@ class FundHoldingCollectionCoordinator:
                             child_id,
                             tenant_id=tenant_id,
                             user_id=user_id,
-                            cancellation=cancellation,
-                            parent_job_id=job_id,
-                            parent_lease_owner=worker_id,
-                            parent_lease_state=lease_state,
+                            lease=lease,
                         )
                     child_summaries.append(
                         self._child_agent_recovery_summary(child_id, child)
@@ -631,28 +622,13 @@ class FundHoldingCollectionCoordinator:
                         }
                     )
                 completed_child_ids.add(child_id)
-                if not self._persist_agent_recovery_children(
-                    job_id,
-                    child_summaries,
-                    cancellation=cancellation,
-                    lease_owner=worker_id,
-                    lease_state=lease_state,
-                ):
-                    self._cancel_agent_recovery(job_id, lease_owner=worker_id)
+                if not lease.persist_children(child_summaries):
+                    lease.cancel()
                     return
-            if self._agent_recovery_cancel_requested(
-                job_id,
-                cancellation,
-                lease_owner=worker_id,
-            ):
-                self._cancel_agent_recovery(job_id, lease_owner=worker_id)
+            if lease.cancel_requested():
+                lease.cancel()
                 return
-            if not self._maintain_agent_recovery_lease(
-                job_id,
-                worker_id,
-                cancellation=cancellation,
-                lease_state=lease_state,
-            ):
+            if not lease.maintain():
                 raise _FundAgentRecoveryLeaseLost()
             completed_at = self._collection_time()
             portfolio_state = self._portfolio_state_after_agent_recovery(job_id)
@@ -846,12 +822,8 @@ class FundHoldingCollectionCoordinator:
             return
         except Exception as exc:  # noqa: BLE001 - parent worker boundary
             record_runtime_failure("fund.recovery_worker", exc)
-            if self._agent_recovery_cancel_requested(
-                job_id,
-                cancellation,
-                lease_owner=worker_id,
-            ):
-                self._cancel_agent_recovery(job_id, lease_owner=worker_id)
+            if lease.cancel_requested():
+                lease.cancel()
                 return
             now = self._collection_time()
             with self.database.session() as session:
@@ -883,159 +855,6 @@ class FundHoldingCollectionCoordinator:
                 job.checkpoint_json = checkpoint
                 job.updated_at = now
 
-    def _persist_agent_recovery_children(
-        self,
-        job_id: str,
-        children: list[dict[str, Any]],
-        *,
-        cancellation: Event,
-        lease_owner: str,
-        lease_state: dict[str, datetime],
-    ) -> bool:
-        now = self._collection_time()
-        with self.database.session() as session:
-            job = fund_collection_jobs.lock_fund_job(session, job_id)
-            if job is None:
-                cancellation.set()
-                return False
-            checkpoint = dict(job.checkpoint_json or {})
-            recovery = dict(checkpoint.get("agent_recovery") or {})
-            if (
-                recovery.get("lease_owner") != lease_owner
-                or recovery.get("status") not in {"running", "cancelling"}
-                or fund_collection_leases.lease_expired(
-                    fund_collection_leases.parse_recovery_deadline(recovery.get("lease_until")),
-                    now=now,
-                )
-            ):
-                cancellation.set()
-                return False
-            if job.cancel_requested or recovery.get("status") == "cancelling":
-                cancellation.set()
-                return False
-            lease_until = now + fund_collection_leases.LEASE_DURATION
-            recovery.update(
-                {
-                    "children": children,
-                    "child_count": len(children),
-                    "attempted": sum(
-                        int(item.get("attempted") or 0) for item in children
-                    ),
-                    "succeeded": sum(
-                        int(item.get("succeeded") or 0) for item in children
-                    ),
-                    "failed": sum(int(item.get("failed") or 0) for item in children),
-                    "lease_until": iso(lease_until),
-                    "updated_at": iso(now),
-                }
-            )
-            checkpoint["agent_recovery"] = recovery
-            job.checkpoint_json = checkpoint
-            job.updated_at = now
-            lease_state["until"] = lease_until
-            return True
-
-    def _agent_recovery_cancel_requested(
-        self,
-        job_id: str,
-        cancellation: Event,
-        *,
-        lease_owner: str | None = None,
-    ) -> bool:
-        if cancellation.is_set():
-            return True
-        with self.database.session() as session:
-            job = session.get(MarketDataCollectionJob, job_id)
-            if job is None:
-                cancellation.set()
-                return True
-            recovery = dict(dict(job.checkpoint_json or {}).get("agent_recovery") or {})
-            cancelled = bool(
-                job.cancel_requested or recovery.get("status") == "cancelling"
-            )
-            lease_lost = bool(
-                lease_owner is not None
-                and (
-                    recovery.get("status") not in {"running", "cancelling"}
-                    or recovery.get("lease_owner") != lease_owner
-                    or fund_collection_leases.lease_expired(
-                        fund_collection_leases.parse_recovery_deadline(recovery.get("lease_until")),
-                        now=self._collection_time(),
-                    )
-                )
-            )
-        if cancelled or lease_lost:
-            cancellation.set()
-        return cancelled or lease_lost
-
-    def _renew_agent_recovery_lease(
-        self,
-        job_id: str,
-        lease_owner: str,
-        *,
-        cancellation: Event,
-    ) -> bool:
-        """Renew only the still-owned recovery wave (owner-token fencing)."""
-
-        if cancellation.is_set():
-            return False
-        now = self._collection_time()
-        with self.database.session() as session:
-            job = fund_collection_jobs.lock_fund_job(session, job_id)
-            if job is None or job.job_type != FUND_HOLDING_JOB_TYPE:
-                cancellation.set()
-                return False
-            checkpoint = dict(job.checkpoint_json or {})
-            recovery = dict(checkpoint.get("agent_recovery") or {})
-            if (
-                job.cancel_requested
-                or recovery.get("status") != "running"
-                or recovery.get("lease_owner") != lease_owner
-                or fund_collection_leases.lease_expired(
-                    fund_collection_leases.parse_recovery_deadline(recovery.get("lease_until")),
-                    now=now,
-                )
-            ):
-                cancellation.set()
-                return False
-            recovery["lease_until"] = iso(now + fund_collection_leases.LEASE_DURATION)
-            recovery["updated_at"] = iso(now)
-            checkpoint["agent_recovery"] = recovery
-            job.checkpoint_json = checkpoint
-            job.updated_at = now
-            return True
-
-    def _maintain_agent_recovery_lease(
-        self,
-        job_id: str,
-        lease_owner: str,
-        *,
-        cancellation: Event,
-        lease_state: dict[str, datetime],
-    ) -> bool:
-        """Tolerate transient DB errors only until the last known deadline."""
-
-        deadline = parse_freeze_time(
-            lease_state.get("until"),
-            fallback=self._collection_time(),
-        )
-        try:
-            renewed = self._renew_agent_recovery_lease(
-                job_id,
-                lease_owner,
-                cancellation=cancellation,
-            )
-        except (SQLAlchemyError, OSError, RuntimeError) as exc:  # The existing deadline fences transient storage failures.
-            record_runtime_failure("fund.recovery_lease", exc)
-            if self._collection_time() < deadline:
-                return True
-            cancellation.set()
-            return False
-        if not renewed:
-            return False
-        lease_state["until"] = self._collection_time() + fund_collection_leases.LEASE_DURATION
-        return True
-
     @staticmethod
     def _child_agent_recovery_summary(
         child_id: str,
@@ -1066,56 +885,13 @@ class FundHoldingCollectionCoordinator:
             return False
         return parse_freeze_time(completed_at, fallback=None) >= started_at
 
-    def _cancel_agent_recovery(
-        self,
-        job_id: str,
-        *,
-        lease_owner: str | None = None,
-    ) -> None:
-        now = self._collection_time()
-        with self.database.session() as session:
-            job = fund_collection_jobs.lock_fund_job(session, job_id)
-            if job is None or job.job_type != FUND_HOLDING_JOB_TYPE:
-                return
-            checkpoint = dict(job.checkpoint_json or {})
-            previous = dict(checkpoint.get("agent_recovery") or {})
-            if lease_owner is not None and (
-                previous.get("lease_owner") != lease_owner
-                or previous.get("status") not in {"running", "cancelling"}
-                or fund_collection_leases.lease_expired(
-                    fund_collection_leases.parse_recovery_deadline(previous.get("lease_until")),
-                    now=now,
-                )
-            ):
-                return
-            checkpoint.pop("publication_candidate", None)
-            checkpoint["agent_recovery"] = {
-                **previous,
-                "status": "cancelled",
-                "lease_owner": None,
-                "lease_until": None,
-                "completed_at": iso(now),
-                "message": "组合 Agent 缺口补采已取消；已落库 Snapshot 保持不变",
-            }
-            checkpoint["publication"] = {
-                "status": "blocked",
-                "error_code": "agent_recovery_cancelled",
-                "error_message": "组合补采已取消，可重新启动补采或重新采集后再冻结",
-                "updated_at": iso(now),
-            }
-            job.checkpoint_json = checkpoint
-            job.updated_at = now
-
     def _wait_for_child_agent_recovery(
         self,
         job_id: str,
         *,
         tenant_id: str,
         user_id: str,
-        cancellation: Event,
-        parent_job_id: str,
-        parent_lease_owner: str,
-        parent_lease_state: dict[str, datetime],
+        lease: fund_collection_leases.FundRecoveryLease,
         timeout_seconds: float = 7_200,
     ) -> dict[str, Any]:
         """Wait on durable child state instead of a process-local Future."""
@@ -1124,21 +900,16 @@ class FundHoldingCollectionCoordinator:
         renew_at = monotonic() + min(
             fund_collection_leases.RENEW_INTERVAL_SECONDS,
             max(
-                (parent_lease_state["until"] - self._collection_time()).total_seconds(),
+                (lease.until - self._collection_time()).total_seconds(),
                 0.0,
             ),
         )
         while True:
             if monotonic() >= renew_at:
-                if not self._maintain_agent_recovery_lease(
-                    parent_job_id,
-                    parent_lease_owner,
-                    cancellation=cancellation,
-                    lease_state=parent_lease_state,
-                ):
+                if not lease.maintain():
                     raise _FundAgentRecoveryLeaseLost()
                 remaining = max(
-                    (parent_lease_state["until"] - self._collection_time()).total_seconds(),
+                    (lease.until - self._collection_time()).total_seconds(),
                     0.0,
                 )
                 renew_at = monotonic() + min(
@@ -1162,7 +933,7 @@ class FundHoldingCollectionCoordinator:
                 )
             ):
                 self._resume_equity_agent_children([job_id])
-            if cancellation.wait(0.25):
+            if lease.cancellation.wait(0.25):
                 return child
             if monotonic() >= deadline:
                 raise TimeoutError("child agent recovery durable wait timed out")

@@ -2,20 +2,24 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from threading import Event
 from time import monotonic
-from typing import Literal
+from typing import Any, Literal
 
 from sqlalchemy.exc import SQLAlchemyError
 
 from research_system.common.failures import record_runtime_failure
-from research_system.common.timeutil import as_aware_utc
+from research_system.common.timeutil import as_aware_utc, timestamp_iso
 from research_system.market_data.collection_publication import parse_freeze_time
 from research_system.market_data.contracts import CollectionStatus
-from research_system.market_data.fund_collection_jobs import lock_fund_job
+from research_system.market_data.fund_collection_jobs import (
+    lock_fund_job,
+    parse_agent_recovery,
+    parse_fund_checkpoint,
+)
 from research_system.market_data.models import (
     MarketDataCollectionJob,
     MarketDataCollectionTask,
@@ -163,7 +167,11 @@ class FundCollectionLeases:
                     lease_deadline = self.collection_time() + LEASE_DURATION
                     renew_at = monotonic() + RENEW_INTERVAL_SECONDS
                     continue
-            except (SQLAlchemyError, OSError, RuntimeError) as exc:  # A transient storage failure may be retried within the existing lease.
+            except (
+                SQLAlchemyError,
+                OSError,
+                RuntimeError,
+            ) as exc:  # A transient storage failure may be retried within the existing lease.
                 record_runtime_failure("fund.heartbeat", exc)
                 if self.collection_time() >= lease_deadline:
                     lost.set()
@@ -175,3 +183,146 @@ class FundCollectionLeases:
                 continue
             lost.set()
             return
+
+
+@dataclass
+class FundRecoveryLease:
+    """A single recovery attempt owns its token, expiry and cancellation signal."""
+
+    database: StrategyDatabase
+    collection_time: Callable[[], datetime]
+    job_id: str
+    owner: str
+    cancellation: Event
+    until: datetime
+
+    def owns_recovery(self, recovery: Mapping[str, object], now: datetime) -> bool:
+        return (
+            recovery.get("lease_owner") == self.owner
+            and recovery.get("status") in {"running", "cancelling"}
+            and not lease_expired(parse_recovery_deadline(recovery.get("lease_until")), now=now)
+        )
+
+    def persist_children(self, children: Sequence[Mapping[str, Any]]) -> bool:
+        now = self.collection_time()
+        with self.database.session() as session:
+            job = lock_fund_job(session, self.job_id)
+            if job is None:
+                self.cancellation.set()
+                return False
+            checkpoint = parse_fund_checkpoint(job)
+            recovery = parse_agent_recovery(checkpoint)
+            if (
+                not self.owns_recovery(recovery, now)
+                or job.cancel_requested
+                or recovery.get("status") == "cancelling"
+            ):
+                self.cancellation.set()
+                return False
+            lease_until = now + LEASE_DURATION
+            recovery.update(
+                children=children,
+                child_count=len(children),
+                attempted=sum(int(item.get("attempted") or 0) for item in children),
+                succeeded=sum(int(item.get("succeeded") or 0) for item in children),
+                failed=sum(int(item.get("failed") or 0) for item in children),
+                lease_until=timestamp_iso(lease_until),
+                updated_at=timestamp_iso(now),
+            )
+            checkpoint["agent_recovery"] = recovery
+            job.checkpoint_json = checkpoint
+            job.updated_at = now
+            self.until = lease_until
+            return True
+
+    def cancel_requested(self) -> bool:
+        if self.cancellation.is_set():
+            return True
+        with self.database.session() as session:
+            job = session.get(MarketDataCollectionJob, self.job_id)
+            if job is None:
+                self.cancellation.set()
+                return True
+            recovery = parse_agent_recovery(parse_fund_checkpoint(job))
+            cancelled = job.cancel_requested or recovery.get("status") == "cancelling"
+            lease_lost = (
+                recovery.get("status") not in {"running", "cancelling"}
+                or recovery.get("lease_owner") != self.owner
+                or lease_expired(
+                    parse_recovery_deadline(recovery.get("lease_until")), now=self.collection_time()
+                )
+            )
+        if cancelled or lease_lost:
+            self.cancellation.set()
+        return cancelled or lease_lost
+
+    def renew(self) -> bool:
+        if self.cancellation.is_set():
+            return False
+        now = self.collection_time()
+        with self.database.session() as session:
+            job = lock_fund_job(session, self.job_id)
+            if job is None:
+                self.cancellation.set()
+                return False
+            checkpoint = parse_fund_checkpoint(job)
+            recovery = parse_agent_recovery(checkpoint)
+            if (
+                job.cancel_requested
+                or recovery.get("status") != "running"
+                or recovery.get("lease_owner") != self.owner
+                or lease_expired(parse_recovery_deadline(recovery.get("lease_until")), now=now)
+            ):
+                self.cancellation.set()
+                return False
+            recovery["lease_until"] = timestamp_iso(now + LEASE_DURATION)
+            recovery["updated_at"] = timestamp_iso(now)
+            checkpoint["agent_recovery"] = recovery
+            job.checkpoint_json = checkpoint
+            job.updated_at = now
+            return True
+
+    def maintain(self) -> bool:
+        """Allow transient database errors only within the last known lease."""
+        deadline = parse_freeze_time(self.until, fallback=self.collection_time())
+        try:
+            renewed = self.renew()
+        except (SQLAlchemyError, OSError, RuntimeError) as exc:
+            # Do not retry here. A later poll can renew before the durable deadline.
+            record_runtime_failure("fund.recovery_lease", exc)
+            if self.collection_time() < deadline:
+                return True
+            self.cancellation.set()
+            return False
+        if not renewed:
+            return False
+        self.until = self.collection_time() + LEASE_DURATION
+        return True
+
+    def cancel(self) -> None:
+        now = self.collection_time()
+        with self.database.session() as session:
+            job = lock_fund_job(session, self.job_id)
+            if job is None:
+                return
+            checkpoint = parse_fund_checkpoint(job)
+            previous = parse_agent_recovery(checkpoint)
+            if not self.owns_recovery(previous, now):
+                return
+            checkpoint.pop("publication_candidate", None)
+            checkpoint["agent_recovery"] = {
+                **previous,
+                "status": "cancelled",
+                "lease_owner": None,
+                "lease_until": None,
+                "completed_at": timestamp_iso(now),
+                "message": "组合 Agent 缺口补采已取消；已落库 Snapshot 保持不变",
+            }
+            checkpoint["publication"] = {
+                "status": "blocked",
+                "error_code": "agent_recovery_cancelled",
+                "error_message": "组合补采已取消，可重新启动补采或重新采集后再冻结",
+                "updated_at": timestamp_iso(now),
+            }
+            job.checkpoint_json = checkpoint
+            job.updated_at = now
