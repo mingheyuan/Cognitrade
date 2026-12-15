@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from datetime import date, datetime
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from sqlalchemy import CursorResult, select, update
 from sqlalchemy.exc import IntegrityError
@@ -365,3 +365,23 @@ def cancel_linked_active_children(
             },
             synchronize_session=False,
         )
+
+
+def parse_fund_checkpoint(job: MarketDataCollectionJob) -> dict[str, object]:
+    return dict(job.checkpoint_json or {})
+
+
+def parse_agent_recovery(checkpoint: Mapping[str, Any]) -> dict[str, object]:
+    return dict(checkpoint.get("agent_recovery") or {})
+
+
+def parse_recovery_children(checkpoint: Mapping[str, Any]) -> list[str]:
+    return [
+        str(child_id)
+        for child_id in list(checkpoint.get("child_job_ids") or [])
+        if str(child_id).strip()
+    ]
+
+
+def parse_publication_status(checkpoint: Mapping[str, Any]) -> object:
+    return dict(checkpoint.get("publication") or {}).get("status")

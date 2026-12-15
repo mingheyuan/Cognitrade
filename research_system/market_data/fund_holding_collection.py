@@ -33,6 +33,13 @@ from research_system.market_data.collection import (
     iso,
     market_scope,
 )
+from research_system.market_data.collection_controls import parse_retry_scope
+from research_system.market_data.fund_collection_controls import (
+    enqueue_fund_retry,
+    enqueue_recovery,
+    request_fund_cancellation,
+    select_fund_retry,
+)
 from research_system.market_data.collection_reuse import profile_dependencies_pending
 from research_system.market_data.collection_store import CollectionStore
 from research_system.market_data.fund_collection_jobs import (
@@ -56,7 +63,6 @@ from research_system.persistence.database import StrategyDatabase
 from research_system.runtime.event_store import record_runtime_failure, trace_collection
 from research_system.market_data.job_diagnostics import (
     fund_gap_dimensions,
-    fund_retryable_scope,
     project_fund_parent_status,
     summarize_fund_portfolio,
 )
@@ -288,185 +294,21 @@ class FundHoldingCollectionCoordinator:
         submit: bool = True,
     ) -> dict[str, Any]:
         with self._lock:
-            return self._retry_failed_locked(
-                job_id,
-                tenant_id=tenant_id,
-                user_id=user_id,
-                actor_id=actor_id,
-                symbols=symbols,
-                dimensions=dimensions,
-                submit=submit,
+            requested_symbols, requested_dimensions = parse_retry_scope(
+                symbols, dimensions, self.equity_collection.registry,
             )
-
-    def _retry_failed_locked(
-        self,
-        job_id: str,
-        *,
-        tenant_id: str,
-        user_id: str,
-        actor_id: str,
-        symbols: list[str] | None,
-        dimensions: list[str] | None,
-        submit: bool,
-    ) -> dict[str, Any]:
-        requested_symbols = list(
-            dict.fromkeys(
-                str(symbol or "").strip().upper()
-                for symbol in (symbols or [])
-                if str(symbol or "").strip()
-            )
-        )
-        requested_dimensions = list(
-            dict.fromkeys(
-                str(dimension or "").strip()
-                for dimension in (dimensions or [])
-                if str(dimension or "").strip()
-            )
-        )
-        scoped = bool(requested_symbols or requested_dimensions)
-        unknown_dimensions = set(requested_dimensions).difference(
-            self.equity_collection.registry.dimension_ids
-        )
-        if unknown_dimensions:
-            raise CollectionJobError(
-                "collection_retry_scope_invalid",
-                "重试范围包含未知维度：" + "、".join(sorted(unknown_dimensions)),
-                status_code=422,
-            )
-        with self.database.session() as session:
-            job = fund_collection_jobs.owned_parent_job(
-                session,
-                job_id,
-                tenant_id=tenant_id,
-                user_id=user_id,
-                lock=True,
-            )
-            checkpoint = dict(job.checkpoint_json or {})
-            if dict(checkpoint.get("publication") or {}).get("status") == "published":
-                raise CollectionJobError(
-                    "collection_retry_bundle_frozen",
-                    "组合 Bundle 已冻结；补采需要创建新的基金采集任务与修订版",
-                    status_code=409,
+            with self.database.session() as session:
+                job = fund_collection_jobs.owned_parent_job(
+                    session, job_id, tenant_id=tenant_id, user_id=user_id, lock=True,
                 )
-            if dict(checkpoint.get("agent_recovery") or {}).get("status") in {
-                "queued",
-                "running",
-                "cancelling",
-            }:
-                raise CollectionJobError(
-                    "collection_retry_recovery_running",
-                    "组合 Agent 补采尚未结束，不能同时重试采集槽",
-                    status_code=409,
+                retry = select_fund_retry(session, job, requested_symbols, requested_dimensions)
+                checkpoint = self.project_profile_dependency_gaps(
+                    session, job, retry.checkpoint, registry=self.equity_collection.registry,
                 )
-            if job.status in {
-                CollectionStatus.QUEUED.value,
-                CollectionStatus.RUNNING.value,
-            }:
-                raise CollectionJobError(
-                    "collection_retry_unavailable",
-                    "基金持仓扩展任务正在运行，不能重复提交重试",
-                    status_code=409,
-                )
-            if job.status not in {
-                CollectionStatus.SUCCEEDED.value,
-                CollectionStatus.FAILED.value,
-                CollectionStatus.PARTIAL.value,
-            }:
-                raise CollectionJobError(
-                    "collection_retry_unavailable",
-                    "基金持仓扩展任务当前状态不允许重试",
-                    status_code=409,
-                )
-            task = fund_collection_jobs.parent_task(session, job.id)
-            holdings = {
-                str(holding.get("symbol") or "").upper()
-                for holding in list(checkpoint.get("holdings") or [])
-                if str(holding.get("symbol") or "").strip()
-            }
-            selected_symbols = set(requested_symbols) if requested_symbols else holdings
-            unknown_symbols = selected_symbols.difference(holdings)
-            if unknown_symbols:
-                raise CollectionJobError(
-                    "collection_retry_scope_invalid",
-                    "重试范围包含非本基金持仓股票："
-                    + "、".join(sorted(unknown_symbols)),
-                    status_code=422,
-                )
-            child_ids = list(
-                session.scalars(
-                    select(MarketDataCollectionJob.id).where(
-                        MarketDataCollectionJob.parent_job_id == job.id,
-                        MarketDataCollectionJob.job_type.in_(
-                            EQUITY_COLLECTION_JOB_TYPES
-                        ),
-                    )
-                )
-            )
-            child_tasks = (
-                list(
-                    session.scalars(
-                        select(MarketDataCollectionTask).where(
-                            MarketDataCollectionTask.job_id.in_(child_ids)
-                        )
-                    )
-                )
-                if child_ids
-                else []
-            )
-            checkpoint = self.project_profile_dependency_gaps(session, job, checkpoint,
-                                                               registry=self.equity_collection.registry)
-            retry_scope = fund_retryable_scope(
-                checkpoint=checkpoint,
-                child_tasks=child_tasks,
-                symbols=selected_symbols,
-                dimensions=requested_dimensions,
-            )
-            if not retry_scope:
-                raise CollectionJobError(
-                    "collection_retry_unavailable",
-                    (
-                        "所选股票当前没有可手动重试的 UZI 数据缺口"
-                        if scoped
-                        else "基金持仓扩展任务当前没有可重试的 UZI 数据缺口"
-                    ),
-                    status_code=409,
-                )
-            # A scoped retry is an acquisition range, not the whole remaining
-            # gap set. Preserve the last exact projection while its candidate
-            # is invalidated, including slots that cannot be retried.
-            checkpoint["child_missing_by_symbol"] = fund_gap_dimensions(checkpoint, child_tasks=child_tasks)
-            checkpoint["retry_scope_by_symbol"] = retry_scope
-            checkpoint.pop("publication_candidate", None)
-            previous_recovery = dict(checkpoint.get("agent_recovery") or {})
-            if previous_recovery:
-                checkpoint["agent_recovery"] = {
-                    **previous_recovery,
-                    "status": "superseded_by_retry",
-                    "message": "新一轮 provider 重试已启动，旧组合 Agent 结论不再作为冻结依据",
-                }
-            checkpoint["publication"] = {
-                "status": "blocked",
-                "error_code": "collection_retry_pending",
-                "error_message": "重试完成并重新计算组合候选前不能冻结",
-                "updated_at": iso(self._collection_time()),
-            }
-            job.checkpoint_json = checkpoint
-            now = self._collection_time()
-            task.status = CollectionStatus.QUEUED.value
-            task.retryable = True
-            task.next_retry_at = None
-            task.lease_owner = None
-            task.lease_until = None
-            task.updated_at = now
-            job.status = CollectionStatus.QUEUED.value
-            job.cancel_requested = False
-            job.error_summary = None
-            job.completed_at = None
-            job.requested_by = actor_id
-            job.updated_at = now
-        if submit:
-            self.submit(job_id)
-        return self.get_job(job_id, tenant_id=tenant_id, user_id=user_id)
+                enqueue_fund_retry(job, retry, checkpoint, actor_id, self._collection_time)
+            if submit:
+                self.submit(job_id)
+            return self.get_job(job_id, tenant_id=tenant_id, user_id=user_id)
 
     def get_job(self, job_id: str, *, tenant_id: str, user_id: str) -> dict[str, Any]:
         with self.database.session() as session:
@@ -515,88 +357,15 @@ class FundHoldingCollectionCoordinator:
         actor_id: str,
     ) -> dict[str, Any]:
         with self._lock:
-            return self._start_agent_recovery_locked(
-                job_id,
-                tenant_id=tenant_id,
-                user_id=user_id,
-                actor_id=actor_id,
+            with self.database.session() as session:
+                job = fund_collection_jobs.owned_parent_job(
+                    session, job_id, tenant_id=tenant_id, user_id=user_id, lock=True,
+                )
+                child_ids = enqueue_recovery(job, actor_id, self._collection_time)
+            self._submit_agent_recovery(
+                job_id, tenant_id=tenant_id, user_id=user_id, actor_id=actor_id, child_ids=child_ids,
             )
-
-    def _start_agent_recovery_locked(
-        self,
-        job_id: str,
-        *,
-        tenant_id: str,
-        user_id: str,
-        actor_id: str,
-    ) -> dict[str, Any]:
-        with self.database.session() as session:
-            job = fund_collection_jobs.owned_parent_job(
-                session,
-                job_id,
-                tenant_id=tenant_id,
-                user_id=user_id,
-                lock=True,
-            )
-            if job.status not in {
-                CollectionStatus.SUCCEEDED.value,
-                CollectionStatus.PARTIAL.value,
-                CollectionStatus.FAILED.value,
-            }:
-                raise CollectionJobError(
-                    "agent_recovery_not_ready",
-                    "基金持仓与子股票采集尚未结束，不能启动 Agent 补采",
-                    status_code=409,
-                )
-            checkpoint = dict(job.checkpoint_json or {})
-            if dict(checkpoint.get("publication") or {}).get("status") == "published":
-                raise CollectionJobError(
-                    "agent_recovery_bundle_frozen",
-                    "组合 Bundle 已冻结；如需补采请创建新的采集任务",
-                    status_code=409,
-                )
-            child_ids = [
-                str(child_id)
-                for child_id in list(checkpoint.get("child_job_ids") or [])
-                if str(child_id).strip()
-            ]
-            if not child_ids:
-                raise CollectionJobError(
-                    "agent_recovery_children_missing",
-                    "基金任务尚未形成前十大持仓股票采集任务",
-                    status_code=409,
-                )
-            recovery = dict(checkpoint.get("agent_recovery") or {})
-            if recovery.get("status") not in {"queued", "running", "cancelling"}:
-                now = self._collection_time()
-                checkpoint.pop("publication_candidate", None)
-                checkpoint["publication"] = {
-                    "status": "blocked",
-                    "error_code": "agent_recovery_pending",
-                    "error_message": "前十大持仓 Agent 补采完成前不能冻结",
-                    "updated_at": iso(now),
-                }
-                checkpoint["agent_recovery"] = {
-                    "status": "queued",
-                    "lease_owner": None,
-                    "lease_until": None,
-                    "requested_at": iso(now),
-                    "requested_by": actor_id,
-                    "attempted": 0,
-                    "succeeded": 0,
-                    "failed": 0,
-                    "message": "等待逐只执行 UZI Agent 缺口补采",
-                }
-                job.checkpoint_json = checkpoint
-                job.updated_at = now
-        self._submit_agent_recovery(
-            job_id,
-            tenant_id=tenant_id,
-            user_id=user_id,
-            actor_id=actor_id,
-            child_ids=child_ids,
-        )
-        return self.get_job(job_id, tenant_id=tenant_id, user_id=user_id)
+            return self.get_job(job_id, tenant_id=tenant_id, user_id=user_id)
 
     def _submit_agent_recovery(
         self,
@@ -613,16 +382,11 @@ class FundHoldingCollectionCoordinator:
                 return
             with self.database.session() as session:
                 job = session.get(MarketDataCollectionJob, job_id)
-                recovery = (
-                    dict(dict(job.checkpoint_json or {}).get("agent_recovery") or {})
-                    if job is not None
-                    else {}
-                )
-                if (
-                    job is None
-                    or job.job_type != FUND_HOLDING_JOB_TYPE
-                    or recovery.get("status") != "queued"
-                ):
+                if job is None:
+                    return
+                checkpoint = fund_collection_jobs.parse_fund_checkpoint(job)
+                recovery = fund_collection_jobs.parse_agent_recovery(checkpoint)
+                if job.job_type != FUND_HOLDING_JOB_TYPE or recovery.get("status") != "queued":
                     return
             cancellation = self._cancellations.setdefault(job_id, Event())
             cancellation.clear()
@@ -674,67 +438,14 @@ class FundHoldingCollectionCoordinator:
         user_id: str,
         actor_id: str,
     ) -> dict[str, Any]:
-        cancelling_recovery = False
-        child_ids: list[str] = []
         with self._lock:
             with self.database.session() as session:
                 job = fund_collection_jobs.owned_parent_job(
-                    session,
-                    job_id,
-                    tenant_id=tenant_id,
-                    user_id=user_id,
-                    lock=True,
+                    session, job_id, tenant_id=tenant_id, user_id=user_id, lock=True,
                 )
-                checkpoint = dict(job.checkpoint_json or {})
-                recovery = dict(checkpoint.get("agent_recovery") or {})
-                if recovery.get("status") in {"queued", "running"}:
-                    now = self._collection_time()
-                    recovery.update(
-                        {
-                            "status": "cancelling",
-                            "cancel_requested_at": iso(now),
-                            "message": "正在取消组合 Agent 缺口补采",
-                        }
-                    )
-                    checkpoint["agent_recovery"] = recovery
-                    job.checkpoint_json = checkpoint
-                    job.updated_at = now
-                    cancelling_recovery = True
-                    child_ids = [
-                        str(child_id)
-                        for child_id in list(checkpoint.get("child_job_ids") or [])
-                        if str(child_id).strip()
-                    ]
-                if (
-                    job.status
-                    in {
-                        CollectionStatus.SUCCEEDED.value,
-                        CollectionStatus.FAILED.value,
-                        CollectionStatus.PARTIAL.value,
-                        CollectionStatus.CANCELLED.value,
-                    }
-                    and not cancelling_recovery
-                ):
+                child_ids = request_fund_cancellation(session, job, self._collection_time)
+                if child_ids is None:
                     return self._job_payload(session, job)
-                if not cancelling_recovery:
-                    child_ids = list(
-                        session.scalars(
-                            select(MarketDataCollectionJob.id).where(
-                                MarketDataCollectionJob.parent_job_id == job.id,
-                                MarketDataCollectionJob.job_type.in_(
-                                    EQUITY_COLLECTION_JOB_TYPES
-                                ),
-                                MarketDataCollectionJob.status.in_(
-                                    (
-                                        CollectionStatus.QUEUED.value,
-                                        CollectionStatus.RUNNING.value,
-                                    )
-                                ),
-                            )
-                        )
-                    )
-                    job.cancel_requested = True
-                    job.updated_at = self._collection_time()
             # Final success is persisted under the same lock, so setting this
             # event linearizes cancellation ahead of any later completion.
             self._cancellations.setdefault(job_id, Event()).set()
@@ -749,11 +460,11 @@ class FundHoldingCollectionCoordinator:
                         user_id=user_id,
                         actor_id=actor_id,
                     )
-                except CollectionJobError:
+                except CollectionJobError as exc:
                     # The child may have reached a terminal state between the
                     # ownership query and propagation; parent cancellation is
                     # still authoritative.
-                    continue
+                    record_runtime_failure("fund.cancel_child", exc)
         with self._lock, self.database.session() as session:
             fund_collection_jobs.cancel_linked_active_children(
                 session,

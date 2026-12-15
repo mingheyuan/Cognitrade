@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, TypedDict
+from typing import TypedDict
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -73,21 +73,6 @@ def locked_fund_jobs(
             yield job
 
 
-def parse_recovery_checkpoint(
-    job: MarketDataCollectionJob,
-) -> tuple[dict[str, object], dict[str, object]]:
-    checkpoint = dict(job.checkpoint_json or {})
-    return checkpoint, dict(checkpoint.get("agent_recovery") or {})
-
-
-def parse_recovery_children(checkpoint: Mapping[str, Any]) -> list[str]:
-    return [
-        str(child_id)
-        for child_id in list(checkpoint.get("child_job_ids") or [])
-        if str(child_id).strip()
-    ]
-
-
 def finalize_cancelled_parent(
     session: Session,
     job: MarketDataCollectionJob,
@@ -97,7 +82,8 @@ def finalize_cancelled_parent(
 ) -> None:
     task = fund_collection_jobs.parent_task(session, job.id)
     session.refresh(task)
-    checkpoint, recovery = parse_recovery_checkpoint(job)
+    checkpoint = fund_collection_jobs.parse_fund_checkpoint(job)
+    recovery = fund_collection_jobs.parse_agent_recovery(checkpoint)
     if recovery.get("status") in {"queued", "running", "cancelling"}:
         recovery.update(
             {
@@ -193,10 +179,11 @@ def requeue_parent(
 
 
 def select_recovery(job: MarketDataCollectionJob, plan: FundResumePlan, now: datetime) -> None:
-    checkpoint, recovery = parse_recovery_checkpoint(job)
+    checkpoint = fund_collection_jobs.parse_fund_checkpoint(job)
+    recovery = fund_collection_jobs.parse_agent_recovery(checkpoint)
     status = recovery.get("status")
     if status == "cancelling":
-        child_ids = parse_recovery_children(checkpoint)
+        child_ids = fund_collection_jobs.parse_recovery_children(checkpoint)
         plan.child_ids.extend(child_ids)
         plan.cancellations.extend(
             ChildCancellation(
@@ -215,13 +202,13 @@ def select_recovery(job: MarketDataCollectionJob, plan: FundResumePlan, now: dat
             message="服务重启时完成组合 Agent 补采取消",
         )
     elif status in {"queued", "running"}:
-        if parse_publication_status(checkpoint) == "published":
+        if fund_collection_jobs.parse_publication_status(checkpoint) == "published":
             return
         if status == "running" and not lease_expired(
             parse_recovery_deadline(recovery.get("lease_until")), now=now
         ):
             return
-        child_ids = parse_recovery_children(checkpoint)
+        child_ids = fund_collection_jobs.parse_recovery_children(checkpoint)
         if not child_ids:
             recovery.update(
                 status="failed",
@@ -254,10 +241,6 @@ def select_recovery(job: MarketDataCollectionJob, plan: FundResumePlan, now: dat
     checkpoint["agent_recovery"] = recovery
     job.checkpoint_json = checkpoint
     job.updated_at = now
-
-
-def parse_publication_status(checkpoint: Mapping[str, Any]) -> object:
-    return dict(checkpoint.get("publication") or {}).get("status")
 
 
 def select_pending(session: Session, *, now: datetime, resume_subscription_jobs: bool) -> FundResumePlan:
