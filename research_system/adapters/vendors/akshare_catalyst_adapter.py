@@ -27,9 +27,9 @@ class AkShareCatalystAdapter:
 
     def get_symbol_research_reports(self, *, symbol: str, limit: int = 3,
                                     as_of_date: date | None = None) -> list[dict[str, Any]]:
-        from research_system.market_data.instruments import SecurityIdentityResolver
+        from research_system.contracts.instruments import StockIdentityResolver
 
-        code = SecurityIdentityResolver().resolve_stock(symbol).code
+        code = StockIdentityResolver().resolve_stock(symbol).code
         if as_of_date is not None:
             return self._historical_research_reports(code, as_of_date, limit=limit)
         report_df = call_with_retry(lambda: ak.stock_research_report_em(symbol=code), retries=2, delay_seconds=0.5)
