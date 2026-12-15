@@ -70,7 +70,6 @@ max-statements = 60
 "research_system/adapters/vendors/mcp_source_registry.py" = ["I001"]
 "research_system/adapters/vendors/moat_annual_report_policy.py" = ["C901"]
 "research_system/adapters/vendors/trap_signals_policy.py" = ["I001"]
-"research_system/adapters/vendors/tushare_commodity_adapter.py" = ["C901", "I001"]
 "research_system/adapters/vendors/tushare_context_adapter.py" = ["C901", "PLR0912", "PLR0915"]
 "research_system/adapters/vendors/tushare_dimension_router.py" = ["B023", "C420", "C901", "I001", "PLR0912", "PLR0915", "TRY201"]
 "research_system/adapters/vendors/tushare_foreign_equity_adapter.py" = ["C901", "FURB162", "I001", "PLR0912"]

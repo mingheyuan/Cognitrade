@@ -1,7 +1,7 @@
 from copy import deepcopy
 from datetime import date
 
-from research_system.adapters.vendors.tushare_commodity_adapter import (
+from research_system.adapters.tushare.commodity import (
     collect_commodity_dimension,
     fetch_weekly_inventory,
 )

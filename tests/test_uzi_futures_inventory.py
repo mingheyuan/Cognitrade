@@ -7,7 +7,7 @@ import pytest
 from research_system.adapters.vendors.uzi_futures_inventory import (
     complete_futures_inventory_result, parse_99qh_receipts,
 )
-from research_system.adapters.vendors.tushare_commodity_adapter import collect_commodity_dimension
+from research_system.adapters.tushare.commodity import collect_commodity_dimension
 from research_system.adapters.vendors.uzi_inventory_policy import normalize_futures_inventory_result
 
 TARGET = date(2026, 9, 24)

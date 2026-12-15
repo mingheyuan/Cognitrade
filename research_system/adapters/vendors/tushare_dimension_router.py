@@ -669,12 +669,12 @@ def collect_preferred_dimension(
                 from .tushare_text_adapter import collect_text_dimension
                 data = collect_text_dimension(dimension, query, code, dependencies=dependencies, historical=historical)
             elif dimension in {"8_materials", "9_futures"}:
-                from .tushare_commodity_adapter import collect_commodity_dimension
+                from ..tushare.commodity import collect_commodity_dimension
                 mat_cov: dict[str, Any] = {}
                 data = collect_commodity_dimension(dimension, query, code, dependencies=dependencies, historical=historical, _coverage_out=mat_cov)
                 materials_all_covered = bool(mat_cov.get("all_covered", False))
             elif dimension == "18_trap":
-                from .tushare_commodity_adapter import collect_trap_inputs
+                from ..tushare.commodity import collect_trap_inputs
                 data = collect_trap_inputs(query, code, dependencies=dependencies, historical=historical)
             else:
                 data = _core(dimension, code, token, endpoint, settings.tushare_request_timeout_seconds, source, target)

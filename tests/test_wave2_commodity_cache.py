@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import pandas as pd
 
-from research_system.adapters.vendors import tushare_commodity_adapter as commodity
+from research_system.adapters.tushare import commodity
 from research_system.adapters.vendors import uzi_material_cost_evidence as cost_ev
 from research_system.adapters.vendors.tushare_dimension_router import (
     DimensionQueries,

@@ -2,7 +2,7 @@ from datetime import date
 import unittest
 from unittest.mock import patch
 
-from research_system.adapters.vendors.tushare_commodity_adapter import (
+from research_system.adapters.tushare.commodity import (
     summarize_material_trends, collect_commodity_dimension, collect_trap_inputs,
 )
 

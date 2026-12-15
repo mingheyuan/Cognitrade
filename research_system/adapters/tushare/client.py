@@ -209,7 +209,7 @@ def create_tushare_client(
         normalized_token,
         endpoint=validate_tushare_endpoint(endpoint) if endpoint is not None else None,
         timeout=timeout,
-        source_id=source_id,
+        source_id = source_id,
     )
 
 
@@ -221,3 +221,28 @@ def market_cache_source(client: OfficialClient) -> str:
         # External SDK clients can lack the validated source ID of our own client.
         source = str(getattr(client, "source_id", "") or "unknown")
     return source
+
+
+def commodity_cache_source(client: object) -> str | None:
+    """Return the original source partition for clients that cache commodities."""
+    if isinstance(client, _TushareClient):
+        # The SDK dispatcher treated the former flag lookup as a truthy API method.
+        source_id = client.source_id
+    # Injected SDKs may opt into caching or expose the legacy public client type.
+    elif getattr(client, "enable_commodity_cache", False) or (
+        type(client).__name__ == "TuShareClient"
+        and type(client).__module__ == "research_system.adapters.vendors.tushare_client"
+    ):
+        source_id = str(getattr(client, "source_id", None) or "tushare")
+    else:
+        source_id = None
+    return source_id
+
+
+def inventory_provider(client: object) -> str:
+    if isinstance(client, _TushareClient):
+        source = client.source_id
+    else:
+        # A standalone row provider need not carry the SDK's source identifier.
+        source = getattr(client, "source_id", "tushare")
+    return source + "_futures"
