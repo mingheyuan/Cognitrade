@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import TypedDict, cast
 
@@ -208,6 +208,225 @@ def _plan_governance(
     )
 
 
+@dataclass
+class _GraphAssembly:
+    planner: CapabilityPlanner
+    manifest: DomainPackManifest
+    request: CapabilityPlanningRequest
+    inputs: dict[str, object]
+    method_catalog: dict[str, MethodDefinition]
+    selected_method_ids: list[str]
+    available: set[str]
+    available_refs: list[dict[str, object]]
+    required_outputs: list[str]
+    selected_by_type: dict[str, str] = field(init=False, default_factory=dict)
+    selected_by_subagent: dict[str, ExecutionNode] = field(init=False, default_factory=dict)
+    decisions: list[dict[str, object]] = field(init=False, default_factory=list)
+    resolving: set[str] = field(init=False, default_factory=set)
+
+    def build_nodes(self) -> list[ExecutionNode]:
+        for artifact_type in self.required_outputs:
+            self.resolve_artifact(artifact_type)
+        return [
+            ExecutionNode(
+                node_id="domain_task",
+                node_kind="compound",
+                capability=f"{self.manifest.domain_id}.task",
+                objective=self.request.objective,
+                expansion_policy="eager",
+                metadata={
+                    "domain_id": self.manifest.domain_id,
+                    "domain_version": self.manifest.version,
+                },
+            ),
+            *self.selected_by_subagent.values(),
+        ]
+
+    def resolve_artifact(self, artifact_type: str) -> str | None:
+        if artifact_type in self.available:
+            return None
+        if artifact_type in self.selected_by_type:
+            return self.selected_by_type[artifact_type]
+        if artifact_type in self.resolving:
+            raise CapabilityPlanningError(f"capability artifact cycle: {artifact_type}")
+        self.resolving.add(artifact_type)
+        try:
+            capability = self.select_producer(artifact_type)
+            existing = self.selected_by_subagent.get(capability.subagent_type)
+            if existing is not None:
+                for produced in capability.produces:
+                    self.selected_by_type.setdefault(produced.artifact_type, existing.node_id)
+                return existing.node_id
+
+            node = self.build_node(capability)
+            self.selected_by_subagent[capability.subagent_type] = node
+            for produced in capability.produces:
+                self.selected_by_type[produced.artifact_type] = node.node_id
+            return node.node_id
+        finally:
+            self.resolving.remove(artifact_type)
+
+    def select_producer(self, artifact_type: str) -> CapabilityDefinition:
+        request = self.request
+        candidates = self.planner._candidate_producers(
+            request=request,
+            artifact_type=artifact_type,
+        )
+        if not candidates:
+            raise CapabilityPlanningError(
+                f"no capability can produce required artifact: {artifact_type}"
+            )
+        capability = candidates[0]
+        self.decisions.append(
+            {
+                "artifact_type": artifact_type,
+                "selected_capability": capability.capability,
+                "selected_subagent_type": capability.subagent_type,
+                "candidates": [
+                    {
+                        "capability": item.capability,
+                        "subagent_type": item.subagent_type,
+                        "cost_class": item.cost_class,
+                        "latency_class": item.latency_class,
+                        "reliability": item.reliability,
+                        "preferred": item.capability in request.preferred_capabilities,
+                    }
+                    for item in candidates
+                ],
+                "reason": "selected by capability constraints, preference, cost, latency and reliability",
+            }
+        )
+        return capability
+
+    def bind_inputs(self, capability: CapabilityDefinition) -> tuple[list[str], list[ArtifactPort]]:
+        dependencies: list[str] = []
+        consumes: list[ArtifactPort] = []
+        for consumed in capability.consumes:
+            required_input = consumed.required or consumed.artifact_type in self.required_outputs
+            selector = dict(consumed.selector)
+            if required_input:
+                producer_node_id = self.resolve_artifact(consumed.artifact_type)
+                if producer_node_id and producer_node_id not in dependencies:
+                    dependencies.append(producer_node_id)
+                if producer_node_id:
+                    selector["producer_node_id"] = producer_node_id
+            consumes.append(
+                consumed.model_copy(
+                    update={
+                        "required": required_input,
+                        "selector": selector,
+                    },
+                    deep=True,
+                )
+            )
+        return dependencies, consumes
+
+    def build_node(self, capability: CapabilityDefinition) -> ExecutionNode:
+        dependencies, consumes = self.bind_inputs(capability)
+        request, manifest = self.request, self.manifest
+        node_id = self.planner._node_id(capability.subagent_type, self.selected_by_subagent)
+        return ExecutionNode(
+            node_id=node_id,
+            node_kind="subagent",
+            executor=capability.subagent_type,
+            capability=capability.capability,
+            parent_node_id="domain_task",
+            objective=capability.description or capability.capability,
+            inputs=dict(self.inputs),
+            input_artifact_ids=self.planner._select_available_artifact_ids(
+                capability.consumes,
+                self.available_refs,
+            ),
+            consumes=consumes,
+            produces=[port.model_copy(deep=True) for port in capability.produces],
+            depends_on=dependencies,
+            failure_mode=capability.failure_mode,
+            max_attempts=(
+                min(
+                    manifest.governance.max_retries_per_node,
+                    capability.max_retries,
+                )
+                + 1
+                if capability.max_retries is not None
+                else manifest.governance.max_retries_per_node + 1
+            ),
+            replayable=capability.replayable,
+            cache_scope=capability.cache_scope,
+            cache_key=":".join(
+                value
+                for value in (
+                    capability.capability,
+                    capability.capability_version,
+                    str(capability.methodology_version or ""),
+                    str(capability.policy_version or ""),
+                    str(request.metadata.get("research_profile") or ""),
+                )
+                if value
+            ),
+            idempotency_key=capability.idempotency_key_template,
+            parallel_safe=capability.parallel_safe,
+            max_concurrency=capability.max_concurrency,
+            tools=list(capability.tools),
+            permissions=list(capability.permissions),
+            estimated_tokens=capability.estimated_tokens,
+            estimated_cost=capability.estimated_cost,
+            side_effect_level=capability.side_effect_level,
+            metadata=self.node_metadata(capability),
+        )
+
+    def node_metadata(self, capability: CapabilityDefinition) -> dict[str, object]:
+        manifest, request = self.manifest, self.request
+        methods = []
+        if any(output.artifact_type in self.required_outputs for output in capability.produces):
+            methods = [
+                method
+                for method in self.method_catalog.values()
+                if method.capability == capability.capability
+                and (not self.selected_method_ids or method.method_id in self.selected_method_ids)
+            ]
+        return {
+            "domain_id": manifest.domain_id,
+            "domain_version": manifest.version,
+            "tools": list(capability.tools),
+            "permissions": list(capability.permissions),
+            "cost_class": capability.cost_class,
+            "latency_class": capability.latency_class,
+            "reliability": capability.reliability,
+            "side_effect_level": capability.side_effect_level,
+            "requires_llm": capability.requires_llm,
+            "implementation": capability.implementation,
+            "max_retries": capability.max_retries,
+            "timeout_seconds": capability.timeout_seconds,
+            "capability_version": capability.capability_version,
+            "freshness_ttl_seconds": capability.freshness_ttl_seconds,
+            "data_period_policy": dict(capability.data_period_policy),
+            "methodology_version": capability.methodology_version,
+            "policy_version": capability.policy_version,
+            "research_profile": request.metadata.get("research_profile"),
+            "method_contracts": [
+                {
+                    "method_id": method.method_id,
+                    "version": method.version,
+                    "required_inputs": [
+                        item.model_dump(mode="json") for item in method.required_inputs
+                    ],
+                    "required_gate_ids": list(method.required_gate_ids),
+                    "allowed_quality_statuses": list(method.allowed_quality_statuses),
+                    "result_equivalence": dict(method.result_equivalence),
+                }
+                for method in methods
+            ],
+            "method_input_requirements": [
+                requirement.model_dump(mode="json")
+                for method in methods
+                for requirement in method.required_inputs
+            ],
+            "method_gate_ids": list(
+                dict.fromkeys(gate_id for method in methods for gate_id in method.required_gate_ids)
+            ),
+        }
+
+
 class CapabilityPlanner:
     def __init__(self, registry: DomainPackRegistry) -> None:
         self.registry = registry
@@ -302,218 +521,28 @@ class CapabilityPlanner:
         available = set(request.available_artifact_types)
         available_refs = [dict(ref) for ref in request.available_artifact_refs]
         required_outputs = self._required_artifact_types(manifest, request)
-        selected_by_type: dict[str, str] = {}
-        selected_by_subagent: dict[str, ExecutionNode] = {}
-        selection_decisions: list[dict[str, object]] = []
-        resolving: set[str] = set()
-
-        def resolve_artifact(artifact_type: str) -> str | None:
-            if artifact_type in available:
-                return None
-            if artifact_type in selected_by_type:
-                return selected_by_type[artifact_type]
-            if artifact_type in resolving:
-                raise CapabilityPlanningError(f"capability artifact cycle: {artifact_type}")
-            resolving.add(artifact_type)
-            try:
-                candidates = self._candidate_producers(
-                    request=request,
-                    artifact_type=artifact_type,
-                )
-                if not candidates:
-                    raise CapabilityPlanningError(
-                        f"no capability can produce required artifact: {artifact_type}"
-                    )
-                capability = candidates[0]
-                selection_decisions.append(
-                    {
-                        "artifact_type": artifact_type,
-                        "selected_capability": capability.capability,
-                        "selected_subagent_type": capability.subagent_type,
-                        "candidates": [
-                            {
-                                "capability": item.capability,
-                                "subagent_type": item.subagent_type,
-                                "cost_class": item.cost_class,
-                                "latency_class": item.latency_class,
-                                "reliability": item.reliability,
-                                "preferred": item.capability in set(request.preferred_capabilities),
-                            }
-                            for item in candidates
-                        ],
-                        "reason": "selected by capability constraints, preference, cost, latency and reliability",
-                    }
-                )
-                existing = selected_by_subagent.get(capability.subagent_type)
-                if existing is not None:
-                    for produced in capability.produces:
-                        selected_by_type.setdefault(produced.artifact_type, existing.node_id)
-                    return existing.node_id
-
-                dependencies: list[str] = []
-                consumes: list[ArtifactPort] = []
-                for consumed in capability.consumes:
-                    required_input = consumed.required or consumed.artifact_type in required_outputs
-                    selector = dict(consumed.selector or {})
-                    if required_input:
-                        producer_node_id = resolve_artifact(consumed.artifact_type)
-                        if producer_node_id and producer_node_id not in dependencies:
-                            dependencies.append(producer_node_id)
-                        if producer_node_id:
-                            selector["producer_node_id"] = producer_node_id
-                    consumes.append(
-                        consumed.model_copy(
-                            update={
-                                "required": required_input,
-                                "selector": selector,
-                            },
-                            deep=True,
-                        )
-                    )
-                node_id = self._node_id(capability.subagent_type, selected_by_subagent)
-                node = ExecutionNode(
-                    node_id=node_id,
-                    node_kind="subagent",
-                    executor=capability.subagent_type,
-                    capability=capability.capability,
-                    parent_node_id="domain_task",
-                    objective=capability.description or capability.capability,
-                    inputs=dict(profile.inputs),
-                    input_artifact_ids=self._select_available_artifact_ids(
-                        capability.consumes,
-                        available_refs,
-                    ),
-                    consumes=consumes,
-                    produces=[port.model_copy(deep=True) for port in capability.produces],
-                    depends_on=dependencies,
-                    failure_mode=capability.failure_mode,
-                    max_attempts=(
-                        min(
-                            manifest.governance.max_retries_per_node,
-                            capability.max_retries,
-                        )
-                        + 1
-                        if capability.max_retries is not None
-                        else manifest.governance.max_retries_per_node + 1
-                    ),
-                    replayable=capability.replayable,
-                    cache_scope=capability.cache_scope,
-                    cache_key=":".join(
-                        value
-                        for value in (
-                            capability.capability,
-                            capability.capability_version,
-                            str(capability.methodology_version or ""),
-                            str(capability.policy_version or ""),
-                            str(request.metadata.get("research_profile") or ""),
-                        )
-                        if value
-                    ),
-                    idempotency_key=capability.idempotency_key_template,
-                    parallel_safe=capability.parallel_safe,
-                    max_concurrency=capability.max_concurrency,
-                    tools=list(capability.tools),
-                    permissions=list(capability.permissions),
-                    estimated_tokens=capability.estimated_tokens,
-                    estimated_cost=capability.estimated_cost,
-                    side_effect_level=capability.side_effect_level,
-                    metadata={
-                        "domain_id": manifest.domain_id,
-                        "domain_version": manifest.version,
-                        "tools": list(capability.tools),
-                        "permissions": list(capability.permissions),
-                        "cost_class": capability.cost_class,
-                        "latency_class": capability.latency_class,
-                        "reliability": capability.reliability,
-                        "side_effect_level": capability.side_effect_level,
-                        "requires_llm": capability.requires_llm,
-                        "implementation": capability.implementation,
-                        "max_retries": capability.max_retries,
-                        "timeout_seconds": capability.timeout_seconds,
-                        "capability_version": capability.capability_version,
-                        "freshness_ttl_seconds": capability.freshness_ttl_seconds,
-                        "data_period_policy": dict(capability.data_period_policy),
-                        "methodology_version": capability.methodology_version,
-                        "policy_version": capability.policy_version,
-                        "research_profile": request.metadata.get("research_profile"),
-                        "method_contracts": [
-                            {
-                                "method_id": method.method_id,
-                                "version": method.version,
-                                "required_inputs": [
-                                    item.model_dump(mode="json")
-                                    for item in method.required_inputs
-                                ],
-                                "required_gate_ids": list(method.required_gate_ids),
-                                "allowed_quality_statuses": list(method.allowed_quality_statuses),
-                                "result_equivalence": dict(method.result_equivalence),
-                            }
-                            for method in method_catalog.values()
-                            if method.capability == capability.capability
-                            and (not selected_method_ids or method.method_id in selected_method_ids)
-                            and any(
-                                output.artifact_type in required_outputs
-                                for output in capability.produces
-                            )
-                        ],
-                        "method_input_requirements": [
-                            requirement.model_dump(mode="json")
-                            for method in method_catalog.values()
-                            if method.capability == capability.capability
-                            and (not selected_method_ids or method.method_id in selected_method_ids)
-                            and any(
-                                output.artifact_type in required_outputs
-                                for output in capability.produces
-                            )
-                            for requirement in method.required_inputs
-                        ],
-                        "method_gate_ids": list(
-                            dict.fromkeys(
-                                gate_id
-                                for method in method_catalog.values()
-                                if method.capability == capability.capability
-                                and (not selected_method_ids or method.method_id in selected_method_ids)
-                                and any(
-                                    output.artifact_type in required_outputs
-                                    for output in capability.produces
-                                )
-                                for gate_id in method.required_gate_ids
-                            )
-                        ),
-                    },
-                )
-                selected_by_subagent[capability.subagent_type] = node
-                for produced in capability.produces:
-                    selected_by_type[produced.artifact_type] = node_id
-                return node_id
-            finally:
-                resolving.remove(artifact_type)
-
-        for artifact_type in required_outputs:
-            resolve_artifact(artifact_type)
-
-        nodes = [
-            ExecutionNode(
-                node_id="domain_task",
-                node_kind="compound",
-                capability=f"{manifest.domain_id}.task",
-                objective=request.objective,
-                expansion_policy="eager",
-                metadata={
-                    "domain_id": manifest.domain_id,
-                    "domain_version": manifest.version,
-                },
-            ),
-            *selected_by_subagent.values(),
-        ]
+        assembly = _GraphAssembly(
+            planner=self,
+            manifest=manifest,
+            request=request,
+            inputs=profile.inputs,
+            method_catalog=method_catalog,
+            selected_method_ids=selected_method_ids,
+            available=available,
+            available_refs=available_refs,
+            required_outputs=required_outputs,
+        )
+        nodes = assembly.build_nodes()
         method_gate_ids = [
             str(gate_id).strip()
             for node in nodes
             if node.node_kind == "subagent"
-            for gate_id in list(node.metadata.get("method_gate_ids") or [])
+            for gate_id in node.metadata["method_gate_ids"]
             if str(gate_id).strip()
         ]
-        governance=_plan_governance(manifest,request,required_outputs,method_gate_ids,limits.timeout)
+        governance = _plan_governance(
+            manifest, request, required_outputs, method_gate_ids, limits.timeout
+        )
         return ExecutionGraph(
             domain_id=manifest.domain_id,
             objective=request.objective,
@@ -525,7 +554,7 @@ class CapabilityPlanner:
                 "available_artifact_types": sorted(available),
                 "required_artifact_types": required_outputs,
                 "planner": "capability_contract",
-                "capability_selections": selection_decisions,
+                "capability_selections": assembly.decisions,
                 "requested_research_profile": profile.explicit or None,
                 "selected_research_profile": limits.selected or None,
                 "deadline_policy": limits.deadline,
@@ -927,7 +956,7 @@ class CapabilityPlanner:
 
     @staticmethod
     def _select_available_artifact_ids(
-        consumes: list,
+        consumes: list[ArtifactPort],
         available_refs: list[dict[str, object]],
     ) -> list[str]:
         """Bind graph inputs to concrete Board Artifact IDs when available."""
@@ -947,13 +976,13 @@ class CapabilityPlanner:
         return selected
 
     @staticmethod
-    def _artifact_ref_matches_port(ref: dict[str, object], port) -> bool:
+    def _artifact_ref_matches_port(ref: dict[str, object], port: ArtifactPort) -> bool:
         if str(ref.get("artifact_type") or "") != str(port.artifact_type):
             return False
         schema_version = str(port.schema_version or "1")
         if str(ref.get("schema_version") or "1") != schema_version:
             return False
-        selector = dict(port.selector or {})
+        selector = port.selector
         for key, expected in selector.items():
             if key == "dimensions":
                 actual = str(ref.get("snapshot_type") or ref.get("dimension") or "")
