@@ -20,8 +20,8 @@ from research_system.market_data.dimension_contracts import (
     DimensionRegistry,
 )
 from research_system.market_data.models import MarketDataSubscription
+from research_system.persistence.database import StrategyDatabase
 from research_system.runtime.event_store import record_runtime_failure
-from research_system.strategies.database import StrategyDatabase
 
 
 class SubscriptionError(RuntimeError):

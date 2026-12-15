@@ -13,7 +13,7 @@ from typing import Any, Sequence
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError, SQLAlchemyError
 
-from research_system.strategies.database import StrategyDatabase
+from research_system.persistence.database import StrategyDatabase
 from research_system.runtime.event_store import record_runtime_failure
 
 

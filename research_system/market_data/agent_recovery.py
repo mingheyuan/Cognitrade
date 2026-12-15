@@ -39,6 +39,7 @@ from research_system.market_data.repository import MarketDataRepository
 from research_system.market_data.research_collection import recover_research_documents
 from research_system.market_data.resolver import SnapshotResolver
 from research_system.market_data.uzi_adapter import UziSnapshotAdapter
+from research_system.persistence.database import StrategyDatabase
 from research_system.runtime.domain_packs.finance import finance
 from research_system.runtime.domain_packs.providers import (
     Cancellation,
@@ -46,7 +47,6 @@ from research_system.runtime.domain_packs.providers import (
 )
 from research_system.runtime.event_store import record_runtime_failure
 from research_system.runtime.platform.settings import Settings
-from research_system.strategies.database import StrategyDatabase
 
 if TYPE_CHECKING:
     from research_system.market_data.research_archive import ResearchDocumentStore

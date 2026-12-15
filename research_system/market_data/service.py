@@ -90,9 +90,9 @@ from research_system.market_data.subscriptions import (
     MarketDataSubscriptionService,
     SubscriptionError,
 )
+from research_system.persistence.database import StrategyDatabase
 from research_system.runtime.platform.settings import Settings
 from research_system.market_data.trading_calendar import trading_dates
-from research_system.strategies.database import StrategyDatabase
 
 
 FUND_MULTIDAY_MAX_TRADING_DAYS_MISSING_OR_STALE = 20

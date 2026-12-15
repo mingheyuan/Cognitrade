@@ -39,6 +39,7 @@ from research_system.market_data.contracts import (
 )
 from research_system.market_data.dimension_contracts import DimensionRegistry
 from research_system.market_data.ingestion import SnapshotIngestionService
+from research_system.persistence.database import StrategyDatabase
 from research_system.runtime.event_store import record_runtime_failure, trace_collection
 from research_system.market_data.job_diagnostics import (
     fund_gap_dimensions,
@@ -60,7 +61,6 @@ from research_system.market_data.research_collection import (
 from research_system.market_data.resolver import SnapshotResolver
 from research_system.runtime.core.id_utils import generate_ulid
 from research_system.runtime.domain_packs.finance import finance
-from research_system.strategies.database import StrategyDatabase
 
 from research_system.common.timeutil import utc_now
 

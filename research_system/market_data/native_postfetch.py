@@ -27,8 +27,8 @@ from research_system.market_data.models import (
     MarketDataSnapshot,
 )
 from research_system.market_data.research_archive import ResearchDocumentStore
+from research_system.persistence.database import StrategyDatabase
 from research_system.runtime.domain_packs.finance import finance
-from research_system.strategies.database import StrategyDatabase
 
 _postfetch = finance.postfetch
 VERSION = _postfetch.VERSION

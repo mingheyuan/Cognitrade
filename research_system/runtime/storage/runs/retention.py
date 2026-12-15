@@ -7,10 +7,10 @@ from pathlib import Path
 from sqlalchemy import inspect, select
 from sqlalchemy.exc import SQLAlchemyError
 
+from research_system.persistence.database import StrategyDatabase, resolve_database_url
+from research_system.persistence.strategy_models import ArtifactObjectRef
 from research_system.runtime.event_store import record_runtime_failure
 from research_system.runtime.platform.settings import Settings
-from research_system.strategies.database import StrategyDatabase, resolve_database_url
-from research_system.strategies.models import ArtifactObjectRef
 
 
 class RunRetentionService:
