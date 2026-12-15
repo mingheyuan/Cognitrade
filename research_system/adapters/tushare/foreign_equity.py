@@ -14,6 +14,7 @@ from time import monotonic
 from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, cast
 from zoneinfo import ZoneInfo
 
+from research_system.adapters.tushare.observations import has_data
 from research_system.adapters.tushare.queries import (
     QUERY_ERRORS,
     Rows,
@@ -22,10 +23,7 @@ from research_system.adapters.tushare.queries import (
 )
 from research_system.adapters.vendors.market_router import MarketRouter
 from research_system.adapters.vendors.provider_execution import safe_provider_error_type
-from research_system.adapters.vendors.tushare_dimension_router import (
-    DimensionQueries,
-    has_data,
-)
+from research_system.adapters.vendors.tushare_dimension_router import DimensionQueries
 from research_system.adapters.vendors.uzi_kline_projection import native_kline_data
 from research_system.common.numbers import (
     to_float,

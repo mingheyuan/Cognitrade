@@ -47,7 +47,7 @@ def rebind_macro_preferred_receipt(receipt, *, symbol: str):
 def complete_macro_source_fallback(receipt, *, basic, as_of_date, exchange_timezone,
                                    settings, deadline_at, cancellation):
     """TuShare first, then the native DDGS lane, including historical jobs."""
-    from research_system.adapters.vendors.tushare_dimension_router import has_data
+    from research_system.adapters.tushare.observations import has_data
     from research_system.market_data.native_macro import acquire_search_macro
 
     data = (receipt.get("result") or {}).get("data") or {}

@@ -7,7 +7,6 @@ caller enriches them from the remaining providers without replacing prior data.
 from __future__ import annotations
 
 import logging
-import math
 import re
 from collections import Counter
 from datetime import date, datetime, timedelta
@@ -16,6 +15,13 @@ from time import monotonic
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from research_system.adapters.tushare import observations
+from research_system.adapters.tushare.observations import (
+    compact_date,
+    merge_dimension_fields,
+    observation_paths,
+    select_visible_rows,
+)
 from research_system.adapters.tushare.queries import QUERY_ERRORS, record_query_failure
 from research_system.adapters.vendors.provider_execution import safe_provider_error_type
 from research_system.adapters.vendors.tushare_client import create_tushare_client
@@ -25,6 +31,8 @@ from research_system.configuration import Settings
 from research_system.common.numbers import scaled_float, to_float
 
 from research_system.common.timeutil import parse_date_prefix_iso
+
+has_data = observations.has_data
 
 _LOGGER = logging.getLogger(__name__)
 _FAILURES = count(1)
@@ -41,65 +49,6 @@ SUPPORTED_DIMENSIONS = {
     "14_moat": "moat", "15_events": "events", "17_sentiment": "sentiment",
     "18_trap": "trap", "19_contests": "contests", "similar_stocks": "similar_stocks",
 }
-
-
-def has_data(value: Any) -> bool:
-    from research_system.contracts.native_fields import native_empty_value
-
-    # Source selection must agree with native validation: a preferred "—" or
-    # "N/A" must not prevent an actual value from a lower-priority source.
-    return not native_empty_value(value) and (
-        not isinstance(value, float) or math.isfinite(value)
-    )
-
-
-def merge_dimension_fields(primary: dict, secondary: dict) -> dict:
-    from .provider_execution import observation_conflicts
-    if observation_conflicts(primary, secondary):
-        return dict(primary)
-    from research_system.adapters.tushare.margin import select_margin_observation
-    primary, secondary = select_margin_observation(primary, secondary)
-    from .holder_count_history import select_holder_observation
-    primary, secondary = select_holder_observation(primary, secondary)
-    from .institutional_query_budget import select_institutional_observation
-    primary, secondary = select_institutional_observation(primary, secondary)
-    from .main_fund_flow import select_main_flow_observation
-    primary, secondary = select_main_flow_observation(primary, secondary)
-    result = dict(primary)
-    for key, value in secondary.items():
-        if isinstance(result.get(key), dict) and isinstance(value, dict):
-            result[key] = merge_dimension_fields(result[key], value)
-        elif not has_data(result.get(key)) and has_data(value):
-            result[key] = value
-    return result
-
-
-def _paths(data: dict, prefix: str = ""):
-    for key, value in data.items():
-        path = f"{prefix}.{key}" if prefix else key
-        if isinstance(value, dict):
-            yield from _paths(value, path)
-        elif has_data(value):
-            yield path
-
-
-def compact_date(value) -> str:
-    return str(value or "").replace("-", "")[:8]
-
-
-def select_visible_rows(rows: list[dict], cutoff: date, date_field: str, *, published=False) -> list[dict]:
-    end = cutoff.strftime("%Y%m%d")
-    result = []
-    for row in rows:
-        point = compact_date(row.get(date_field))
-        if len(point) != 8 or point > end:
-            continue
-        if published:
-            announced = max(compact_date(row.get("f_ann_date")), compact_date(row.get("ann_date")))
-            if len(announced) != 8 or announced > end:
-                continue
-        result.append(row)
-    return result
 
 
 class DimensionQueries:
@@ -768,7 +717,7 @@ def collect_preferred_dimension(
                 for path in list(field_sources):
                     if path.split(".")[0] in group:
                         del field_sources[path]
-            before = set(_paths(merged))
+            before = set(observation_paths(merged))
             merged = merge_dimension_fields(merged, data)
             if (
                 dimension == "11_governance"
@@ -776,7 +725,7 @@ def collect_preferred_dimension(
                 and "insider_trades_1y" not in merged
             ):
                 merged["insider_trades_1y"] = []
-            for path in set(_paths(merged)) - before:
+            for path in set(observation_paths(merged)) - before:
                 from .provider_execution import find_field_provenance
                 detail = find_field_provenance(provenance, path)
                 if isinstance(detail, dict):

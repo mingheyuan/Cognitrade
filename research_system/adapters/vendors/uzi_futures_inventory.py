@@ -119,7 +119,7 @@ def complete_futures_inventory_result(result, *, as_of_date=None, deadline=None,
                 "reason": updated["data"]["inventory_status"]["reason"]}
     # This prevents a slow native price fallback after all three native fields
     # have already been acquired; metadata alone does not establish coverage.
-    from .tushare_dimension_router import has_data
+    from ..tushare.observations import has_data
     if all(has_data(updated["data"].get(field)) for field in ("linked_contract", "price_trend", "inventory")):
         updated["_pipeline"] = {**(updated.get("_pipeline") or {}), "quality": "complete"}
     return updated

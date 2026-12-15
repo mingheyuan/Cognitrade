@@ -314,7 +314,7 @@ def analyze_documents(catalog, documents, target):
 
 
 def complete_cninfo(data, field_sources, *, ticker, target, trace):
-    from .tushare_dimension_router import has_data
+    from ..tushare.observations import has_data
     from .uzi_request_timeout import remaining_request_budget
 
     if has_data(data.get("chairman_turnover")):

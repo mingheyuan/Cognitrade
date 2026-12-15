@@ -412,7 +412,7 @@ def fetch_weekly_inventory(q: CommodityQuery, product: str, exchange: str) -> di
 def _price_series(
     q: CommodityQuery, contract: _Candidate, start: str, end: str, limit: int
 ) -> list[_Point]:
-    from research_system.adapters.vendors.tushare_dimension_router import (
+    from research_system.adapters.tushare.observations import (
         select_visible_rows,
     )
 
@@ -430,7 +430,7 @@ def _price_series(
         if row.get("ts_code") == contract.continuous:
             close = to_positive_float(row.get("close"))
             if close is not None:
-                prices[row["trade_date"]] = close
+                prices[cast(str, row["trade_date"])] = close
     return [
         {
             "date": parse_date_prefix_iso(day),
@@ -446,7 +446,7 @@ def _price_series(
 def _contract_mapping(
     q: CommodityQuery, contract: _Candidate, start: str, end: str
 ) -> dict[str, object]:
-    from research_system.adapters.vendors.tushare_dimension_router import (
+    from research_system.adapters.tushare.observations import (
         select_visible_rows,
     )
 
@@ -465,7 +465,7 @@ def _contract_mapping(
         "origin_type": "derived",
     }
     if mapping:
-        result["daily_mapping"] = sorted(mapping, key=lambda r: r["trade_date"])
+        result["daily_mapping"] = sorted(mapping, key=lambda r: cast(str, r["trade_date"]))
     return result
 
 
@@ -599,7 +599,7 @@ def collect_trap_inputs(
     q: CommodityQuery, code: str, dependencies: SnapshotInputs = None, historical: bool = False
 ) -> dict[str, object]:
     """Supply facts to the original eight-signal scan without inventing verdicts."""
-    from research_system.adapters.vendors.tushare_dimension_router import (
+    from research_system.adapters.tushare.observations import (
         select_visible_rows,
     )
 

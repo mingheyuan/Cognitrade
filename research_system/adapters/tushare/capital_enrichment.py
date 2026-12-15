@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import Protocol, TypedDict, cast
 
+from research_system.adapters.tushare.observations import has_data
 from research_system.adapters.tushare.queries import (
     Rows,
     RowSource,
@@ -18,7 +19,6 @@ from research_system.adapters.vendors.institutional_query_budget import (
     institutional_query_budget,
     read_fund_period,
 )
-from research_system.adapters.vendors.tushare_dimension_router import has_data
 from research_system.common.numbers import to_float
 from research_system.common.timeutil import parse_calendar_key, parse_date_prefix_iso
 from research_system.contracts.providers import ProviderError

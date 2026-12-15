@@ -13,15 +13,15 @@ from typing import Protocol, TypedDict, cast
 
 from research_system.adapters.tushare.native_rules import native_similar_stocks
 from research_system.adapters.tushare.numeric import Row
+from research_system.adapters.tushare.observations import (
+    select_visible_rows,
+)
 from research_system.adapters.tushare.queries import Rows
 from research_system.adapters.tushare.research import enrich_chain, enrich_peers
 from research_system.adapters.tushare.text import (
     TextQueries,
     collect_macro_evidence,
     extract_text_context,
-)
-from research_system.adapters.vendors.tushare_dimension_router import (
-    select_visible_rows,
 )
 from research_system.common.numbers import scaled_float, to_float
 from research_system.common.timeutil import parse_date_prefix, parse_date_prefix_iso

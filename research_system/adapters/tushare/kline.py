@@ -7,10 +7,10 @@ from datetime import date, datetime, time, timedelta
 from typing import Protocol, cast
 from zoneinfo import ZoneInfo
 
-from research_system.adapters.tushare.queries import Rows, RowSource
-from research_system.adapters.vendors.tushare_dimension_router import (
+from research_system.adapters.tushare.observations import (
     select_visible_rows,
 )
+from research_system.adapters.tushare.queries import Rows, RowSource
 from research_system.common.numbers import scaled_float, to_float
 from research_system.common.timeutil import parse_date_prefix, parse_date_prefix_iso
 

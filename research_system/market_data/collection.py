@@ -3138,7 +3138,7 @@ class MarketDataCollectionCoordinator:
             if (normalized.get("controller_pledge_coverage") or {}).get("policy") != POLICY:
                 return False
             from research_system.adapters.vendors.chairman_disclosures import POLICY as CHAIRMAN_POLICY
-            from research_system.adapters.vendors.tushare_dimension_router import has_data
+            from research_system.adapters.tushare.observations import has_data
             if (not has_data(normalized.get("chairman_turnover"))
                     and normalized.get("chairman_source_policy") != CHAIRMAN_POLICY):
                 # An explicit new acquisition must try the added disclosure

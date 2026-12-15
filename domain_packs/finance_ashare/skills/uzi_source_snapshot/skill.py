@@ -261,7 +261,7 @@ class UziSourceSnapshotSkill:
                     "_source_trace": list(result.get("_source_trace") or []), **timing_extra}
         data = dict(result.get("data") or {})
         if self.snapshot_type == "valuation" and result.get("_valuation_source_policy"):
-            from research_system.adapters.vendors.tushare_dimension_router import has_data
+            from research_system.adapters.tushare.observations import has_data
             from research_system.adapters.vendors.uzi_valuation_sources import FIELDS
             # Keep the managed observation when CNInfo is the primary provider,
             # including an explicit gap if every source failed.

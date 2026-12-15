@@ -34,7 +34,7 @@ def visible_day(value, target):
 
 
 def complete(data):
-    from .tushare_dimension_router import has_data
+    from ..tushare.observations import has_data
     return all(has_data(data.get(key)) for key in FIELDS) and positive(data.get("industry_pe"))
 
 

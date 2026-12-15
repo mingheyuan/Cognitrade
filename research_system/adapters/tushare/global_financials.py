@@ -137,7 +137,7 @@ def _derive_annual_metrics(
 
 
 def _domestic_statements(query: DimensionQueries, symbol: str, start: str) -> list[_Statement]:
-    from research_system.adapters.vendors.tushare_dimension_router import (
+    from research_system.adapters.tushare.observations import (
         select_visible_rows,
     )
 
