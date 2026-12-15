@@ -6,18 +6,9 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Iterable
 
+from research_system.common.jsonl import append_jsonl, read_jsonl
 
-def append_jsonl(path: Path, item: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(item, ensure_ascii=True))
-        handle.write("\n")
-
-
-def read_jsonl(path: Path) -> list[dict]:
-    if not path.exists():
-        return []
-    return _read_jsonl_with_retry(path)
+__all__ = ["append_jsonl", "read_json", "read_jsonl", "write_json", "write_json_array"]
 
 
 def write_json(path: Path, item: dict, *, compact: bool = False) -> None:
@@ -87,22 +78,3 @@ def _read_text_with_retry(path: Path, retries: int = 5, delay_seconds: float = 0
     if last_error is not None:
         raise last_error
     return ""
-
-
-def _read_jsonl_with_retry(path: Path, retries: int = 5, delay_seconds: float = 0.05) -> list[dict]:
-    last_error: Exception | None = None
-    for attempt in range(retries):
-        try:
-            rows: list[dict] = []
-            with path.open("r", encoding="utf-8") as handle:
-                for line in handle:
-                    line = line.strip()
-                    if line:
-                        rows.append(json.loads(line))
-            return rows
-        except PermissionError as exc:
-            last_error = exc
-            time.sleep(delay_seconds * (attempt + 1))
-    if last_error is not None:
-        raise last_error
-    return []

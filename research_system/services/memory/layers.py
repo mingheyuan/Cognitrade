@@ -5,9 +5,9 @@ from pathlib import Path
 import re
 from typing import Any, Protocol
 
-from research_system.runtime.storage.jsonl import append_jsonl, read_jsonl
+from research_system.common.jsonl import append_jsonl, read_jsonl
 from research_system.schemas.memory import MemoryEvaluation, MemoryLayer, MemoryRecord, MemoryScope, utc_now
-from research_system.runtime.event_store import record_runtime_failure
+from research_system.common.failures import record_runtime_failure
 
 
 class MemoryPromotionError(RuntimeError):

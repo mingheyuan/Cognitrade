@@ -1,43 +1,25 @@
 from __future__ import annotations
 
-from collections import Counter
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
 import hashlib
 import json
-import logging
 import os
 import sys
 from pathlib import Path
 from threading import RLock
 from time import monotonic
-from traceback import walk_tb
 from typing import Any, Iterator
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
+from research_system.common.failures import record_runtime_failure
 from research_system.runtime.storage.jsonl import append_jsonl
 
 
 _LOCK_GUARD = RLock()
 _EVENT_LOCKS: dict[Path, RLock] = {}
-_FAILURE_COUNTS: Counter[str] = Counter()
-_LOGGER = logging.getLogger(__name__)
-
-
-def record_runtime_failure(operation: str, error: BaseException) -> None:
-    """Log a process-local count and stack without prompts, URLs or raw provider errors."""
-    with _LOCK_GUARD:
-        _FAILURE_COUNTS[operation] += 1
-        count = _FAILURE_COUNTS[operation]
-    frames = " -> ".join(
-        f"{frame.f_code.co_name}:{line}" for frame, line in walk_tb(error.__traceback__)
-    )
-    _LOGGER.error(
-        "%s failed type=%s count=%d frames=%s",
-        operation, type(error).__name__, count, frames, stacklevel=2,
-    )
 
 
 def append_canonical_event(path: Path, event: dict) -> dict:

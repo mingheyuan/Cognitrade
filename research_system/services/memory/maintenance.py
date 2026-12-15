@@ -3,7 +3,7 @@ from __future__ import annotations
 from threading import Event, Thread
 from typing import Any
 
-from research_system.runtime.event_store import record_runtime_failure
+from research_system.common.failures import record_runtime_failure
 
 
 class MemoryExpirationScheduler:
