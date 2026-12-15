@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from typing import Any
 
 from research_system.market_data.historical import (
@@ -30,6 +31,50 @@ _LEGACY_HISTORICAL_PROVIDER_GAP_CODES = {
 }
 
 
+_TIMEOUT = ("source_timeout", "acquisition", "数据源超时")
+_UNAVAILABLE = ("source_unavailable", "acquisition", "数据源未返回")
+_EVIDENCE_MARKERS = ("grade c evidence", "no a/b evidence", "evidence record", "evidence from")
+_QUERY_MARKERS = ("query proof", "query_window", "required source", "查询证明")
+
+
+def _failure_label(
+    code: str,
+    reason: str,
+    message: str,
+    *,
+    source_failed: bool,
+    source_timed_out: bool,
+    missing_dependency: bool,
+    raw_data_present: bool,
+) -> tuple[str, str, str]:
+    # A saved response may be an error envelope or an older usable snapshot.
+    # Aggregate acquisition failure takes precedence over optional source errors.
+    if source_failed:
+        return _TIMEOUT if source_timed_out else _UNAVAILABLE
+    if reason in {
+        "moat_basic_dependency_missing", "moat_archive_dependency_missing",
+        "macro_basic_dependency_missing", "macro_archive_dependency_missing",
+    } or (reason.startswith(("moat_", "macro_")) and missing_dependency):
+        return "missing_dependency", "derivation", "历史派生依赖缺失 · 补齐依赖后可定向重试"
+    if reason == "normalization_or_derivation_missing":
+        return reason, "normalization", "历史字段派生尚未完成"
+    if reason == "bounded_archive_gap":
+        return reason, "acquisition", "历史候选记录不足 · 非来源故障"
+    if code == "historical_partial" and raw_data_present:
+        return "partial_available", "acquisition", "UZI 核心可用 · 可选字段缺失"
+    if code == "strict_contract_gap" and raw_data_present:
+        return "audit_only", "audit", "UZI 可用 · 扩展审计提示"
+    if source_timed_out:
+        return _TIMEOUT
+    if any(marker in message for marker in _EVIDENCE_MARKERS):
+        return "evidence_gap", "audit", "UZI 可用 · 证据审计提示"
+    if any(marker in message for marker in _QUERY_MARKERS):
+        return "query_proof_gap", "audit", "UZI 可用 · 查询审计提示"
+    if raw_data_present:
+        return "normalization_gap", "normalization", "UZI 可用 · 字段审计提示"
+    return _UNAVAILABLE
+
+
 def classify_collection_failure(
     *,
     error_code: str | None,
@@ -49,7 +94,7 @@ def classify_collection_failure(
     message = str(error_message or "").strip()
     lowered = message.lower()
     provider = str(provider_status or "").strip().lower()
-    metric_values = dict(metrics or {})
+    metric_values = dict(metrics) if metrics else {}
     raw_data_present = bool(metric_values.get("raw_data_present"))
     reason = str(metric_values.get("reason_code") or code).strip().lower()
     outcome = str(metric_values.get("collection_outcome") or "").strip().lower()
@@ -76,76 +121,13 @@ def classify_collection_failure(
         or any("timeout" in value for value in (code, provider))
     )
 
-    # A saved raw response can be an error envelope or an older usable snapshot.
-    # Neither can turn this request's explicit acquisition failure into an audit
-    # hint. Inspect the aggregate result, not optional failures in source_trace.
-    if source_failed:
-        kind, stage, label = (
-            ("source_timeout", "acquisition", "数据源超时")
-            if source_timed_out
-            else ("source_unavailable", "acquisition", "数据源未返回")
-        )
-    elif reason in {
-        "moat_basic_dependency_missing", "moat_archive_dependency_missing",
-        "macro_basic_dependency_missing", "macro_archive_dependency_missing",
-    } or (
-        reason.startswith(("moat_", "macro_")) and metric_values.get("missing_dependency") is True
-    ):
-        kind, stage, label = (
-            "missing_dependency", "derivation",
-            "历史派生依赖缺失 · 补齐依赖后可定向重试",
-        )
-    elif reason == "normalization_or_derivation_missing":
-        kind, stage, label = (
-            "normalization_or_derivation_missing",
-            "normalization",
-            "历史字段派生尚未完成",
-        )
-    elif reason == "bounded_archive_gap":
-        kind, stage, label = (
-            "bounded_archive_gap",
-            "acquisition",
-            "历史候选记录不足 · 非来源故障",
-        )
-    elif code == "historical_partial" and raw_data_present:
-        kind, stage, label = (
-            "partial_available",
-            "acquisition",
-            "UZI 核心可用 · 可选字段缺失",
-        )
-    elif code == "strict_contract_gap" and raw_data_present:
-        kind, stage, label = "audit_only", "audit", "UZI 可用 · 扩展审计提示"
-    elif source_timed_out:
-        kind, stage, label = "source_timeout", "acquisition", "数据源超时"
-    elif any(
-        marker in lowered
-        for marker in (
-            "grade c evidence",
-            "no a/b evidence",
-            "evidence record",
-            "evidence from",
-        )
-    ):
-        kind, stage, label = "evidence_gap", "audit", "UZI 可用 · 证据审计提示"
-    elif any(
-        marker in lowered
-        for marker in (
-            "query proof",
-            "query_window",
-            "required source",
-            "查询证明",
-        )
-    ):
-        kind, stage, label = "query_proof_gap", "audit", "UZI 可用 · 查询审计提示"
-    elif raw_data_present:
-        kind, stage, label = (
-            "normalization_gap",
-            "normalization",
-            "UZI 可用 · 字段审计提示",
-        )
-    else:
-        kind, stage, label = "source_unavailable", "acquisition", "数据源未返回"
-
+    kind, stage, label = _failure_label(
+        code, reason, lowered,
+        source_failed=source_failed,
+        source_timed_out=source_timed_out,
+        missing_dependency=metric_values.get("missing_dependency") is True,
+        raw_data_present=raw_data_present,
+    )
     return {
         "failure_kind": kind,
         "failure_stage": stage,
@@ -279,106 +261,92 @@ def summarize_tasks(tasks: Iterable[Any]) -> dict[str, Any]:
     }
 
 
-def _candidate_gap_dimensions(
-    checkpoint: Mapping[str, Any],
-) -> tuple[bool, dict[str, list[str]]]:
+@dataclass
+class _FundCandidate:
+    authoritative: bool
+    symbols: set[str]
+    gaps: dict[str, list[str]]
+    items: dict[str, dict[str, str]]
+
+
+def _parse_proposal_gaps(
+    proposal: Mapping[str, Any], items: list[Mapping[str, Any]],
+) -> list[str]:
+    # Native disclosure omits some unsuccessful acquisitions from missing_dimensions.
+    dimensions = _parse_dimensions(proposal.get("missing_dimensions"))
+    dimensions.extend(
+        str(item.get("dimension") or "")
+        for item in items
+        if str(item.get("status") or "").lower() == "data_gap"
+        and str(item.get("dimension") or "").strip()
+    )
+    return dimensions
+
+
+def _parse_candidate(checkpoint: Mapping[str, Any]) -> _FundCandidate:
     candidate = checkpoint.get("publication_candidate")
     if not isinstance(candidate, Mapping):
-        return False, {}
-
-    gaps: dict[str, list[str]] = {}
-    candidate_has_gap_shape = (
-        "bundles" in candidate or "missing_dimensions" in candidate
+        return _FundCandidate(False, set(), {}, {})
+    parsed = _FundCandidate(
+        "bundles" in candidate or "missing_dimensions" in candidate, set(), {}, {},
     )
     for proposal in list(candidate.get("bundles") or candidate.get("scopes") or []):
         if not isinstance(proposal, Mapping):
             continue
-        if str(proposal.get("asset_role") or "").lower() == "fund":
-            continue
+        role = proposal.get("asset_role")
         symbol = str(proposal.get("symbol") or "").strip().upper()
-        if not symbol:
+        # Legacy item selection compares the original role, disclosure folds case.
+        if role == "fund":
             continue
-        dimensions = [
-            str(dimension)
-            for dimension in list(proposal.get("missing_dimensions") or [])
-            if str(dimension).strip()
-        ]
-        # Native missing_dimensions describes report-input disclosure. It is
-        # not the full set of unsuccessful acquisitions in the same candidate.
-        dimensions.extend(
-            [
-                str(item.get("dimension") or "")
-                for item in list(proposal.get("items") or [])
-                if isinstance(item, Mapping)
-                and str(item.get("status") or "").lower() == "data_gap"
-                and str(item.get("dimension") or "").strip()
-            ]
-        )
-        if dimensions:
-            gaps[symbol] = list(dict.fromkeys(dimensions))
-
+        items = [item for item in proposal.get("items") or [] if isinstance(item, Mapping)]
+        if proposal.get("symbol"):
+            parsed.symbols.add(symbol)
+        if "items" in proposal:
+            parsed.items[symbol] = {
+                str(item.get("dimension") or ""): str(item.get("status") or "").lower()
+                for item in items if item.get("dimension")
+            }
+        if symbol and str(role or "").lower() != "fund":
+            dimensions = _parse_proposal_gaps(proposal, items)
+            if dimensions:
+                parsed.gaps[symbol] = dimensions
     for raw_slot in list(candidate.get("missing_dimensions") or []):
         slot = str(raw_slot or "").strip()
-        if ":" not in slot:
-            continue
-        symbol, dimension = slot.rsplit(":", 1)
-        symbol = symbol.strip().upper()
-        dimension = dimension.strip()
-        if symbol and dimension:
-            gaps.setdefault(symbol, []).append(dimension)
-    return candidate_has_gap_shape, {
-        symbol: list(dict.fromkeys(dimensions))
-        for symbol, dimensions in gaps.items()
-        if dimensions
-    }
+        if ":" in slot:
+            symbol, dimension = slot.rsplit(":", 1)
+            symbol = symbol.strip().upper()
+            dimension = dimension.strip()
+            if symbol and dimension:
+                parsed.gaps.setdefault(symbol, []).append(dimension)
+    return parsed
 
 
-def _checkpoint_fund_gap_dimensions(
-    checkpoint: Mapping[str, Any],
-) -> dict[str, list[str]]:
-    """Return candidate acquisition gaps, including native disclosure gaps.
+def _parse_dimensions(values: Iterable[object] | None) -> list[str]:
+    if not values:
+        return []
+    return [str(item) for item in values if str(item).strip()]
 
-    A publication candidate is authoritative even when every gap is safe to
-    disclose.  Older checkpoints used ``child_missing_by_symbol`` only for
-    report-blocking gaps and therefore made report-ready portfolios look
-    strictly complete.  The fallbacks keep active and pre-candidate jobs
-    observable without changing persisted history.
-    """
 
-    candidate_known, candidate_gaps = _candidate_gap_dimensions(checkpoint)
-    if candidate_known:
-        return candidate_gaps
-
-    retry_scope = {
-        str(symbol).strip().upper(): [
-            str(dimension)
-            for dimension in list(dimensions or [])
-            if str(dimension).strip()
-        ]
-        for symbol, dimensions in dict(
-            checkpoint.get("retry_scope_by_symbol") or {}
-        ).items()
-        if str(symbol).strip()
-    }
-    missing_by_symbol = {
-        str(symbol).strip().upper(): [
-            str(item) for item in list(dimensions or []) if str(item).strip()
-        ]
-        for symbol, dimensions in dict(
-            checkpoint.get("child_missing_by_symbol") or {}
-        ).items()
-        if str(symbol).strip()
-    }
-    if missing_by_symbol:
-        return missing_by_symbol
-    if retry_scope:
-        return retry_scope
+def _parse_scope(raw: Mapping[str, Iterable[object]] | None) -> dict[str, list[str]]:
+    if not raw:
+        return {}
     return {
-        str(holding.get("symbol") or "").strip().upper(): [
-            str(item)
-            for item in list(holding.get("missing_dimensions") or [])
-            if str(item).strip()
-        ]
+        str(symbol).strip().upper(): _parse_dimensions(dimensions)
+        for symbol, dimensions in dict(raw).items()
+        if str(symbol).strip()
+    }
+
+
+def _parse_checkpoint_gaps(checkpoint: Mapping[str, Any], candidate: _FundCandidate) -> dict[str, list[str]]:
+    # Older checkpoints may have no candidate yet, or only report-blocking gaps.
+    if candidate.authoritative:
+        return candidate.gaps
+    retry_scope = _parse_scope(checkpoint.get("retry_scope_by_symbol"))
+    missing = _parse_scope(checkpoint.get("child_missing_by_symbol"))
+    if missing or retry_scope:
+        return missing or retry_scope
+    return {
+        str(holding.get("symbol") or "").strip().upper(): _parse_dimensions(holding["missing_dimensions"])
         for holding in list(checkpoint.get("holdings") or [])
         if isinstance(holding, Mapping)
         and str(holding.get("symbol") or "").strip()
@@ -386,11 +354,7 @@ def _checkpoint_fund_gap_dimensions(
     }
 
 
-def latest_fund_child_tasks(
-    *, checkpoint: Mapping[str, Any], child_tasks: Iterable[Any]
-) -> dict[tuple[str, str], Any]:
-    """Project every holding/dimension to its newest persisted child task."""
-
+def _parse_child_order(checkpoint: Mapping[str, Any]) -> dict[str, int]:
     child_ids = [
         str(child_id)
         for child_id in list(checkpoint.get("child_job_ids") or [])
@@ -404,7 +368,15 @@ def latest_fund_child_tasks(
         child_id = str(run.get("job_id") or "").strip()
         if child_id and child_id not in child_ids:
             child_ids.append(child_id)
-    child_order = {child_id: index for index, child_id in enumerate(child_ids)}
+    return {child_id: index for index, child_id in enumerate(child_ids)}
+
+
+def latest_fund_child_tasks(
+    *, checkpoint: Mapping[str, Any], child_tasks: Iterable[Any]
+) -> dict[tuple[str, str], Any]:
+    """Project every holding/dimension to its newest persisted child task."""
+
+    child_order = _parse_child_order(checkpoint)
     latest: dict[tuple[str, str], Any] = {}
     latest_order: dict[tuple[str, str], int] = {}
     for fallback_order, task in enumerate(child_tasks, start=len(child_order)):
@@ -423,23 +395,41 @@ def latest_fund_child_tasks(
     return latest
 
 
-def _candidate_item_statuses(
-    checkpoint: Mapping[str, Any],
-) -> dict[str, dict[str, str]]:
-    candidate = checkpoint.get("publication_candidate")
-    if not isinstance(candidate, Mapping):
-        return {}
-    return {
-        str(proposal.get("symbol") or "").strip().upper(): {
-            str(item.get("dimension") or ""): str(item.get("status") or "").lower()
-            for item in proposal.get("items") or []
-            if isinstance(item, Mapping) and item.get("dimension")
-        }
-        for proposal in candidate.get("bundles") or candidate.get("scopes") or []
-        if isinstance(proposal, Mapping)
-        and "items" in proposal
-        and proposal.get("asset_role") != "fund"
+@dataclass
+class _FundEvidence:
+    candidate: _FundCandidate
+    tasks: dict[tuple[str, str], object]
+    missing: dict[str, list[str]]
+    profile_gaps: Mapping[str, list[str]]
+
+
+def _parse_fund_evidence(checkpoint: Mapping[str, Any], tasks: Iterable[object]) -> _FundEvidence:
+    candidate = _parse_candidate(checkpoint)
+    latest = latest_fund_child_tasks(checkpoint=checkpoint, child_tasks=tasks)
+    gaps = {
+        symbol: [
+            dimension for dimension in dimensions
+            if candidate.items.get(symbol, {}).get(dimension) not in {"available", "verified_empty"}
+        ]
+        for symbol, dimensions in _parse_checkpoint_gaps(checkpoint, candidate).items()
     }
+    for (symbol, dimension), task in latest.items():
+        if (
+            candidate.items.get(symbol, {}).get(dimension) not in {"available", "verified_empty"}
+            and _status(task) == "failed"
+            and task_is_retryable(task)
+        ):
+            gaps.setdefault(symbol, []).append(dimension)
+    # A usable value produced against an obsolete profile is still stale.
+    profiles = dict(checkpoint.get("profile_dependency_gaps") or {})
+    for symbol, dimensions in profiles.items():
+        gaps.setdefault(symbol, []).extend(dimensions)
+    missing = {
+        symbol: list(dict.fromkeys(dimensions))
+        for symbol, dimensions in gaps.items()
+        if dimensions
+    }
+    return _FundEvidence(candidate, latest, missing, profiles)
 
 
 def fund_gap_dimensions(
@@ -454,35 +444,7 @@ def fund_gap_dimensions(
     refresh; neither that failure nor audit-only partials invalidate evidence.
     Latest real failures fill gaps only when no usable item is selected.
     """
-    candidate_items = _candidate_item_statuses(checkpoint)
-    gaps = {
-        symbol: [
-            dimension
-            for dimension in dimensions
-            if candidate_items.get(symbol, {}).get(dimension)
-            not in {"available", "verified_empty"}
-        ]
-        for symbol, dimensions in _checkpoint_fund_gap_dimensions(checkpoint).items()
-    }
-    latest = latest_fund_child_tasks(checkpoint=checkpoint, child_tasks=child_tasks)
-    for (symbol, dimension), task in latest.items():
-        if (
-            candidate_items.get(symbol, {}).get(dimension)
-            not in {"available", "verified_empty"}
-            and _status(task) == "failed"
-            and task_is_retryable(task)
-        ):
-            gaps.setdefault(symbol, []).append(dimension)
-    # A usable value produced against an obsolete profile is still stale.
-    # This projection is supplied by the coordinator from selected DB rows,
-    # not inferred from an error string or promoted to a native critical.
-    for symbol, dimensions in dict(checkpoint.get("profile_dependency_gaps") or {}).items():
-        gaps.setdefault(symbol, []).extend(dimensions)
-    return {
-        symbol: list(dict.fromkeys(dimensions))
-        for symbol, dimensions in gaps.items()
-        if dimensions
-    }
+    return _parse_fund_evidence(checkpoint, child_tasks).missing
 
 
 def fund_retryable_scope(
@@ -501,36 +463,38 @@ def fund_retryable_scope(
     missing implementation into an endless provider retry.
     """
 
-    child_tasks = list(child_tasks)
-    gap_dimensions = fund_gap_dimensions(checkpoint, child_tasks=child_tasks)
-    selected_symbols = {
-        str(symbol).strip().upper() for symbol in symbols or [] if str(symbol).strip()
+    evidence = _parse_fund_evidence(checkpoint, child_tasks)
+    selected_symbols = set() if symbols is None else {
+        str(symbol).strip().upper() for symbol in symbols if str(symbol).strip()
     }
-    selected_dimensions = {
-        str(dimension).strip()
-        for dimension in dimensions or []
-        if str(dimension).strip()
+    selected_dimensions = set() if dimensions is None else {
+        str(dimension).strip() for dimension in dimensions if str(dimension).strip()
     }
-    latest = latest_fund_child_tasks(checkpoint=checkpoint, child_tasks=child_tasks)
+    return _select_retries(evidence, selected_symbols, selected_dimensions)
+
+
+def _select_retries(
+    evidence: _FundEvidence, selected_symbols: set[str], selected_dimensions: set[str],
+) -> dict[str, list[str]]:
     scope: dict[str, list[str]] = {}
-    for symbol, gap_rows in gap_dimensions.items():
+    for symbol, gap_rows in evidence.missing.items():
         if selected_symbols and symbol not in selected_symbols:
             continue
         for dimension in gap_rows:
             if selected_dimensions and dimension not in selected_dimensions:
                 continue
-            task = latest.get((symbol, dimension))
-            profile_pending = dimension in (checkpoint.get("profile_dependency_gaps") or {}).get(symbol, [])
-            if (profile_pending and (task is None or _status(task) not in _ACTIVE_STATUSES)
-                and capability_for_dimension(dimension).can_reconstruct) or (task is not None and task_is_retryable(task)) or (
-                task is None and capability_for_dimension(dimension).can_reconstruct
-            ):
+            task = evidence.tasks.get((symbol, dimension))
+            stale = dimension in evidence.profile_gaps.get(symbol, [])
+            if task is None:
+                eligible = capability_for_dimension(dimension).can_reconstruct
+            else:
+                eligible = (
+                    stale and _status(task) not in _ACTIVE_STATUSES
+                    and capability_for_dimension(dimension).can_reconstruct
+                ) or task_is_retryable(task)
+            if eligible:
                 scope.setdefault(symbol, []).append(dimension)
-    return {
-        symbol: list(dict.fromkeys(dimensions))
-        for symbol, dimensions in sorted(scope.items())
-        if dimensions
-    }
+    return dict(sorted(scope.items()))
 
 
 def project_fund_parent_status(
@@ -555,6 +519,142 @@ def project_fund_parent_status(
     return normalized
 
 
+_SLOT_COUNTS = (
+    "ready_slots", "missing_slots", "retryable_slots", "blocked_slots",
+    "active_slots", "unassessed_slots", "degraded_slots",
+)
+
+
+def _latest_results(rows: Iterable[object]) -> dict[str, object]:
+    results: dict[str, object] = {}
+    for result in rows:
+        task_id = str(_value(result, "task_id", ""))
+        previous = results.get(task_id)
+        if previous is None or _attempt(result) >= _attempt(previous):
+            results[task_id] = result
+    return results
+
+
+@dataclass(frozen=True)
+class _SlotResult:
+    degraded: bool
+    positive: bool
+    gap: bool
+    has_snapshot: bool
+
+
+def _parse_slot_result(task: object, results: Mapping[str, object]) -> _SlotResult:
+    result = results.get(str(_value(task, "id", _value(task, "task_id", ""))))
+    if result is not None and _attempt(result) != _attempt(task):
+        result = None  # A previous attempt cannot settle the new one.
+    metrics = dict(_value(result, "metrics_json", {}) or {})
+    outcome = str(metrics.get("collection_outcome") or "")
+    degraded = (
+        bool(metrics.get("degraded"))
+        or _value(result, "provider_status") == "existing_degraded_resolution"
+        or outcome in {"unavailable", "retryable_failure"}
+    )
+    has_snapshot = bool(_value(result, "snapshot_id"))
+    positive = (
+        task is not None
+        and _status(task) in _SUCCESS_STATUSES | {"skipped"}
+        and result is not None
+        and has_snapshot
+        and not degraded
+        and (
+            _status(result) in _SUCCESS_STATUSES
+            or (_status(result) == "skipped" and outcome in {"available", "verified_empty"})
+        )
+    )
+    gap = result is not None and _status(result) in _GAP_STATUSES | {"degraded"}
+    return _SlotResult(degraded, positive, gap, has_snapshot)
+
+
+@dataclass
+class _PortfolioSlots:
+    evidence: _FundEvidence
+    results: Mapping[str, object]
+    retries: Mapping[str, list[str]]
+    configured: set[str]
+    dimension_count: int
+
+    def count_slot(
+        self, symbol: str, dimension: str, counts: Counter[str], relevant_tasks: list[object],
+    ) -> None:
+        evidence = self.evidence
+        candidate = evidence.candidate
+        selected = symbol in candidate.symbols
+        pending = dimension in evidence.profile_gaps.get(symbol, [])
+        task = evidence.tasks.get((symbol, dimension))
+        result = _parse_slot_result(task, self.results)
+        missing = dimension in evidence.missing.get(symbol, [])
+        if task is not None and _status(task) in _ACTIVE_STATUSES:
+            counts["active_slots"] += 1
+        elif selected and not missing:
+            # Only compact historical candidates can prove readiness by omission.
+            items = candidate.items.get(symbol)
+            ready = items is None or items.get(dimension) in {"available", "verified_empty"}
+            counts["ready_slots" if ready else "unassessed_slots"] += 1
+        elif task is None and not selected and not pending:
+            counts["unassessed_slots"] += 1
+        elif not selected and result.positive and not pending:
+            # A successful retry supersedes stale gaps in the absence of a candidate.
+            counts["ready_slots"] += 1
+        elif (
+            missing or result.degraded or result.gap
+            or (task is not None and _status(task) in _GAP_STATUSES)
+        ):
+            counts["missing_slots"] += 1
+            counts["degraded_slots"] += int(result.degraded or selected or result.has_snapshot)
+            if task is not None:
+                relevant_tasks.append(task)
+            retryable = dimension in self.retries.get(symbol, [])
+            counts["retryable_slots" if retryable else "blocked_slots"] += 1
+        else:
+            counts["unassessed_slots"] += 1
+
+    def count_holding(self, symbol: str, relevant_tasks: list[object]) -> dict[str, int]:
+        candidate = self.evidence.candidate
+        dimensions = self.configured or {
+            dimension for task_symbol, dimension in self.evidence.tasks if task_symbol == symbol
+        }
+        # Diagnostics keep the first sample message encountered per error code.
+        known = (
+            dimensions
+            | set(self.evidence.missing.get(symbol, []))
+            | set(candidate.items.get(symbol, {}))
+        )
+        counts: Counter[str] = Counter()
+        for dimension in known:
+            self.count_slot(symbol, dimension, counts, relevant_tasks)
+        remaining = max(0, self.dimension_count - len(known))
+        compact = symbol in candidate.symbols and symbol not in candidate.items
+        counts["ready_slots" if compact else "unassessed_slots"] += remaining
+        return {key: counts[key] for key in _SLOT_COUNTS}
+
+
+def _parse_wave(checkpoint: Mapping[str, Any]) -> tuple[int, list[str]]:
+    child_runs = list(checkpoint.get("child_runs") or [])
+    active = [run for run in child_runs if _status(run) in _ACTIVE_STATUSES]
+    runs = active or list(checkpoint.get("last_child_runs") or [])
+    records = [run for run in runs if isinstance(run, Mapping)]
+    child_ids = {str(run.get("job_id") or "") for run in records}
+    child_ids.discard("")
+    attempt = max((int(run.get("attempt") or 0) for run in records), default=0)
+    return attempt, sorted(child_ids)
+
+
+def _parse_holding_symbols(checkpoint: Mapping[str, Any], top_n: int) -> tuple[int, list[str]]:
+    holdings = list(checkpoint.get("holdings") or [])
+    total = max(top_n, int(checkpoint.get("child_total_count") or 0), len(holdings))
+    symbols = dict.fromkeys(
+        str(holding.get("symbol") or "").strip().upper()
+        for holding in holdings
+        if isinstance(holding, Mapping) and str(holding.get("symbol") or "").strip()
+    )
+    return total, list(symbols)
+
+
 def summarize_fund_portfolio(
     *,
     checkpoint: Mapping[str, Any],
@@ -572,178 +672,24 @@ def summarize_fund_portfolio(
     the task's ``succeeded`` status also includes reused degraded snapshots.
     Unknown and active slots are not confirmed UZI gaps or blocked failures.
     """
-    holdings = list(checkpoint.get("holdings") or [])
-    total_holdings = max(
-        top_n, int(checkpoint.get("child_total_count") or 0), len(holdings)
-    )
+    total_holdings, holding_symbols = _parse_holding_symbols(checkpoint, top_n)
     dimension_count = max(0, int(dimensions_per_holding))
-    all_child_tasks = list(child_tasks)
-    missing_by_symbol = fund_gap_dimensions(checkpoint, child_tasks=all_child_tasks)
-    retry_scope = fund_retryable_scope(checkpoint=checkpoint, child_tasks=all_child_tasks)
-    child_runs = list(checkpoint.get("child_runs") or [])
-    active_runs = [run for run in child_runs if _status(run) in _ACTIVE_STATUSES]
-    last_runs = active_runs or list(checkpoint.get("last_child_runs") or [])
-    current_child_ids = {
-        str(run.get("job_id") or "")
-        for run in last_runs
-        if isinstance(run, Mapping) and str(run.get("job_id") or "")
-    }
-    tasks_by_slot = latest_fund_child_tasks(
-        checkpoint=checkpoint,
-        child_tasks=all_child_tasks,
+    evidence = _parse_fund_evidence(checkpoint, child_tasks)
+    retry_scope = _select_retries(evidence, set(), set())
+    attempt, current_child_ids = _parse_wave(checkpoint)
+    projection = _PortfolioSlots(
+        evidence, _latest_results(child_results), retry_scope, set(dimension_ids), dimension_count,
     )
-    results_by_task: dict[str, Any] = {}
-    for result in child_results:
-        task_id = str(_value(result, "task_id", ""))
-        previous = results_by_task.get(task_id)
-        if previous is None or _attempt(result) >= _attempt(previous):
-            results_by_task[task_id] = result
-    candidate = checkpoint.get("publication_candidate") or {}
-    candidate_symbols = (
-        {
-            str(row.get("symbol") or "").strip().upper()
-            for row in list(candidate.get("bundles") or candidate.get("scopes") or [])
-            if isinstance(row, Mapping)
-            and row.get("asset_role") != "fund"
-            and row.get("symbol")
-        }
-        if isinstance(candidate, Mapping)
-        else set()
-    )
-    candidate_items = _candidate_item_statuses(checkpoint)
-    holding_symbols = list(
-        dict.fromkeys(
-            str(holding.get("symbol") or "").strip().upper()
-            for holding in holdings
-            if isinstance(holding, Mapping) and str(holding.get("symbol") or "").strip()
-        )
-    )
-    configured_dimensions = set(dimension_ids)
     by_holding = []
-    relevant_tasks: list[Any] = []
+    totals: Counter[str] = Counter()
+    relevant_tasks: list[object] = []
     for symbol in holding_symbols:
-        known_dimensions = (
-            (
-                configured_dimensions
-                or {
-                    dimension
-                    for task_symbol, dimension in tasks_by_slot
-                    if task_symbol == symbol
-                }
-            )
-            | set(missing_by_symbol.get(symbol, []))
-            | set(candidate_items.get(symbol, {}))
-        )
-        counts = Counter()
-        for dimension in known_dimensions:
-            profile_pending = dimension in (checkpoint.get("profile_dependency_gaps") or {}).get(symbol, [])
-            task = tasks_by_slot.get((symbol, dimension))
-            result = results_by_task.get(
-                str(_value(task, "id", _value(task, "task_id", "")))
-            )
-            if result is not None and _attempt(result) != _attempt(task):
-                result = None  # A previous attempt cannot settle the new one.
-            metrics = dict(_value(result, "metrics_json", {}) or {})
-            outcome = str(metrics.get("collection_outcome") or "")
-            degraded = (
-                bool(metrics.get("degraded"))
-                or _value(result, "provider_status") == "existing_degraded_resolution"
-                or outcome in {"unavailable", "retryable_failure"}
-            )
-            positive_result = bool(
-                task is not None
-                and _status(task) in _SUCCESS_STATUSES | {"skipped"}
-                and result is not None
-                and _value(result, "snapshot_id")
-                and not degraded
-                and (
-                    _status(result) in _SUCCESS_STATUSES
-                    or (
-                        _status(result) == "skipped"
-                        and outcome in {"available", "verified_empty"}
-                    )
-                )
-            )
-            if task is not None and _status(task) in _ACTIVE_STATUSES:
-                counts["active_slots"] += 1
-            elif symbol in candidate_symbols and dimension not in missing_by_symbol.get(
-                symbol, []
-            ):
-                # New/full candidates must supply an actual usable item.
-                # Preserve compatibility with legacy compact candidates that
-                # recorded only missing_dimensions and omitted items entirely.
-                if symbol not in candidate_items or candidate_items[symbol].get(
-                    dimension
-                ) in {"available", "verified_empty"}:
-                    counts["ready_slots"] += 1
-                else:
-                    counts["unassessed_slots"] += 1
-            elif task is None and symbol not in candidate_symbols and not profile_pending:
-                counts["unassessed_slots"] += 1
-            elif symbol not in candidate_symbols and positive_result and not profile_pending:
-                # A successful new result supersedes the pre-retry gap list;
-                # an actual native candidate still has the final say above.
-                counts["ready_slots"] += 1
-            elif (
-                dimension in missing_by_symbol.get(symbol, [])
-                or degraded
-                or (task is not None and _status(task) in _GAP_STATUSES)
-                or (
-                    result is not None
-                    and _status(result) in _GAP_STATUSES | {"degraded"}
-                )
-            ):
-                counts["missing_slots"] += 1
-                counts["degraded_slots"] += int(
-                    degraded
-                    or symbol in candidate_symbols
-                    or bool(_value(result, "snapshot_id"))
-                )
-                if task is not None:
-                    relevant_tasks.append(task)
-                counts[
-                    "retryable_slots"
-                    if dimension in retry_scope.get(symbol, [])
-                    else "blocked_slots"
-                ] += 1
-            else:
-                counts["unassessed_slots"] += 1
-        remaining = max(0, dimension_count - len(known_dimensions))
-        counts[
-            "ready_slots"
-            if symbol in candidate_symbols and symbol not in candidate_items
-            else "unassessed_slots"
-        ] += remaining
-        by_holding.append(
-            {
-                "symbol": symbol,
-                "total_slots": dimension_count,
-                **{
-                    key: counts[key]
-                    for key in (
-                        "ready_slots",
-                        "missing_slots",
-                        "retryable_slots",
-                        "blocked_slots",
-                        "active_slots",
-                        "unassessed_slots",
-                        "degraded_slots",
-                    )
-                },
-            }
-        )
+        row = projection.count_holding(symbol, relevant_tasks)
+        by_holding.append({"symbol": symbol, "total_slots": dimension_count, **row})
+        totals.update(row)
     total_slots = max(0, total_holdings * dimension_count)
-    totals = Counter()
-    for row in by_holding:
-        for key, value in row.items():
-            if key not in {"symbol", "total_slots"}:
-                totals[key] += value
     totals["unassessed_slots"] += (
         max(0, total_holdings - len(holding_symbols)) * dimension_count
-    )
-    attempt = max(
-        [int(run.get("attempt") or 0) for run in last_runs if isinstance(run, Mapping)]
-        or [0]
     )
     diagnostics = summarize_tasks(relevant_tasks)
     return {
@@ -754,21 +700,10 @@ def summarize_fund_portfolio(
         ),
         "dimensions_per_holding": dimension_count,
         "total_slots": total_slots,
-        **{
-            key: totals[key]
-            for key in (
-                "ready_slots",
-                "missing_slots",
-                "retryable_slots",
-                "blocked_slots",
-                "active_slots",
-                "unassessed_slots",
-                "degraded_slots",
-            )
-        },
+        **{key: totals[key] for key in _SLOT_COUNTS},
         "by_holding": by_holding,
         "attempt": attempt,
-        "current_child_job_ids": sorted(current_child_ids),
+        "current_child_job_ids": current_child_ids,
         "by_error_code": diagnostics["by_error_code"],
         "by_dimension": diagnostics["by_dimension"],
     }

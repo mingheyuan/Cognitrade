@@ -124,7 +124,6 @@ max-statements = 60
 "research_system/market_data/historical.py" = ["UP017"]
 "research_system/market_data/ingestion.py" = ["C901", "FURB162", "I001", "PLR0912", "PLR0915", "UP017"]
 "research_system/market_data/instruments.py" = ["C901"]
-"research_system/market_data/job_diagnostics.py" = ["C901", "PLR0912", "PLR0915"]
 "research_system/market_data/kline_price_evidence.py" = ["UP017"]
 "research_system/market_data/macro_derivation.py" = ["C901", "I001", "PLR0912", "PLR0915", "UP017"]
 "research_system/market_data/moat_derivation.py" = ["C901", "I001", "PLR0912", "PLR0915", "UP017"]
