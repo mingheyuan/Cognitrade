@@ -23,13 +23,13 @@ from research_system.market_data.models import (
 from research_system.market_data.native_projection import project_native_result
 from research_system.market_data.repository import MarketDataRepository
 from research_system.strategies.database import StrategyDatabase
+from tests.market_data.pit_fixtures import AS_OF, NOW, make_snapshot_input
 from tests.market_data.test_company_profile_revision import (
     persist,
     proposal_for,
     scope_for,
     seed,
 )
-from tests.market_data.test_pit_core import AS_OF, NOW, _input
 from tests.market_data.test_research_stage_wiring import stage as stage  # noqa: PLC0414
 
 
@@ -48,7 +48,7 @@ def state(tmp_path, monkeypatch):
     database.create_schema()
     with database.session() as session:
         seeded = seed(session, tmp_path, full=True)
-        old_peer = SnapshotIngestionService(seeded.repo).ingest(_input("4_peers"))
+        old_peer = SnapshotIngestionService(seeded.repo).ingest(make_snapshot_input("4_peers"))
         scope = scope_for(seeded)
         revision = persist(seeded, scope, [proposal_for(seeded, scope)])
         basic_id = revision["revisions"][0]["snapshot_id"]

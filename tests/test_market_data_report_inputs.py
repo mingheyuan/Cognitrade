@@ -49,6 +49,9 @@ from research_system.runtime.storage.jsonl import read_json
 from research_system.schemas.protocol import RequestEnvelope
 from research_system.strategies.database import StrategyDatabase
 from research_system.strategies.orchestration import ReportOrchestrationService
+from tests.market_data.pit_fixtures import (
+    make_snapshot_input as strict_market_data_input,
+)
 from tests.market_data.test_fund_holdings_foundation import (
     OBSERVED as FUND_OBSERVED,
 )
@@ -57,9 +60,6 @@ from tests.market_data.test_fund_holdings_foundation import (
 )
 from tests.market_data.test_fund_holdings_foundation import (
     direct_skill_output,
-)
-from tests.market_data.test_pit_core import (
-    _input as strict_market_data_input,
 )
 from tests.market_data.test_pit_core import (
     seed_strict_bundle,

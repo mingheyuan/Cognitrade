@@ -19,7 +19,7 @@ from research_system.market_data.native_projection import project_native_result
 from research_system.market_data.repository import MarketDataRepository
 from research_system.market_data.research_archive import ResearchDocumentStore
 from research_system.market_data.research_archive_text import archive_text
-from tests.market_data.test_pit_core import AS_OF, NOW, OBSERVED, PUBLISHED, _input, _payload
+from tests.market_data.pit_fixtures import AS_OF, NOW, OBSERVED, PUBLISHED, make_snapshot_input, make_snapshot_payload
 from tests.market_data.test_pit_core import session as session  # noqa: PLC0414
 
 
@@ -46,10 +46,10 @@ def module():
 def seed(session, tmp_path, *, full=False, bound=True, symbol="600519.SH", as_of=AS_OF):
     repo = MarketDataRepository(session)
     ingest = SnapshotIngestionService(repo)
-    payload = _payload("0_basic")
+    payload = make_snapshot_payload("0_basic")
     payload["raw"].update(name="旧名称", industry=None)
     payload["_uzi_raw_result"] = {"data": deepcopy(payload["raw"]), "error": "original source unavailable"}
-    basic = ingest.ingest(_input("0_basic", payload=payload))
+    basic = ingest.ingest(make_snapshot_input("0_basic", payload=payload))
     store = ResearchDocumentStore(tmp_path / "documents")
     text = ("旧版裁切区。" * 50_000 if full else "") + TEXT
     digest, ref = store.put(b"offline original company document", suffix="pdf")
@@ -71,7 +71,7 @@ def seed(session, tmp_path, *, full=False, bound=True, symbol="600519.SH", as_of
     query = {"research_archive": {"text_extractions": [
         {"evidence_key": proof.evidence_key(), "binding": binding},
     ]}} if binding and bound else {}
-    source = ingest.ingest(_input("7_industry", evidence=[proof], query_manifest=query).model_copy(
+    source = ingest.ingest(make_snapshot_input("7_industry", evidence=[proof], query_manifest=query).model_copy(
         update={"symbol": symbol, "as_of_date": as_of},
     ))
     return SimpleNamespace(repo=repo, basic=basic, source=source, text=text, binding=binding,
@@ -342,7 +342,7 @@ def test_later_profile_publication_is_refused_without_refreshing_quote_time(sess
         published_at=later, observed_at=later, grade="B", immutable_proof=True,
         metadata=deepcopy(original.metadata_json),
     )
-    state.source = SnapshotIngestionService(state.repo).ingest(_input(
+    state.source = SnapshotIngestionService(state.repo).ingest(make_snapshot_input(
         "15_events", evidence=[evidence], published_at=later, observed_at=later,
     ))
     state.proof = state.repo.list_snapshot_evidence(state.source.id)[0]
@@ -404,7 +404,7 @@ def test_existing_generic_fact_schema_demonstrates_missing_identity_protocol(ses
 
 def test_quote_series_and_source_timestamps_survive_profile_revision(session, tmp_path):
     state = seed(session, tmp_path)
-    state.basic = SnapshotIngestionService(state.repo).ingest(_input(
+    state.basic = SnapshotIngestionService(state.repo).ingest(make_snapshot_input(
         "0_basic", payload=deepcopy(state.basic.payload_json), series_points=[SeriesPointInput(
             series_key="price.close", point_at=PUBLISHED, effective_at=PUBLISHED,
             published_at=PUBLISHED, observed_at=OBSERVED, value={"close": 100.0},

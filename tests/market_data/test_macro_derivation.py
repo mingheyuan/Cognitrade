@@ -31,7 +31,7 @@ from research_system.market_data.research_archive import ResearchDocumentStore
 from research_system.market_data.research_archive_text import archive_text, verified_text_projection
 from research_system.market_data.uzi_adapter import UziSnapshotAdapter
 from research_system.strategies.database import StrategyDatabase
-from tests.market_data.test_pit_core import AS_OF, _input, _payload
+from tests.market_data.pit_fixtures import AS_OF, make_snapshot_input, make_snapshot_payload
 
 SYMBOL = "600519.SH"
 COMPANY = "纯虚构宏观测试甲公司"
@@ -101,9 +101,9 @@ def seed(harness, *, basic=True, documents=True, public_text=PUBLIC_TEXT,
         repo = MarketDataRepository(session)
         ingestion = SnapshotIngestionService(repo)
         if basic:
-            payload = _payload("0_basic")
+            payload = make_snapshot_payload("0_basic")
             payload["raw"] = {"name": COMPANY, "code": SYMBOL, "industry": INDUSTRY}
-            ingestion.ingest(_input("0_basic", payload=payload))
+            ingestion.ingest(make_snapshot_input("0_basic", payload=payload))
         if documents:
             evidence = []
             for index, (text, url) in enumerate((
@@ -125,7 +125,7 @@ def seed(harness, *, basic=True, documents=True, public_text=PUBLIC_TEXT,
                     grade=EvidenceGrade.B, immutable_proof=True,
                     metadata={"evidence_mode": archive_mode},
                 ))
-            item = _input("7_industry", evidence=evidence,
+            item = make_snapshot_input("7_industry", evidence=evidence,
                 observed_at=datetime(2026, 9, 1, tzinfo=timezone.utc),
                 ingested_at=datetime(2026, 9, 1, tzinfo=timezone.utc))
             item.symbol = document_symbol
@@ -203,7 +203,7 @@ def seed_full_text(harness, *, snapshot_binds_text):
     )
     with harness.database.session() as session:
         repo = MarketDataRepository(session)
-        item = _input("7_industry", evidence=[evidence],
+        item = make_snapshot_input("7_industry", evidence=[evidence],
                       observed_at=datetime(2026, 9, 1, tzinfo=timezone.utc),
                       ingested_at=datetime(2026, 9, 1, tzinfo=timezone.utc))
         if snapshot_binds_text:

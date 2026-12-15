@@ -144,7 +144,7 @@ def test_zero_query_source_survives_database_and_bundle_without_changing_old_man
     from research_system.market_data.report_inputs import DatabaseReportInputGateway
     from research_system.market_data.repository import MarketDataRepository
     from research_system.strategies.database import StrategyDatabase
-    from tests.market_data.test_pit_core import AS_OF, _input
+    from tests.market_data.pit_fixtures import AS_OF, make_snapshot_input
 
     source = make_verified_empty_source(data)
     source["symbol"] = "600519.SH"
@@ -161,7 +161,7 @@ def test_zero_query_source_survives_database_and_bundle_without_changing_old_man
             ingestion = SnapshotIngestionService(repo)
             for dimension in DIMENSION_IDS:
                 if dimension != "16_lhb":
-                    ingestion.ingest(_input(dimension))
+                    ingestion.ingest(make_snapshot_input(dimension))
             snapshot = ingestion.ingest(ingest)
             assert snapshot.status == "verified_empty", snapshot.validation_json
             assert snapshot.payload_json == {}

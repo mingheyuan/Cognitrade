@@ -17,7 +17,7 @@ from research_system.market_data.research_archive import ArchiveCandidate
 from research_system.market_data.research_collection import persist_research_documents, recover_research_documents
 from research_system.market_data.research_requests import ResearchDocumentRequest, pending_source_requests
 from research_system.strategies.database import StrategyDatabase
-from tests.market_data.test_pit_core import AS_OF, _input, seed_strict_bundle
+from tests.market_data.pit_fixtures import AS_OF, make_snapshot_input, seed_strict_bundle
 from tests.market_data.test_research_archive import CUTOFF, LATER, collector, page
 from tests.market_data.test_scoped_research_recovery import build_recovery_client, build_recovery_service
 from tests.test_uzi_qualitative_group_diagnostics import evidence_bundle, group_payload
@@ -103,7 +103,7 @@ def test_explicit_new_url_is_not_skipped_by_existing_archive_and_creates_new_sna
     try:
         with db.session() as session:
             repo = MarketDataRepository(session)
-            original = SnapshotIngestionService(repo).ingest(_input("3_macro"))
+            original = SnapshotIngestionService(repo).ingest(make_snapshot_input("3_macro"))
             old = persist_research_documents(repo, registry=DEFAULT_DIMENSION_REGISTRY, snapshot_id=original.id,
                 documents=[previous], collection_task_id=None, job_id="initial", now=LATER)
             old_id, old_hash, old_payload = old.id, old.content_hash, deepcopy(old.payload_json)

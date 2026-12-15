@@ -17,7 +17,7 @@ from research_system.market_data.repository import MarketDataRepository
 from research_system.market_data.research_collection import recover_research_documents
 from research_system.market_data.resolver import SnapshotResolver
 from research_system.strategies.database import StrategyDatabase
-from tests.market_data.test_pit_core import _evidence, _input
+from tests.market_data.pit_fixtures import make_pit_evidence, make_snapshot_input
 from tests.market_data.test_research_archive import CUTOFF, LATER
 from tests.market_data.test_research_archive_full_text import archive_research_fixture
 
@@ -48,9 +48,9 @@ def stage(tmp_path, monkeypatch):
     with database.session() as session:
         repo = MarketDataRepository(session)
         ingest = SnapshotIngestionService(repo)
-        ingest.ingest(_input("0_basic"))
+        ingest.ingest(make_snapshot_input("0_basic"))
         item = ingest.ingest(
-            _input(
+            make_snapshot_input(
                 "8_materials", evidence=[old], observed_at=CUTOFF, ingested_at=CUTOFF
             )
         )
@@ -196,7 +196,7 @@ def test_force_all_recovers_original_from_prior_same_day_revision_when_structure
 ):
     with stage.database.session() as session:
         repo = MarketDataRepository(session)
-        value = _input(
+        value = make_snapshot_input(
             "8_materials",
             published_at=CUTOFF - timedelta(minutes=1),
             observed_at=CUTOFF,
@@ -296,12 +296,12 @@ def test_old_original_does_not_backdate_current_historical_raw_observation(stage
     published = CUTOFF - timedelta(minutes=1)
     with stage.database.session() as session:
         repo = MarketDataRepository(session)
-        value = _input(
+        value = make_snapshot_input(
             "8_materials",
             published_at=published,
             observed_at=LATER,
             ingested_at=LATER,
-            evidence=_evidence(
+            evidence=make_pit_evidence(
                 "8_materials",
                 grade=EvidenceGrade.B,
                 published_at=published,
@@ -335,7 +335,7 @@ def test_old_bundle_does_not_absorb_explicit_new_text_version(stage):
         repo = MarketDataRepository(session)
         for contract in DEFAULT_DIMENSION_REGISTRY:
             if contract.dimension not in {"0_basic", "8_materials"}:
-                SnapshotIngestionService(repo).ingest(_input(contract.dimension))
+                SnapshotIngestionService(repo).ingest(make_snapshot_input(contract.dimension))
         bundle = BundlePublisher(repo).publish(
             symbol="600519.SH",
             market="CN_EQUITY",

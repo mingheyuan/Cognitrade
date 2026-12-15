@@ -15,7 +15,7 @@ from research_system.market_data.ingestion import SnapshotIngestionService
 from research_system.market_data.repository import MarketDataRepository
 from tests.market_data.research_suggestion_fixtures import fact_suggestion
 from tests.market_data.research_prompt_fixtures import restore_background
-from tests.market_data.test_pit_core import AS_OF, _evidence, _input, _payload
+from tests.market_data.pit_fixtures import AS_OF, make_pit_evidence, make_snapshot_input, make_snapshot_payload
 from tests.market_data.test_research_archive import LATER
 from tests.market_data.test_research_enrichment import (
     create_research_job,
@@ -45,11 +45,11 @@ def company(source):
         repo = MarketDataRepository(session)
         ingestion = SnapshotIngestionService(repo)
         evidence = enrichment._evidence_inputs(repo, industry_id)
-        macro = ingestion.ingest(_input(
+        macro = ingestion.ingest(make_snapshot_input(
             "3_macro", evidence=evidence, observed_at=LATER, ingested_at=LATER,
         ))
-        basic = ingestion.ingest(_input("0_basic"))
-        financial = ingestion.ingest(_input("1_financials"))
+        basic = ingestion.ingest(make_snapshot_input("0_basic"))
+        financial = ingestion.ingest(make_snapshot_input("1_financials"))
         state = SimpleNamespace(
             database=database, proposal=proposal, industry_id=industry_id,
             basic_id=basic.id, basic_hash=basic.content_hash,
@@ -133,7 +133,7 @@ def test_macro_model_receives_existing_company_and_frozen_scope(company):
     "other_symbol", "other_date", "revoked",
 ])
 def test_read_only_context_excludes_future_or_out_of_scope_company_rows(company, invalid):
-    payload = _payload("0_basic")
+    payload = make_snapshot_payload("0_basic")
     payload["raw"]["name"] = "FUTURE_OR_OTHER_COMPANY_MUST_NOT_LEAK"
     kwargs = {"payload": payload}
     if invalid == "future_published":
@@ -141,11 +141,11 @@ def test_read_only_context_excludes_future_or_out_of_scope_company_rows(company,
     elif invalid == "future_observed":
         kwargs.update(observed_at=LATER, ingested_at=LATER)
     elif invalid == "future_evidence":
-        kwargs["evidence"] = _evidence("0_basic", published_at=LATER, observed_at=LATER)
+        kwargs["evidence"] = make_pit_evidence("0_basic", published_at=LATER, observed_at=LATER)
         kwargs["ingested_at"] = LATER
     elif invalid == "pit_unsafe":
         kwargs["query_manifest"] = {"pit_safe": False}
-    value = _input("0_basic", **kwargs).model_copy(update={"source_priority": 0})
+    value = make_snapshot_input("0_basic", **kwargs).model_copy(update={"source_priority": 0})
     if invalid == "other_symbol":
         value = value.model_copy(update={"symbol": "000001.SZ"})
     elif invalid == "other_date":
@@ -179,11 +179,11 @@ def test_read_only_research_fact_does_not_authorize_revision(company):
 
 def test_background_url_is_not_admitted_as_group_citation(company):
     background_url = "https://example.test/company-background-only"
-    payload = _payload("0_basic")
+    payload = make_snapshot_payload("0_basic")
     payload["raw"]["company_url"] = background_url
     with company.database.session() as session:
         SnapshotIngestionService(MarketDataRepository(session)).ingest(
-            _input("0_basic", payload=payload).model_copy(update={"source_priority": 0})
+            make_snapshot_input("0_basic", payload=payload).model_copy(update={"source_priority": 0})
         )
 
     class InvalidCitationProvider(CapturingProvider):
@@ -216,13 +216,13 @@ def test_missing_basic_remains_a_gap_with_explicit_scope_identity(company):
 
 
 def test_context_uses_index_preserving_bounded_view_without_changing_snapshots(company):
-    payload = _payload("1_financials")
+    payload = make_snapshot_payload("1_financials")
     payload["raw"]["deep_detail"] = {"segments": [
         {"index": index, "description": "公司历史分部事实" * 200} for index in range(60)
     ]}
     with company.database.session() as session:
         snapshot = SnapshotIngestionService(MarketDataRepository(session)).ingest(
-            _input("1_financials", payload=payload).model_copy(update={"source_priority": 0})
+            make_snapshot_input("1_financials", payload=payload).model_copy(update={"source_priority": 0})
         )
         snapshot_id, original_hash = snapshot.id, snapshot.content_hash
         original_payload = deepcopy(snapshot.payload_json)
@@ -245,11 +245,11 @@ def test_context_uses_index_preserving_bounded_view_without_changing_snapshots(c
 
 
 def test_oversized_context_fails_before_any_model_call(company):
-    payload = _payload("1_financials")
+    payload = make_snapshot_payload("1_financials")
     payload["raw"]["oversized_mapping_key_" + "x" * 500_000] = 1
     with company.database.session() as session:
         SnapshotIngestionService(MarketDataRepository(session)).ingest(
-            _input("1_financials", payload=payload).model_copy(update={"source_priority": 0})
+            make_snapshot_input("1_financials", payload=payload).model_copy(update={"source_priority": 0})
         )
     provider = CapturingProvider(company)
 

@@ -18,7 +18,11 @@ from research_system.strategies.backtesting.market_data_gateway import MarketDat
 from research_system.strategies.database import StrategyDatabase
 from research_system.strategies.errors import StrategyDomainError
 from research_system.strategies.orchestration import frozen_analysis_input_hashes
-from tests.market_data.test_pit_core import AS_OF, _input, _payload
+from tests.market_data.pit_fixtures import (
+    AS_OF,
+    make_snapshot_input,
+    make_snapshot_payload,
+)
 from tests.test_fund_holding_reports import FakeAgentOS, FakeRunService
 from tests.test_market_data_report_inputs import build_report_manifest
 
@@ -129,9 +133,9 @@ def market_database():
 
 
 def seed_prices(database, *, adjustment="none", corporate_action=False):
-    payload = _payload("2_kline")
+    payload = make_snapshot_payload("2_kline")
     payload["corporate_actions"] = ([{"date": AS_OF.isoformat(), "type": "cash_dividend"}] if corporate_action else [])
-    ingest = _input("2_kline", payload=payload)
+    ingest = make_snapshot_input("2_kline", payload=payload)
     # Provenance remains truthful even for a provider returning the wrong
     # adjustment; the replay boundary, not this fixture, must reject it.
     ingest.query_manifest["coverage"]["ohlcv_adjustment"] = adjustment

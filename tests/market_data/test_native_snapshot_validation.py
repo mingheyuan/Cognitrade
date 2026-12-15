@@ -4,7 +4,9 @@ from research_system.market_data.ingestion import SnapshotIngestionService
 from research_system.market_data.repository import MarketDataRepository
 from research_system.market_data.uzi_adapter import UziSnapshotAdapter
 from research_system.market_data.uzi_gate import native_snapshot_usable
-from tests.market_data.test_pit_core import AS_OF, NOW, _input, session as session
+from tests.market_data.pit_fixtures import AS_OF, NOW, make_snapshot_input, session
+
+__all__ = ["session"]
 
 
 @pytest.mark.parametrize("kind, data, error", [
@@ -35,7 +37,7 @@ def test_incomplete_native_market_inputs_are_data_gaps(session, kind, data, erro
     ("1_financials", {"raw": {"roe_history": [12.5]}}),
 ])
 def test_native_partial_inputs_remain_available(session, dimension, payload):
-    ingest = _input(dimension, payload=payload)
+    ingest = make_snapshot_input(dimension, payload=payload)
     ingest.validation["adapter"] = "cognitrade_uzi_native_gate_v1"
     snapshot = SnapshotIngestionService(MarketDataRepository(session)).ingest(ingest)
     assert snapshot.status == "available"

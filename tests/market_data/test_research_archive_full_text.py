@@ -74,7 +74,7 @@ def _publish(tmp_path, monkeypatch, *, damage=None):
     from research_system.market_data.repository import MarketDataRepository
     from research_system.market_data.research_collection import persist_research_documents
     from research_system.strategies.database import StrategyDatabase
-    from tests.market_data.test_pit_core import _input
+    from tests.market_data.pit_fixtures import make_snapshot_input
 
     new, full, _ = archive_research_fixture(tmp_path, monkeypatch)
     old = new.model_copy(deep=True)
@@ -105,7 +105,7 @@ def _publish(tmp_path, monkeypatch, *, damage=None):
     ingestion = SnapshotIngestionService(repo)
     for contract in DEFAULT_DIMENSION_REGISTRY:
         options = {"evidence": [old], "observed_at": CUTOFF, "ingested_at": CUTOFF} if contract.dimension == "8_materials" else {}
-        item = ingestion.ingest(_input(contract.dimension, **options))
+        item = ingestion.ingest(make_snapshot_input(contract.dimension, **options))
         if contract.dimension == "8_materials":
             original = item
     before = BundlePublisher(repo).publish(symbol="600519.SH", market="CN_EQUITY", as_of_date=date(2026, 8, 20), now=LATER)

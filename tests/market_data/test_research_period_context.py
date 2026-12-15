@@ -12,7 +12,7 @@ from research_system.market_data.repository import MarketDataRepository
 from research_system.market_data.research_archive import ArchiveCandidate
 from research_system.market_data.research_suggestions import resolve_fact_suggestions
 from research_system.strategies.database import StrategyDatabase
-from tests.market_data.test_pit_core import _input, _payload
+from tests.market_data.pit_fixtures import make_snapshot_input, make_snapshot_payload
 from tests.market_data.test_research_archive import CUTOFF, LATER, collector, page
 
 DEFINITION = "报告期、本期 指 2026 年1 月1 日至2026 年6 月30 日"
@@ -120,8 +120,8 @@ def test_real_persistence_validates_period_definition_and_preserves_original(tmp
     try:
         with database.session() as session:
             repo = MarketDataRepository(session)
-            payload = {**_payload("8_materials"), "raw": {}, "_uzi_raw_result": {"data": {}, "error": "original_failure"}}
-            snapshot = SnapshotIngestionService(repo).ingest(_input(
+            payload = {**make_snapshot_payload("8_materials"), "raw": {}, "_uzi_raw_result": {"data": {}, "error": "original_failure"}}
+            snapshot = SnapshotIngestionService(repo).ingest(make_snapshot_input(
                 "8_materials", payload=payload, evidence=[evidence], observed_at=LATER, ingested_at=LATER))
             documents = enrichment._research_documents(snapshot, repo.list_snapshot_evidence(snapshot.id),
                 cutoff_at_for_date(snapshot.as_of_date, snapshot.exchange_timezone))

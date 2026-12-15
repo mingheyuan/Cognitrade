@@ -8,7 +8,7 @@ import pytest
 from domain_packs.finance_ashare.tools.snapshots.pit import parse_historical_facts
 from research_system.market_data.uzi_adapter import UziSnapshotAdapter
 from tests.market_data import test_uzi_snapshot_adapter as adapter_fixtures
-from tests.market_data.test_pit_core import _query_proof
+from tests.market_data.pit_fixtures import build_query_proof
 
 
 def _adapt(raw, *, historical=False):
@@ -58,7 +58,7 @@ def test_kline_success_or_generic_empty_query_does_not_prove_actions_or_factors(
 @pytest.mark.parametrize("historical", [True, False])
 @pytest.mark.parametrize("status", ["success", "timeout"])
 def test_only_real_field_scoped_query_results_are_preserved(historical, status):
-    proof = _query_proof("corporate_actions", 0)
+    proof = build_query_proof("corporate_actions", 0)
     proof["sources"][0]["status"] = status
     raw = {
         "ohlcv": [{"date": "2026-08-19", "close": 100}],

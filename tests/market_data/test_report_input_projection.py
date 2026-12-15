@@ -20,7 +20,7 @@ from research_system.market_data.report_inputs import DatabaseReportInputGateway
 from research_system.market_data.repository import MarketDataRepository
 from research_system.market_data.uzi_gate import project_gate_result
 from research_system.strategies.database import StrategyDatabase
-from tests.market_data.test_pit_core import _input
+from tests.market_data.pit_fixtures import make_snapshot_input
 
 
 def test_provider_failure_projects_identically_and_legacy_keeps_original_envelope():
@@ -67,7 +67,7 @@ def test_frozen_manifest_does_not_import_later_evidence_associations(
             repository = MarketDataRepository(session)
             ingestion = SnapshotIngestionService(repository)
             snapshots = [
-                ingestion.ingest(_input(contract.dimension))
+                ingestion.ingest(make_snapshot_input(contract.dimension))
                 for contract in DEFAULT_DIMENSION_REGISTRY
             ]
             snapshot_id = snapshots[0].id

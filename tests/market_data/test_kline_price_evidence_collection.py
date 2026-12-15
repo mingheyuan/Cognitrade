@@ -23,7 +23,11 @@ from research_system.market_data.uzi_adapter import UziSnapshotAdapter
 from research_system.strategies.backtesting.instruments import InstrumentResolver
 from research_system.strategies.backtesting.market_data_gateway import MarketDataGateway
 from research_system.strategies.database import StrategyDatabase
-from tests.market_data.test_pit_core import AS_OF, _input, _payload
+from tests.market_data.pit_fixtures import (
+    AS_OF,
+    make_snapshot_input,
+    make_snapshot_payload,
+)
 
 
 class Result:
@@ -53,8 +57,8 @@ def _client():
 
 def _snapshot():
     raw = {
-        **_payload("2_kline")["raw"],
-        "ohlcv": _payload("2_kline")["ohlcv"],
+        **make_snapshot_payload("2_kline")["raw"],
+        "ohlcv": make_snapshot_payload("2_kline")["ohlcv"],
         "ohlcv_adjustment": "none",
         "indicators": {"ma20": 123},
         "candles_60d": [{"close": 123}],
@@ -261,7 +265,7 @@ def test_explicit_missing_or_stale_collection_repairs_old_missing_proof_and_then
     )
     with database.session() as session:
         old = SnapshotIngestionService(MarketDataRepository(session)).ingest(
-            _input("2_kline")
+            make_snapshot_input("2_kline")
         )
         old_id, old_hash = old.id, old.content_hash
     try:
@@ -337,7 +341,7 @@ def test_qfq_preferred_kline_preserves_unadjusted_ohlcv_and_survives_recovery_pr
         {"date": today.isoformat(), "open": 101.0, "high": 105.0, "low": 100.0, "close": 104.0, "volume": 1200},
     ]
     raw_qfq = {
-        **_payload("2_kline")["raw"],
+        **make_snapshot_payload("2_kline")["raw"],
         "ohlcv": qfq_bars,
         "kline_daily": qfq_bars,
         "ohlcv_adjustment": "qfq",

@@ -9,7 +9,7 @@ from research_system.market_data.ingestion import SnapshotIngestionService
 from tests.market_data.test_company_profile_revision import (
     VALUES, persist, proposal_for, scope_for, seed,
 )
-from tests.market_data.test_pit_core import _input
+from tests.market_data.pit_fixtures import make_snapshot_input
 from tests.market_data.test_pit_core import session as session  # noqa: PLC0414
 
 
@@ -35,7 +35,7 @@ def revise(session, tmp_path, fields, *, old_industry=None):
         payload = deepcopy(state.basic.payload_json)
         payload["raw"]["industry"] = old_industry
         payload["_uzi_raw_result"]["data"]["industry"] = old_industry
-        state.basic = SnapshotIngestionService(state.repo).ingest(_input("0_basic", payload=payload))
+        state.basic = SnapshotIngestionService(state.repo).ingest(make_snapshot_input("0_basic", payload=payload))
     scope = scope_for(state)
     proposals = [proposal_for(state, scope, field) for field in fields]
     result = persist(state, scope, proposals)

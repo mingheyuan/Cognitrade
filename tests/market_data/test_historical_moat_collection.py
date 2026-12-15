@@ -27,7 +27,11 @@ from research_system.market_data.research_archive import ResearchDocumentStore
 from research_system.market_data.resolver import SnapshotResolver
 from research_system.market_data.uzi_adapter import UziSnapshotAdapter
 from research_system.strategies.database import StrategyDatabase
-from tests.market_data.test_pit_core import AS_OF, _input, _payload
+from tests.market_data.pit_fixtures import (
+    AS_OF,
+    make_snapshot_input,
+    make_snapshot_payload,
+)
 
 COMPANY = "离线甲公司"
 TEXT = "\n".join([
@@ -63,9 +67,9 @@ def seed(database, tmp_path, *, document=True, future=False, text=TEXT, document
     with database.session() as session:
         repo = MarketDataRepository(session)
         ingestion = SnapshotIngestionService(repo)
-        basic = _payload("0_basic")
+        basic = make_snapshot_payload("0_basic")
         basic["raw"] = {"name": COMPANY, "code": "600519.SH", "industry": "测试行业"}
-        ingestion.ingest(_input("0_basic", payload=basic))
+        ingestion.ingest(make_snapshot_input("0_basic", payload=basic))
         if document:
             digest, path = ResearchDocumentStore(tmp_path / "documents").put(text.encode(), suffix="txt")
             evidence = EvidenceInput(
@@ -77,7 +81,7 @@ def seed(database, tmp_path, *, document=True, future=False, text=TEXT, document
                 grade=EvidenceGrade.B, immutable_proof=True,
                 metadata={"evidence_mode": "contemporaneous_archive"},
             )
-            ingestion.ingest(_input(document_dimension, evidence=[evidence],
+            ingestion.ingest(make_snapshot_input(document_dimension, evidence=[evidence],
                 observed_at=datetime(2026, 9, 1, tzinfo=timezone.utc),
                 ingested_at=datetime(2026, 9, 1, tzinfo=timezone.utc)))
         if not create_gap:

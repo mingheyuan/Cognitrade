@@ -16,7 +16,7 @@ from research_system.market_data.ingestion import SnapshotIngestionService
 from research_system.market_data.models import MarketDataCollectionJob, MarketDataCollectionTask
 from research_system.market_data.repository import MarketDataRepository
 from research_system.strategies.database import StrategyDatabase
-from tests.market_data.test_pit_core import AS_OF, NOW, _input
+from tests.market_data.pit_fixtures import AS_OF, NOW, make_snapshot_input
 from tests.market_data.test_quant_auxiliary_inputs import Source
 
 
@@ -35,7 +35,7 @@ def wave(tmp_path, monkeypatch):
     with database.session() as session:
         ingestion = SnapshotIngestionService(MarketDataRepository(session))
         for dimension in ("0_basic", "7_industry", "6_research", "6_fund_holders"):
-            ingestion.ingest(_input(dimension))
+            ingestion.ingest(make_snapshot_input(dimension))
     archive_calls = []
     def archive(**kwargs):
         archive_calls.append(kwargs["dimension"])

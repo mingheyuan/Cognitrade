@@ -18,7 +18,12 @@ from research_system.market_data.contracts import canonical_hash
 from research_system.market_data.models import MarketDataBundle, MarketDataBundleItem
 from research_system.market_data.native_projection import project_native_result
 from research_system.market_data.resolver import SnapshotResolver
-from tests.market_data.test_pit_core import AS_OF, NOW, _ingest_complete_set, _input
+from tests.market_data.pit_fixtures import (
+    AS_OF,
+    NOW,
+    ingest_complete_set,
+    make_snapshot_input,
+)
 from tests.market_data.test_pit_core import session as session  # noqa: PLC0414
 
 DIRECT = [
@@ -109,7 +114,7 @@ def revision(repo, ingest, *, bad_fingerprint=False, field="industry", review=()
         "ready_to_freeze": False,
     }
     return ingest.ingest(
-        _input(
+        make_snapshot_input(
             "0_basic",
             payload=payload,
             origin="derived",
@@ -165,7 +170,7 @@ def rebuild(repo, ingest, basic, dimensions=None, *, with_receipt=True):
                     "raw_result_hash": canonical_hash(project_native_result(materials, version="uzi-dim-result-v3")),
                 }
         before[dimension] = ingest.ingest(
-            _input(
+            make_snapshot_input(
                 dimension,
                 payload=payload,
                 query_manifest=manifest,
@@ -188,7 +193,7 @@ def publish(repo):
 def test_new_basic_and_old_or_relabelled_dependencies_cannot_publish(
     session, label_only
 ):
-    repo, ingest = _ingest_complete_set(session)
+    repo, ingest = ingest_complete_set(session)
     basic = revision(repo, ingest)
     if label_only:
         rebuild(repo, ingest, basic, with_receipt=False)
@@ -206,7 +211,7 @@ def test_new_basic_and_old_or_relabelled_dependencies_cannot_publish(
 
 
 def test_matching_rebuilt_receipts_accept_publish_and_materialize(session):
-    repo, ingest = _ingest_complete_set(session)
+    repo, ingest = ingest_complete_set(session)
     basic = revision(repo, ingest)
     rebuild(repo, ingest, basic)
     state = check(selected(repo))
@@ -221,7 +226,7 @@ def test_matching_rebuilt_receipts_accept_publish_and_materialize(session):
 
 
 def test_old_bundle_keeps_original_inputs_after_new_profile_revision(session):
-    repo, ingest = _ingest_complete_set(session)
+    repo, ingest = ingest_complete_set(session)
     old_bundle = publish(repo)
     before = BundleMaterializer(repo).materialize(old_bundle.id)
     old_hash = old_bundle.manifest_hash
@@ -233,7 +238,7 @@ def test_old_bundle_keeps_original_inputs_after_new_profile_revision(session):
 
 
 def test_materializer_rejects_immutable_mixed_bundle_even_with_valid_hashes(session):
-    repo, ingest = _ingest_complete_set(session)
+    repo, ingest = ingest_complete_set(session)
     previous = publish(repo)
     basic = revision(repo, ingest)
     rows = selected(repo)
@@ -309,7 +314,7 @@ def test_materializer_rejects_immutable_mixed_bundle_even_with_valid_hashes(sess
     ],
 )
 def test_receipt_and_snapshot_scope_must_match_exact_fixed_basic(session, bad):
-    repo, ingest = _ingest_complete_set(session)
+    repo, ingest = ingest_complete_set(session)
     basic = revision(repo, ingest)
     rebuild(repo, ingest, basic)
     original = selected(repo)
@@ -357,7 +362,7 @@ def test_receipt_and_snapshot_scope_must_match_exact_fixed_basic(session, bad):
 
 
 def test_matching_receipts_do_not_hide_corrupt_profile_fingerprint(session):
-    repo, ingest = _ingest_complete_set(session)
+    repo, ingest = ingest_complete_set(session)
     basic = revision(repo, ingest, bad_fingerprint=True)
     rebuild(repo, ingest, basic)
     with pytest.raises(BundleIntegrityError, match="company profile dependenc"):
@@ -366,7 +371,7 @@ def test_matching_receipts_do_not_hide_corrupt_profile_fingerprint(session):
 
 
 def test_review_only_dimensions_are_not_a_hard_recollection_gate(session):
-    repo, ingest = _ingest_complete_set(session)
+    repo, ingest = ingest_complete_set(session)
     basic = revision(repo, ingest, review=("5_chain", "15_events"))
     rebuild(repo, ingest, basic, DIRECT)
     state = check(selected(repo))
@@ -374,7 +379,7 @@ def test_review_only_dimensions_are_not_a_hard_recollection_gate(session):
 
 
 def test_copied_receipt_does_not_validate_changed_native_output(session):
-    repo, ingest = _ingest_complete_set(session)
+    repo, ingest = ingest_complete_set(session)
     basic = revision(repo, ingest)
     rebuild(repo, ingest, basic)
     original = selected(repo)
@@ -409,7 +414,7 @@ def test_copied_receipt_does_not_validate_changed_native_output(session):
 
 
 def test_main_business_only_does_not_force_raw_recollection(session):
-    repo, ingest = _ingest_complete_set(session)
+    repo, ingest = ingest_complete_set(session)
     before = selected(repo)
     basic = revision(repo, ingest, field="main_business")
     status = check(selected(repo))
@@ -436,7 +441,7 @@ def test_main_business_only_does_not_force_raw_recollection(session):
     ],
 )
 def test_unreleased_or_tampered_dependency_protocol_cannot_freeze(session, change):
-    repo, ingest = _ingest_complete_set(session)
+    repo, ingest = ingest_complete_set(session)
     basic = revision(repo, ingest)
     rows = selected(repo)
     clone = SimpleNamespace(
@@ -466,7 +471,7 @@ def test_unreleased_or_tampered_dependency_protocol_cannot_freeze(session, chang
 
 
 def test_partial_7_4_rebuild_keeps_other_actual_consumers_pending(session):
-    repo, ingest = _ingest_complete_set(session)
+    repo, ingest = ingest_complete_set(session)
     basic = revision(repo, ingest)
     rebuild(repo, ingest, basic, ["7_industry", "4_peers"])
     status = check(selected(repo))
@@ -479,7 +484,7 @@ def test_partial_7_4_rebuild_keeps_other_actual_consumers_pending(session):
 
 
 def test_old_snapshots_without_profile_marker_are_fully_compatible(session):
-    repo, _ = _ingest_complete_set(session)
+    repo, _ = ingest_complete_set(session)
     rows = selected(repo)
     before = [
         (row.id, row.content_hash, deepcopy(row.query_manifest_json))

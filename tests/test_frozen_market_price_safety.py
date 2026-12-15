@@ -13,13 +13,13 @@ from research_system.strategies.backtesting.instruments import InstrumentResolve
 from research_system.strategies.backtesting.market_data_gateway import MarketDataGateway
 from research_system.strategies.database import StrategyDatabase
 from research_system.strategies.errors import StrategyDomainError
-from tests.market_data.test_pit_core import (
+from tests.market_data.pit_fixtures import (
     AS_OF,
     OBSERVED,
-    _evidence,
-    _input,
-    _payload,
-    _query_manifest,
+    build_query_manifest,
+    make_pit_evidence,
+    make_snapshot_input,
+    make_snapshot_payload,
 )
 
 
@@ -39,7 +39,7 @@ def _seed(
     missing_day=None,
     observed_late=False,
 ):
-    payload = _payload("2_kline")
+    payload = make_snapshot_payload("2_kline")
     payload["corporate_actions"] = []
     if missing_day:
         payload["ohlcv"] = [
@@ -47,7 +47,7 @@ def _seed(
         ]
     if factor_change:
         payload["adjustment_factors"][-1]["factor"] = 1.1
-    query = _query_manifest("2_kline", payload)
+    query = build_query_manifest("2_kline", payload)
     for proof in query["field_queries"].values():
         proof["query_window"]["start"] = (AS_OF - timedelta(days=30)).isoformat()
     for field, proof in query["field_queries"].items():
@@ -55,13 +55,13 @@ def _seed(
     if missing_proof:
         query.pop("field_queries")
     observed_at = OBSERVED + timedelta(days=1) if observed_late else OBSERVED
-    ingest = _input(
+    ingest = make_snapshot_input(
         "2_kline",
         payload=payload,
         query_manifest=query,
         observed_at=observed_at,
         ingested_at=observed_at + timedelta(minutes=5),
-        evidence=_evidence("2_kline", observed_at=observed_at),
+        evidence=make_pit_evidence("2_kline", observed_at=observed_at),
     )
     # The native report gate deliberately admits auditable partial fields;
     # outcome-price verification is a stricter, separate boundary.

@@ -150,7 +150,7 @@ def test_observed_only_source_reaches_bundle_and_native_research_context(tmp_pat
     from research_system.market_data.ingestion import SnapshotIngestionService
     from research_system.market_data.repository import MarketDataRepository
     from research_system.strategies.database import StrategyDatabase
-    from tests.market_data.test_pit_core import _input
+    from tests.market_data.pit_fixtures import make_snapshot_input
 
     content, candidate = _undated_company_pdf(monkeypatch, "600519年度报告披露营业成本与原材料采购的具体经营事实。" * 20)
     evidence = collector(tmp_path, content, observed=CUTOFF).archive(
@@ -164,7 +164,7 @@ def test_observed_only_source_reaches_bundle_and_native_research_context(tmp_pat
             ingestion = SnapshotIngestionService(repo)
             for contract in DEFAULT_DIMENSION_REGISTRY:
                 options = {"evidence": [evidence], "observed_at": CUTOFF, "ingested_at": CUTOFF} if contract.dimension == "8_materials" else {}
-                ingestion.ingest(_input(contract.dimension, **options))
+                ingestion.ingest(make_snapshot_input(contract.dimension, **options))
             bundle = BundlePublisher(repo).publish(
                 symbol="600519.SH", market="CN_EQUITY", as_of_date=date(2026, 8, 20), now=LATER,
             )
@@ -301,7 +301,7 @@ def test_research_archive_creates_new_snapshot_and_keeps_original_payload(tmp_pa
     )
     from research_system.market_data.resolver import SnapshotResolver
     from research_system.strategies.database import StrategyDatabase
-    from tests.market_data.test_pit_core import _input
+    from tests.market_data.pit_fixtures import make_snapshot_input
 
     evidence = collector(
         tmp_path, page(modified="2026-08-19", document_id="123")
@@ -315,7 +315,7 @@ def test_research_archive_creates_new_snapshot_and_keeps_original_payload(tmp_pa
     try:
         with database.session() as session:
             repository = MarketDataRepository(session)
-            original = SnapshotIngestionService(repository).ingest(_input("3_macro"))
+            original = SnapshotIngestionService(repository).ingest(make_snapshot_input("3_macro"))
             original_hash, original_payload = (
                 original.content_hash,
                 dict(original.payload_json),
@@ -410,7 +410,7 @@ def test_explicit_complete_collection_runs_scoped_archive_and_records_gaps(tmp_p
     from research_system.market_data.repository import MarketDataRepository
     from research_system.market_data.research_archive import RESEARCH_SOURCES
     from research_system.strategies.database import StrategyDatabase
-    from tests.market_data.test_pit_core import _input
+    from tests.market_data.pit_fixtures import make_snapshot_input
 
     database = StrategyDatabase(f"sqlite:///{tmp_path / 'collection.sqlite'}")
     database.create_schema()
@@ -448,7 +448,7 @@ def test_explicit_complete_collection_runs_scoped_archive_and_records_gaps(tmp_p
         with database.session() as session:
             ingestion = SnapshotIngestionService(MarketDataRepository(session))
             for contract in DEFAULT_DIMENSION_REGISTRY:
-                ingestion.ingest(_input(contract.dimension))
+                ingestion.ingest(make_snapshot_input(contract.dimension))
         job = coordinator.create_job(
             tenant_id="tenant",
             user_id="user",

@@ -16,7 +16,11 @@ from research_system.market_data.research_archive import (
 )
 from research_system.market_data.research_collection import recover_research_documents
 from research_system.strategies.database import StrategyDatabase
-from tests.market_data.test_pit_core import AS_OF, _input, _payload
+from tests.market_data.pit_fixtures import (
+    AS_OF,
+    make_snapshot_input,
+    make_snapshot_payload,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -148,11 +152,11 @@ def test_real_recovery_selects_useful_subject_without_rewriting_raw(
                 ("13_policy", {"industry": raw_industry}),
                 ("7_industry", {"industry": raw_industry}),
             ]:
-                payload = _payload(dimension)
+                payload = make_snapshot_payload(dimension)
                 payload["raw"] = raw
                 if dimension == "0_basic":
                     payload["symbol"] = "688041.SH"
-                item = _input(dimension, payload=payload).model_copy(update={"symbol": "688041.SH"})
+                item = make_snapshot_input(dimension, payload=payload).model_copy(update={"symbol": "688041.SH"})
                 row = SnapshotIngestionService(repo).ingest(item)
                 originals[row.id] = (row.content_hash, deepcopy(row.payload_json))
         job = coordinator.create_job(

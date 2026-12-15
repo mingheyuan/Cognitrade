@@ -34,7 +34,7 @@ from research_system.market_data.service import (
     MarketDataServiceError,
 )
 from research_system.strategies.database import StrategyDatabase
-from tests.market_data.test_pit_core import AS_OF, _input
+from tests.market_data.pit_fixtures import AS_OF, make_snapshot_input
 from tests.market_data.test_research_archive import CUTOFF, LATER, collector, page
 from tests.market_data.test_research_enrichment import make_research_response
 
@@ -300,7 +300,7 @@ def test_single_industry_recovery_reuses_raw_and_other_archives_then_runs_only_g
                 if dimension in archived and dimension != "7_industry"
                 else {}
             )
-            row = ingestion.ingest(_input(dimension, **kwargs))
+            row = ingestion.ingest(make_snapshot_input(dimension, **kwargs))
             original[dimension] = (row.id, row.content_hash, deepcopy(row.payload_json))
 
     archive_calls, model_calls, write_scopes = [], [], []

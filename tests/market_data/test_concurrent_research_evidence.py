@@ -23,7 +23,7 @@ from research_system.market_data.models import (
 from research_system.market_data.repository import MarketDataRepository
 from research_system.market_data.research_collection import persist_research_documents
 from research_system.strategies.database import StrategyDatabase
-from tests.market_data.test_pit_core import _input
+from tests.market_data.pit_fixtures import make_snapshot_input
 from tests.market_data.test_research_archive import CUTOFF
 
 
@@ -117,7 +117,7 @@ def test_three_research_dimensions_share_one_proof_and_keep_all_snapshot_links(
     with database.session() as session:
         ingestion = SnapshotIngestionService(MarketDataRepository(session))
         for dimension in dimensions:
-            row = ingestion.ingest(_input(dimension))
+            row = ingestion.ingest(make_snapshot_input(dimension))
             original_ids[dimension], original_hashes[dimension] = (
                 row.id,
                 row.content_hash,

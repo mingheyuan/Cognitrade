@@ -21,7 +21,7 @@ from research_system.market_data.historical import reconstruct_historical_snapsh
 from research_system.market_data.native_projection import V2_PROJECTION_VERSION
 from research_system.market_data.uzi_adapter import UziSnapshotAdapter
 from research_system.strategies.database import StrategyDatabase
-from tests.market_data.test_pit_core import AS_OF, NOW, _ingest_complete_set
+from tests.market_data.pit_fixtures import AS_OF, NOW, ingest_complete_set
 
 
 @pytest.fixture(autouse=True)
@@ -64,7 +64,7 @@ def test_native_root_presence_survives_ingestion_and_bundle(database, extra, pro
     assert value.payload["_uzi_root_fields"] == source["facts"]["_uzi_root_fields"]
     assert value.payload["_uzi_top_level_fields"] == source["facts"]["_uzi_top_level_fields"]
     with database.session() as session:
-        repo, ingestion = _ingest_complete_set(session)
+        repo, ingestion = ingest_complete_set(session)
         snapshot = ingestion.ingest(value)
         before_hash = snapshot.content_hash
         bundle = BundlePublisher(repo).publish(symbol="600519.SH", market="CN_EQUITY", as_of_date=AS_OF, now=NOW)
@@ -103,7 +103,7 @@ def test_skill_bonus_error_survives_database_without_becoming_verified_empty(dat
     assert value.payload["_uzi_raw_result"] == failure
     assert value.status.value == "data_gap"
     with database.session() as session:
-        repo, ingestion = _ingest_complete_set(session)
+        repo, ingestion = ingest_complete_set(session)
         snapshot = ingestion.ingest(value)
         before_hash = snapshot.content_hash
         evidence = repo.list_snapshot_evidence(snapshot.id)
@@ -134,7 +134,7 @@ def test_historical_reconstruction_does_not_make_current_bonus_point_in_time_saf
     assert value.payload["_uzi_top_level_fields"] == source["facts"]["_uzi_top_level_fields"]
     assert value.query_manifest["native_symbol_transport"]["bonus_status"] == "not_fixed_historical"
     with database.session() as session:
-        repo, ingestion = _ingest_complete_set(session)
+        repo, ingestion = ingest_complete_set(session)
         snapshot = ingestion.ingest(value)
         bundle = BundlePublisher(repo).publish(symbol="600519.SH", market="CN_EQUITY", as_of_date=AS_OF, now=NOW)
         rows = BundleMaterializer(repo).materialize(bundle.id).snapshots
@@ -148,7 +148,7 @@ def test_historical_reconstruction_does_not_make_current_bonus_point_in_time_saf
 
 def test_old_snapshot_without_transport_keeps_legacy_materialization(database):
     with database.session() as session:
-        repo, _ = _ingest_complete_set(session)
+        repo, _ = ingest_complete_set(session)
         bundle = BundlePublisher(repo).publish(symbol="600519.SH", market="CN_EQUITY", as_of_date=AS_OF, now=NOW)
         before = bundle.manifest_hash
         first = BundleMaterializer(repo).materialize(bundle.id).snapshots
@@ -215,7 +215,7 @@ def test_full_751_fund_spill_does_not_overflow_inline_evidence_limit(database):
     proof = next(row for row in value.evidence if row.source_kind == "native_symbol_transport")
     assert proof.inline_content is None
     with database.session() as session:
-        repo, ingestion = _ingest_complete_set(session)
+        repo, ingestion = ingest_complete_set(session)
         snapshot = ingestion.ingest(value)
         bundle = BundlePublisher(repo).publish(symbol="600519.SH", market="CN_EQUITY", as_of_date=AS_OF, now=NOW)
         materialized = BundleMaterializer(repo).materialize(bundle.id)

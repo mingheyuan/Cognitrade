@@ -29,6 +29,7 @@ from research_system.market_data.models import MarketDataCollectionJob
 from research_system.market_data.repository import MarketDataRepository
 from research_system.market_data.service import MarketDataCenterService
 from research_system.strategies.database import StrategyDatabase
+from tests.market_data.pit_fixtures import AS_OF, NOW, ingest_complete_set
 from tests.market_data.test_company_profile_dependencies import (
     DIRECT,
     rebuild,
@@ -36,7 +37,6 @@ from tests.market_data.test_company_profile_dependencies import (
     revision,
     selected,
 )
-from tests.market_data.test_pit_core import AS_OF, NOW, _ingest_complete_set
 
 
 @pytest.fixture(autouse=True)
@@ -64,7 +64,7 @@ def scenario(tmp_path):
     service.collection = coordinator
     service.registry = DEFAULT_DIMENSION_REGISTRY
     with database.session() as session:
-        repo, ingest = _ingest_complete_set(session)
+        repo, ingest = ingest_complete_set(session)
         basic = revision(repo, ingest)
         state = check_company_profile_dependencies(selected(repo))
         assert state["status"] == "pending"

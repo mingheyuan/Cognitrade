@@ -20,7 +20,7 @@ from research_system.market_data.research_archive import ResearchDocumentStore
 from research_system.market_data.research_archive_text import archive_text
 from research_system.market_data.uzi_adapter import UziSnapshotAdapter
 from tests.market_data.test_historical_moat_collection import COMPANY, TEXT, harness, run, seed
-from tests.market_data.test_pit_core import AS_OF, _input
+from tests.market_data.pit_fixtures import AS_OF, make_snapshot_input
 
 SPEC = {"id": "offline-task", "job_id": "offline-job", "symbol": "600519.SH",
         "market": "CN_EQUITY", "exchange_timezone": "Asia/Shanghai"}
@@ -60,9 +60,9 @@ def _seed_full(database, tmp_path, *, bound=True, damage=None, future=False, sha
     with database.session() as session:
         ingestion = SnapshotIngestionService(MarketDataRepository(session))
         if shared_legacy:
-            ingestion.ingest(_input("6_research", evidence=[evidence], query_manifest={},
+            ingestion.ingest(make_snapshot_input("6_research", evidence=[evidence], query_manifest={},
                 observed_at=datetime(2026, 9, 1, tzinfo=timezone.utc), ingested_at=datetime(2026, 9, 1, tzinfo=timezone.utc)))
-        snapshot = ingestion.ingest(_input(
+        snapshot = ingestion.ingest(make_snapshot_input(
             "7_industry", evidence=[evidence], query_manifest=query,
             observed_at=datetime(2026, 9, 1, tzinfo=timezone.utc), ingested_at=datetime(2026, 9, 1, tzinfo=timezone.utc),
         ))

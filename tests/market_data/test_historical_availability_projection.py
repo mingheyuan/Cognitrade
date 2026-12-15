@@ -117,7 +117,7 @@ def test_new_manifest_projects_notes_but_old_manifest_and_snapshot_hashes_stay_f
     from research_system.market_data.repository import MarketDataRepository
     from research_system.market_data.report_inputs import DatabaseReportInputGateway
     from research_system.strategies.database import StrategyDatabase
-    from tests.market_data.test_pit_core import _input, AS_OF
+    from tests.market_data.pit_fixtures import make_snapshot_input, AS_OF
 
     database = StrategyDatabase("sqlite:///:memory:")
     database.create_schema()
@@ -127,7 +127,7 @@ def test_new_manifest_projects_notes_but_old_manifest_and_snapshot_hashes_stay_f
             ingestion = SnapshotIngestionService(repo)
             for dimension in DIMENSION_IDS:
                 if dimension != "19_contests":
-                    ingestion.ingest(_input(dimension))
+                    ingestion.ingest(make_snapshot_input(dimension))
             snapshot = ingestion.ingest(gap_input())
             assert snapshot.status == "data_gap"
             old_hash = snapshot.content_hash

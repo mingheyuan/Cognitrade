@@ -180,7 +180,7 @@ def test_explicit_recovery_reuses_single_original_without_changing_raw(tmp_path)
     from research_system.market_data.repository import MarketDataRepository
     from research_system.market_data.research_collection import persist_research_documents
     from research_system.strategies.database import StrategyDatabase
-    from tests.market_data.test_pit_core import _input
+    from tests.market_data.pit_fixtures import make_snapshot_input
 
     evidence = collector(tmp_path / "docs", page(modified="2026-08-19", document_id="123")).archive(
         ArchiveCandidate("https://www.pbc.gov.cn/release/1.html"), dimension="3_macro", cutoff_at=CUTOFF
@@ -195,7 +195,7 @@ def test_explicit_recovery_reuses_single_original_without_changing_raw(tmp_path)
     try:
         with database.session() as session:
             repository = MarketDataRepository(session)
-            original = SnapshotIngestionService(repository).ingest(_input("3_macro"))
+            original = SnapshotIngestionService(repository).ingest(make_snapshot_input("3_macro"))
             revision = persist_research_documents(
                 repository, registry=DEFAULT_DIMENSION_REGISTRY, snapshot_id=original.id,
                 documents=[evidence, evidence], collection_task_id=None, job_id="first", now=LATER,

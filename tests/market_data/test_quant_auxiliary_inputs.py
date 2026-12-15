@@ -312,8 +312,8 @@ def test_actual_adapter_bundle_and_quant_projection_use_identical_fixed_input(
     from research_system.market_data.contracts import cutoff_at_for_date
     from research_system.market_data.evidence_bindings import freeze_evidence_bindings
     from research_system.market_data.uzi_adapter import UziSnapshotAdapter
+    from tests.market_data.pit_fixtures import AS_OF, ingest_complete_set
     from tests.market_data.test_native_symbol_transport import make_native_source
-    from tests.market_data.test_pit_core import AS_OF, _ingest_complete_set
     from tests.market_data.test_pit_core import NOW as PIT_NOW
 
     _, source = make_native_source({"fund_managers": managers, "similar_stocks": []})
@@ -325,7 +325,7 @@ def test_actual_adapter_bundle_and_quant_projection_use_identical_fixed_input(
         as_of_date=AS_OF,
     )
     with database.session() as session:
-        repository, ingestion = _ingest_complete_set(session)
+        repository, ingestion = ingest_complete_set(session)
         snapshot = ingestion.ingest(value)
         before_hash = snapshot.content_hash
         bundle = BundlePublisher(repository).publish(
@@ -565,7 +565,7 @@ def test_manifest_binds_auxiliary_responses_and_never_absorbs_newer_ones(databas
     )
     from research_system.market_data.ingestion import SnapshotIngestionService
     from research_system.market_data.report_inputs import DatabaseReportInputGateway
-    from tests.market_data.test_pit_core import AS_OF, _input
+    from tests.market_data.pit_fixtures import AS_OF, make_snapshot_input
     from tests.market_data.test_pit_core import NOW as PIT_NOW
 
     raw = {"ticker": "600519.SH", "fund_managers": []}
@@ -573,7 +573,7 @@ def test_manifest_binds_auxiliary_responses_and_never_absorbs_newer_ones(databas
         repository = MarketDataRepository(session)
         ingestion = SnapshotIngestionService(repository)
         for dimension in DEFAULT_DIMENSION_REGISTRY.dimension_ids:
-            ingestion.ingest(_input(dimension))
+            ingestion.ingest(make_snapshot_input(dimension))
         BundlePublisher(repository).publish(
             symbol="600519.SH",
             market="CN_EQUITY",

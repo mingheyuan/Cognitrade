@@ -26,6 +26,7 @@ from research_system.market_data.research_archive import ResearchDocumentStore
 from research_system.market_data.research_archive_text import archive_text
 from research_system.market_data.research_collection import persist_research_documents
 from research_system.market_data.resolver import SnapshotResolver
+from tests.market_data.pit_fixtures import make_snapshot_input
 from tests.market_data.test_macro_derivation import (
     AS_OF,
     COMPANY,
@@ -36,7 +37,6 @@ from tests.market_data.test_macro_derivation import (
 from tests.market_data.test_macro_derivation import (
     harness as harness,  # noqa: PLC0414 - shared pytest fixture
 )
-from tests.market_data.test_pit_core import _input
 
 
 @pytest.fixture(params=["moat", "macro"])
@@ -94,7 +94,7 @@ def _seed_versions(context, *, pairs=1, tail=False, new_text=True, second_full=N
     with context.database.session() as session:
         repo = MarketDataRepository(session)
         ingestion = SnapshotIngestionService(repo)
-        old_snapshot = ingestion.ingest(_input("7_industry", evidence=originals[:pairs],
+        old_snapshot = ingestion.ingest(make_snapshot_input("7_industry", evidence=originals[:pairs],
             # Native availability survives a stricter audit-only gap, as in
             # actual adapter snapshots; do not inherit fixture status drift.
             query_manifest={"native_quality_status": "available"},
@@ -109,7 +109,7 @@ def _seed_versions(context, *, pairs=1, tail=False, new_text=True, second_full=N
         if new_text:
             assert old_ids and full_ids and old_ids.isdisjoint(full_ids)  # Actual persisted two-version shape.
         if tail:
-            ingestion.ingest(_input("8_materials", evidence=[originals[-1]],
+            ingestion.ingest(make_snapshot_input("8_materials", evidence=[originals[-1]],
                 observed_at=datetime(2026, 9, 1, tzinfo=timezone.utc), ingested_at=datetime(2026, 9, 1, tzinfo=timezone.utc)))
         selection = SnapshotResolver(repo, registry=context.registry).coverage(
             context.task.symbol, context.task.market, AS_OF)

@@ -19,7 +19,7 @@ from research_system.market_data.research_archive import ArchiveCandidate
 from research_system.market_data import research_enrichment as enrichment
 from research_system.strategies.database import StrategyDatabase
 from tests.market_data.research_suggestion_fixtures import fact_suggestion
-from tests.market_data.test_pit_core import _input, _payload
+from tests.market_data.pit_fixtures import make_snapshot_input, make_snapshot_payload
 from tests.market_data.test_research_archive import CUTOFF, LATER, collector, page
 
 
@@ -45,12 +45,12 @@ def source(tmp_path):
     database.create_schema()
     with database.session() as session:
         repo = MarketDataRepository(session)
-        payload = _payload("7_industry")
+        payload = make_snapshot_payload("7_industry")
         payload.update(raw={"growth": "10%"}, _uzi_raw_result={
             "data": {"growth": "10%"}, "error": "original source failed",
             "_timeout": True, "source": "original-provider",
         })
-        snapshot = SnapshotIngestionService(repo).ingest(_input(
+        snapshot = SnapshotIngestionService(repo).ingest(make_snapshot_input(
             "7_industry", payload=payload, evidence=[evidence], observed_at=LATER,
             ingested_at=LATER,
         ))
@@ -276,7 +276,7 @@ def _three_group_job(source):
         evidence = enrichment._evidence_inputs(repo, snapshot_id)
         for dimension in dimensions:
             if dimension != "7_industry":
-                SnapshotIngestionService(repo).ingest(_input(
+                SnapshotIngestionService(repo).ingest(make_snapshot_input(
                     dimension, evidence=evidence, observed_at=LATER, ingested_at=LATER,
                 ))
     return create_research_job(database, dimensions=dimensions)
@@ -479,7 +479,7 @@ def test_runner_revises_requested_scope_and_recomputes_full_input_with_common_de
     job_id = create_research_job(database)
     with database.session() as session:
         repo = MarketDataRepository(session)
-        basic = SnapshotIngestionService(repo).ingest(_input("0_basic"))
+        basic = SnapshotIngestionService(repo).ingest(make_snapshot_input("0_basic"))
         basic_id = basic.id
         url = repo.list_snapshot_evidence(snapshot_id)[0].source_url
     deadline = monotonic() + 30
@@ -543,7 +543,7 @@ def test_enrichment_prompt_keeps_observed_bound_separate_from_unknown_publicatio
     database.create_schema()
     try:
         with database.session() as session:
-            SnapshotIngestionService(MarketDataRepository(session)).ingest(_input(
+            SnapshotIngestionService(MarketDataRepository(session)).ingest(make_snapshot_input(
                 "7_industry", evidence=[current], observed_at=CUTOFF, ingested_at=CUTOFF,
             ))
         job_id = create_research_job(database)

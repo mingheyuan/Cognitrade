@@ -10,6 +10,12 @@ from research_system.market_data.bundles import BundleMaterializer
 from research_system.market_data.contracts import SnapshotStatus, canonical_hash
 from research_system.market_data.native_projection import project_native_result
 from research_system.market_data.resolver import SnapshotResolver
+from tests.market_data.pit_fixtures import (
+    AS_OF,
+    NOW,
+    ingest_complete_set,
+    make_snapshot_input,
+)
 from tests.market_data.test_company_profile_dependencies import (
     publish,
     rebuild,
@@ -17,7 +23,6 @@ from tests.market_data.test_company_profile_dependencies import (
     revision,
     selected,
 )
-from tests.market_data.test_pit_core import AS_OF, NOW, _ingest_complete_set, _input
 from tests.market_data.test_pit_core import session as session  # noqa: PLC0414
 
 
@@ -41,14 +46,14 @@ def failure(ingest, basic, *, mutate=None, with_receipt=True, input_updates=None
         manifest["company_profile_dependency_receipt"] = receipt(basic, candidate)
         if mutate:
             manifest["company_profile_dependency_receipt"].update(mutate)
-    candidate = _input(dimension, payload=payload, query_manifest=manifest,
+    candidate = make_snapshot_input(dimension, payload=payload, query_manifest=manifest,
         status=SnapshotStatus.DATA_GAP,
         ingested_at=max(NOW, kwargs.get("observed_at", NOW)) + timedelta(seconds=3), **kwargs)
     return ingest.ingest(candidate.model_copy(update=input_updates or {}))
 
 
 def test_bound_failure_is_selected_over_unrelated_usable_old_industry(session):
-    repo, ingest = _ingest_complete_set(session)
+    repo, ingest = ingest_complete_set(session)
     old = selected(repo)["7_industry"]
     old_payload = deepcopy(old.payload_json)
     basic = revision(repo, ingest)
@@ -77,7 +82,7 @@ def test_bound_failure_is_selected_over_unrelated_usable_old_industry(session):
     {"extra": "not-a-valid-receipt"},
 ])
 def test_unverified_receipt_does_not_override_existing_selection(session, mutation):
-    repo, ingest = _ingest_complete_set(session)
+    repo, ingest = ingest_complete_set(session)
     old = selected(repo)["7_industry"]
     basic = revision(repo, ingest)
     failure(ingest, basic, mutate=mutation)
@@ -86,7 +91,7 @@ def test_unverified_receipt_does_not_override_existing_selection(session, mutati
 
 @pytest.mark.parametrize("unsafe", ["revoked", "late", "wrong_zone"])
 def test_profile_binding_never_bypasses_pit_or_revocation(session, unsafe):
-    repo, ingest = _ingest_complete_set(session)
+    repo, ingest = ingest_complete_set(session)
     old = selected(repo)["7_industry"]
     basic = revision(repo, ingest)
     failed = failure(ingest, basic,
@@ -99,7 +104,7 @@ def test_profile_binding_never_bypasses_pit_or_revocation(session, unsafe):
 
 
 def test_old_bundle_remains_exact_even_when_live_resolution_selects_failed_new_dependency(session):
-    repo, ingest = _ingest_complete_set(session)
+    repo, ingest = ingest_complete_set(session)
     bundle = publish(repo)
     before = deepcopy(BundleMaterializer(repo).materialize(bundle.id))
     basic = revision(repo, ingest)
@@ -109,14 +114,14 @@ def test_old_bundle_remains_exact_even_when_live_resolution_selects_failed_new_d
 
 
 def test_no_profile_marker_keeps_existing_usable_preference(session):
-    repo, ingest = _ingest_complete_set(session)
+    repo, ingest = ingest_complete_set(session)
     before = selected(repo)
     failure(ingest, before["0_basic"], with_receipt=False)
     assert selected(repo)["7_industry"].id == before["7_industry"].id
 
 
 def test_business_only_marker_does_not_change_industry_selection(session):
-    repo, ingest = _ingest_complete_set(session)
+    repo, ingest = ingest_complete_set(session)
     old = selected(repo)["7_industry"]
     basic = revision(repo, ingest, field="main_business")
     failure(ingest, basic)
@@ -124,7 +129,7 @@ def test_business_only_marker_does_not_change_industry_selection(session):
 
 
 def test_futures_binding_uses_selected_materials_without_promoting_native_quality(session):
-    repo, ingest = _ingest_complete_set(session)
+    repo, ingest = ingest_complete_set(session)
     basic = revision(repo, ingest)
     rebuild(repo, ingest, basic, dimensions=["8_materials"])
     materials = selected(repo)["8_materials"]

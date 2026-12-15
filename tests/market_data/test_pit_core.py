@@ -2,11 +2,11 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from threading import Barrier, Event
 
 import pytest
-from sqlalchemy import create_engine, func, select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from research_system.common.timeutil import as_aware_utc
@@ -43,378 +43,36 @@ from research_system.market_data.models import (
     ReportDataManifestItem,
 )
 from research_system.strategies.database import StrategyDatabase
-from research_system.strategies.models import Base
+from tests.market_data.pit_fixtures import (
+    AS_OF,
+    NOW,
+    OBSERVED,
+    PUBLISHED,
+    build_query_proof,
+    ingest_complete_set,
+    make_pit_evidence,
+    make_snapshot_input,
+    make_snapshot_payload,
+    put_fixture_value,
+    seed_strict_bundle,
+    session,
+)
 
-AS_OF = date(2026, 8, 20)
-NOW = datetime(2026, 8, 20, 3, 0, tzinfo=timezone.utc)
-PUBLISHED = datetime(2026, 8, 20, 2, 0, tzinfo=timezone.utc)
-OBSERVED = datetime(2026, 8, 20, 2, 55, tzinfo=timezone.utc)
+__all__ = ["seed_strict_bundle", "session"]
+
 LEGACY_REGISTRY = registry_for_contract_version("uzi-3.9.4-b3665e8-v1")
 
 
-@pytest.fixture()
-def session() -> Session:
-    engine = create_engine("sqlite:///:memory:")
-    Base.metadata.create_all(engine)
-    with Session(engine, expire_on_commit=False) as session:
-        yield session
-        session.rollback()
-    engine.dispose()
-
-
-def _put_path(payload: dict, path: str, value) -> None:
-    current = payload
-    parts = path.split(".")
-    for part in parts[:-1]:
-        current = current.setdefault(part, {})
-    current[parts[-1]] = value
-
-
-def _get_path(payload: dict, path: str):
-    current = payload
-    for part in path.split("."):
-        if not isinstance(current, dict) or part not in current:
-            return None
-        current = current[part]
-    return current
-
-
-def _payload(dimension: str, *, contract_registry=registry) -> dict:
-    contract = contract_registry.get(dimension)
-    payload: dict = {}
-    for path in contract.required_fields:
-        _put_path(
-            payload, path, [{"value": 1}] if path.split(".")[-1].endswith("s") else 1
-        )
-    if dimension == "0_basic":
-        payload.update(
-            symbol="600519.SH",
-            market="CN_EQUITY",
-            industry="白酒",
-            currency="CNY",
-            price=100.0,
-            market_cap=1_000_000.0,
-            shares_outstanding=10_000.0,
-            observed_at="2026-08-20T02:55:00Z",
-        )
-    elif dimension == "1_financials":
-        payload["periods"] = [
-            {"period": str(year), "revenue": year, "net_profit": year / 10}
-            for year in range(2020, 2026)
-        ]
-    elif dimension == "2_kline":
-        payload.update(
-            ohlcv=[
-                {
-                    "date": (AS_OF - timedelta(days=offset)).isoformat(),
-                    "open": 100,
-                    "high": 102,
-                    "low": 99,
-                    "close": 101,
-                    "volume": 10_000,
-                }
-                for offset in range(259, -1, -1)
-            ],
-            corporate_actions=[{"date": "2026-06-30", "type": "cash_dividend"}],
-            adjustment_factors=[
-                {
-                    "date": (AS_OF - timedelta(days=offset)).isoformat(),
-                    "factor": 1.0,
-                }
-                for offset in range(259, -1, -1)
-            ],
-        )
-    elif dimension == "4_peers":
-        payload["target"] = {"symbol": "600519.SH"}
-        payload["peers"] = [
-            {"symbol": f"peer-{index}", "currency": "CNY", "period": "2025"}
-            for index in range(3)
-        ]
-        payload["classification_version"] = "fixture-industry-v1"
-    elif dimension == "5_chain":
-        payload.update(
-            segments=[{"name": "fixture segment"}],
-            upstream={"items": ["grain"]},
-            downstream={"items": ["distribution"]},
-            concentration={"customer": 0.1, "supplier": 0.2},
-        )
-    elif dimension == "6_research":
-        payload["reports"] = [{"date": "2026-08-01", "source": "fixture"}]
-        payload["query_status"] = {"status": "success"}
-    elif dimension == "7_industry":
-        payload.update(classification="fixture", cycle="growth")
-    elif dimension == "8_materials":
-        payload["exposure"] = {"core_material": "fixture"}
-        payload["prices"] = [
-            {"index": index, "price": 100 + index} for index in range(250)
-        ]
-    elif dimension == "9_futures":
-        payload["contract_mapping"] = {"contract": "fixture"}
-        payload["prices"] = [
-            {"index": index, "price": 100 + index} for index in range(60)
-        ]
-    elif dimension == "10_valuation":
-        payload.update(
-            pe=20.0,
-            pb=5.0,
-            history=[
-                {"date": f"{year}-08-20", "pe": 20 + year - 2021}
-                for year in range(2021, 2027)
-            ],
-            percentiles={"pe": 0.5, "pb": 0.5},
-            industry_pe=18.0,
-            denominators={"earnings": 50.0, "book_value": 200.0},
-            shares_outstanding=10_000.0,
-        )
-    elif dimension == "11_governance":
-        payload.update(
-            controller={"name": "fixture controller"},
-            pledges=[{"date": "2026-01-01", "ratio": 0.0}],
-            ownership_changes=[{"date": "2026-02-01", "change": 1}],
-            penalties=[{"date": "2026-03-01", "status": "none"}],
-        )
-    elif dimension == "12_capital_flow":
-        payload.update(
-            money_flow=[{"day": index, "value": index} for index in range(20)],
-            northbound=[{"day": index, "value": index} for index in range(20)],
-            margin=[{"day": index, "value": index} for index in range(20)],
-            shareholder_counts=[{"period": index, "count": 1000} for index in range(8)],
-            institutions=[{"quarter": index, "count": 10} for index in range(8)],
-            events=[{"date": "2026-08-01", "type": "fixture"}],
-        )
-    elif dimension == "15_events":
-        payload["events"] = [{"date": "2026-08-01", "type": "notice"}]
-        payload["query_status"] = {"status": "success"}
-        payload["truncation"] = {"truncated": False}
-    elif dimension == "16_lhb":
-        payload["records"] = [{"date": "2026-08-01", "seat": "fixture"}]
-        payload["query_status"] = {"status": "success"}
-    elif dimension == "17_sentiment":
-        payload["items"] = [{"date": "2026-08-01", "source": "fixture"}]
-        payload["query_status"] = {"status": "success"}
-    elif dimension == "18_trap":
-        payload["signals"] = [
-            {"id": index, "status": "not_hit", "evidence": "fixture"}
-            for index in range(1, 9)
-        ]
-    elif dimension == "19_contests":
-        payload["results"] = [{"date": "2026-08-01", "source": "fixture"}]
-        payload["authorization_status"] = "authorized"
-        payload["query_status"] = {"status": "success"}
-    elif dimension == "14_moat":
-        payload["factors"] = {"scale": 1, "network": 1}
-    elif dimension == "6_fund_holders":
-        holders = [{"rank": index, "fund": f"fund-{index}"} for index in range(1, 101)]
-        payload.update(
-            reporting_period="2026Q2",
-            funds=holders,
-            top_holders=holders,
-            nav_history=[
-                {"date": f"{year}-08-20", "return": year - 2021}
-                for year in range(2021, 2027)
-            ],
-        )
-    elif dimension == "similar_stocks":
-        payload["classification_version"] = "fixture-industry-v1"
-        payload["stocks"] = [
-            {"symbol": f"peer-{index}", "price": 10, "pe": 20, "market_cap": 100}
-            for index in range(4)
-        ]
-    native_raw = {"content": dimension}
-    # Native validation reads retained raw data, not the normalized envelope.
-    for key in registry.get(dimension).required_fields:
-        native_raw[key] = payload.get(key, 1)
-    if dimension == "0_basic":
-        native_raw.update(
-            name="贵州茅台",
-            price=100.0,
-            industry="白酒",
-            market_cap=1_000_000.0,
-            pe_ttm=20.0,
-            pb=5.0,
-        )
-    elif dimension == "1_financials":
-        native_raw.update(
-            roe_history=[20, 21, 22],
-            revenue_history=[100, 110, 120],
-            net_profit_history=[20, 22, 24],
-            financial_health={"status": "healthy"},
-        )
-    elif dimension == "2_kline":
-        native_raw.update(stage="Stage 2", ma_align="bull", macd="positive")
-    elif dimension == "10_valuation":
-        native_raw.update(pe=20.0, pe_quantile=50, pb_quantile=60)
-    elif dimension == "7_industry":
-        native_raw["growth"] = "positive"
-    elif dimension == "14_moat":
-        native_raw["scores"] = {"total": 80}
-    payload["raw"] = native_raw
-    payload["fixture_dimension"] = dimension
-    return payload
-
-
-def _query_proof(path: str, count: int, *, window_days: int = 365) -> dict:
-    source = f"fixture-{path}"
-    return {
-        "query_window": {
-            "start": (AS_OF - timedelta(days=window_days)).isoformat(),
-            "end": AS_OF.isoformat(),
-        },
-        "required_sources": [source],
-        "sources": [{"source": source, "status": "success", "result_count": count}],
-        "result_count": count,
-    }
-
-
-def _query_manifest(dimension: str, payload: dict, *, contract_registry=registry) -> dict:
-    contract = contract_registry.get(dimension)
-    manifest: dict = {}
-    if dimension == "2_kline":
-        manifest["coverage"] = {"ohlcv_adjustment": "unadjusted"}
-    field_queries: dict[str, dict] = {}
-    for requirement in contract.field_query_requirements:
-        value = _get_path(payload, requirement.path)
-        if isinstance(value, (list, tuple, set, dict)):
-            result_count = len(value)
-        else:
-            result_count = 1 if value is not None else 0
-        field_queries[requirement.path] = _query_proof(
-            requirement.path,
-            result_count,
-            window_days=max(1, requirement.minimum_window_days),
-        )
-    if field_queries:
-        manifest["field_queries"] = field_queries
-    return manifest
-
-
-def _evidence(
-    dimension: str,
-    *,
-    count: int | None = None,
-    grade: EvidenceGrade = EvidenceGrade.A,
-    published_at: datetime = PUBLISHED,
-    observed_at: datetime = OBSERVED,
-    manual: bool = False,
-    contract_registry=registry,
-) -> list[EvidenceInput]:
-    required = (
-        count if count is not None else contract_registry.get(dimension).min_evidence_count
-    )
-    return [
-        EvidenceInput(
-            provider=f"fixture-{dimension}-{index}",
-            source_url=f"https://example.test/{dimension}/{index}",
-            inline_content=f"immutable evidence {dimension} {index}",
-            published_at=published_at,
-            observed_at=observed_at,
-            grade=grade,
-            immutable_proof=grade == EvidenceGrade.B,
-            is_manual=manual,
-        )
-        for index in range(required)
-    ]
-
-
-def _input(
-    dimension: str,
-    *,
-    payload: dict | None = None,
-    status: SnapshotStatus = SnapshotStatus.AVAILABLE,
-    evidence: list[EvidenceInput] | None = None,
-    published_at: datetime = PUBLISHED,
-    observed_at: datetime = OBSERVED,
-    ingested_at: datetime = NOW,
-    query_manifest: dict | None = None,
-    origin: str = "provider",
-    series_points: list[SeriesPointInput] | None = None,
-    contract_registry=registry,
-) -> SnapshotIngestInput:
-    resolved_payload = (
-        _payload(dimension, contract_registry=contract_registry)
-        if payload is None else payload
-    )
-    return SnapshotIngestInput(
-        symbol="600519.SH",
-        market="CN_EQUITY",
-        exchange_timezone="Asia/Shanghai",
-        dimension=dimension,
-        contract_version=contract_registry.contract_version,
-        as_of_date=AS_OF,
-        status=status,
-        payload=resolved_payload,
-        effective_at=published_at,
-        published_at=published_at,
-        observed_at=observed_at,
-        ingested_at=ingested_at,
-        source_version="fixture-v1",
-        source_priority=10,
-        origin=origin,
-        query_manifest=(
-            _query_manifest(dimension, resolved_payload, contract_registry=contract_registry)
-            if query_manifest is None
-            else query_manifest
-        ),
-        field_sources={"$": "fixture evidence"},
-        evidence=evidence
-        if evidence is not None
-        else _evidence(dimension, published_at=published_at, observed_at=observed_at,
-                       contract_registry=contract_registry),
-        series_points=series_points or [],
-    )
-
-
 def _legacy_payload(dimension: str) -> dict:
-    return _payload(dimension, contract_registry=LEGACY_REGISTRY)
+    return make_snapshot_payload(dimension, contract_registry=LEGACY_REGISTRY)
 
 
 def _legacy_input(dimension: str, **kwargs) -> SnapshotIngestInput:
-    return _input(dimension, contract_registry=LEGACY_REGISTRY, **kwargs)
+    return make_snapshot_input(dimension, contract_registry=LEGACY_REGISTRY, **kwargs)
 
 
 def _legacy_ingestion(repository: MarketDataRepository) -> SnapshotIngestionService:
     return SnapshotIngestionService(repository, registry=LEGACY_REGISTRY)
-
-
-def _ingest_complete_set(
-    session: Session,
-) -> tuple[MarketDataRepository, SnapshotIngestionService]:
-    repository = MarketDataRepository(session)
-    ingestion = SnapshotIngestionService(repository)
-    for dimension in DIMENSION_IDS:
-        ingestion.ingest(_input(dimension))
-    return repository, ingestion
-
-
-def seed_strict_bundle(database, symbol: str = "600519.SH") -> date:
-    """Seed one production-valid 22-slot Bundle for API integration tests."""
-
-    normalized = str(symbol or "").strip().upper()
-    if "." not in normalized and normalized.isdigit() and len(normalized) == 6:
-        suffix = "BJ" if normalized.startswith(("4", "8")) else (
-            "SH" if normalized.startswith(("5", "6", "9")) else "SZ"
-        )
-        normalized = f"{normalized}.{suffix}"
-    with database.session() as session:
-        repository = MarketDataRepository(session)
-        ingestion = SnapshotIngestionService(repository)
-        for dimension in DIMENSION_IDS:
-            value = _input(dimension)
-            payload = dict(value.payload)
-            if dimension == "0_basic":
-                payload["symbol"] = normalized
-            ingestion.ingest(
-                value.model_copy(update={"symbol": normalized, "payload": payload})
-            )
-        BundlePublisher(repository).publish(
-            symbol=normalized,
-            market="CN_EQUITY",
-            as_of_date=AS_OF,
-            cutoff_at=NOW,
-            published_by="api-test-fixture",
-            now=NOW,
-        )
-    return AS_OF
 
 
 def test_backend_registry_owns_exact_uzi_22_slot_order() -> None:
@@ -551,7 +209,7 @@ def test_legacy_strict_cardinality_rules_reject_placeholder_collections(
     message: str,
 ) -> None:
     payload = _legacy_payload(dimension)
-    _put_path(payload, path, replacement)
+    put_fixture_value(payload, path, replacement)
     row = _legacy_ingestion(MarketDataRepository(session)).ingest(
         _legacy_input(dimension, payload=payload)
     )
@@ -607,8 +265,8 @@ def test_legacy_kline_requires_unadjusted_claim_and_independent_query_proofs(
     proven_empty = {
         "coverage": {"ohlcv_adjustment": "unadjusted"},
         "field_queries": {
-            "corporate_actions": _query_proof("corporate-actions", 0),
-            "adjustment_factors": _query_proof("adjustment-factors", 0),
+            "corporate_actions": build_query_proof("corporate-actions", 0),
+            "adjustment_factors": build_query_proof("adjustment-factors", 0),
         },
     }
     service = _legacy_ingestion(MarketDataRepository(session))
@@ -640,8 +298,8 @@ def test_legacy_capital_flow_allows_zero_subfield_only_with_bounded_success_proo
     payload["events"] = []
     manifest = {
         "field_queries": {
-            "northbound": _query_proof("northbound", 0, window_days=20),
-            "events": _query_proof("events", 0, window_days=365),
+            "northbound": build_query_proof("northbound", 0, window_days=20),
+            "events": build_query_proof("events", 0, window_days=365),
         }
     }
     service = _legacy_ingestion(MarketDataRepository(session))
@@ -695,16 +353,16 @@ def test_ingestion_deduplicates_immutable_content_but_appends_observations(
 ) -> None:
     repository = MarketDataRepository(session)
     ingestion = SnapshotIngestionService(repository)
-    first = ingestion.ingest(_input("0_basic"))
-    second = ingestion.ingest(_input("0_basic"))
+    first = ingestion.ingest(make_snapshot_input("0_basic"))
+    second = ingestion.ingest(make_snapshot_input("0_basic"))
 
     assert second.id == first.id
     assert len(repository.list_observations(first.id)) == 2
     assert session.scalar(select(func.count()).select_from(MarketDataObservation)) == 2
 
-    changed_payload = _payload("0_basic")
+    changed_payload = make_snapshot_payload("0_basic")
     changed_payload["price"] = 1688.0
-    changed = ingestion.ingest(_input("0_basic", payload=changed_payload))
+    changed = ingestion.ingest(make_snapshot_input("0_basic", payload=changed_payload))
     assert changed.id != first.id
     assert changed.content_hash != first.content_hash
 
@@ -714,7 +372,7 @@ def test_identical_payload_on_another_logical_day_creates_another_pit_snapshot(
 ) -> None:
     repository = MarketDataRepository(session)
     ingestion = SnapshotIngestionService(repository)
-    base = _input("0_basic")
+    base = make_snapshot_input("0_basic")
     first = ingestion.ingest(base)
     next_day = ingestion.ingest(
         base.model_copy(update={"as_of_date": AS_OF + timedelta(days=1)})
@@ -727,7 +385,7 @@ def test_identical_payload_on_another_logical_day_creates_another_pit_snapshot(
 def test_resolver_never_reuses_a_snapshot_across_logical_days(session: Session) -> None:
     repository = MarketDataRepository(session)
     ingestion = SnapshotIngestionService(repository)
-    first = ingestion.ingest(_input("0_basic"))
+    first = ingestion.ingest(make_snapshot_input("0_basic"))
 
     missing_next_day = SnapshotResolver(repository).coverage(
         "600519.SH",
@@ -742,14 +400,14 @@ def test_resolver_never_reuses_a_snapshot_across_logical_days(session: Session) 
     assert basic.reason == "UZI 维度结果缺失"
 
     next_day = ingestion.ingest(
-        _input("0_basic").model_copy(
+        make_snapshot_input("0_basic").model_copy(
             update={
                 "as_of_date": AS_OF + timedelta(days=1),
                 "effective_at": PUBLISHED + timedelta(days=1),
                 "published_at": PUBLISHED + timedelta(days=1),
                 "observed_at": OBSERVED + timedelta(days=1),
                 "ingested_at": NOW + timedelta(days=1),
-                "evidence": _evidence(
+                "evidence": make_pit_evidence(
                     "0_basic",
                     published_at=PUBLISHED + timedelta(days=1),
                     observed_at=OBSERVED + timedelta(days=1),
@@ -778,10 +436,10 @@ def test_resolver_never_reuses_a_snapshot_across_logical_days(session: Session) 
 def test_future_or_grade_c_inputs_are_persisted_as_data_gaps(session: Session) -> None:
     repository = MarketDataRepository(session)
     ingestion = SnapshotIngestionService(repository)
-    safe_row = ingestion.ingest(_input("0_basic"))
+    safe_row = ingestion.ingest(make_snapshot_input("0_basic"))
     future = datetime(2026, 8, 20, 16, 1, tzinfo=timezone.utc)
     future_row = ingestion.ingest(
-        _input(
+        make_snapshot_input(
             "0_basic",
             published_at=future,
             observed_at=future,
@@ -792,8 +450,8 @@ def test_future_or_grade_c_inputs_are_persisted_as_data_gaps(session: Session) -
     assert any("cutoff" in error for error in future_row.validation_json["errors"])
 
     c_row = ingestion.ingest(
-        _input(
-            "1_financials", evidence=_evidence("1_financials", grade=EvidenceGrade.C)
+        make_snapshot_input(
+            "1_financials", evidence=make_pit_evidence("1_financials", grade=EvidenceGrade.C)
         )
     )
     assert c_row.status == SnapshotStatus.DATA_GAP.value
@@ -830,11 +488,11 @@ def test_future_only_uzi_snapshot_cannot_form_a_bundle(session: Session) -> None
     repository = MarketDataRepository(session)
     ingestion = SnapshotIngestionService(repository)
     for dimension in DIMENSION_IDS[1:]:
-        ingestion.ingest(_input(dimension))
+        ingestion.ingest(make_snapshot_input(dimension))
 
     future = datetime(2026, 8, 20, 16, 1, tzinfo=timezone.utc)
     future_row = ingestion.ingest(
-        _input(
+        make_snapshot_input(
             "0_basic",
             published_at=future,
             observed_at=future,
@@ -867,12 +525,12 @@ def test_future_only_uzi_snapshot_cannot_form_a_bundle(session: Session) -> None
 def test_resolver_skips_snapshot_not_observable_by_cutoff(session: Session) -> None:
     repository = MarketDataRepository(session)
     ingestion = SnapshotIngestionService(repository)
-    safe_row = ingestion.ingest(_input("0_basic"))
+    safe_row = ingestion.ingest(make_snapshot_input("0_basic"))
     observed_after_cutoff = cutoff_at_for_date(
         AS_OF, "Asia/Shanghai"
     ) + timedelta(minutes=1)
     unsafe_row = ingestion.ingest(
-        _input(
+        make_snapshot_input(
             "0_basic",
             published_at=PUBLISHED,
             observed_at=observed_after_cutoff,
@@ -905,7 +563,7 @@ def test_resolver_skips_snapshot_not_observable_by_cutoff(session: Session) -> N
 def test_materializer_rejects_legacy_uzi_bundle_crossing_pit_cutoff(
     session: Session,
 ) -> None:
-    repository, _ = _ingest_complete_set(session)
+    repository, _ = ingest_complete_set(session)
     bundle = BundlePublisher(repository).publish(
         symbol="600519.SH",
         market="CN_EQUITY",
@@ -944,7 +602,7 @@ def test_resolver_rejects_explicit_pit_violations_even_with_bounded_timestamps(
 ) -> None:
     repository = MarketDataRepository(session)
     row = SnapshotIngestionService(repository).ingest(
-        _input("0_basic", query_manifest=pit_manifest)
+        make_snapshot_input("0_basic", query_manifest=pit_manifest)
     )
     assert as_aware_utc(row.observed_at) < cutoff_at_for_date(AS_OF, "Asia/Shanghai")
     basic = SnapshotResolver(repository).coverage(
@@ -986,7 +644,7 @@ def test_historical_gap_fallback_cannot_bypass_explicit_pit_rejection(
 def test_materializer_rejects_explicit_pit_flag_before_any_projection(
     session: Session, projection_version: str,
 ) -> None:
-    repository, _ = _ingest_complete_set(session)
+    repository, _ = ingest_complete_set(session)
     bundle = BundlePublisher(repository).publish(
         symbol="600519.SH", market="CN_EQUITY", as_of_date=AS_OF, now=NOW,
     )
@@ -1012,7 +670,7 @@ def test_pit_collection_date_does_not_require_a_same_day_market_bar(
 ) -> None:
     repository = MarketDataRepository(session)
     row = SnapshotIngestionService(repository).ingest(
-        _input("0_basic", query_manifest={
+        make_snapshot_input("0_basic", query_manifest={
             "pit_safe": True,
             "pit_mode": "live_observation",
             "requested_as_of_date": AS_OF.isoformat(),
@@ -1033,7 +691,7 @@ def test_historical_reconstruction_still_needs_proof_and_no_explicit_rejection(
     repository = MarketDataRepository(session)
     reconstructed_at = datetime(2026, 8, 22, 1, tzinfo=timezone.utc)
     row = SnapshotIngestionService(repository).ingest(
-        _input(
+        make_snapshot_input(
             "0_basic",
             observed_at=reconstructed_at,
             ingested_at=reconstructed_at + timedelta(minutes=1),
@@ -1043,7 +701,7 @@ def test_historical_reconstruction_still_needs_proof_and_no_explicit_rejection(
                 "requested_as_of_date": AS_OF.isoformat(),
                 "observed_local_date": "2026-08-22",
             },
-            evidence=_evidence(
+            evidence=make_pit_evidence(
                 "0_basic", grade=EvidenceGrade.B, published_at=PUBLISHED,
                 observed_at=reconstructed_at, manual=True,
             ),
@@ -1064,11 +722,11 @@ def test_grade_b_reconstruction_is_eligible_only_with_immutable_proof(
     ingestion = SnapshotIngestionService(repository)
     reconstructed_at = datetime(2026, 8, 22, 1, tzinfo=timezone.utc)
     unverified = ingestion.ingest(
-        _input(
+        make_snapshot_input(
             "0_basic",
             observed_at=reconstructed_at,
             ingested_at=reconstructed_at + timedelta(minutes=1),
-            evidence=_evidence(
+            evidence=make_pit_evidence(
                 "0_basic",
                 grade=EvidenceGrade.C,
                 published_at=PUBLISHED,
@@ -1080,11 +738,11 @@ def test_grade_b_reconstruction_is_eligible_only_with_immutable_proof(
     )
     assert unverified.status == SnapshotStatus.DATA_GAP.value
     row = ingestion.ingest(
-        _input(
+        make_snapshot_input(
             "0_basic",
             observed_at=reconstructed_at,
             ingested_at=reconstructed_at + timedelta(minutes=1),
-            evidence=_evidence(
+            evidence=make_pit_evidence(
                 "0_basic",
                 grade=EvidenceGrade.B,
                 published_at=PUBLISHED,
@@ -1128,11 +786,11 @@ def test_valid_reconstruction_is_not_poisoned_by_legacy_late_a_evidence(
     ingestion = SnapshotIngestionService(repository)
     reconstructed_at = datetime(2026, 8, 22, 1, tzinfo=timezone.utc)
     row = ingestion.ingest(
-        _input(
+        make_snapshot_input(
             "0_basic",
             observed_at=reconstructed_at,
             ingested_at=reconstructed_at + timedelta(minutes=1),
-            evidence=_evidence(
+            evidence=make_pit_evidence(
                 "0_basic",
                 grade=EvidenceGrade.B,
                 published_at=PUBLISHED,
@@ -1182,7 +840,7 @@ def test_verified_empty_requires_bounded_success_not_timeout(session: Session) -
         "result_count": 0,
     }
     empty = ingestion.ingest(
-        _input(
+        make_snapshot_input(
             "16_lhb",
             payload={},
             status=SnapshotStatus.VERIFIED_EMPTY,
@@ -1196,7 +854,7 @@ def test_verified_empty_requires_bounded_success_not_timeout(session: Session) -
         "sources": [{"source": "official-lhb", "status": "timeout"}],
     }
     gap = ingestion.ingest(
-        _input(
+        make_snapshot_input(
             "16_lhb",
             payload={},
             status=SnapshotStatus.VERIFIED_EMPTY,
@@ -1211,7 +869,7 @@ def test_verified_empty_requires_bounded_success_not_timeout(session: Session) -
         "query_window": {"start": "2026-07-22", "end": "2026-08-20"},
     }
     short_window = ingestion.ingest(
-        _input(
+        make_snapshot_input(
             "16_lhb",
             payload={},
             status=SnapshotStatus.VERIFIED_EMPTY,
@@ -1279,7 +937,7 @@ def test_legacy_bounded_zero_collector_must_use_verified_empty_status(
 
 
 def test_coverage_publish_and_materialize_freeze_all_22_slots(session: Session) -> None:
-    repository, _ = _ingest_complete_set(session)
+    repository, _ = ingest_complete_set(session)
     resolver = SnapshotResolver(repository)
     coverage = resolver.coverage("600519.SH", "CN_EQUITY", AS_OF, now=NOW)
     assert coverage.structurally_complete is True
@@ -1337,7 +995,7 @@ def test_concurrent_bundle_publish_is_idempotent_and_revision_is_scope_unique(
     database.create_schema()
     try:
         with database.session() as seed_session:
-            _ingest_complete_set(seed_session)
+            ingest_complete_set(seed_session)
 
         cutoffs = [NOW, NOW + timedelta(minutes=1)] * 3
         barrier = Barrier(len(cutoffs))
@@ -1382,7 +1040,7 @@ def test_snapshot_revoke_racing_publish_cannot_leave_a_published_reference(
     revoke_started = Event()
     try:
         with database.session() as seed_session:
-            repository, _ = _ingest_complete_set(seed_session)
+            repository, _ = ingest_complete_set(seed_session)
             snapshot_id = repository.list_snapshots(
                 symbol="600519.SH",
                 market="CN_EQUITY",
@@ -1466,7 +1124,7 @@ def test_missing_blocks_while_conflict_is_audit_only_and_revocation_invalidates_
 ) -> None:
     repository = MarketDataRepository(session)
     ingestion = SnapshotIngestionService(repository)
-    first = ingestion.ingest(_input("0_basic"))
+    first = ingestion.ingest(make_snapshot_input("0_basic"))
     publisher = BundlePublisher(repository)
     with pytest.raises(IncompleteBundleError) as missing:
         publisher.publish(
@@ -1475,7 +1133,7 @@ def test_missing_blocks_while_conflict_is_audit_only_and_revocation_invalidates_
     assert "1_financials" in missing.value.missing_dimensions
 
     for dimension in DIMENSION_IDS[1:]:
-        ingestion.ingest(_input(dimension))
+        ingestion.ingest(make_snapshot_input(dimension))
     conflict = repository.add_conflict(
         MarketDataConflict(
             symbol="600519.SH",
@@ -1522,8 +1180,8 @@ def test_native_bundle_publish_does_not_apply_legacy_normalized_shape_rules(
     repository = MarketDataRepository(session)
     ingestion = SnapshotIngestionService(repository)
     for dimension in DIMENSION_IDS[1:]:
-        ingestion.ingest(_input(dimension))
-    payload = _payload("0_basic")
+        ingestion.ingest(make_snapshot_input(dimension))
+    payload = make_snapshot_payload("0_basic")
     payload["price"] = True
     content_hash = snapshot_content_hash(
         symbol="600519.SH",
@@ -1607,7 +1265,7 @@ def test_native_bundle_publish_does_not_apply_legacy_normalized_shape_rules(
 def test_materializer_uses_uzi_native_payload_when_extended_shape_is_invalid(
     session: Session,
 ) -> None:
-    repository, _ = _ingest_complete_set(session)
+    repository, _ = ingest_complete_set(session)
     bundle = BundlePublisher(repository).publish(
         symbol="600519.SH", market="CN_EQUITY", as_of_date=AS_OF, now=NOW
     )
@@ -1695,8 +1353,8 @@ def test_series_points_are_content_addressed_and_reused(session: Session) -> Non
         value={"open": 1, "high": 2, "low": 1, "close": 2, "volume": 100},
         source_version="fixture-v1",
     )
-    first = ingestion.ingest(_input("2_kline", series_points=[point]))
-    second = ingestion.ingest(_input("2_kline", series_points=[point]))
+    first = ingestion.ingest(make_snapshot_input("2_kline", series_points=[point]))
+    second = ingestion.ingest(make_snapshot_input("2_kline", series_points=[point]))
     assert second.id == first.id
     assert len(repository.list_snapshot_series_points(first.id)) == 1
 
@@ -1704,7 +1362,7 @@ def test_series_points_are_content_addressed_and_reused(session: Session) -> Non
 def test_bundle_core_fields_cannot_be_mutated_after_publication(
     session: Session,
 ) -> None:
-    repository, _ = _ingest_complete_set(session)
+    repository, _ = ingest_complete_set(session)
     bundle = BundlePublisher(repository).publish(
         symbol="600519.SH",
         market="CN_EQUITY",
@@ -1790,7 +1448,7 @@ def test_report_manifest_and_items_are_append_only_except_explicit_invalidation(
 def test_materializer_rejects_snapshot_outside_bundle_pit_scope(
     session: Session, field: str, value, message: str
 ) -> None:
-    repository, _ = _ingest_complete_set(session)
+    repository, _ = ingest_complete_set(session)
     bundle = BundlePublisher(repository).publish(
         symbol="600519.SH",
         market="CN_EQUITY",
@@ -1815,7 +1473,7 @@ def test_materializer_rejects_snapshot_outside_bundle_pit_scope(
 def test_materializer_recomputes_snapshot_hash_and_detects_database_tampering(
     session: Session,
 ) -> None:
-    repository, _ = _ingest_complete_set(session)
+    repository, _ = ingest_complete_set(session)
     bundle = BundlePublisher(repository).publish(
         symbol="600519.SH",
         market="CN_EQUITY",

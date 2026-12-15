@@ -11,7 +11,7 @@ from research_system.market_data.ingestion import SnapshotIngestionService
 from research_system.market_data.repository import MarketDataRepository
 from research_system.market_data.research_archive import ArchiveCandidate
 from research_system.market_data.research_suggestions import resolve_fact_suggestions
-from tests.market_data.test_pit_core import _input, _payload
+from tests.market_data.pit_fixtures import make_snapshot_input, make_snapshot_payload
 from tests.market_data.test_research_archive import CUTOFF, LATER, collector, page
 from tests.market_data.test_research_enrichment import source as source  # noqa: PLC0414
 
@@ -40,8 +40,8 @@ def test_literal_halfyear_compiles_and_persists_only_when_quoted_and_before_cuto
     )
     with database.session() as session:
         repo = MarketDataRepository(session)
-        original = SnapshotIngestionService(repo).ingest(_input(
-            "7_industry", payload=_payload("7_industry"), evidence=[evidence],
+        original = SnapshotIngestionService(repo).ingest(make_snapshot_input(
+            "7_industry", payload=make_snapshot_payload("7_industry"), evidence=[evidence],
             observed_at=LATER, ingested_at=LATER,
         ))
         before_hash, before_payload = original.content_hash, deepcopy(original.payload_json)

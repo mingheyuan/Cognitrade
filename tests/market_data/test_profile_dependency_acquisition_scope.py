@@ -20,6 +20,7 @@ from research_system.market_data.repository import MarketDataRepository
 from research_system.market_data.resolver import SnapshotResolver
 from research_system.market_data.service import MarketDataCenterService
 from research_system.runtime.platform.settings import Settings
+from tests.market_data.pit_fixtures import AS_OF, NOW, make_snapshot_input
 from tests.market_data.test_company_profile_rebuild import run
 from tests.market_data.test_company_profile_rebuild import (
     state as state,  # noqa: PLC0414
@@ -28,7 +29,6 @@ from tests.market_data.test_fund_holding_collection import (
     HOLDING_SYMBOLS,
     create_parent_job,
 )
-from tests.market_data.test_pit_core import AS_OF, NOW, _input
 
 
 def selection(state):
@@ -66,7 +66,7 @@ def test_missing_or_stale_dispatch_includes_usable_but_unbound_consumers(state):
 def test_native_eligible_valuation_still_needs_profile_rebuild(state):
     with state["database"].session() as session:
         repo = MarketDataRepository(session)
-        original = SnapshotIngestionService(repo).ingest(_input("10_valuation"))
+        original = SnapshotIngestionService(repo).ingest(make_snapshot_input("10_valuation"))
         coverage = SnapshotResolver(repo).coverage("600519.SH", "CN_EQUITY", AS_OF,
                                                   exchange_timezone="Asia/Shanghai", now=NOW)
         item = next(row for row in coverage.dimensions if row.dimension == "10_valuation")
@@ -88,7 +88,7 @@ def test_fund_list_detail_and_manual_retry_agree_on_unbound_successful_and_unatt
         parent = create_parent_job(fund, as_of_date=AS_OF)
         with state["database"].session() as session:
             repo = MarketDataRepository(session)
-            SnapshotIngestionService(repo).ingest(_input("10_valuation"))
+            SnapshotIngestionService(repo).ingest(make_snapshot_input("10_valuation"))
             job = session.get(MarketDataCollectionJob, parent["id"])
             job.status = "succeeded"
             job.checkpoint_json = {"holdings": [{"symbol": symbol} for symbol in ["600519.SH", *HOLDING_SYMBOLS[:9]]],

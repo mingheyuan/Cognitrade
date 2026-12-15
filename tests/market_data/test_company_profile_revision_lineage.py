@@ -21,7 +21,7 @@ from research_system.market_data.ingestion import SnapshotIngestionService
 from research_system.market_data.models import MarketDataSnapshot
 from tests.market_data.test_company_profile_dependencies import receipt
 from tests.market_data.test_company_profile_revision import proposal_for, scope_for, seed
-from tests.market_data.test_pit_core import NOW, _input
+from tests.market_data.pit_fixtures import NOW, make_snapshot_input
 from tests.market_data.test_pit_core import session as session  # noqa: PLC0414
 
 
@@ -37,7 +37,7 @@ def start(session, tmp_path):
     state = seed(session, tmp_path)
     rows = {"0_basic": state.basic, "7_industry": state.source}
     ingest = SnapshotIngestionService(state.repo)
-    rows.update({key: ingest.ingest(_input(key)) for key in DIMENSION_IDS if key not in rows})
+    rows.update({key: ingest.ingest(make_snapshot_input(key)) for key in DIMENSION_IDS if key not in rows})
     return state, rows
 
 
@@ -69,7 +69,7 @@ def bind_receipts(state, rows, basic, dimensions):
                 "snapshot_id": materials.id, "snapshot_hash": materials.content_hash,
                 "raw_result_hash": native_result_hash(materials),
             }
-        result[key] = ingest.ingest(_input(
+        result[key] = ingest.ingest(make_snapshot_input(
             key, payload=deepcopy(old.payload_json), query_manifest=manifest,
             origin="derived", ingested_at=NOW + timedelta(seconds=10),
         ))
@@ -216,7 +216,7 @@ def test_futures_binds_exact_fixed_materials_even_when_basic_anchor_matches(sess
     assert check_company_profile_dependencies(rows)["can_freeze"]
     if damage == "new_materials":
         previous = rows["8_materials"]
-        rows["8_materials"] = SnapshotIngestionService(state.repo).ingest(_input(
+        rows["8_materials"] = SnapshotIngestionService(state.repo).ingest(make_snapshot_input(
             "8_materials", payload=deepcopy(previous.payload_json),
             query_manifest={**deepcopy(previous.query_manifest_json), "offline_retry": "second-run"},
         ))
@@ -263,7 +263,7 @@ def test_valid_hash_and_fingerprint_do_not_replace_ancestor_fact_validation(sess
         marker["rebuild_required"]["required_dimensions"] = []
         marker["rebuild_required"]["direct_dimensions"] = []
     refingerprint(payload, marker)
-    state.basic = SnapshotIngestionService(state.repo).ingest(_input(
+    state.basic = SnapshotIngestionService(state.repo).ingest(make_snapshot_input(
         "0_basic", payload=payload, query_manifest=manifest,
         evidence=[build_profile_evidence_input(state.proof)],
     ))
@@ -387,6 +387,6 @@ def test_futures_can_bind_legitimate_empty_or_failed_materials_without_quality_g
     old = rows["8_materials"]
     payload = deepcopy(old.payload_json)
     payload["_uzi_raw_result"] = raw_result
-    rows["8_materials"] = SnapshotIngestionService(state.repo).ingest(_input("8_materials", payload=payload))
+    rows["8_materials"] = SnapshotIngestionService(state.repo).ingest(make_snapshot_input("8_materials", payload=payload))
     rows = bind_receipts(state, rows, state.basic, check_company_profile_dependencies(rows)["required_dimensions"])
     assert check_company_profile_dependencies(rows)["can_freeze"]

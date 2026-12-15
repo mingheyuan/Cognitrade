@@ -717,13 +717,13 @@ def _seed_real_equity_snapshots(
 
     from research_system.adapters.vendors.chairman_disclosures import POLICY as CHAIRMAN_POLICY
     from research_system.adapters.vendors.controller_pledge import POLICY as PLEDGE_POLICY
-    from tests.market_data.test_pit_core import AS_OF, NOW, _input
+    from tests.market_data.pit_fixtures import AS_OF, NOW, make_snapshot_input
 
     with database.session() as session:
         ingestion = SnapshotIngestionService(MarketDataRepository(session))
         for symbol in symbols:
             for dimension in DEFAULT_DIMENSION_REGISTRY.dimension_ids:
-                value = _input(dimension)
+                value = make_snapshot_input(dimension)
                 payload = dict(value.payload)
                 expected = SnapshotStatus.AVAILABLE
                 if dimension == "0_basic":

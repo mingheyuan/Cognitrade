@@ -115,14 +115,14 @@ def test_new_pin_is_versioned_while_v3_remains_supported():
 
 def test_profile_lineage_keeps_its_fixed_v3_payload_across_new_report_projection(session, tmp_path):
     from research_system.market_data.ingestion import SnapshotIngestionService
+    from tests.market_data.pit_fixtures import make_snapshot_input
     from tests.market_data.test_company_profile_revision import scope_for, seed
     from tests.market_data.test_company_profile_revision_lineage import revise
-    from tests.market_data.test_pit_core import _input
 
     state = seed(session, tmp_path)
     payload = deepcopy(state.basic.payload_json)
     payload["raw"]["market_overview"] = {"industry": None}
-    state.basic = SnapshotIngestionService(state.repo).ingest(_input("0_basic", payload=payload))
+    state.basic = SnapshotIngestionService(state.repo).ingest(make_snapshot_input("0_basic", payload=payload))
     original = deepcopy(state.basic.payload_json)
     original_hash = state.basic.content_hash
     assert scope_for(state)["target"]["raw"] == original["raw"]

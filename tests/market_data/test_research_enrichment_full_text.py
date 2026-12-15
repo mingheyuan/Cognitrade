@@ -14,8 +14,8 @@ from research_system.market_data.ingestion import SnapshotIngestionService
 from research_system.market_data.repository import MarketDataRepository
 from research_system.market_data.research_archive import ResearchDocumentStore
 from research_system.market_data.research_archive_text import archive_text
+from tests.market_data.pit_fixtures import make_snapshot_input
 from tests.market_data.research_suggestion_fixtures import fact_suggestion
-from tests.market_data.test_pit_core import _input
 from tests.market_data.test_research_archive import LATER
 from tests.market_data.test_research_enrichment import (
     create_research_job,
@@ -65,7 +65,7 @@ def seed(source, tmp_path, *, bound=True, damage=None, oversized=False):
         elif damage == "invalid_set":
             bindings = {"unexpected": True}
         query = {"research_archive": {"text_extractions": bindings}} if bound else {}
-        snapshot = SnapshotIngestionService(repo).ingest(_input(
+        snapshot = SnapshotIngestionService(repo).ingest(make_snapshot_input(
             "7_industry", payload=payload, evidence=[evidence], query_manifest=query,
             observed_at=LATER, ingested_at=LATER,
         ).model_copy(update={"source_priority": 0}))
@@ -209,7 +209,7 @@ def test_invalid_full_text_does_not_prevent_an_independent_research_group(source
     state = seed(source, tmp_path, damage=damage)
     with state.database.session() as session:
         repo = MarketDataRepository(session)
-        SnapshotIngestionService(repo).ingest(_input(
+        SnapshotIngestionService(repo).ingest(make_snapshot_input(
             "3_macro", evidence=enrichment._evidence_inputs(repo, state.original_id),
             observed_at=LATER, ingested_at=LATER,
         ))
@@ -237,7 +237,7 @@ def test_single_dimension_recovery_reads_group_partner_without_authorizing_edits
     state = seed(source, tmp_path)
     with state.database.session() as session:
         repo = MarketDataRepository(session)
-        partner = SnapshotIngestionService(repo).ingest(_input(
+        partner = SnapshotIngestionService(repo).ingest(make_snapshot_input(
             "15_events", evidence=enrichment._evidence_inputs(repo, state.original_id),
             observed_at=LATER, ingested_at=LATER,
         ))

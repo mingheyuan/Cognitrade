@@ -12,7 +12,7 @@ from research_system.market_data import research_enrichment as enrichment
 from research_system.market_data.dimension_contracts import DEFAULT_DIMENSION_REGISTRY
 from research_system.market_data.ingestion import SnapshotIngestionService
 from research_system.market_data.repository import MarketDataRepository
-from tests.market_data.test_pit_core import _input, _payload
+from tests.market_data.pit_fixtures import make_snapshot_input, make_snapshot_payload
 from tests.market_data.test_research_archive import LATER
 from tests.market_data.test_research_enrichment import (
     create_research_job,
@@ -83,10 +83,10 @@ def test_existing_null_field_is_bound_by_server_and_old_snapshot_is_immutable(so
     database, original_id, proposal = source
     with database.session() as session:
         repo = MarketDataRepository(session)
-        payload = _payload("7_industry")
+        payload = make_snapshot_payload("7_industry")
         payload["raw"] = {"growth": None}
         payload["_uzi_raw_result"] = {"data": {"growth": None}, "error": "original source failure"}
-        null_snapshot = SnapshotIngestionService(repo).ingest(_input(
+        null_snapshot = SnapshotIngestionService(repo).ingest(make_snapshot_input(
             "7_industry", payload=payload, evidence=enrichment._evidence_inputs(repo, original_id),
             observed_at=LATER, ingested_at=LATER,
         ).model_copy(update={"source_priority": 0}))

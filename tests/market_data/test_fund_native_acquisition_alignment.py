@@ -39,7 +39,7 @@ from tests.market_data.test_fund_holding_collection import (
 from tests.market_data.test_fund_holding_collection import (
     harness as harness,  # noqa: PLC0414
 )
-from tests.market_data.test_pit_core import AS_OF, NOW, _input
+from tests.market_data.pit_fixtures import AS_OF, NOW, make_snapshot_input
 
 DERIVATION_DIMENSIONS = ["4_peers", "14_moat", "18_trap"]
 
@@ -61,7 +61,7 @@ def test_first_wave_creates_thirty_slots_and_preserves_the_qualified_snapshots()
             ingestion = SnapshotIngestionService(MarketDataRepository(session))
             for symbol in HOLDING_SYMBOLS:
                 for dimension in equity.registry.dimension_ids:
-                    value = _input(dimension)
+                    value = make_snapshot_input(dimension)
                     payload = dict(value.payload)
                     if dimension == "11_governance":
                         payload["raw"] = {**payload["raw"], "chairman_source_policy": CHAIRMAN_POLICY, "controller_pledge_coverage": {
@@ -146,7 +146,7 @@ def test_fund_schedules_all_thirty_native_eligible_but_missing_slots(outcome):
             ingestion = SnapshotIngestionService(MarketDataRepository(session))
             for symbol in HOLDING_SYMBOLS:
                 for dimension in DERIVATION_DIMENSIONS:
-                    value = _input(dimension, status=SnapshotStatus.DATA_GAP)
+                    value = make_snapshot_input(dimension, status=SnapshotStatus.DATA_GAP)
                     manifest = {
                         **value.query_manifest,
                         "native_quality_status": "partial",
@@ -201,7 +201,7 @@ def test_governance_partial_reuse_requires_controller_policy_in_both_entrypoints
     fund = FundHoldingCollectionCoordinator(database, equity_collection=equity)
     try:
         with database.session() as session:
-            value = _input("11_governance")
+            value = make_snapshot_input("11_governance")
             if stored_policy:
                 value = value.model_copy(update={"payload": {
                     **value.payload,
