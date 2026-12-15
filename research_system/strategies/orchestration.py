@@ -50,6 +50,7 @@ from research_system.strategies.factors import (
     extract_uzi_score,
     point_in_time_available,
 )
+from research_system.strategies.jobs.recovery import ReportJobRecovery, batch_terminal, recover_child_batch
 from research_system.strategies.jobs.scheduler import ReportScheduler
 from research_system.strategies.jobs.store import ReportJobStore
 from research_system.strategies.models import (
@@ -541,6 +542,7 @@ class ReportOrchestrationService:
         )
         self._futures: dict[str, Future] = {}
         self._active_jobs: set[str] = set()
+        self.recovery = ReportJobRecovery(self.jobs, self._lock, self._active_jobs)
         self._closed = False
         self._scheduler_stop = Event()
         self.scheduler = ReportScheduler(database, self._scheduler_stop)
@@ -1410,28 +1412,16 @@ class ReportOrchestrationService:
 
         batch = None
         if previous_batch_id:
-            batch = self.holding_report_service.detail(previous_batch_id, **self._runtime_scope(scope))
-            terminal = self._batch_terminal(batch)
-            if terminal:
-                self._record_batch_execution_progress(job_id, batch, stopping=False)
-            else:
-                batch = self._wait_batch(
-                    previous_batch_id, scope, job_id=job_id,
-                    canonical_keys=set(), timeout_seconds=timeout_seconds,
-                )
-            # Settle the original reservations before planning any retry. The
-            # report set is immutable once finalized, so finalize it only once.
-            _, owned = canonical_plan(selected_symbols)
-            publish(batch, owned)
-            if terminal and not batch.get("cancel_requested") and batch["status"] != "cancelled":
-                failed_symbols = [
-                    item["symbol"] for item in batch["holdings"]
-                    if item["supported"] and item["status"] != "completed" and not item["report_available"]
-                    and (selected_symbols is None or item["symbol"] in selected_symbols)
-                ]
-                if failed_symbols:
-                    selected_symbols = failed_symbols
-                    batch = None
+            batch, selected_symbols = recover_child_batch(
+                self.holding_report_service.detail(previous_batch_id, **self._runtime_scope(scope)),
+                selected_symbols,
+                record=lambda current: self._record_batch_execution_progress(job_id, current, stopping=False),
+                wait=lambda: self._wait_batch(
+                    previous_batch_id, scope, job_id=job_id, canonical_keys=set(), timeout_seconds=timeout_seconds,
+                ),
+                reserve=canonical_plan,
+                publish=publish,
+            )
 
         if batch is None:
             reuse, owned = canonical_plan(selected_symbols)
@@ -2294,13 +2284,6 @@ class ReportOrchestrationService:
             .limit(1)
         )
 
-    @staticmethod
-    def _batch_terminal(batch: dict[str, Any]) -> bool:
-        terminal = {"completed", "completed_partial", "failed", "cancelled", "unsupported"}
-        return batch.get("status") in terminal and all(
-            item.get("status") in terminal for item in batch.get("holdings", [])
-        )
-
     def _wait_batch(
         self,
         batch_id: str,
@@ -2363,7 +2346,7 @@ class ReportOrchestrationService:
                 continue
             with observation.track("reports.read_child"):
                 state = poll(self.holding_report_service.detail, batch_id, **self._runtime_scope(scope))
-            terminal = self._batch_terminal(state)
+            terminal = batch_terminal(state)
             with observation.track("reports.write_progress"):
                 poll(
                     self._record_batch_execution_progress,
@@ -2424,7 +2407,7 @@ class ReportOrchestrationService:
                                              "canonical_key_match")
             if observation_error:
                 progress.observation_error = observation_error
-            if self._batch_terminal(state):
+            if batch_terminal(state):
                 # Recovery can observe the same terminal batch again before
                 # submitting a replacement. Keep each failed attempt once.
                 history = progress.retry_history
@@ -2708,36 +2691,7 @@ class ReportOrchestrationService:
         }
 
     def _recover_stale_leases(self, *, startup: bool = False) -> None:
-        now = datetime.now(UTC)
-        running = OrchestrationJob.status == JobStatus.RUNNING.value
-        recoverable = running & (OrchestrationJob.lease_until <= now)
-        if startup:
-            recoverable |= (OrchestrationJob.status == JobStatus.QUEUED.value) | (
-                running & OrchestrationJob.lease_until.is_(None)
-            )
-        recover: list[tuple[str, str]] = []
-        with self._lock, self.database.session() as session:
-            query = select(OrchestrationJob).where(recoverable).with_for_update(skip_locked=True)
-            for job in session.scalars(query):
-                if job.id in self._active_jobs:
-                    continue
-                attempts = self.repository.list_attempts(session, job.id)
-                if job.status == JobStatus.RUNNING.value and attempts:
-                    attempts[-1].status = JobStatus.FAILED.value
-                    attempts[-1].error_summary = "worker_lease_expired"
-                    attempts[-1].completed_at = now
-                attempt = (
-                    attempts[-1]
-                    if attempts and attempts[-1].status == JobStatus.QUEUED.value
-                    else self.jobs.new_attempt(
-                        session, job, ReportJobProgress.from_db(job.progress_json), selected_nodes=[]
-                    )
-                )
-                job.status = JobStatus.QUEUED.value
-                job.lease_owner = None
-                job.lease_until = None
-                recover.append((job.id, attempt.id))
-        for job_id, attempt_id in recover:
+        for job_id, attempt_id in self.recovery.requeue_interrupted_jobs(startup=startup):
             self._submit(job_id, attempt_id)
 
     def _schedule_loop(self) -> None:
