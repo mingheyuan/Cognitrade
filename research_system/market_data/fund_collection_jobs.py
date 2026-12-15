@@ -423,6 +423,10 @@ def cancel_linked_active_children(
         )
 
 
+def parse_job_scope(job: MarketDataCollectionJob) -> tuple[list[str], list[str]]:
+    return list(job.symbols_json or []), list(job.dimensions_json or [])
+
+
 def parse_fund_checkpoint(job: MarketDataCollectionJob) -> dict[str, object]:
     return dict(job.checkpoint_json or {})
 

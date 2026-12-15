@@ -25,6 +25,7 @@ from research_system.market_data.fund_collection_jobs import (
     FundExpansionFailure,
     lock_fund_job,
     parse_fund_checkpoint,
+    parse_job_scope,
 )
 from research_system.market_data.fund_collection_leases import (
     CancellationView,
@@ -54,10 +55,6 @@ _TERMINAL = {
     CollectionStatus.FAILED.value,
     CollectionStatus.CANCELLED.value,
 }
-
-
-def parse_child_scope(child: MarketDataCollectionJob) -> tuple[list[str], list[str]]:
-    return list(child.symbols_json or []), list(child.dimensions_json or [])
 
 
 def parse_checkpoint_ids(checkpoint: Mapping[str, Any]) -> set[str]:
@@ -334,7 +331,7 @@ class FundCollectionChildren:
                 )
             )
             scope = (symbols, list(dimensions))
-            same_scope_count = sum(parse_child_scope(child) == scope for child in children)
+            same_scope_count = sum(parse_job_scope(child) == scope for child in children)
         return base_key if same_scope_count == 0 else f"{base_key}:{same_scope_count}"
 
     def select_pending(self, claimed: FundClaim) -> list[FundChildRun]:
@@ -367,7 +364,7 @@ class FundCollectionChildren:
                 )
                 if not live:
                     requeue_child(child, tasks, now)
-                symbols, dimensions = parse_child_scope(child)
+                symbols, dimensions = parse_job_scope(child)
                 pending.append(
                     {
                         "job_id": child.id,

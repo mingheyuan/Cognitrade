@@ -5,27 +5,34 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from threading import Event
+from threading import Event, RLock
 from time import monotonic
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from sqlalchemy.exc import SQLAlchemyError
 
 from research_system.common.failures import record_runtime_failure
 from research_system.common.timeutil import as_aware_utc, timestamp_iso
+from research_system.contracts.collection_jobs import CollectionJobRequest
 from research_system.market_data.collection_publication import parse_freeze_time
 from research_system.market_data.contracts import CollectionStatus
 from research_system.market_data.fund_collection_jobs import (
+    FundClaim,
     lock_fund_job,
     parent_task,
     parse_agent_recovery,
     parse_fund_checkpoint,
+    parse_fund_retry_scope,
 )
 from research_system.market_data.models import (
     MarketDataCollectionJob,
     MarketDataCollectionTask,
 )
 from research_system.persistence.database import StrategyDatabase
+from research_system.runtime.core.id_utils import generate_ulid
+
+if TYPE_CHECKING:
+    from research_system.market_data.collection import MarketDataCollectionCoordinator
 
 LEASE_DURATION = timedelta(minutes=3)
 RENEW_INTERVAL_SECONDS = 10.0
@@ -108,6 +115,61 @@ def active_parent_pair(
 class FundCollectionLeases:
     database: StrategyDatabase
     collection_time: Callable[[], datetime]
+
+    def claim_parent(
+        self,
+        job_id: str,
+        lock: RLock,
+        equity_collection: MarketDataCollectionCoordinator,
+    ) -> FundClaim | None:
+        with lock, self.database.session() as session:
+            job = lock_fund_job(session, job_id)
+            if (
+                job is None
+                or job.cancel_requested
+                or job.status != CollectionStatus.QUEUED.value
+            ):
+                return None
+            task = parent_task(session, job.id)
+            if task.status != CollectionStatus.QUEUED.value:
+                return None
+            now = self.collection_time()
+            worker_id = f"fund-holding:{generate_ulid()}"
+            lease_until = now + LEASE_DURATION
+            job.started_at = job.started_at or now
+            task.attempt_count += 1
+            rows: tuple[MarketDataCollectionJob, MarketDataCollectionTask] = (job, task)
+            for row in rows:
+                row.status = CollectionStatus.RUNNING.value
+                row.lease_owner = worker_id
+                row.lease_until = lease_until
+                row.updated_at = now
+            request = CollectionJobRequest.from_db(job.request_json)
+            checkpoint = parse_fund_checkpoint(job)
+            return {
+                "job_id": job.id,
+                "task_id": task.id,
+                "lease_owner": worker_id,
+                "lease_until": lease_until,
+                "tenant_id": job.tenant_id,
+                "user_id": job.user_id,
+                "actor_id": job.requested_by,
+                "origin": job.origin,
+                "subscription_id": job.subscription_id,
+                "fund_code": request.fund_code or task.symbol,
+                "as_of_date": task.start_date,
+                "mode": job.mode,
+                "max_concurrency": job.max_concurrency,
+                "publish_when_complete": job.publish_when_complete,
+                "investment_cycle": request.investment_cycle or "long_term",
+                "equity_dimensions": list(
+                    request.equity_dimensions
+                    or equity_collection.registry.dimension_ids
+                ),
+                "retry_scope_by_symbol": parse_fund_retry_scope(checkpoint),
+                "attempt": task.attempt_count,
+                "checkpoint": checkpoint,
+            }
 
     def raise_if_cancelled(
         self, parent_job_id: str, cancellation: Event | CancellationView, *, lease_owner: str,

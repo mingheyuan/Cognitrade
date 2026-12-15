@@ -11,10 +11,6 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import select
 
 from research_system.common.timeutil import utc_now
-from research_system.contracts.collection_jobs import (
-    CollectionJobProgress,
-    CollectionJobRequest,
-)
 from research_system.market_data import (
     fund_collection_jobs,
     fund_collection_leases,
@@ -28,11 +24,8 @@ from research_system.market_data.bundles import (
 )
 from research_system.market_data.collection import (
     DEFAULT_COLLECTION_CONCURRENCY,
-    MAX_COLLECTION_CONCURRENCY,
-    MIN_COLLECTION_CONCURRENCY,
     CollectionJobError,
     MarketDataCollectionCoordinator,
-    iso,
     market_scope,
 )
 from research_system.market_data.collection_controls import parse_retry_scope
@@ -65,28 +58,21 @@ from research_system.market_data.fund_collection_leases import (
     FundExpansionCancelled,
     FundExpansionLeaseLost,
 )
+from research_system.market_data.fund_collection_queries import fund_job_payload
 from research_system.market_data.fund_collection_recovery import FundCollectionRecovery
 from research_system.market_data.fund_collection_results import FundCollectionResults
 from research_system.market_data.fund_collection_resume import select_pending
 from research_system.market_data.fund_collection_snapshots import (
     FundCollectionSnapshots,
 )
-from research_system.market_data.job_diagnostics import (
-    fund_gap_dimensions,
-    project_fund_parent_status,
-    summarize_fund_portfolio,
-)
 from research_system.market_data.models import (
     MarketDataBundle,
     MarketDataCollectionJob,
-    MarketDataCollectionTask,
-    MarketDataCollectionTaskResult,
     MarketDataSnapshot,
 )
 from research_system.market_data.repository import MarketDataRepository
 from research_system.market_data.resolver import SnapshotResolver
 from research_system.persistence.database import StrategyDatabase
-from research_system.runtime.core.id_utils import generate_ulid
 from research_system.runtime.domain_packs.finance import finance
 from research_system.runtime.event_store import record_runtime_failure, trace_collection
 
@@ -284,7 +270,9 @@ class FundHoldingCollectionCoordinator:
                 tenant_id=tenant_id,
                 user_id=user_id,
             )
-            return self._job_payload(session, job)
+            return fund_job_payload(
+                session, job, self.equity_collection.registry, self.project_profile_dependency_gaps,
+            )
 
     def confirm_freeze(
         self,
@@ -411,7 +399,9 @@ class FundHoldingCollectionCoordinator:
                 )
                 child_ids = request_fund_cancellation(session, job, self._collection_time)
                 if child_ids is None:
-                    return self._job_payload(session, job)
+                    return fund_job_payload(
+                        session, job, self.equity_collection.registry, self.project_profile_dependency_gaps,
+                    )
             # Final success is persisted under the same lock, so setting this
             # event linearizes cancellation ahead of any later completion.
             self._cancellations.setdefault(job_id, Event()).set()
@@ -498,7 +488,7 @@ class FundHoldingCollectionCoordinator:
         durable_cancel = Event()
         heartbeat: Thread | None = None
         try:
-            claimed = self._claim(job_id)
+            claimed = self.leases.claim_parent(job_id, self._lock, self.equity_collection)
             if claimed is None:
                 return
             lease_owner = claimed["lease_owner"]
@@ -647,58 +637,6 @@ class FundHoldingCollectionCoordinator:
             except CollectionJobError as exc:
                 # The completed collection remains available for manual confirmation.
                 record_runtime_failure("fund.subscription_freeze", exc)
-
-    def _claim(self, job_id: str) -> FundClaim | None:
-        with self._lock, self.database.session() as session:
-            job = fund_collection_jobs.lock_fund_job(session, job_id)
-            if (
-                job is None
-                or job.cancel_requested
-                or job.status != CollectionStatus.QUEUED.value
-            ):
-                return None
-            task = fund_collection_jobs.parent_task(session, job.id)
-            if task.status != CollectionStatus.QUEUED.value:
-                return None
-            now = self._collection_time()
-            worker_id = f"fund-holding:{generate_ulid()}"
-            lease_until = now + fund_collection_leases.LEASE_DURATION
-            job.status = CollectionStatus.RUNNING.value
-            job.started_at = job.started_at or now
-            job.updated_at = now
-            job.lease_owner = worker_id
-            job.lease_until = lease_until
-            task.status = CollectionStatus.RUNNING.value
-            task.attempt_count += 1
-            task.lease_owner = worker_id
-            task.lease_until = lease_until
-            task.updated_at = now
-            request = CollectionJobRequest.from_db(job.request_json)
-            checkpoint = fund_collection_jobs.parse_fund_checkpoint(job)
-            return {
-                "job_id": job.id,
-                "task_id": task.id,
-                "lease_owner": worker_id,
-                "lease_until": lease_until,
-                "tenant_id": job.tenant_id,
-                "user_id": job.user_id,
-                "actor_id": job.requested_by,
-                "origin": job.origin,
-                "subscription_id": job.subscription_id,
-                "fund_code": request.fund_code or task.symbol,
-                "as_of_date": task.start_date,
-                "mode": job.mode,
-                "max_concurrency": job.max_concurrency,
-                "publish_when_complete": bool(job.publish_when_complete),
-                "investment_cycle": request.investment_cycle or "long_term",
-                "equity_dimensions": list(
-                    request.equity_dimensions
-                    or self.equity_collection.registry.dimension_ids
-                ),
-                "retry_scope_by_symbol": fund_collection_jobs.parse_fund_retry_scope(checkpoint),
-                "attempt": task.attempt_count,
-                "checkpoint": checkpoint,
-            }
 
     def _collect_historical_fund_snapshot(
         self,
@@ -879,104 +817,6 @@ class FundHoldingCollectionCoordinator:
                 gaps[symbol] = [key for key in registry.dimension_ids if key in pending]
         value["profile_dependency_gaps"] = gaps
         return value
-
-    def _job_payload(self, session, job: MarketDataCollectionJob) -> dict[str, Any]:
-        task = fund_collection_jobs.parent_task(session, job.id)
-        checkpoint = self.project_profile_dependency_gaps(session, job, dict(job.checkpoint_json or {}),
-                                                           registry=self.equity_collection.registry)
-        # Detail/create/retry responses must use the same slot projection as
-        # list polling. Omitting it hides retryable gaps from API consumers.
-        child_tasks = list(
-            session.scalars(
-                select(MarketDataCollectionTask)
-                .join(
-                    MarketDataCollectionJob,
-                    MarketDataCollectionTask.job_id == MarketDataCollectionJob.id,
-                )
-                .where(
-                    MarketDataCollectionJob.parent_job_id == job.id,
-                    MarketDataCollectionJob.tenant_id == job.tenant_id,
-                    MarketDataCollectionJob.user_id == job.user_id,
-                )
-            )
-        )
-        child_results = list(session.scalars(
-            select(MarketDataCollectionTaskResult).where(
-                MarketDataCollectionTaskResult.task_id.in_([row.id for row in child_tasks])
-            )
-        )) if child_tasks else []
-        portfolio_summary = summarize_fund_portfolio(
-            checkpoint=checkpoint,
-            child_tasks=child_tasks,
-            child_results=child_results,
-            dimensions_per_holding=len(self.equity_collection.registry.dimension_ids),
-            dimension_ids=self.equity_collection.registry.dimension_ids,
-            top_n=10,
-        )
-        strict_missing = fund_gap_dimensions(checkpoint, child_tasks=child_tasks)
-        expanded_holdings = [
-            {
-                **holding,
-                "missing_dimensions": list(
-                    strict_missing.get(str(holding.get("symbol") or "").upper(), [])
-                ),
-            }
-            for holding in list(checkpoint.get("holdings") or [])
-        ]
-        return {
-            "id": job.id,
-            "job_id": job.id,
-            "job_type": job.job_type,
-            "parent_job_id": job.parent_job_id,
-            "origin": job.origin,
-            "subscription_id": job.subscription_id,
-            "mode": job.mode,
-            "status": project_fund_parent_status(
-                status=job.status,
-                checkpoint=checkpoint,
-                child_tasks=child_tasks,
-            ),
-            "asset_family": "fund",
-            "top_n": 10,
-            "symbols": list(job.symbols_json or []),
-            "dimensions": list(job.dimensions_json or []),
-            "start_date": job.start_date.isoformat(),
-            "end_date": job.end_date.isoformat(),
-            "max_concurrency": max(
-                MIN_COLLECTION_CONCURRENCY,
-                min(int(job.max_concurrency), MAX_COLLECTION_CONCURRENCY),
-            ),
-            "publish_when_complete": job.publish_when_complete,
-            "progress": CollectionJobProgress.from_db(job.progress_json).public_payload(),
-            "portfolio_summary": portfolio_summary,
-            "checkpoint": checkpoint,
-            "agent_recovery": checkpoint.get("agent_recovery"),
-            **fund_collection_publication.publication_fields(job, checkpoint),
-            "expanded_holdings": expanded_holdings,
-            "child_collection_job_ids": list(checkpoint.get("child_job_ids") or []),
-            "cancel_requested": job.cancel_requested,
-            "error_summary": job.error_summary,
-            "created_at": iso(job.created_at),
-            "started_at": iso(job.started_at),
-            "completed_at": iso(job.completed_at),
-            "tasks": [
-                {
-                    "id": task.id,
-                    "symbol": task.symbol,
-                    "market": task.market,
-                    "dimension_id": task.dimension,
-                    "start_date": task.start_date.isoformat(),
-                    "end_date": task.end_date.isoformat(),
-                    "status": task.status,
-                    "attempt_count": task.attempt_count,
-                    "max_attempts": task.max_attempts,
-                    "retryable": task.retryable,
-                    "next_retry_at": iso(task.next_retry_at),
-                    "error_code": task.last_error_code,
-                    "error_message": task.last_error_message,
-                }
-            ],
-        }
 
     def _collection_time(self) -> datetime:
         return require_aware_utc(self._clock(), field_name="fund holding collection clock")
