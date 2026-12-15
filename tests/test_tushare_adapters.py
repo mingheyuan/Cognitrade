@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 import pandas as pd
 
 from research_system.adapters.vendors.tushare_fundamental_adapter import TuShareFundamentalAdapter
-from research_system.adapters.vendors.tushare_market_adapter import TuShareMarketAdapter
+from research_system.adapters.tushare.market import TuShareMarketAdapter
 
 
 class TushareAdapterTests(unittest.TestCase):
@@ -25,7 +25,7 @@ class TushareAdapterTests(unittest.TestCase):
             {"trade_date": "20260923", "close": 99, "vol": 0, "amount": 0},
             {"trade_date": "20260922", "close": 98, "vol": 5, "amount": None},
         ])
-        with patch("research_system.adapters.vendors.tushare_market_adapter.create_tushare_client", return_value=client):
+        with patch("research_system.adapters.tushare.market.create_tushare_client", return_value=client):
             adapter = TuShareMarketAdapter("test-only")
             snapshot = adapter.get_market_snapshot(symbol="002371", start_date="20260922", end_date="20260924")
             overview = adapter.get_market_overview(symbol="002371", latest_bar=snapshot["latest_bar"], as_of_date=self.cutoff)
@@ -50,7 +50,7 @@ class TushareAdapterTests(unittest.TestCase):
             {"trade_date": "20260924", "adj_factor": 2},
             {"trade_date": "20260923", "adj_factor": 1},
         ])
-        with patch("research_system.adapters.vendors.tushare_market_adapter.create_tushare_client", return_value=client):
+        with patch("research_system.adapters.tushare.market.create_tushare_client", return_value=client):
             result = TuShareMarketAdapter("test-only").get_market_snapshot(
                 symbol="002371.SZ", start_date="20260923", end_date="20260924", adjust="qfq")
         self.assertEqual(result["bar_count"], 2)
@@ -76,7 +76,7 @@ class TushareAdapterTests(unittest.TestCase):
                    {"trade_date": "20260924", "adj_factor": 2}]]
         for rows in cases:
             with self.subTest(rows=rows), patch(
-                "research_system.adapters.vendors.tushare_market_adapter.create_tushare_client", return_value=client
+                "research_system.adapters.tushare.market.create_tushare_client", return_value=client
             ):
                 client.adj_factor.return_value = pd.DataFrame(rows)
                 with self.assertRaises(ValueError):
@@ -168,7 +168,7 @@ class TushareAdapterTests(unittest.TestCase):
 
     def test_market_overview_retains_profile_fields_and_historical_market_values(self):
         client = self.market_client()
-        with patch("research_system.adapters.vendors.tushare_market_adapter.create_tushare_client", return_value=client):
+        with patch("research_system.adapters.tushare.market.create_tushare_client", return_value=client):
             result = TuShareMarketAdapter("test-only").get_market_overview(symbol="002371", as_of_date=self.cutoff)
         self.assertEqual(result["security_name"], "VISIBLE NAME")
         self.assertEqual(result["latest_price"], 100)
@@ -183,15 +183,17 @@ class TushareAdapterTests(unittest.TestCase):
     def test_market_metadata_only_is_not_success(self):
         client = self.market_client()
         client.daily_basic.return_value = pd.DataFrame()
-        with patch("research_system.adapters.vendors.tushare_market_adapter.create_tushare_client", return_value=client):
-            with self.assertRaisesRegex(ValueError, "no market data"):
-                TuShareMarketAdapter("test-only").get_market_overview(symbol="002371", as_of_date=self.cutoff)
+        with (
+            patch("research_system.adapters.tushare.market.create_tushare_client", return_value=client),
+            self.assertRaisesRegex(ValueError, "no market data"),
+        ):
+            TuShareMarketAdapter("test-only").get_market_overview(symbol="002371", as_of_date=self.cutoff)
 
     def test_missing_historical_name_does_not_fall_back_to_current_name(self):
         client = self.market_client()
         client.namechange.side_effect = PermissionError("test-only")
         client.index_member_all.side_effect = PermissionError("test-only")
-        with patch("research_system.adapters.vendors.tushare_market_adapter.create_tushare_client", return_value=client):
+        with patch("research_system.adapters.tushare.market.create_tushare_client", return_value=client):
             result = TuShareMarketAdapter("test-only").get_market_overview(symbol="002371", as_of_date=self.cutoff)
         self.assertIsNone(result["security_name"])
         self.assertIsNone(result["industry"])

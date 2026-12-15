@@ -12,6 +12,7 @@ from copy import deepcopy
 from datetime import date, timedelta
 from functools import lru_cache
 from pathlib import Path
+from typing import Protocol
 
 from research_system.adapters.tushare.queries import (
     Rows,
@@ -68,12 +69,45 @@ def _visible_financial(rows, target):
     return sorted(visible, key=lambda r: (parse_calendar_key(r.get("end_date")), max(parse_calendar_key(r.get("ann_date")), parse_calendar_key(r.get("f_ann_date")))), reverse=True)
 
 
-def enrich_basic(q, code, historical, data):
+class MarketQueries(RowSource, Protocol):
+    target: date
+
+
+def enrich_basic(
+    q: MarketQueries, code: str, historical: bool, data: dict[str, object]
+) -> dict[str, object]:
     result = deepcopy(data)
     # Read the current-only endpoint before optional company/history requests
     # exhaust this source's deadline. Historical requests never call rt_k.
     realtime = [] if historical else _rows(q, "rt_k", ts_code=code,
         fields="ts_code,name,pre_close,high,open,low,close,vol,amount,trade_time")
+    _add_daily_observations(q, code, result)
+    if not historical:
+        _add_company_profile(q, code, result)
+    result.pop("_tushare_stock_basic", None)
+    _enrich_basic_history(q, code, result)
+    if not _present(result.get("chairman")):
+        cutoff = q.target.strftime("%Y%m%d")
+        managers = _rows(q, "stk_managers", ts_code=code, end_date=cutoff,
+                         fields="ts_code,ann_date,name,title,begin_date,end_date", paginate=True)
+        candidates = []
+        for row in managers:
+            announced, begin, end = (parse_calendar_key(row.get(key)) for key in ("ann_date", "begin_date", "end_date"))
+            if (str(row.get("ts_code") or code) == code and row.get("name") and _chairman_role(row.get("title"))
+                    and announced and announced <= cutoff and begin and begin <= cutoff
+                    and (not end or end >= cutoff)):
+                candidates.append(row)
+        names = {str(row["name"]).strip() for row in candidates}
+        if len(names) == 1:
+            _put(result, "chairman", names.pop(), api="stk_managers", inputs=["name", "title", "ann_date", "begin_date", "end_date"], method="unique_visible_chairman_with_active_term")
+    if not historical:
+        _apply_realtime_quote(result, realtime, code, q.target)
+    return result
+
+
+def _add_daily_observations(
+    q: MarketQueries, code: str, result: dict[str, object]
+) -> None:
     latest = result.pop("_tushare_daily_basic", None)
     if not isinstance(latest, dict):
         quotes = _rows(q, "daily_basic", ts_code=code,
@@ -118,43 +152,28 @@ def enrich_basic(q, code, historical, data):
         high, low, prior = (to_float(bar.get(k)) for k in ("high", "low", "pre_close"))
         if high is not None and low is not None and prior is not None and prior > 0 and high >= low:
             _put(result, "amplitude", (high - low) / prior * 100, api="daily", inputs=["high", "low", "pre_close"], method="intraday_range_percent")
-    if not historical:
-        stock = result.pop("_tushare_stock_basic", None)
-        if not isinstance(stock, dict):
-            stocks = _rows(q, "stock_basic", ts_code=code, fields="ts_code,enname")
-            stock = next((r for r in stocks if str(r.get("ts_code") or code) == code), {})
-        _put(result, "name_en", stock.get("enname"), api="stock_basic", inputs=["enname"])
-        profiles = _rows(q, "stock_company", ts_code=code,
-                         fields="ts_code,com_name,chairman,reg_capital,introduction,employees,main_business,business_scope,website,office,province")
-        profile = next((r for r in profiles if str(r.get("ts_code") or code) == code), {})
-        for source, field in (("com_name", "full_name"), ("introduction", "intro"),
-                              ("employees", "staff_num"), ("main_business", "main_business"),
-                              ("business_scope", "business_scope"), ("website", "website"),
-                              ("office", "office_address"), ("province", "province"), ("chairman", "legal_rep")):
-            value = to_float(profile.get(source)) if source == "employees" else profile.get(source)
-            _put(result, field, value, api="stock_company", inputs=[source])
-        capital = to_float(profile.get("reg_capital"))
-        if capital is not None and capital >= 0:
-            _put(result, "registered_capital_cny", capital * 10000, api="stock_company", inputs=["reg_capital"], method="wan_cny_to_cny")
-    result.pop("_tushare_stock_basic", None)
-    _enrich_basic_history(q, code, result)
-    if not _present(result.get("chairman")):
-        cutoff = q.target.strftime("%Y%m%d")
-        managers = _rows(q, "stk_managers", ts_code=code, end_date=cutoff,
-                         fields="ts_code,ann_date,name,title,begin_date,end_date", paginate=True)
-        candidates = []
-        for row in managers:
-            announced, begin, end = (parse_calendar_key(row.get(key)) for key in ("ann_date", "begin_date", "end_date"))
-            if (str(row.get("ts_code") or code) == code and row.get("name") and _chairman_role(row.get("title"))
-                    and announced and announced <= cutoff and begin and begin <= cutoff
-                    and (not end or end >= cutoff)):
-                candidates.append(row)
-        names = {str(row["name"]).strip() for row in candidates}
-        if len(names) == 1:
-            _put(result, "chairman", names.pop(), api="stk_managers", inputs=["name", "title", "ann_date", "begin_date", "end_date"], method="unique_visible_chairman_with_active_term")
-    if not historical:
-        _apply_realtime_quote(result, realtime, code, q.target)
-    return result
+
+
+def _add_company_profile(
+    q: MarketQueries, code: str, result: dict[str, object]
+) -> None:
+    stock = result.pop("_tushare_stock_basic", None)
+    if not isinstance(stock, dict):
+        stocks = _rows(q, "stock_basic", ts_code=code, fields="ts_code,enname")
+        stock = next((r for r in stocks if str(r.get("ts_code") or code) == code), {})
+    _put(result, "name_en", stock.get("enname"), api="stock_basic", inputs=["enname"])
+    profiles = _rows(q, "stock_company", ts_code=code,
+                     fields="ts_code,com_name,chairman,reg_capital,introduction,employees,main_business,business_scope,website,office,province")
+    profile = next((r for r in profiles if str(r.get("ts_code") or code) == code), {})
+    for source, field in (("com_name", "full_name"), ("introduction", "intro"),
+                          ("employees", "staff_num"), ("main_business", "main_business"),
+                          ("business_scope", "business_scope"), ("website", "website"),
+                          ("office", "office_address"), ("province", "province"), ("chairman", "legal_rep")):
+        value = to_float(profile.get(source)) if source == "employees" else profile.get(source)
+        _put(result, field, value, api="stock_company", inputs=[source])
+    capital = to_float(profile.get("reg_capital"))
+    if capital is not None and capital >= 0:
+        _put(result, "registered_capital_cny", capital * 10000, api="stock_company", inputs=["reg_capital"], method="wan_cny_to_cny")
 
 
 def _apply_realtime_quote(result, rows, code, target):

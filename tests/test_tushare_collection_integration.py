@@ -117,7 +117,7 @@ def test_preferred_kline_prices_indicators_returns_and_provenance_share_qfq_basi
 
     client = adjusted_client()
     monkeypatch.setattr(tushare_dimension_router, 'create_tushare_client', lambda *_args, **_kwargs: client)
-    monkeypatch.setattr('research_system.adapters.vendors.tushare_market_adapter.create_tushare_client',
+    monkeypatch.setattr('research_system.adapters.tushare.market.create_tushare_client',
                         lambda *_args, **_kwargs: client)
     result = tushare_dimension_router.collect_preferred_dimension('2_kline', '002371.SZ',
         settings=configured(tmp_path), as_of_date=date(2026, 9, 24))
@@ -159,7 +159,7 @@ def test_preferred_kline_incomplete_proxy_factors_fall_through_to_official(tmp_p
     clients = {'tushare_proxy': adjusted_client(factors_missing=True), 'tushare': adjusted_client()}
     factory = lambda *_args, **kwargs: clients[kwargs['source_id']]
     monkeypatch.setattr(tushare_dimension_router, 'create_tushare_client', factory)
-    monkeypatch.setattr('research_system.adapters.vendors.tushare_market_adapter.create_tushare_client', factory)
+    monkeypatch.setattr('research_system.adapters.tushare.market.create_tushare_client', factory)
     result = tushare_dimension_router.collect_preferred_dimension('2_kline', '002371.SZ',
         settings=configured(tmp_path), as_of_date=date(2026, 9, 24))
     assert result['_source']['source_id'] == 'tushare'

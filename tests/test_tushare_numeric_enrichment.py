@@ -8,7 +8,7 @@ import pandas as pd
 import pytest
 
 from research_system.adapters.vendors.tushare_fundamental_adapter import TuShareFundamentalAdapter
-from research_system.adapters.vendors.tushare_market_adapter import TuShareMarketAdapter
+from research_system.adapters.tushare.market import TuShareMarketAdapter
 from research_system.adapters.vendors.tushare_numeric_enrichment import (
     enrich_basic, enrich_chain, enrich_governance, enrich_peers, enrich_research, enrich_valuation,
     financial_extra_projection, visible_dividends,
@@ -309,7 +309,7 @@ def test_market_overview_reuses_same_client_for_enrichment_without_changing_host
     client = MagicMock()
     client.daily_basic.return_value = pd.DataFrame([{"trade_date": "20260924", "close": 20, "total_mv": 100000, "dv_ttm": 0}])
     client.query.return_value = pd.DataFrame([{"trade_date": "20260924", "high": 22, "low": 20, "pre_close": 20, "vol": 10, "amount": 2, "pct_chg": 0}])
-    with patch("research_system.adapters.vendors.tushare_market_adapter.create_tushare_client", return_value=client) as factory:
+    with patch("research_system.adapters.tushare.market.create_tushare_client", return_value=client) as factory:
         result = TuShareMarketAdapter("test-only").get_market_overview(symbol=CODE, as_of_date=CUTOFF)
     factory.assert_called_once()
     assert result["market_cap"] == 1e9  # host overview stays CNY, not display 亿

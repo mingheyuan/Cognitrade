@@ -470,8 +470,8 @@ def _core(dimension: str, ticker: str, token: str, endpoint: str | None, timeout
         facts = TuShareFundamentalAdapter(token, **kwargs).get_fundamental_snapshot(symbol=ticker, as_of_date=target)
         return dict(facts.get("financial_data") or {})
     if dimension == "2_kline":
-        from research_system.adapters.vendors.tushare_market_adapter import TuShareMarketAdapter
         from research_system.adapters.finance import finance
+        from research_system.adapters.tushare.market import TuShareMarketAdapter
 
         parse_historical_facts = finance.dimensions.parse_historical_facts
         history = TuShareMarketAdapter(token, **kwargs).get_market_snapshot(
