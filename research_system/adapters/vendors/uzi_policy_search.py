@@ -1,6 +1,7 @@
 """Run all four native policy topics over publication-bounded search material."""
 from datetime import date, datetime, time, timedelta, timezone
 from importlib import import_module
+import logging
 import os
 from pathlib import Path
 from threading import Event
@@ -8,7 +9,10 @@ from time import monotonic
 from types import SimpleNamespace
 
 from research_system.adapters.vendors.tushare_native_rules import compile_native_functions, trusted_snippet
+from research_system.adapters.vendors.unified_web_search import SEARCH_ERRORS
 from research_system.adapters.vendors.uzi_request_timeout import remaining_request_budget
+
+_LOGGER = logging.getLogger(__name__)
 
 VERSION = "native-policy-topics-pit-v1"
 FIELDS = ("policy_dir", "subsidy", "monitoring", "anti_trust")
@@ -153,7 +157,8 @@ def collect_policy_search(*, industry, as_of_date, cutoff_at=None, workspace_roo
                                         lower=lower, deadline_at=topic_deadline, cancellation=cancellation)}
                                 except ValueError as exc:
                                     return {"rejection": str(exc)}
-                                except Exception as exc:
+                                except SEARCH_ERRORS as exc:
+                                    _LOGGER.warning("search.publication failed type=%s", type(exc).__name__)
                                     return {"rejection": type(exc).__name__}
                             checked = _bounded_enrichment(check_publication, timeout=max(0, topic_deadline - monotonic()))
                             if checked.get("_timeout"):
@@ -161,12 +166,12 @@ def collect_policy_search(*, industry, as_of_date, cutoff_at=None, workspace_roo
                             if checked.get("error") or checked.get("rejection"):
                                 raise ValueError(checked.get("rejection") or checked["error"])
                             verified[url] = checked["proof"]
-                        except Exception as exc:
+                        except SEARCH_ERRORS as exc:
                             verified[url] = exc
                     proof = verified[url]
                     if isinstance(proof, Exception):
                         raise proof
-                except Exception as exc:
+                except SEARCH_ERRORS as exc:
                     attempt["rejections"].append({"url": url, "reason": str(exc) if type(exc) is ValueError else type(exc).__name__})
                     continue
                 rows.append({"title": str(item.get("title") or ""), "body": body, "url": url,
@@ -177,7 +182,8 @@ def collect_policy_search(*, industry, as_of_date, cutoff_at=None, workspace_roo
                 attempt["status"] = "available"
             elif attempt.get("budget_exhausted"):
                 attempt["status"] = "budget_exhausted"
-        except Exception as exc:
+        except SEARCH_ERRORS as exc:
+            _LOGGER.warning("search.policy failed type=%s", type(exc).__name__)
             attempt.update(status="provider_unavailable", error_type=type(exc).__name__)
         return rows
 

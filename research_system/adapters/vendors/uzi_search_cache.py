@@ -1,12 +1,14 @@
 """Disambiguate native search caches and route compliant search APIs without modifying pinned UZI scripts."""
-from functools import wraps
-from hashlib import sha256
 import importlib
 import json
+import logging
 import re
 import sys
+from functools import wraps
+from hashlib import sha256
 from threading import Lock
 
+_LOGGER = logging.getLogger(__name__)
 _LOCK = Lock()
 _SITE_GROUP_RE = re.compile(r"^\(\s*((?:site:[^\s\)]+(?:\s+OR\s+)?)+)\s*\)\s*", re.IGNORECASE)
 _SITE_TOKEN_RE = re.compile(r"site:([^\s\)]+)", re.IGNORECASE)
@@ -36,7 +38,7 @@ def _parse_native_query(query: str) -> tuple[str, tuple[str, ...], str | None, s
     return text, tuple(domains), start_date, end_date
 
 
-def install_native_search_cache_identity():
+def install_native_search_cache_identity() -> None:
     # search_trusted resolves search through its module globals, including when
     # the fetcher imported search_trusted before this boundary was initialized.
     with _LOCK:
@@ -95,5 +97,6 @@ def _rebind_imported_search(wrapped_search, *, original=None) -> None:
             if getattr(mod, attr, None) is target_orig:
                 try:
                     setattr(mod, attr, wrapped_search)
-                except Exception:
-                    pass
+                except (AttributeError, TypeError) as exc:
+                    # Read-only module proxies cannot rebind names imported before the hook.
+                    _LOGGER.warning("search.cache rebind failed attr=%s type=%s", attr, type(exc).__name__)

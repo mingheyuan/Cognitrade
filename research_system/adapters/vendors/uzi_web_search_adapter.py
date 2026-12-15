@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import logging
 import os
+from itertools import count
 from queue import Queue
 from threading import Thread
 from typing import Any
 from urllib.parse import urlparse
+
+_LOGGER = logging.getLogger(__name__)
+_FAILURES = count(1)
 
 TRUSTED_DOMAINS_BY_DIM: dict[str, tuple[str, ...]] = {
     "macro": (
@@ -125,7 +130,8 @@ class UziWebSearchAdapter:
         def guarded_load() -> None:
             try:
                 result_queue.put(("ok", load()))
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - the DDGS worker must deliver SDK failures through the result queue
+                _LOGGER.error("search.worker failed type=%s count=%d", type(exc).__name__, next(_FAILURES))
                 result_queue.put(("error", exc))
 
         worker = Thread(target=guarded_load, daemon=True, name="uzi-ddgs-search")

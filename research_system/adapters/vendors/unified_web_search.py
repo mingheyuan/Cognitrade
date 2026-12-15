@@ -9,17 +9,24 @@ Eliminates the three systemic flaws of pinned vendor lib/web_search.py:
 """
 from __future__ import annotations
 
-from datetime import date
 import hashlib
 import json
+import logging
 import os
-from pathlib import Path
 import threading
 import time
+from datetime import date
+from itertools import count
+from pathlib import Path
 from typing import Any
 
 import requests
 
+from research_system.adapters.vendors.provider_execution import SourceFailure
+
+_LOGGER = logging.getLogger(__name__)
+_FAILURES = count(1)
+SEARCH_ERRORS = (OSError, ValueError, TypeError, LookupError, OverflowError, RuntimeError, AttributeError, ImportError)
 POLICY = "unified-web-search-v1"
 _MEM_CACHE_LOCK = threading.Lock()
 _MEM_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
@@ -84,8 +91,9 @@ def _read_cache(key: str, *, ttl_seconds: int, cache_dir: Path | None) -> list[d
                     with _MEM_CACHE_LOCK:
                         _MEM_CACHE[key] = (float(doc["ts"]), list(rows))
                     return list(rows)
-        except (OSError, ValueError, TypeError):
-            pass
+        except (OSError, ValueError, TypeError) as exc:
+            # A damaged entry cannot prove a previous successful retrieval.
+            _LOGGER.warning("search.cache read failed type=%s", type(exc).__name__)
     return None
 
 
@@ -103,8 +111,9 @@ def _write_cache(key: str, results: list[dict[str, Any]], *, cache_dir: Path | N
                 json.dumps({"ts": now, "status": "ok", "results": results}, ensure_ascii=False),
                 encoding="utf-8",
             )
-        except OSError:
-            pass
+        except OSError as exc:
+            # The in-memory result is already usable if disk persistence fails.
+            _LOGGER.warning("search.cache write failed type=%s", type(exc).__name__)
 
 
 def _is_garbage(row: dict[str, Any]) -> bool:
@@ -309,8 +318,11 @@ def unified_search(
                     "attempts": attempts,
                 }
             attempts.append({"provider": provider_name, "status": "empty", "from_cache": False, "count": 0})
-        except Exception as exc:
-            status_code = getattr(getattr(exc, "response", None), "status_code", None)
+        except SEARCH_ERRORS as exc:
+            failure = SourceFailure.from_exception(exc, type(exc).__name__)
+            _LOGGER.warning("search.api failed reason=%s type=%s", failure.reason_code, failure.error_type)
+            response = exc.response if isinstance(exc, requests.RequestException) else None
+            status_code = response.status_code if response is not None else None
             err_status = _classify_error(exc, status_code=status_code)
             attempts.append({"provider": provider_name, "status": err_status, "error_type": type(exc).__name__})
 
@@ -362,7 +374,8 @@ def unified_search(
                     "attempts": attempts,
                 }
             attempts.append({"provider": "ddgs", "status": "empty", "from_cache": False, "count": 0})
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - DDGS engines expose independent SDK and transport exceptions
+            _LOGGER.error("search.ddgs failed type=%s count=%d", type(exc).__name__, next(_FAILURES))
             err_status = _classify_error(exc)
             attempts.append({"provider": "ddgs", "status": err_status, "error_type": type(exc).__name__})
 

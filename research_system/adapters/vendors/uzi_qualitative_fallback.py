@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import logging
+from itertools import count
 from typing import Any
 
 from research_system.adapters.vendors.mx_api_adapter import MxApiAdapter
+from research_system.adapters.vendors.unified_web_search import SEARCH_ERRORS
 from research_system.adapters.vendors.uzi_web_search_adapter import UziWebSearchAdapter
 from research_system.runtime.platform.settings import Settings
 
+_LOGGER = logging.getLogger(__name__)
+_FAILURES = count(1)
 
 JUNK_PATTERNS = (
     "类型；类型",
@@ -66,7 +71,8 @@ class UziQualitativeFallback:
                         "source_trace": trace,
                     }
                 trace.append({"source_id": "mx_api", "status": "parse_failed", "reason": "junk_filtered"})
-            except Exception as exc:
+            except SEARCH_ERRORS as exc:
+                _LOGGER.warning("search.mx failed type=%s", type(exc).__name__)
                 trace.append({"source_id": "mx_api", "status": "provider_unavailable", "error_type": exc.__class__.__name__})
         else:
             trace.append({"source_id": "mx_api", "status": "disabled", "reason": "credentials_missing"})
@@ -78,26 +84,25 @@ class UziQualitativeFallback:
                 max_results=3,
             )
             snippets = []
-            for row in list(payload.get("results") or [])[:3]:
-                if not isinstance(row, dict):
-                    continue
+            for row in payload["results"][:3]:
                 title = str(row.get("title") or "").strip()
                 body = str(row.get("body") or "").strip()
                 if title or body:
                     snippets.append(f"{title} — {body[:80]}".strip(" —"))
             text = "；".join(snippets)[:300]
-            trace.extend(list(payload.get("source_trace") or []))
+            trace.extend(payload["source_trace"])
             if not is_junk_fallback_text(text):
                 return {
                     "status": "available",
                     "source_id": "ddgs",
                     "text": text,
                     "query": query,
-                    "results": list(payload.get("results") or []),
+                    "results": list(payload["results"]),
                     "source_trace": trace,
                 }
             trace.append({"source_id": "ddgs", "status": "parse_failed", "reason": "junk_filtered"})
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - isolate the final DDGS task when its worker rethrows arbitrary engine failures
+            _LOGGER.error("search.qualitative failed type=%s count=%d", type(exc).__name__, next(_FAILURES))
             trace.append({"source_id": "ddgs", "status": "provider_unavailable", "error_type": exc.__class__.__name__})
 
         return {
