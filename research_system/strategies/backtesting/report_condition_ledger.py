@@ -6,8 +6,9 @@ import math
 from collections.abc import Callable
 from copy import deepcopy
 from datetime import date
-from typing import Any
+from typing import Any, NotRequired, TypedDict
 
+from research_system.contracts.execution_plan import ExecutionPlan
 from research_system.strategies.backtesting.adapters import ExchangeExecutionAdapter
 from research_system.strategies.backtesting.instruments import TradableInstrument
 from research_system.strategies.backtesting.portfolio_ledger import (
@@ -41,14 +42,23 @@ def _latest(rows: list[dict[str, Any]], day: str) -> dict[str, Any] | None:
     )
 
 
-def _entry_valid(signal: dict[str, Any] | None, day: str) -> bool:
+class EntrySignal(TypedDict):
+    execution_plan: ExecutionPlan | None
+    effective_from: str
+    expires_after: NotRequired[str | None]
+
+
+def _entry_valid(signal: EntrySignal | None, day: str) -> bool:
+    if signal is None:
+        return False
+    plan = signal["execution_plan"]
+    expiry = signal.get("expires_after")
     return bool(
-        signal
-        and signal.get("execution_plan", {}).get("entry_permitted")
-        and signal.get("execution_plan", {}).get("price_basis_verified") is True
-        and str(signal["effective_from"])
-        <= day
-        <= str(signal.get("expires_after") or "")
+        plan is not None
+        and plan.entry_permitted
+        and plan.price_basis_verified is True
+        and expiry is not None
+        and signal["effective_from"] <= day <= expiry
     )
 
 
@@ -63,6 +73,13 @@ def run_report_conditions(
     end_date: date,
     control: Callable[[], None] = lambda: None,
 ) -> dict[str, Any]:
+    signals = {
+        symbol: [
+            {**row, "execution_plan": ExecutionPlan.parse_optional(row.get("execution_plan"))}
+            for row in rows
+        ]
+        for symbol, rows in stock_signals.items()
+    }
     bars = {
         symbol: {str(row["date"]): row for row in rows}
         for symbol, rows in bars_by_symbol.items()
@@ -91,23 +108,23 @@ def run_report_conditions(
         **details: Any,
     ) -> None:
         """Keep one compact condition audit, never another copy of raw report data."""
-        plan = (signal or {}).get("execution_plan") or {}
+        plan = signal["execution_plan"] if signal is not None else None
         decisions.append(
             {
                 "symbol": symbol,
                 "date": day,
                 "phase": phase,
-                "signal_id": (signal or {}).get("id"),
-                "effective_from": (signal or {}).get("effective_from"),
-                "expires_after": (signal or {}).get("expires_after"),
+                "signal_id": signal.get("id") if signal is not None else None,
+                "effective_from": signal.get("effective_from") if signal is not None else None,
+                "expires_after": signal.get("expires_after") if signal is not None else None,
                 "condition": condition,
                 "status": status,
                 "reason": reason,
                 "observed_price": observed_price,
-                "prices": dict(plan.get("prices") or {}),
-                "source_artifact_id": plan.get("source_artifact_id"),
-                "source_content_hash": plan.get("source_content_hash"),
-                "source_field": plan.get("source_field"),
+                "prices": plan.prices.model_dump(exclude_unset=True) if plan is not None else {},
+                "source_artifact_id": plan.source_artifact_id if plan is not None else None,
+                "source_content_hash": plan.source_content_hash if plan is not None else None,
+                "source_field": plan.source_field if plan is not None else None,
                 **details,
             }
         )
@@ -116,7 +133,7 @@ def run_report_conditions(
         control()
         day_text = day.isoformat()
         current_signals = {
-            symbol: _latest(stock_signals.get(symbol, []), day_text)
+            symbol: _latest(signals.get(symbol, []), day_text)
             for symbol in instruments
         }
         closed_today: set[str] = set()
@@ -144,14 +161,14 @@ def run_report_conditions(
                     del pending[symbol]
                     continue
                 active = current_signals[symbol]
-                active_id = (active or {}).get("id")
+                active_id = active["id"] if active is not None else None
                 if active_id != signal["id"]:
-                    active_plan = (active or {}).get("execution_plan") or {}
+                    active_plan = active["execution_plan"] if active is not None else None
                     if (
-                        not active
+                        active_plan is None
                         or not _entry_valid(active, day_text)
                         or active_id in consumed
-                        or not active_plan.get("executable")
+                        or not active_plan.executable
                     ):
                         record_decision(
                             symbol=symbol,
@@ -166,17 +183,17 @@ def run_report_conditions(
                         del pending[symbol]
                         continue
                     trigger_close = _price(order.get("observed_price"))
-                    new_prices = active_plan.get("prices") or {}
-                    new_mode = str(active_plan.get("entry_price_mode") or "battle_plan_entry")
+                    new_prices = active_plan.prices
+                    new_mode = active_plan.entry_price_mode
                     if new_mode == "next_open_market":
                         cond_ok = bool(
                             trigger_close is not None
-                            and new_prices["stop"] < trigger_close < new_prices["target"]
+                            and new_prices.stop < trigger_close < new_prices.target
                         )
                     else:
                         cond_ok = bool(
                             trigger_close is not None
-                            and new_prices["stop"] < trigger_close <= new_prices["entry"]
+                            and new_prices.stop < trigger_close <= new_prices.entry
                         )
                     if not cond_ok:
                         record_decision(
@@ -196,8 +213,8 @@ def run_report_conditions(
                     plan = signal["execution_plan"]
                     new_weight = (
                         min(
-                            plan["original_disclosed_weight_pct"],
-                            plan["max_single_stock_pct"],
+                            plan.original_disclosed_weight_pct,
+                            plan.max_single_stock_pct,
                         )
                         / 100.0
                     )
@@ -207,7 +224,7 @@ def run_report_conditions(
                     order["budget"] = (
                         float(order.get("trigger_equity", latest_equity))
                         * new_weight
-                        * plan["entry_fraction"]
+                        * plan.entry_fraction
                     )
                 elif not _entry_valid(signal, day_text):
                     record_decision(
@@ -236,7 +253,7 @@ def run_report_conditions(
                 )
                 continue
             if side == "buy":
-                if not plan["prices"]["stop"] < opening < plan["prices"]["target"]:
+                if not plan.prices.stop < opening < plan.prices.target:
                     record_decision(
                         symbol=symbol,
                         day=day_text,
@@ -326,9 +343,9 @@ def run_report_conditions(
                 {
                     "condition": order["condition"],
                     "condition_observed_price": order["observed_price"],
-                    "source_field": plan["source_field"],
-                    "source_artifact_id": plan["source_artifact_id"],
-                    "source_content_hash": plan["source_content_hash"],
+                    "source_field": plan.source_field,
+                    "source_artifact_id": plan.source_artifact_id,
+                    "source_content_hash": plan.source_content_hash,
                     "locked_plan_signal_id": signal["id"],
                     "entry_tranche_index": 1,
                     "entry_tranche_limit": 1,
@@ -359,13 +376,13 @@ def run_report_conditions(
             signal = current_signals[symbol]
             if not signal:
                 continue
-            plan = signal.get("execution_plan") or {}
-            if str(plan.get("entry_price_mode") or "battle_plan_entry") != "next_open_market":
+            plan = signal["execution_plan"]
+            if plan is None or plan.entry_price_mode != "next_open_market":
                 continue
             if (
-                not plan.get("executable")
-                or plan.get("price_basis_verified") is not True
-                or not plan.get("entry_permitted")
+                not plan.executable
+                or plan.price_basis_verified is not True
+                or not plan.entry_permitted
                 or signal["id"] in consumed
                 or not _entry_valid(signal, day_text)
             ):
@@ -382,8 +399,8 @@ def run_report_conditions(
                     reason="real_open_unavailable",
                 )
                 continue
-            prices = plan["prices"]
-            if not prices["stop"] < opening < prices["target"]:
+            prices = plan.prices
+            if not prices.stop < opening < prices.target:
                 record_decision(
                     symbol=symbol,
                     day=day_text,
@@ -397,12 +414,12 @@ def run_report_conditions(
                 continue
             weight = (
                 min(
-                    plan["original_disclosed_weight_pct"],
-                    plan["max_single_stock_pct"],
+                    plan.original_disclosed_weight_pct,
+                    plan.max_single_stock_pct,
                 )
                 / 100.0
             )
-            budget = latest_equity * weight * plan["entry_fraction"]
+            budget = latest_equity * weight * plan.entry_fraction
             quantity = adapter.affordable_quantity(min(cash, budget), opening)
             if quantity <= 0:
                 record_decision(
@@ -452,9 +469,9 @@ def run_report_conditions(
                 {
                     "condition": "factor_entry",
                     "condition_observed_price": opening,
-                    "source_field": plan["source_field"],
-                    "source_artifact_id": plan["source_artifact_id"],
-                    "source_content_hash": plan["source_content_hash"],
+                    "source_field": plan.source_field,
+                    "source_artifact_id": plan.source_artifact_id,
+                    "source_content_hash": plan.source_content_hash,
                     "locked_plan_signal_id": signal["id"],
                     "entry_tranche_index": 1,
                     "entry_tranche_limit": 1,
@@ -543,14 +560,14 @@ def run_report_conditions(
                     **audit, status="not_evaluated", reason="no_effective_report_plan"
                 )
                 continue
-            plan = signal.get("execution_plan") or {}
-            prices = plan.get("prices") or {}
+            plan = signal["execution_plan"]
             if holding:
+                prices = plan.prices
                 condition = (
                     "stop"
-                    if closing <= prices["stop"]
+                    if closing <= prices.stop
                     else "target"
-                    if closing >= prices["target"]
+                    if closing >= prices.target
                     else None
                 )
                 if condition:
@@ -573,23 +590,23 @@ def run_report_conditions(
                         reason="exit_conditions_not_met",
                     )
             elif (
-                not plan.get("executable")
-                or plan.get("price_basis_verified") is not True
+                plan is None
+                or not plan.executable
+                or plan.price_basis_verified is not True
             ):
                 record_decision(
                     **audit,
                     status="blocked",
                     reason="report_plan_not_executable",
-                    errors=list(plan.get("errors") or [])
-                    or ["report_reference_price_unverified"],
-                    suggested_collection=plan.get("suggested_collection"),
+                    errors=list(plan.errors) if plan is not None and plan.errors else ["report_reference_price_unverified"],
+                    suggested_collection=plan.suggested_collection if plan is not None else None,
                 )
-            elif not plan.get("entry_permitted"):
+            elif not plan.entry_permitted:
                 record_decision(
                     **audit,
                     status="not_permitted",
                     reason=(signal.get("reasons") or ["native_verdict_no_new_entry"])[0],
-                    native_verdict=plan.get("native_verdict"),
+                    native_verdict=plan.native_verdict,
                 )
             elif signal["id"] in consumed:
                 record_decision(
@@ -602,18 +619,19 @@ def run_report_conditions(
                     **audit, status="not_permitted", reason="entry_permission_expired"
                 )
             else:
-                entry_price_mode = str(plan.get("entry_price_mode") or "battle_plan_entry")
+                prices = plan.prices
+                entry_price_mode = plan.entry_price_mode
                 if entry_price_mode == "next_open_market":
                     record_decision(
                         **{**audit, "condition": "factor_entry"},
                         status="not_queued",
                         reason="next_open_market_evaluated_at_open",
                     )
-                elif closing <= prices["stop"]:
+                elif closing <= prices.stop:
                     record_decision(
                         **audit, status="not_triggered", reason="close_at_or_below_stop"
                     )
-                elif closing > prices["entry"]:
+                elif closing > prices.entry:
                     record_decision(
                         **audit,
                         status="not_triggered",
@@ -622,8 +640,8 @@ def run_report_conditions(
                 else:
                     weight = (
                         min(
-                            plan["original_disclosed_weight_pct"],
-                            plan["max_single_stock_pct"],
+                            plan.original_disclosed_weight_pct,
+                            plan.max_single_stock_pct,
                         )
                         / 100.0
                     )
@@ -634,7 +652,7 @@ def run_report_conditions(
                         "triggered_at": day_text,
                         "observed_price": closing,
                         "trigger_equity": equity,
-                        "budget": equity * weight * plan["entry_fraction"],
+                        "budget": equity * weight * plan.entry_fraction,
                     }
                     record_decision(
                         **audit,

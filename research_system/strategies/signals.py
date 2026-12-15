@@ -7,6 +7,7 @@ from typing import Any
 from sqlalchemy import select
 
 from research_system.common import hashing
+from research_system.contracts.execution_plan import ExecutionPlan
 from research_system.strategies.contracts import (
     BacktestMode,
     SignalState,
@@ -629,6 +630,7 @@ class SignalEngineService:
                 "同一日报修订版已生成不同信号；必须创建新的日报 revision",
             )
         document = parse_strategy_document(version.document_json)
+        plan = ExecutionPlan.parse_optional(calculation.get("execution_plan"))
         row = TradeSignal(
             tenant_id=scope.tenant_id,
             user_id=scope.user_id,
@@ -639,7 +641,7 @@ class SignalEngineService:
             as_of_date=report_set.as_of_date,
             revision=report_set.revision,
             state=str(calculation["state"]),
-            execution_plan_json=calculation.get("execution_plan"),
+            execution_plan_json=plan.to_db() if plan is not None else None,
             score_lower_bound=float(calculation["score_lower_bound"]),
             score_upper_bound=float(calculation["score_upper_bound"]),
             confidence=float(calculation["confidence"]),
@@ -687,6 +689,7 @@ class SignalEngineService:
 
     @staticmethod
     def _signal_payload(row: TradeSignal) -> dict[str, Any]:
+        plan = ExecutionPlan.parse_optional(row.execution_plan_json)
         return {
             "id": row.id,
             "kind": row.kind,
@@ -696,7 +699,7 @@ class SignalEngineService:
             "as_of_date": row.as_of_date,
             "revision": row.revision,
             "state": row.state,
-            "execution_plan": row.execution_plan_json,
+            "execution_plan": plan.public_payload() if plan is not None else None,
             "score_lower_bound": row.score_lower_bound,
             "score_upper_bound": row.score_upper_bound,
             "confidence": row.confidence,

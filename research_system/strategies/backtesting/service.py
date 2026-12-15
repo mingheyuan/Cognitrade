@@ -10,6 +10,7 @@ from typing import Any, Callable
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
+from research_system.contracts.execution_plan import ExecutionPlan
 from research_system.contracts.report_sources import HoldingReportSource
 from research_system.runtime.core.id_utils import generate_ulid
 from research_system.runtime.event_store import record_runtime_failure
@@ -683,7 +684,10 @@ class StrategyBacktestService:
                          "executable_plan_coverage": plan_readiness["executable_plan_coverage"]},
             )
         price_basis_date = min([inputs.start_date, *(row.as_of_date for row in inputs.signals)])
-        if any(not row.get("execution_plan") for rows in stock_signals.values() for row in rows):
+        if any(
+            row["execution_plan"] is None or not row["execution_plan"].model_fields_set
+            for rows in stock_signals.values() for row in rows
+        ):
             raise StrategyConflict("native_execution_plan_missing", "原生回放需要冻结的报告条件，不能使用旧四态信号")
         loader = getattr(self.market_data_gateway, "get_frozen_series", None)
         if not callable(loader) and not inputs.request.get("market_data_manifest_hash"):
@@ -752,7 +756,10 @@ class StrategyBacktestService:
         })
         ledger["market_data_manifest"] = {"uri": manifest.uri, "content_hash": manifest.content_hash,
                                           "size_bytes": manifest.size_bytes}
-        ledger["report_execution_plans"] = {row["id"]: row["execution_plan"] for rows in stock_signals.values() for row in rows}
+        ledger["report_execution_plans"] = {
+            row["id"]: row["execution_plan"].public_payload()
+            for rows in stock_signals.values() for row in rows
+        }
         return _ModeResult(ledger=ledger, benchmarks=benchmarks, instruments=[row.payload() for row in instruments.values()])
 
     def _read_market_manifest(
@@ -1376,7 +1383,7 @@ def _signal_payload(row: TradeSignal) -> dict[str, Any]:
         "effective_from": row.effective_from.isoformat(),
         "expires_after": row.expires_after.isoformat() if row.expires_after else None,
         "source_report_set_id": row.source_report_set_id,
-        "execution_plan": row.execution_plan_json,
+        "execution_plan": ExecutionPlan.parse_optional(row.execution_plan_json),
     }
 
 
@@ -1392,14 +1399,19 @@ def _native_plan_readiness(signals: list[dict[str, Any]], expected: list[date]) 
     by_symbol: dict[str, list[dict[str, Any]]] = {}
     for signal in signals:
         by_symbol.setdefault(signal["subject_code"], []).append(signal)
-        plan = signal.get("execution_plan") or {}
-        reasons = list(plan.get("errors") or [])
-        if not plan:
-            reasons.append("native_execution_plan_missing")
-        if plan.get("executable") is not True:
-            reasons.append("report_plan_not_executable")
-        if plan.get("price_basis_verified") is not True:
-            reasons.append("report_reference_price_unverified")
+        plan = ExecutionPlan.parse_optional(signal.get("execution_plan"))
+        if plan is None or not plan.model_fields_set:
+            reasons = [
+                "native_execution_plan_missing",
+                "report_plan_not_executable",
+                "report_reference_price_unverified",
+            ]
+        else:
+            reasons = list(plan.errors)
+            if plan.executable is not True:
+                reasons.append("report_plan_not_executable")
+            if plan.price_basis_verified is not True:
+                reasons.append("report_reference_price_unverified")
         if signal.get("state") == "BLOCKED":
             reasons.append("report_signal_blocked")
         if reasons:
@@ -1407,7 +1419,7 @@ def _native_plan_readiness(signals: list[dict[str, Any]], expected: list[date]) 
                 "symbol": signal["subject_code"], "signal_id": signal["id"],
                 "source_report_set_id": signal.get("source_report_set_id"),
                 "reasons": list(dict.fromkeys(reasons)),
-                "suggested_collection": plan.get("suggested_collection"),
+                "suggested_collection": plan.suggested_collection if plan is not None else None,
             })
         else:
             executable_ids.add(signal["id"])
