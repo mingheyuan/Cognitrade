@@ -30,7 +30,7 @@ def _price(value: Any) -> float | None:
     return value if math.isfinite(value) and value > 0 else None
 
 
-def _latest(rows: list[dict[str, Any]], day: str) -> dict[str, Any] | None:
+def select_signal(rows: list[dict[str, Any]], day: str) -> dict[str, Any] | None:
     return max(
         (row for row in rows if str(row["effective_from"]) <= day),
         key=lambda row: (
@@ -133,7 +133,7 @@ def run_report_conditions(
         control()
         day_text = day.isoformat()
         current_signals = {
-            symbol: _latest(signals.get(symbol, []), day_text)
+            symbol: select_signal(signals.get(symbol, []), day_text)
             for symbol in instruments
         }
         closed_today: set[str] = set()

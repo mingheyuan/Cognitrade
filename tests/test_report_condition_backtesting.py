@@ -12,13 +12,13 @@ from research_system.strategies.backtesting.adapters import ExchangeExecutionAda
 from research_system.strategies.backtesting.instruments import InstrumentResolver
 from research_system.strategies.backtesting.market_data_gateway import MarketSeries
 from research_system.strategies.backtesting.report_condition_ledger import (
-    _latest,
     run_report_conditions,
+    select_signal,
 )
 from research_system.strategies.backtesting.result_store import json_content_hash
 from research_system.strategies.backtesting.service import (
     StrategyBacktestService,
-    _native_plan_readiness,
+    native_plan_readiness,
 )
 from research_system.strategies.contracts import (
     BacktestMode,
@@ -685,8 +685,8 @@ def test_ledger_and_readiness_prefer_newer_report_over_late_revision():
     }
     future = {**older, "id": "monday", "as_of_date": "2026-11-30", "effective_from": "2026-12-01"}
     rows = [future, newer, older]
-    assert _latest(rows, day.isoformat()) is newer
-    assert _native_plan_readiness(rows, [day])["executable_plan_covered_dates"] == [day]
+    assert select_signal(rows, day.isoformat()) is newer
+    assert native_plan_readiness(rows, [day])["executable_plan_covered_dates"] == [day]
 
 
 @pytest.mark.parametrize("invalid", [{}, {"as_of_date": ""}, {"as_of_date": None}])
@@ -694,12 +694,12 @@ def test_report_condition_selection_requires_as_of_date_once_effective(invalid):
     row = _signal()
     del row["as_of_date"]
     row.update(invalid)
-    assert _latest([row], "2026-08-03") is None
-    assert not _native_plan_readiness([row], [date(2026, 8, 3)])["executable_plan_covered_dates"]
+    assert select_signal([row], "2026-08-03") is None
+    assert not native_plan_readiness([row], [date(2026, 8, 3)])["executable_plan_covered_dates"]
     with pytest.raises(ValueError, match="missing required as_of_date"):
-        _latest([row], "2026-08-04")
+        select_signal([row], "2026-08-04")
     with pytest.raises(ValueError, match="missing required as_of_date"):
-        _native_plan_readiness([row], [date(2026, 8, 4)])
+        native_plan_readiness([row], [date(2026, 8, 4)])
 
 
 def test_executable_coverage_does_not_count_a_blocked_plan_or_superseded_permission():
@@ -707,7 +707,7 @@ def test_executable_coverage_does_not_count_a_blocked_plan_or_superseded_permiss
     blocked = deepcopy(old)
     blocked.update(id="blocked", state="BLOCKED", revision=2)
     # Even contradictory stored executable=True flags cannot override BLOCKED.
-    readiness = _native_plan_readiness([old, blocked], [date(2026, 8, 4)])
+    readiness = native_plan_readiness([old, blocked], [date(2026, 8, 4)])
     assert readiness["executable_plan_count"] == 1
     assert readiness["executable_plan_coverage"] == 0
     assert readiness["report_plan_blockers"][0]["reasons"] == ["report_signal_blocked"]
@@ -1224,7 +1224,11 @@ def test_rolling_overnight_buy_condition_budget_audit_and_rejection():
 
 
 def test_open_cash_allocation_order_sells_then_pending_buys_then_next_open_market():
-    from research_system.strategies.contracts import FactorEntryPolicy, FactorEntryRule, ReportConditionRules
+    from research_system.strategies.contracts import (
+        FactorEntryPolicy,
+        FactorEntryRule,
+        ReportConditionRules,
+    )
 
     # Sells on 08-04 free cash first, overnight pending buy on 688041 consumes freed cash before 688012 Option-A buy
     sym_sell = "002371.SZ"

@@ -223,7 +223,7 @@ def run_otc_single_asset(
             or index - last_entry_order_index >= adapter.minimum_entry_interval_days
         )
         current_fund_gate = (
-            _latest_signal(fund_signals, day.isoformat())
+            select_latest_signal(fund_signals, day.isoformat())
             if fund_signals is not None
             else None
         )
@@ -420,10 +420,10 @@ def run_holdings_portfolio(
         available_symbols = [symbol for symbol in instruments if day_text in bars_index[symbol]]
         if instruments and not available_symbols:
             continue
-        current_report = _latest_effective(report_schedule, day_text)
+        current_report = select_latest_report(report_schedule, day_text)
         targets = dict((current_report or {}).get("target_weights") or {})
         report_id = str((current_report or {}).get("id") or "") or None
-        fund_signal = _latest_signal(fund_signals, day_text)
+        fund_signal = select_latest_signal(fund_signals, day_text)
         fund_state = str((fund_signal or {}).get("state") or "BLOCKED")
         report_changed = report_id != previous_report_id
         fund_changed = fund_state != previous_fund_state
@@ -434,7 +434,7 @@ def run_holdings_portfolio(
         for symbol, event in list(pending_events.items()):
             trigger_events[symbol] = event
             if event["side"] == "buy":
-                current_stock = _latest_signal(stock_signals.get(symbol, []), day_text)
+                current_stock = select_latest_signal(stock_signals.get(symbol, []), day_text)
                 if fund_state == "ALLOW_BUY" and str((current_stock or {}).get("state")) == "ALLOW_BUY":
                     technical_active[symbol] = True
                     rebalance_event = True
@@ -445,7 +445,7 @@ def run_holdings_portfolio(
         pending_events = {}
 
         current_stock_signals = {
-            symbol: _latest_signal(stock_signals.get(symbol, []), day_text)
+            symbol: select_latest_signal(stock_signals.get(symbol, []), day_text)
             for symbol in instruments
         }
         if fund_state == "AVOID":
@@ -707,7 +707,7 @@ def require_as_of_date(row: dict[str, Any], source: str) -> str:
     return str(value)
 
 
-def _latest_signal(rows: list[dict[str, Any]], day: str) -> dict[str, Any] | None:
+def select_latest_signal(rows: list[dict[str, Any]], day: str) -> dict[str, Any] | None:
     latest = max(
         (row for row in rows if str(row["effective_from"]) <= day),
         key=lambda row: (
@@ -724,7 +724,7 @@ def _latest_signal(rows: list[dict[str, Any]], day: str) -> dict[str, Any] | Non
     return latest
 
 
-def _latest_effective(rows: list[dict[str, Any]], day: str) -> dict[str, Any] | None:
+def select_latest_report(rows: list[dict[str, Any]], day: str) -> dict[str, Any] | None:
     return max(
         (row for row in rows if str(row["effective_date"]) <= day),
         key=lambda row: (
@@ -740,4 +740,6 @@ __all__ = [
     "run_exchange_single_asset",
     "run_holdings_portfolio",
     "run_otc_single_asset",
+    "select_latest_report",
+    "select_latest_signal",
 ]

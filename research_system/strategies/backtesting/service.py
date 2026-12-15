@@ -35,8 +35,8 @@ from research_system.strategies.backtesting.report_condition_ledger import (
     ENGINE_VERSION as REPORT_CONDITION_ENGINE,
 )
 from research_system.strategies.backtesting.report_condition_ledger import (
-    _latest as _latest_report_condition_signal,
     run_report_conditions,
+    select_signal,
 )
 from research_system.strategies.backtesting.result_store import (
     ContentAddressedResultStore,
@@ -208,7 +208,7 @@ class StrategyBacktestService:
                 row.effective_from <= day <= row.expires_after
                 for row in signals
             )]
-            plan_readiness = _native_plan_readiness(
+            plan_readiness = native_plan_readiness(
                 [_signal_payload(row) for row in signals], expected,
             )
             market_errors = self._native_market_preflight(
@@ -673,7 +673,7 @@ class StrategyBacktestService:
                                  and row["subject_code"] == symbol] for symbol in symbols}
         # Recheck queued/recovered jobs as well: old preflight success must not
         # turn ten blocked plans into a seemingly valid all-cash replay.
-        plan_readiness = _native_plan_readiness(
+        plan_readiness = native_plan_readiness(
             [row for rows in stock_signals.values() for row in rows],
             _trading_dates(inputs.start_date, inputs.end_date),
         )
@@ -1334,7 +1334,7 @@ def _category_benchmark(payload: dict[str, Any]) -> tuple[str | None, str]:
     return None, name or "类别指数"
 
 
-def _prune_dominated_signals(signals: list[TradeSignal]) -> list[TradeSignal]:
+def prune_dominated_signals(signals: list[TradeSignal]) -> list[TradeSignal]:
     groups: dict[tuple[str, date], list[TradeSignal]] = {}
     for row in signals:
         groups.setdefault((row.subject_code, row.as_of_date), []).append(row)
@@ -1369,7 +1369,7 @@ def _backtest_signals(
         query = query.where(TradeSignal.kind == "holding_stock", TradeSignal.expires_after >= start_date)
     elif preflight:
         query = query.where(TradeSignal.kind == "fund")
-    return _prune_dominated_signals(list(session.scalars(query)))
+    return prune_dominated_signals(list(session.scalars(query)))
 
 
 def _signal_payload(row: TradeSignal) -> dict[str, Any]:
@@ -1387,7 +1387,7 @@ def _signal_payload(row: TradeSignal) -> dict[str, Any]:
     }
 
 
-def _native_plan_readiness(signals: list[dict[str, Any]], expected: list[date]) -> dict[str, Any]:
+def native_plan_readiness(signals: list[dict[str, Any]], expected: list[date]) -> dict[str, Any]:
     """Executable WATCH plans are valid inputs; BLOCKED plans are not cash signals.
 
     This projection never removes blocked stocks from the market-data universe.
@@ -1426,7 +1426,7 @@ def _native_plan_readiness(signals: list[dict[str, Any]], expected: list[date]) 
     covered_dates = []
     for day in expected:
         day_text = day.isoformat()
-        latest = [_latest_report_condition_signal(rows, day_text) for rows in by_symbol.values()]
+        latest = [select_signal(rows, day_text) for rows in by_symbol.values()]
         if any(
             row and row["id"] in executable_ids and day_text <= str(row.get("expires_after") or "")
             for row in latest
@@ -1660,4 +1660,4 @@ def _aware(value: datetime | None) -> datetime | None:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
-__all__ = ["StrategyBacktestService"]
+__all__ = ["StrategyBacktestService", "native_plan_readiness", "prune_dominated_signals"]

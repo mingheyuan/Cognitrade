@@ -15,14 +15,14 @@ from research_system.strategies.backtesting.adapters import (
 from research_system.strategies.backtesting.instruments import InstrumentResolver
 from research_system.strategies.backtesting.market_data_gateway import MarketDataGateway
 from research_system.strategies.backtesting.portfolio_ledger import (
-    _latest_effective,
-    _latest_signal,
     run_holdings_portfolio,
     run_otc_single_asset,
+    select_latest_report,
+    select_latest_signal,
 )
 from research_system.strategies.backtesting.service import (
     StrategyBacktestService,
-    _prune_dominated_signals,
+    prune_dominated_signals,
 )
 from research_system.strategies.contracts import BacktestMode, StrategyDocumentV1
 from research_system.strategies.database import StrategyDatabase
@@ -99,7 +99,7 @@ def _series_loader(_instrument, start_date: date, end_date: date, _as_of: date):
 
 class BacktestSelectionTests(unittest.TestCase):
     def test_portfolio_prefers_newer_report_over_late_revision(self) -> None:
-        for select, field in ((_latest_signal, "effective_from"), (_latest_effective, "effective_date")):
+        for select, field in ((select_latest_signal, "effective_from"), (select_latest_report, "effective_date")):
             with self.subTest(field=field):
                 newer = {"as_of_date": "2026-11-27", "revision": 1, "state": "ALLOW_BUY", field: "2026-11-30"}
                 older = {"as_of_date": "2026-11-26", "revision": 4, "state": "WATCH", field: "2026-11-30"}
@@ -110,7 +110,7 @@ class BacktestSelectionTests(unittest.TestCase):
                 self.assertIs(select([revised, deferred], "2026-12-01"), revised)
 
     def test_portfolio_requires_as_of_date_once_effective(self) -> None:
-        for select, field in ((_latest_signal, "effective_from"), (_latest_effective, "effective_date")):
+        for select, field in ((select_latest_signal, "effective_from"), (select_latest_report, "effective_date")):
             for invalid in ({}, {"as_of_date": ""}, {"as_of_date": None}):
                 with self.subTest(field=field, invalid=invalid):
                     rows = [{field: "2026-11-30", **invalid}]
@@ -126,12 +126,12 @@ class BacktestSelectionTests(unittest.TestCase):
             )
 
         first, second = signal(1, 4), signal(2, 5)
-        self.assertEqual(_prune_dominated_signals([first, second]), [first, second])
+        self.assertEqual(prune_dominated_signals([first, second]), [first, second])
         fourth = signal(4, 4)
         other_stock = signal(1, 5, symbol="600001")
         other_day = signal(1, 5, as_of=4)
         rows = [first, second, other_stock, fourth, signal(3, 5), other_day]
-        self.assertEqual(_prune_dominated_signals(rows), [other_stock, fourth, other_day])
+        self.assertEqual(prune_dominated_signals(rows), [other_stock, fourth, other_day])
 
 
 class StrategyBacktestTests(unittest.TestCase):
