@@ -137,3 +137,21 @@ def test_only_the_pydantic_typed_dict_backport_is_permitted(
     )
     violations = list(contract_dependencies(graph))
     assert (not violations) is permitted
+
+
+def test_pytest_sibling_imports_use_the_same_key_as_package_imports(
+    tmp_path: Path,
+) -> None:
+    folder = tmp_path / "tests" / "market_data"
+    folder.mkdir(parents=True)
+    (folder / "test_source.py").write_text("_rows = []\n", encoding="utf-8")
+    (folder / "test_consumer.py").write_text(
+        "from test_source import _rows as rows\n"
+        "from tests.market_data.test_source import _rows\n"
+        "from pathlib import Path\n",
+        encoding="utf-8",
+    )
+    assert list(private_dependencies(tmp_path)) == [
+        "tests/market_data/test_consumer.py -> tests.market_data.test_source._rows",
+        "tests/market_data/test_consumer.py -> tests.market_data.test_source._rows",
+    ]

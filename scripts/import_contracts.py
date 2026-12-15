@@ -69,17 +69,28 @@ def pack_dependencies(root: Path) -> Iterator[str]:
                 yield f"{path.relative_to(root).as_posix()} -> {target}"
 
 
+def project_target(path: Path, root: Path, target: str) -> str | None:
+    top = target.partition(".")[0]
+    if top in PROJECTS:
+        return target
+    # Pytest also places a test module's directory on the import path.
+    relative = path.relative_to(root)
+    if relative.parts[0] == "tests" and (path.parent / f"{top}.py").is_file():
+        return ".".join((*relative.parts[:-1], target))
+    return None
+
+
 def private_dependencies(root: Path) -> Iterator[str]:
     for folder in PROJECTS:
         for path in (root / folder).rglob("*.py"):
             relative = path.relative_to(root)
             if "vendor" in relative.parts:
                 continue
-            for target, members in imports(path, root):
-                parts = target.split(".")
-                if parts[0] not in PROJECTS:
+            for module, members in imports(path, root):
+                target = project_target(path, root, module)
+                if target is None:
                     continue
-                if any(part.startswith("_") for part in parts):
+                if any(part.startswith("_") for part in target.split(".")):
                     yield f"{relative.as_posix()} -> {target}"
                 for member in members:
                     if member.startswith("_"):
