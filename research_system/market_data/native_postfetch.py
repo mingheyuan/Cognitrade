@@ -13,13 +13,6 @@ from typing import Any
 
 from sqlalchemy import select
 
-from domain_packs.finance_ashare.tools.uzi_native_postfetch import (
-    VERSION,
-    recover_snapshot_postfetch,
-)
-from domain_packs.finance_ashare.vendor.uzi_3_9_2.search_budget import (
-    normalize_search_budget,
-)
 from research_system.contracts.collection_jobs import CollectionJobRequest
 from research_system.market_data.agent_recovery import (
     load_draft_inputs,
@@ -34,7 +27,13 @@ from research_system.market_data.models import (
     MarketDataSnapshot,
 )
 from research_system.market_data.research_archive import ResearchDocumentStore
+from research_system.runtime.domain_packs.finance import finance
 from research_system.strategies.database import StrategyDatabase
+
+_postfetch = finance.postfetch
+VERSION = _postfetch.VERSION
+recover_snapshot_postfetch = _postfetch.recover_snapshot_postfetch
+normalize_search_budget = finance.search_budget.normalize_search_budget
 
 
 def merge_search_budgets(receipts: list[dict[str, object]]) -> dict[str, object]:

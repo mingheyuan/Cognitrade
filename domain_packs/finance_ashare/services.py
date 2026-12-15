@@ -1,19 +1,47 @@
 """Bind the A-share implementation to the runtime's finance interfaces."""
 
 from research_system.runtime.domain_packs.providers import (
+    DraftRecovery,
     FinanceProvider,
     FundMaster,
+    FundSnapshots,
     HoldingReports,
     Methodology,
+    Postfetch,
     PublicationProvider,
     ReportRecovery,
     ReportRenderer,
+    SearchBudget,
     SecurityMaster,
     SnapshotCollector,
 )
 
 
 class AShareServices(FinanceProvider):
+    @property
+    def draft_recovery(self) -> DraftRecovery:
+        from .tools import uzi_data_recovery
+
+        return uzi_data_recovery
+
+    @property
+    def postfetch(self) -> Postfetch:
+        from .tools import uzi_native_postfetch
+
+        return uzi_native_postfetch
+
+    @property
+    def search_budget(self) -> SearchBudget:
+        from .vendor.uzi_3_9_2 import search_budget
+
+        return search_budget
+
+    @property
+    def fund_snapshots(self) -> FundSnapshots:
+        from .skills.fund_snapshot import skill
+
+        return skill
+
     @property
     def report_recovery(self) -> ReportRecovery:
         from .subagents import uzi_recovery

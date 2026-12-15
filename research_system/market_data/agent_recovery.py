@@ -4,15 +4,12 @@ from collections.abc import Callable, Iterable, Mapping
 from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
 from time import monotonic
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from domain_packs.finance_ashare.tools.uzi_data_recovery import (
-    recover_uzi_draft_snapshots,
-)
 from research_system.common.timeutil import as_aware_utc
 from research_system.market_data.bundles import native_transport_facts
 from research_system.market_data.contracts import (
@@ -42,6 +39,11 @@ from research_system.market_data.repository import MarketDataRepository
 from research_system.market_data.research_collection import recover_research_documents
 from research_system.market_data.resolver import SnapshotResolver
 from research_system.market_data.uzi_adapter import UziSnapshotAdapter
+from research_system.runtime.domain_packs.finance import finance
+from research_system.runtime.domain_packs.providers import (
+    Cancellation,
+    SnapshotCollector,
+)
 from research_system.runtime.event_store import record_runtime_failure
 from research_system.runtime.platform.settings import Settings
 from research_system.strategies.database import StrategyDatabase
@@ -49,12 +51,7 @@ from research_system.strategies.database import StrategyDatabase
 if TYPE_CHECKING:
     from research_system.market_data.research_archive import ResearchDocumentStore
 
-
-class _Cancellation(Protocol):
-    def is_set(self) -> bool: ...
-
-
-SnapshotCollector = Callable[..., list[dict[str, Any]]]
+recover_uzi_draft_snapshots = finance.draft_recovery.recover_uzi_draft_snapshots
 ResearchPipeline = Callable[[], Mapping[str, dict[str, Any]]]
 _RESEARCH_STAGES = ("research_archive", "research_enrichment", "native_quant_auxiliary")
 _BASIC_DEPENDENT_SNAPSHOT_TYPES = frozenset(
@@ -663,7 +660,7 @@ def persist_recovered_snapshots(
     task_ids: dict[tuple[str, str], str],
     allowed_scopes: list[dict[str, Any]],
     write_fence: Callable[[Session], bool] | None = None,
-    cancellation: _Cancellation | None = None,
+    cancellation: Cancellation | None = None,
     deadline_at: float | None = None,
     observation_store: ResearchDocumentStore | None = None,
     on_persist: Callable[[Session, str, MarketDataSnapshot], None] | None = None,

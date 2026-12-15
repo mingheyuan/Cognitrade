@@ -9,15 +9,10 @@ packs research_system/adapters/vendors/tushare_dimension_router.py -> domain_pac
 packs research_system/adapters/vendors/uzi_global_peer_adapter.py -> domain_packs.finance_ashare.vendor.uzi_3_9_2.source_priority
 packs research_system/adapters/vendors/uzi_policy_search.py -> domain_packs.finance_ashare.native_sources
 packs research_system/adapters/vendors/uzi_policy_search.py -> domain_packs.finance_ashare.vendor.uzi_3_9_2.runtime
-packs research_system/market_data/agent_recovery.py -> domain_packs.finance_ashare.tools.uzi_data_recovery
 packs research_system/market_data/bundles.py -> domain_packs.finance_ashare.subagents.uzi_bonus_inputs
 packs research_system/market_data/company_profile_rebuild.py -> domain_packs.finance_ashare.subagents.uzi_392_native_methods
-packs research_system/market_data/fund_holding_collection.py -> domain_packs.finance_ashare.skills.fund_snapshot.skill
-packs research_system/market_data/fund_holding_collection.py -> domain_packs.finance_ashare.skills.fund_snapshot.skill
 packs research_system/market_data/native_macro.py -> domain_packs.finance_ashare.native_sources
 packs research_system/market_data/native_macro.py -> domain_packs.finance_ashare.vendor.uzi_3_9_2.runtime
-packs research_system/market_data/native_postfetch.py -> domain_packs.finance_ashare.tools.uzi_native_postfetch
-packs research_system/market_data/native_postfetch.py -> domain_packs.finance_ashare.vendor.uzi_3_9_2.search_budget
 packs research_system/market_data/preferred_archive_sources.py -> domain_packs.finance_ashare.native_sources
 packs research_system/market_data/preferred_archive_sources.py -> domain_packs.finance_ashare.native_sources
 packs research_system/market_data/quant_auxiliary.py -> domain_packs.finance_ashare.subagents.uzi_bonus_inputs

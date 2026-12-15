@@ -5,13 +5,14 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping
 from datetime import date, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Protocol, TypedDict
 
 if TYPE_CHECKING:
     from research_system.adapters.vendors.provider_registry import (
         VendorProviderRegistry,
     )
     from research_system.contracts.report_sources import NativeReportContent
+    from research_system.runtime.platform.settings import Settings
 
 
 class Cancellation(Protocol):
@@ -172,7 +173,92 @@ class ReportRecovery(Protocol):
     ) -> dict[str, object]: ...
 
 
+class DraftRecovery(Protocol):
+    def recover_uzi_draft_snapshots(
+        self,
+        snapshots: list[dict[str, object]],
+        *,
+        query: str,
+        symbols: Iterable[str],
+        profile: str | None,
+        settings: Settings,
+        cancellation: Cancellation | None = ...,
+    ) -> dict[str, object]: ...
+
+
+class SearchReceipt(TypedDict):
+    scope_id: str
+    scope: str
+    cap: int
+    used: int
+    skipped: int
+
+
+class SearchBudget(Protocol):
+    def normalize_search_budget(self, receipt: Mapping[str, object]) -> SearchReceipt: ...
+
+
+class Postfetch(Protocol):
+    VERSION: str
+
+    def recover_snapshot_postfetch(
+        self,
+        snapshots: list[dict[str, object]],
+        *,
+        symbols: Iterable[str],
+        profile: str,
+        settings: Settings,
+        cancellation: Cancellation | None = ...,
+        deadline_at: float | None = ...,
+        qualitative: bool = ...,
+        browser: bool = ...,
+        sources: object = ...,
+        force_browser: bool = ...,
+        active_browser: bool = ...,
+        collection_search_budgets: Mapping[str, Mapping[str, object]] | None = ...,
+    ) -> dict[str, object]: ...
+
+
+class FundSnapshot(Protocol):
+    def run(
+        self,
+        *,
+        query: str,
+        fund_codes: list[str] | None = ...,
+        fund_category: str | None = ...,
+        candidate_pool_size: int = ...,
+        investment_cycle: str,
+    ) -> dict[str, object]: ...
+
+    def run_holdings_as_of(
+        self,
+        *,
+        fund_code: str,
+        as_of_date: date,
+        query: str | None = ...,
+        investment_cycle: str = ...,
+        cancellation: Cancellation | None = ...,
+    ) -> dict[str, object]: ...
+
+
+class FundSnapshots(Protocol):
+    @property
+    def FundSnapshotSkill(self) -> type[FundSnapshot]: ...
+
+
 class FinanceProvider(Protocol):
+    @property
+    def draft_recovery(self) -> DraftRecovery: ...
+
+    @property
+    def postfetch(self) -> Postfetch: ...
+
+    @property
+    def search_budget(self) -> SearchBudget: ...
+
+    @property
+    def fund_snapshots(self) -> FundSnapshots: ...
+
     @property
     def report_recovery(self) -> ReportRecovery: ...
 

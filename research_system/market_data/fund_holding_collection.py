@@ -59,6 +59,7 @@ from research_system.market_data.research_collection import (
 )
 from research_system.market_data.resolver import SnapshotResolver
 from research_system.runtime.core.id_utils import generate_ulid
+from research_system.runtime.domain_packs.finance import finance
 from research_system.strategies.database import StrategyDatabase
 
 from research_system.common.timeutil import utc_now
@@ -2592,9 +2593,7 @@ class FundHoldingCollectionCoordinator:
     ) -> Mapping[str, Any]:
         loader = self.fund_snapshot_loader
         if loader is None:
-            from domain_packs.finance_ashare.skills.fund_snapshot.skill import (
-                FundSnapshotSkill,
-            )
+            FundSnapshotSkill = finance.fund_snapshots.FundSnapshotSkill
 
             loader = FundSnapshotSkill()
         call = getattr(loader, "run_holdings_as_of", None)
@@ -2636,9 +2635,7 @@ class FundHoldingCollectionCoordinator:
     ) -> Mapping[str, Any]:
         loader = self.fund_snapshot_loader
         if loader is None:
-            from domain_packs.finance_ashare.skills.fund_snapshot.skill import (
-                FundSnapshotSkill,
-            )
+            FundSnapshotSkill = finance.fund_snapshots.FundSnapshotSkill
 
             loader = FundSnapshotSkill()
         run = getattr(loader, "run", None)
