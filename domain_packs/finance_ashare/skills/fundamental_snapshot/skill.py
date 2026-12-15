@@ -25,7 +25,7 @@ from research_system.adapters.tushare.fundamental import (
 from research_system.adapters.vendors.yfinance_fundamental_adapter import (
     YFinanceFundamentalAdapter,
 )
-from research_system.adapters.vendors.tushare_adapter_config import configured_tushare_adapters
+from research_system.adapters.tushare.config import configured_tushare_adapters
 from research_system.schemas.snapshots import SnapshotSource, VerifiedSnapshot
 
 

@@ -9,11 +9,11 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from research_system.adapters.tushare.mapping import frame_records, tushare_code
-from research_system.adapters.vendors import tushare_utils
-from research_system.adapters.vendors.tushare_adapter_config import (
+from research_system.adapters.tushare.config import (
     configured_tushare_adapters,
 )
+from research_system.adapters.tushare.mapping import frame_records, tushare_code
+from research_system.adapters.vendors import tushare_utils
 from research_system.runtime.platform.settings import Settings
 
 

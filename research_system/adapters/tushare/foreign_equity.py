@@ -34,7 +34,7 @@ from research_system.common.numbers import (
 )
 
 if TYPE_CHECKING:
-    from research_system.adapters.vendors.tushare_adapter_config import EndpointSettings
+    from research_system.adapters.tushare.config import EndpointSettings
 
 
 class ForeignQuery(RowSource, Protocol):

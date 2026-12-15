@@ -23,7 +23,7 @@ from research_system.common.numbers import to_float
 from research_system.common.timeutil import parse_date_prefix_iso
 
 if TYPE_CHECKING:
-    from research_system.adapters.vendors.tushare_adapter_config import EndpointSettings
+    from research_system.adapters.tushare.config import EndpointSettings
     from research_system.adapters.vendors.tushare_dimension_router import (
         DimensionQueries,
     )

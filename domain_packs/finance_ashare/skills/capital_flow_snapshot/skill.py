@@ -21,7 +21,7 @@ from research_system.adapters.vendors.provider_registry import (
 from research_system.adapters.tushare.capital_flow import (
     TuShareCapitalFlowAdapter,
 )
-from research_system.adapters.vendors.tushare_adapter_config import configured_tushare_adapters
+from research_system.adapters.tushare.config import configured_tushare_adapters
 from research_system.schemas.snapshots import SnapshotSource, VerifiedSnapshot
 from research_system.adapters.vendors.uzi_request_timeout import uzi_request_timeout_scope
 from research_system.adapters.akshare.margin import AkShareMarginAdapter
