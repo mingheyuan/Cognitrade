@@ -211,3 +211,13 @@ def create_tushare_client(
         timeout=timeout,
         source_id=source_id,
     )
+
+
+def market_cache_source(client: OfficialClient) -> str:
+    """Keep the original market cache partition for an injected SDK client."""
+    if isinstance(client, _TushareClient):
+        source = client.source_id
+    else:
+        # External SDK clients can lack the validated source ID of our own client.
+        source = str(getattr(client, "source_id", "") or "unknown")
+    return source

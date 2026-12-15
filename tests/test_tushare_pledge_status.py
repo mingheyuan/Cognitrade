@@ -4,7 +4,7 @@ import unittest
 
 from research_system.adapters.vendors.controller_pledge import derive_controller_pledge
 from research_system.adapters.vendors.tushare_dimension_router import DimensionQueries, collect_governance
-from research_system.adapters.vendors.tushare_pledge_status import enrich_pledge_status
+from research_system.adapters.tushare.pledge import enrich_pledge_status
 
 
 TICKER = "002371.SZ"

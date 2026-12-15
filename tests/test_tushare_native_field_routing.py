@@ -51,7 +51,7 @@ def test_incomplete_bars_do_not_generate_fabricated_native_candles():
 
 
 def test_chip_mapping_preserves_native_median_and_concentration_units():
-    from research_system.adapters.vendors.tushare_kline_enrichment import enrich_kline
+    from research_system.adapters.tushare.kline import enrich_kline
     rows = [{"trade_date": "20260923", "winner_rate": 65, "weight_avg": 99,
              "cost_5pct": 5, "cost_15pct": 8, "cost_50pct": 10, "cost_85pct": 12, "cost_95pct": 15},
             {"trade_date": "20260924", "winner_rate": 90, "cost_50pct": 100},
@@ -70,8 +70,8 @@ def test_chip_mapping_preserves_native_median_and_concentration_units():
 
 
 def test_chip_date_without_observations_does_not_claim_data():
-    from research_system.adapters.vendors.tushare_kline_enrichment import enrich_kline
-    q = SimpleNamespace(target=date(2026, 9, 24), rows=lambda *a, **kw: [{"trade_date": "20260924"}])
+    from research_system.adapters.tushare.kline import enrich_kline
+    q = SimpleNamespace(target=date(2026, 9, 24), cutoff_at=None, rows=lambda *a, **kw: [{"trade_date": "20260924"}])
     assert enrich_kline(q, "002371.SZ", {}) == {}
 
 

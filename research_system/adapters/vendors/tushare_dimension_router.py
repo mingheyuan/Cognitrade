@@ -347,7 +347,7 @@ def collect_governance(q: DimensionQueries, ticker: str, historical: bool) -> di
                      end_date=q.target.strftime("%Y%m%d"), optional=True, paginate=True)
     detail_status = "failed" if len(q.errors) > before_detail else "success"
     data = derive_controller_pledge(basic, details, ticker=ticker, cutoff=q.target)
-    from .tushare_pledge_status import enrich_pledge_status
+    from research_system.adapters.tushare.pledge import enrich_pledge_status
     data = enrich_pledge_status(q, ticker, data, detail_query_status=detail_status)
     coverage = data["controller_pledge_coverage"]
     coverage["basic_query_status"] = basic_status
@@ -681,7 +681,7 @@ def collect_preferred_dimension(
                 if dimension == "2_kline":
                     query.interfaces.extend(("daily", "adj_factor"))
             if dimension == "2_kline" and not foreign_supported:
-                from .tushare_kline_enrichment import enrich_kline
+                from research_system.adapters.tushare.kline import enrich_kline
                 data = enrich_kline(query, code, data)
             if managed_valuation:
                 from .uzi_valuation_sources import prepare_tushare_observation, INDUSTRY_OBSERVATION, FIELDS, positive
