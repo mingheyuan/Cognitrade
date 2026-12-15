@@ -1,0 +1,342 @@
+"""Shared rules for historical evidence and partial snapshot recovery."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from datetime import date, datetime
+from typing import Any, Literal, NotRequired, TypedDict
+
+from research_system.common.timeutil import parse_digit_date, parse_optional_date
+
+from ..quality import missing_dimension_value
+
+_HISTORICAL_RECOVERY_POLICY_VERSION = "pit_recovery_whitelist_v1"
+_HISTORICAL_RECOVERY_DATE_KEYS = frozenset(
+    {
+        "date",
+        "trade_date",
+        "end_date",
+        "ann_date",
+        "f_ann_date",
+        "publish_date",
+        "published_at",
+        "report_date",
+        "report_period",
+        "timestamp",
+        "trade_dt",
+        "list_date",
+        "unlock_date",
+        "start_date",
+        "latest_lhb_date",
+        "latest_historical_lhb_date",
+    }
+)
+
+
+RecoveryStatus = Literal["passed", "rejected", "disabled_in_historical_mode"]
+
+
+class RecoveryReceipt(TypedDict):
+    policy_version: str
+    status: RecoveryStatus
+    dimension: str
+    as_of_date: str
+    accepted_fields: list[str]
+    dropped_fields: list[dict[str, object]]
+    provider_id: NotRequired[str]
+    rejection_reason: NotRequired[str]
+
+
+def parse_recovery_date(value: object) -> date | None:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    text = str(value).strip()
+    if len(text) >= 8 and text[:8].isdigit():
+        return parse_digit_date(text[:8])
+    return parse_optional_date(text)
+
+
+def find_future_dated_paths(
+    obj: object,
+    as_of_date: date,
+    *,
+    prefix: str = "",
+) -> list[str]:
+    violations: list[str] = []
+    if isinstance(obj, Mapping):
+        for key, value in obj.items():
+            key_text = str(key)
+            path = f"{prefix}.{key_text}" if prefix else key_text
+            if key_text in _HISTORICAL_RECOVERY_DATE_KEYS and not isinstance(
+                value, (Mapping, list, tuple)
+            ):
+                parsed = parse_recovery_date(value)
+                if parsed is not None and parsed > as_of_date:
+                    violations.append(f"{path}={parsed.isoformat()}")
+            elif isinstance(value, (Mapping, list, tuple)):
+                violations.extend(
+                    find_future_dated_paths(value, as_of_date, prefix=path)
+                )
+    elif isinstance(obj, (list, tuple)):
+        for idx, item in enumerate(obj):
+            if isinstance(item, (Mapping, list, tuple)):
+                violations.extend(
+                    find_future_dated_paths(
+                        item, as_of_date, prefix=f"{prefix}[{idx}]"
+                    )
+                )
+    return violations
+
+
+def build_recovery_receipt(
+    *,
+    status: RecoveryStatus,
+    dimension: str,
+    as_of_date: date,
+    accepted_fields: Sequence[str] = (),
+    dropped_fields: Sequence[Mapping[str, object]] | None = None,
+    rejection_reason: str | None = None,
+    provider_id: str | None = None,
+) -> RecoveryReceipt:
+    receipt: RecoveryReceipt = {
+        "policy_version": _HISTORICAL_RECOVERY_POLICY_VERSION,
+        "status": status,
+        "dimension": dimension,
+        "as_of_date": as_of_date.isoformat(),
+        "accepted_fields": list(accepted_fields),
+        "dropped_fields": [dict(item) for item in (dropped_fields or ())],
+    }
+    if provider_id:
+        receipt["provider_id"] = provider_id
+    if rejection_reason:
+        receipt["rejection_reason"] = rejection_reason
+    return receipt
+
+
+def attach_recovery_receipt(
+    snapshot: Mapping[str, Any],
+    receipt: Mapping[str, Any],
+) -> dict[str, object]:
+    # Must stay top-level (NOT inside facts) so historical_failure_snapshot()
+    # preserves its facts-free check on rejected/disabled timeout envelopes.
+    updated = dict(snapshot)
+    updated["historical_recovery_receipt"] = dict(receipt)
+    return updated
+
+
+def reject_historical_recovery(
+    snapshot: Mapping[str, Any],
+    *,
+    dimension: str,
+    as_of_date: date,
+    rejection_reason: str,
+    recovery: Mapping[str, Any] | None = None,
+    provider_id: str | None = None,
+    dropped_fields: Sequence[Mapping[str, object]] | None = None,
+) -> dict[str, object]:
+    traced = (
+        append_recovery_trace(snapshot, recovery)
+        if recovery is not None
+        else dict(snapshot)
+    )
+    receipt = build_recovery_receipt(
+        status="rejected",
+        dimension=dimension,
+        as_of_date=as_of_date,
+        accepted_fields=[],
+        dropped_fields=dropped_fields,
+        rejection_reason=rejection_reason,
+        provider_id=provider_id,
+    )
+    return attach_recovery_receipt(traced, receipt)
+
+
+def disable_historical_recovery(
+    snapshot: Mapping[str, Any],
+    *,
+    dimension: str,
+    as_of_date: date,
+    reason: str,
+) -> dict[str, object]:
+    receipt = build_recovery_receipt(
+        status="disabled_in_historical_mode",
+        dimension=dimension,
+        as_of_date=as_of_date,
+        accepted_fields=[],
+        rejection_reason=reason,
+    )
+    return attach_recovery_receipt(snapshot, receipt)
+
+
+def replace_failed_result(
+    snapshot: Mapping[str, Any],
+    *,
+    symbol: str,
+    recovered_data: Mapping[str, Any],
+    recovery_source: Mapping[str, Any],
+    recovery_provider_id: str,
+    extra_envelope: Mapping[str, Any] | None = None,
+    always_update_source: bool = False,
+) -> dict[str, object]:
+    updated = dict(snapshot)
+    facts = _parse_facts(updated)
+    original_raw = facts.get("_uzi_raw_result")
+    is_timeout_or_empty = isinstance(original_raw, Mapping) and (
+        bool(original_raw.get("_timeout"))
+        or bool(original_raw.get("error"))
+        or not isinstance(original_raw.get("data"), Mapping)
+        or not original_raw.get("data")
+    )
+    if is_timeout_or_empty:
+        facts["_uzi_recovery_original_result"] = original_raw
+        envelope: dict[str, object] = {
+            "ticker": symbol,
+            "data": dict(recovered_data),
+            "source": recovery_provider_id,
+            "_source": dict(recovery_source),
+            "fallback": True,
+        }
+        if extra_envelope:
+            envelope.update(dict(extra_envelope))
+        facts["_uzi_raw_result"] = envelope
+        updated["facts"] = facts
+    if always_update_source or is_timeout_or_empty:
+        updated["source"] = dict(recovery_source)
+        updated["primary_source"] = dict(recovery_source)
+    return updated
+
+
+def append_recovery_failure(
+    snapshot: Mapping[str, Any],
+    provider_id: str,
+    error_type: str,
+) -> dict[str, object]:
+    failed = dict(snapshot)
+    failed["source_trace"] = [
+        *_parse_trace(snapshot),
+        {
+            "provider_id": provider_id,
+            "source_id": provider_id,
+            "status": "provider_unavailable",
+            "fallback": True,
+            "error_type": str(error_type or "ProviderError"),
+        },
+    ]
+    return failed
+
+
+def append_recovery_trace(
+    snapshot: Mapping[str, Any],
+    recovery: Mapping[str, Any],
+) -> dict[str, object]:
+    traced = dict(snapshot)
+    recovery_trace = _parse_trace(recovery)
+    source = recovery.get("source")
+    if not recovery_trace and isinstance(source, dict):
+        recovery_trace = [
+            {
+                "provider_id": source.get("provider_id"),
+                "source_id": source.get("source_id"),
+                "status": str(
+                    _parse_facts(recovery).get("availability") or "data_gap"
+                ),
+                "fallback": True,
+            }
+        ]
+    traced["source_trace"] = [
+        *_parse_trace(snapshot),
+        *recovery_trace,
+    ]
+    return traced
+
+
+def _merge_missing_values(current: object, incoming: object) -> tuple[object, bool]:
+    """Recursively fill only absent values and report whether anything changed."""
+
+    if isinstance(current, dict) and isinstance(incoming, dict):
+        merged = dict(current)
+        changed = False
+        for key, value in incoming.items():
+            if key in merged:
+                merged_value, field_changed = _merge_missing_values(merged[key], value)
+                if field_changed:
+                    merged[key] = merged_value
+                    changed = True
+            elif not missing_dimension_value(value):
+                merged[key] = value
+                changed = True
+        return merged, changed
+    if missing_dimension_value(current) and not missing_dimension_value(incoming):
+        return incoming, True
+    return current, False
+
+
+def merge_recovered_fields(
+    snapshot: Mapping[str, Any],
+    *,
+    recovery: Mapping[str, Any],
+    projected: Mapping[str, object],
+    partial_reason: str,
+    force_fields: set[str] | None = None,
+    allowed_empty_fields: set[str] | None = None,
+) -> dict[str, object]:
+    facts = _parse_facts(snapshot)
+    changed_fields: list[str] = []
+    forced = force_fields if force_fields is not None else set()
+    accepted_empty = allowed_empty_fields if allowed_empty_fields is not None else set()
+    for field, value in projected.items():
+        current = facts.get(field)
+        has_verified_empty = field in accepted_empty and (field not in facts or current != value)
+        if has_verified_empty or (field in forced and not missing_dimension_value(value) and current != value):
+            merged, changed = value, True
+        else:
+            merged, changed = _merge_missing_values(current, value)
+        if changed:
+            facts[field] = merged
+            changed_fields.append(field)
+    if not changed_fields:
+        return append_recovery_trace(snapshot, recovery)
+
+    facts["availability"] = "available"
+    facts["_recovery_reason"] = partial_reason
+    merged_snapshot = dict(snapshot)
+    merged_snapshot.update(
+        {
+            "facts": facts,
+            "quality_status": "available",
+            "degraded": False,
+            "degrade_reason": None,
+            "fallback_applied": True,
+            **_parse_recovery_sources(snapshot, recovery, changed_fields),
+        }
+    )
+    return merged_snapshot
+
+
+
+def _parse_facts(snapshot: Mapping[str, Any]) -> dict[str, object]:
+    return dict(snapshot.get("facts") or {})
+
+
+def _parse_trace(snapshot: Mapping[str, Any]) -> list[object]:
+    return list(snapshot.get("source_trace") or [])
+
+
+def _parse_recovery_sources(
+    snapshot: Mapping[str, Any], recovery: Mapping[str, Any], changed_fields: Sequence[str],
+) -> dict[str, object]:
+    supplied = recovery.get("source")
+    source = dict(supplied) if isinstance(supplied, dict) else {}
+    provider_id = str(source.get("provider_id") or source.get("source_id") or "provider_recovery")
+    previous = list(snapshot.get("fallback_sources") or [])
+    if source:
+        previous.append(source)
+    fields = dict(snapshot.get("field_sources") or {})
+    fields.update(dict.fromkeys(changed_fields, provider_id))
+    return {
+        "fallback_sources": previous,
+        "field_sources": fields,
+        "source_trace": [*_parse_trace(snapshot), *_parse_trace(recovery)],
+    }
