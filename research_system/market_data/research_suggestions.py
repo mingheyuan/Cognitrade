@@ -174,7 +174,7 @@ def resolve_fact_suggestions(suggestions, *, inputs, diagnostics=None):
     from research_system.market_data.research_enrichment import (
         FACT_FIELDS,
         FactProposal,
-        _fact_period,
+        parse_fact_period,
     )
 
     proposals, rejected = [], []
@@ -208,7 +208,7 @@ def resolve_fact_suggestions(suggestions, *, inputs, diagnostics=None):
                 raise _Refusal("frozen_input_invalid")
             context["stage"] = "period_resolution"
             try:
-                period = _fact_period(suggestion.period_text)
+                period = parse_fact_period(suggestion.period_text)
             except ValueError:
                 period = None
             if period is None:

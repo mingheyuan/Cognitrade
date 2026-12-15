@@ -243,7 +243,7 @@ def _recompute_fixed(database, *, registry, scope, job_id, expected_basic, cance
         build_uzi_raw,
     )
     from research_system.market_data.research_enrichment import (
-        _native_input_row,
+        build_native_input_row,
         recompute_native_facts,
     )
     cutoff = cutoff_at_for_date(scope[3], scope[2])
@@ -260,7 +260,7 @@ def _recompute_fixed(database, *, registry, scope, job_id, expected_basic, cance
         for key, snapshot in sorted(chosen.items()):
             check_profile_snapshot(repository, snapshot, snapshot.content_hash, cutoff)
             identities[key] = _identity(snapshot)
-            inputs.append(_native_input_row(snapshot, evidence=repository.list_snapshot_evidence(snapshot.id), cutoff_at=cutoff))
+            inputs.append(build_native_input_row(snapshot, evidence=repository.list_snapshot_evidence(snapshot.id), cutoff_at=cutoff))
         raw = build_uzi_raw(inputs, scope[0])
     started = monotonic()
     computed = recompute_native_facts(raw, profile="medium", deadline_at=cancellation.deadline,

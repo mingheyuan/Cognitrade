@@ -357,7 +357,7 @@ def test_three_group_runner_does_not_dispatch_after_stop(source, monkeypatch, re
 def test_parallel_groups_without_original_documents_never_request_model(source, monkeypatch):
     database, _, _ = source
     job_id = _three_group_job(source)
-    monkeypatch.setattr(enrichment, "_document_error", lambda *a: "original_document_required")
+    monkeypatch.setattr(enrichment, "document_rejection_reason", lambda *a: "original_document_required")
     monkeypatch.setattr(enrichment, "request_fact_proposals", lambda *a, **kw: pytest.fail("missing originals dispatched model"))
     result = enrichment.run_research_enrichment(
         database, job_id=job_id, registry=DEFAULT_DIMENSION_REGISTRY,
@@ -583,14 +583,14 @@ def test_raw_root_and_bonus_presence_transports_are_preserved():
     snapshot = SimpleNamespace(id="native", symbol="600519.SH", dimension="0_basic", content_hash="a" * 64,
                                payload_json=value.payload, status="available", query_manifest_json=value.query_manifest, validation_json={})
     cutoff = cutoff_at_for_date(date(2026, 8, 20), "Asia/Shanghai")
-    raw = build_uzi_raw([enrichment._native_input_row(snapshot, evidence=value.evidence, cutoff_at=cutoff)], "600519.SH")
+    raw = build_uzi_raw([enrichment.build_native_input_row(snapshot, evidence=value.evidence, cutoff_at=cutoff)], "600519.SH")
     assert raw["fund_managers"] is None and raw["similar_stocks"] == []
     assert "full" not in raw
 
     # A historical reconstruction may retain the current root spill for
     # provenance, but absence of an actual bound observation is not null/[]
     # evidence. The recomputation must pass through the same PIT boundary.
-    unproven = enrichment._native_input_row(snapshot, evidence=[], cutoff_at=cutoff)
+    unproven = enrichment.build_native_input_row(snapshot, evidence=[], cutoff_at=cutoff)
     assert "_uzi_top_level_fields" not in unproven["facts"]
     assert unproven["facts"]["_uzi_transport_limitations"]["bonus_status"] == "not_fixed_historical"
     reconstructed_raw = build_uzi_raw([unproven], "600519.SH")

@@ -25,7 +25,7 @@ from tests.market_data.test_research_enrichment import source as source  # noqa:
     ("2026年半年度及以后", None), ("2026年下半年度", None),
 ])
 def test_halfyear_spelling_is_narrow_and_preserves_existing_periods(label, expected):
-    assert enrichment._fact_period(label) == expected
+    assert enrichment.parse_fact_period(label) == expected
 
 
 def test_literal_halfyear_compiles_and_persists_only_when_quoted_and_before_cutoff(source, tmp_path):

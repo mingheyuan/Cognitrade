@@ -33,7 +33,7 @@ from research_system.market_data.research_archive_text import (
     ResearchTextError,
     verified_text_projection,
 )
-from research_system.market_data.research_enrichment import _document_error
+from research_system.market_data.research_enrichment import document_rejection_reason
 from research_system.market_data.resolver import (
     SnapshotResolver,
     snapshot_pit_visibility_errors,
@@ -52,7 +52,7 @@ class MacroDependencyError(ValueError):
 
 
 def _document_ok(evidence, cutoff):
-    return not _document_error(evidence, cutoff) and as_aware_utc(evidence.published_at) >= cutoff - timedelta(days=WINDOW_DAYS)
+    return not document_rejection_reason(evidence, cutoff) and as_aware_utc(evidence.published_at) >= cutoff - timedelta(days=WINDOW_DAYS)
 
 
 def _bound_text(snapshot, evidence):

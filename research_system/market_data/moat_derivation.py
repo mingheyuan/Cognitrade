@@ -26,7 +26,7 @@ from research_system.market_data.research_archive_text import (
     ResearchTextError,
     verified_text_projection,
 )
-from research_system.market_data.research_enrichment import _document_error
+from research_system.market_data.research_enrichment import document_rejection_reason
 from research_system.market_data.resolver import (
     SnapshotResolver,
     snapshot_pit_visibility_errors,
@@ -187,7 +187,7 @@ def prepare_moat_derivation(database, *, spec, as_of_date, registry, deadline_at
         for snapshot, evidence, binding in candidates:
             if evidence.id in seen or (binding is None and evidence.id in bound_ids):
                 continue
-            if _document_error(evidence, cutoff):
+            if document_rejection_reason(evidence, cutoff):
                 continue
             text = _document_text(evidence, binding)
             # Bind company-specific archived material, not an unrelated
@@ -282,7 +282,7 @@ def moat_derivation_ingest(repository, *, packet, task, as_of_date, registry):
                 raise MoatDependencyError("moat_document_snapshot_not_bound")
             proofs = repository.list_snapshot_evidence(snapshot.id)
             evidence = next((row for row in proofs if row.id == document["evidence_id"]), None)
-            if evidence is None or _document_error(evidence, cutoff):
+            if evidence is None or document_rejection_reason(evidence, cutoff):
                 raise MoatDependencyError("moat_document_invalid_before_write")
             binding = _text_bindings(snapshot, proofs).get(evidence.evidence_key)
             if document.get("text_extraction") != binding:

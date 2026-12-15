@@ -236,7 +236,7 @@ def _stop_reason(deadline_at, cancellation) -> str | None:
     return None
 
 
-def _fact_period(text: str) -> tuple[date, date] | None:
+def parse_fact_period(text: str) -> tuple[date, date] | None:
     """Only normalize explicit periods; do not infer an undocumented period."""
     match = re.fullmatch(r"(\d{4})年(上半年|半年度|下半年|度|全年)?", text)
     if match:
@@ -257,7 +257,7 @@ def _fact_period(text: str) -> tuple[date, date] | None:
     return None
 
 
-def _document_error(evidence, cutoff) -> str | None:
+def document_rejection_reason(evidence, cutoff) -> str | None:
     if (
         evidence.source_kind != "research_document" or not evidence.inline_content
         or not evidence.content_ref or not evidence.content_hash
@@ -300,7 +300,7 @@ def _research_documents(snapshot, evidence, cutoff):
              "observed_at": as_aware_utc(row.observed_at).isoformat(),
              "retrieved_at": as_aware_utc(row.observed_at).date().isoformat(),
              **_document_view(row, bindings), **research_publication_projection(row)}
-            for row in evidence if _document_error(row, cutoff) is None]
+            for row in evidence if document_rejection_reason(row, cutoff) is None]
 
 
 def _validate_fact(repository, snapshot, proposal: FactProposal):
@@ -339,7 +339,7 @@ def _validate_fact(repository, snapshot, proposal: FactProposal):
             raise FactRefusal("evidence_not_bound")
         if row.content_hash != citation.document_hash:
             raise FactRefusal("document_hash_mismatch")
-        if reason := _document_error(row, cutoff):
+        if reason := document_rejection_reason(row, cutoff):
             raise FactRefusal(reason)
         try:
             content = _document_view(row, bindings)["inline_content"]
@@ -358,7 +358,7 @@ def _validate_fact(repository, snapshot, proposal: FactProposal):
             documents=list(documents.values()), citations=citations)
         if binding is None or binding not in citations:
             raise FactRefusal("period_not_grounded")
-    if _fact_period(proposal.period_text) != (proposal.period_start, proposal.period_end):
+    if parse_fact_period(proposal.period_text) != (proposal.period_start, proposal.period_end):
         raise FactRefusal("period_not_supported_or_mismatch")
     if proposal.unit not in {"文本", "text"} and not any(proposal.unit in quote for quote in quotes):
         raise FactRefusal("unit_not_grounded")
@@ -915,7 +915,7 @@ def recompute_native_facts(raw, *, profile, deadline_at, cancellation=None, nati
     return {"status": status, "input_hash": before, "output_hash": canonical_hash(result), "result": result}
 
 
-def _native_input_row(snapshot, *, evidence, cutoff_at):
+def build_native_input_row(snapshot, *, evidence, cutoff_at):
     # Do not trim the input to the six edited dimensions, or lose the native
     # root/bonus presence transports when the collector stored them.
     facts = {"_uzi_raw_result": project_native_result(snapshot)}
@@ -1076,7 +1076,7 @@ def run_research_enrichment(database, *, job_id, registry, provider, deadline_at
                     )
                 except (CompanyProfileRefusal, ResearchTextError) as exc:
                     inputs["_company_profile_error"] = {"dimension": "0_basic", "reason": getattr(exc, "reason", None) or exc.code}
-            prepared_rows = {dimension: _native_input_row(snapshot, evidence=evidence_by_snapshot[snapshot.id], cutoff_at=cutoff) for dimension, snapshot in snapshots.items()}
+            prepared_rows = {dimension: build_native_input_row(snapshot, evidence=evidence_by_snapshot[snapshot.id], cutoff_at=cutoff) for dimension, snapshot in snapshots.items()}
             # Coverage has already enforced the same symbol/day and PIT
             # visibility. Reuse those native projections as read-only model
             # context, without admitting their URLs or snapshots for editing.
@@ -1154,7 +1154,7 @@ def run_research_enrichment(database, *, job_id, registry, provider, deadline_at
             if accepted_for_scope and dependency_check["can_freeze"]:
                 for row in accepted_for_scope:
                     revision = selected[row["dimension"]]
-                    prepared_rows[row["dimension"]] = _native_input_row(
+                    prepared_rows[row["dimension"]] = build_native_input_row(
                         revision, evidence=repo.list_snapshot_evidence(revision.id), cutoff_at=cutoff,
                     )
         if accepted_for_scope:
