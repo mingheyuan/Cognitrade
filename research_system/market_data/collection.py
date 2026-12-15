@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import UTC, date, datetime, timedelta, timezone
 from threading import Event, RLock
@@ -17,6 +17,7 @@ from research_system.contracts.collection_jobs import (
 from research_system.market_data import (
     collection_controls,
     collection_leases,
+    collection_publication,
     collection_queries,
     collection_recovery,
     collection_requests,
@@ -27,12 +28,6 @@ from research_system.market_data import (
 from research_system.market_data.agent_recovery import (
     DraftAgentRecoveryError,
     recover_collection_job_draft,
-)
-from research_system.market_data.bundles import (
-    BundleIntegrityError,
-    BundlePublisher,
-    CompanyProfileDependencyError,
-    IncompleteBundleError,
 )
 from research_system.market_data.collection_archive import CollectionArchive
 from research_system.market_data.collection_jobs import (
@@ -60,10 +55,7 @@ from research_system.market_data.collection_tasks import (
     date_range,
     symbol_key,
 )
-from research_system.market_data.contracts import (
-    CollectionStatus,
-    canonical_hash,
-)
+from research_system.market_data.contracts import CollectionStatus
 from research_system.market_data.dimension_contracts import (
     DEFAULT_DIMENSION_REGISTRY,
     DimensionRegistry,
@@ -208,12 +200,13 @@ def settle_collection_tasks(tasks: list[MarketDataCollectionTask], cancelled: bo
 
 
 def await_collection_freeze(
-    coordinator: MarketDataCollectionCoordinator, job_id: str, candidate: Mapping[str, str], publish_when_complete: bool
+    coordinator: MarketDataCollectionCoordinator, job_id: str,
+    candidate: collection_publication.FreezeReference, publish_when_complete: bool,
 ) -> CollectionPhase:
     if not publish_when_complete:
         return CollectionPhase.AWAITING_FREEZE
     try:
-        coordinator._confirm_freeze_job(
+        coordinator.publication.confirm_freeze(
             job_id,
             proposal_hash=candidate["proposal_hash"],
             acknowledge_degraded=True,
@@ -275,6 +268,7 @@ class MarketDataCollectionCoordinator:
         self._recovery_futures: dict[str, Future[None]] = {}
         self._cancellations: dict[str, Event] = {}
         self._lock = RLock()
+        self.publication = collection_publication.CollectionPublication(database, registry, self._lock)
         self.recovery = collection_recovery.CollectionRecovery(database, self.leases, self._lock)
 
     @property
@@ -461,8 +455,8 @@ class MarketDataCollectionCoordinator:
                 collection_store.owned_job(session, job_id, tenant_id=tenant_id, user_id=user_id)
             # Refresh first so a stale client hash is compared with a durable,
             # current candidate that the next GET can expose after the 409.
-            self._refresh_publication_candidate(job_id)
-            self._confirm_freeze_job(
+            self.publication.refresh_candidate(job_id)
+            self.publication.confirm_freeze(
                 job_id,
                 proposal_hash=proposal_hash,
                 acknowledge_degraded=acknowledge_degraded,
@@ -647,7 +641,7 @@ class MarketDataCollectionCoordinator:
                     job_id, worker_id, cancellation, result,
                     started_at=started_at, completed_at=completed_at,
                 ):
-                    self._refresh_publication_candidate(job_id)
+                    self.publication.refresh_candidate(job_id)
         except DraftAgentRecoveryError as exc:
             self.recovery.record_interruption(job_id, exc.code, worker_id=worker_id)
         except Exception as exc:  # noqa: BLE001 - persist only a sanitized worker failure
@@ -826,43 +820,12 @@ class MarketDataCollectionCoordinator:
             job.lease_until = None
             job.updated_at = now
             job.completed_at = now
-        candidate = self._refresh_publication_candidate(job_id)
+        candidate = self.publication.refresh_candidate(job_id)
         if was_cancelled:
             return CollectionPhase.CANCELLED
         if candidate is None:
             return CollectionPhase.FAILED
         return await_collection_freeze(self, job_id, candidate, publish_when_complete)
-
-    def _publish_if_complete(
-        self,
-        *,
-        symbol: str,
-        market: str,
-        exchange_timezone: str,
-        as_of_date: date,
-        published_by: str,
-    ) -> str | None:
-        now = datetime.now(timezone.utc)
-        local_today = now.astimezone(ZoneInfo(exchange_timezone)).date()
-        cutoff_at = now if as_of_date == local_today else None
-        try:
-            with self.database.session() as session:
-                publisher = BundlePublisher(
-                    MarketDataRepository(session), registry=self.registry
-                )
-                bundle = publisher.publish(
-                    symbol=symbol,
-                    market=market,
-                    as_of_date=as_of_date,
-                    cutoff_at=cutoff_at,
-                    exchange_timezone=exchange_timezone,
-                    published_by=published_by,
-                    now=now,
-                    allow_degraded=as_of_date != local_today,
-                )
-                return bundle.id
-        except IncompleteBundleError:
-            return None
 
     def _cancel_task(
         self,
@@ -1099,280 +1062,6 @@ class MarketDataCollectionCoordinator:
             checkpoint["provider_progress"] = provider.model_dump(mode="json", exclude_unset=True)
             job.checkpoint_json = checkpoint
             job.updated_at = now
-
-    def _refresh_publication_candidate(self, job_id: str) -> dict[str, Any] | None:
-        with self._lock:
-            return self._refresh_publication_candidate_locked(job_id)
-
-    def _refresh_publication_candidate_locked(
-        self, job_id: str
-    ) -> dict[str, Any] | None:
-        with self.database.session() as session:
-            job = collection_store.lock_equity_job(session, job_id)
-            if job is None or job.job_type not in EQUITY_COLLECTION_JOB_TYPES:
-                return None
-            checkpoint = dict(job.checkpoint_json or {})
-            if dict(checkpoint.get("publication") or {}).get("status") == "published":
-                candidate = checkpoint.get("publication_candidate")
-                return dict(candidate) if isinstance(candidate, Mapping) else None
-            try:
-                candidate = self._publication_candidate(
-                    session,
-                    job,
-                    baseline=checkpoint.get("publication_candidate"),
-                )
-            except (
-                CollectionJobError,
-                IncompleteBundleError,
-                BundleIntegrityError,
-                ValueError,
-            ) as exc:
-                checkpoint.pop("publication_candidate", None)
-                dependency_failure = isinstance(exc, CompanyProfileDependencyError)
-                checkpoint["publication"] = {
-                    "status": "blocked",
-                    "error_code": "collection_input_version_pending" if dependency_failure else "collection_freeze_candidate_incomplete",
-                    "error_message": "输入版本待补齐：公司信息已更新，相关数据尚未按同一版本重建" if dependency_failure else str(exc),
-                    **({"company_profile_dependencies": exc.company_profile_dependencies} if dependency_failure else {}),
-                    "updated_at": iso(datetime.now(timezone.utc)),
-                }
-                job.checkpoint_json = checkpoint
-                return None
-            checkpoint["publication_candidate"] = candidate
-            publication = dict(checkpoint.get("publication") or {})
-            if publication.get("status") != "published":
-                checkpoint["publication"] = {
-                    "status": "pending_confirmation",
-                    "proposal_hash": candidate["proposal_hash"],
-                    "updated_at": iso(datetime.now(timezone.utc)),
-                }
-            job.checkpoint_json = checkpoint
-            return candidate
-
-    def _publication_candidate(
-        self,
-        session,
-        job: MarketDataCollectionJob,
-        *,
-        baseline: Mapping[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        if job.status not in {
-            CollectionStatus.SUCCEEDED.value,
-            CollectionStatus.PARTIAL.value,
-            CollectionStatus.FAILED.value,
-        }:
-            raise CollectionJobError(
-                "collection_freeze_not_ready",
-                "采集任务尚未完成，不能确认冻结",
-                status_code=409,
-            )
-        baseline = dict(baseline or {})
-        evaluated_at = self._aware_datetime(
-            baseline.get("evaluated_at"), fallback=job.completed_at
-        )
-        baseline_cutoffs = {
-            (str(item.get("symbol")), str(item.get("as_of_date"))): item.get(
-                "cutoff_at"
-            )
-            for item in list(baseline.get("bundles") or [])
-            if isinstance(item, Mapping)
-        }
-        publisher = BundlePublisher(
-            MarketDataRepository(session), registry=self.registry
-        )
-        bundles: list[dict[str, Any]] = []
-        for symbol in sorted(
-            str(item).strip().upper() for item in (job.symbols_json or [])
-        ):
-            market, exchange_timezone = market_scope(symbol)
-            for as_of in date_range(job.start_date, job.end_date):
-                saved_cutoff = baseline_cutoffs.get((symbol, as_of.isoformat()))
-                cutoff_at = (
-                    self._aware_datetime(saved_cutoff, fallback=evaluated_at)
-                    if saved_cutoff
-                    else evaluated_at
-                    if as_of
-                    == evaluated_at.astimezone(ZoneInfo(exchange_timezone)).date()
-                    else None
-                )
-                bundles.append(
-                    publisher.propose(
-                        symbol=symbol,
-                        market=market,
-                        as_of_date=as_of,
-                        cutoff_at=cutoff_at,
-                        exchange_timezone=exchange_timezone,
-                        now=evaluated_at,
-                        allow_degraded=as_of
-                        != evaluated_at.astimezone(ZoneInfo(exchange_timezone)).date(),
-                    )
-                )
-        proposal_payload = {
-            "version": "market-data-freeze-proposal-v1",
-            "job_id": job.id,
-            "evaluated_at": evaluated_at.isoformat(),
-            "bundles": bundles,
-        }
-        missing_dimensions = sorted(
-            {
-                f"{bundle['symbol']}:{dimension}"
-                for bundle in bundles
-                for dimension in list(bundle.get("missing_dimensions") or [])
-            }
-        )
-        return {
-            **proposal_payload,
-            "proposal_hash": canonical_hash(proposal_payload),
-            "bundle_count": len(bundles),
-            "missing_dimensions": missing_dimensions,
-            "degraded": any(bool(item["degraded"]) for item in bundles),
-            "quality": (
-                "degraded"
-                if any(bool(item["degraded"]) for item in bundles)
-                else "strict"
-            ),
-        }
-
-    def _confirm_freeze_job(
-        self,
-        job_id: str,
-        *,
-        proposal_hash: str,
-        acknowledge_degraded: bool,
-        published_by: str,
-    ) -> dict[str, Any]:
-        with self._lock:
-            return self._confirm_freeze_job_locked(
-                job_id,
-                proposal_hash=proposal_hash,
-                acknowledge_degraded=acknowledge_degraded,
-                published_by=published_by,
-            )
-
-    def _confirm_freeze_job_locked(
-        self,
-        job_id: str,
-        *,
-        proposal_hash: str,
-        acknowledge_degraded: bool,
-        published_by: str,
-    ) -> dict[str, Any]:
-        with self.database.session() as session:
-            job = collection_store.lock_equity_job(session, job_id)
-            if job is None or job.job_type not in EQUITY_COLLECTION_JOB_TYPES:
-                raise CollectionJobError(
-                    "collection_job_not_found", "未找到采集任务", status_code=404
-                )
-            checkpoint = dict(job.checkpoint_json or {})
-            publication = dict(checkpoint.get("publication") or {})
-            if publication.get("status") == "published":
-                if str(proposal_hash) != str(publication.get("proposal_hash") or ""):
-                    raise CollectionJobError(
-                        "collection_freeze_proposal_changed",
-                        "该任务已按另一冻结候选发布，请刷新任务查看已冻结版本",
-                        status_code=409,
-                    )
-                return publication
-            if dict(checkpoint.get("agent_recovery") or {}).get("status") in {
-                "queued",
-                "running",
-                "cancelling",
-            }:
-                raise CollectionJobError(
-                    "collection_freeze_recovery_running",
-                    "Agent 补采尚未结束，不能确认冻结",
-                    status_code=409,
-                )
-            baseline = checkpoint.get("publication_candidate")
-            try:
-                candidate = self._publication_candidate(session, job, baseline=baseline)
-            except CompanyProfileDependencyError as exc:
-                raise CollectionJobError(
-                    "collection_input_version_pending",
-                    "输入版本待补齐：公司信息已更新，相关数据尚未按同一版本重建",
-                    status_code=409,
-                    details={"company_profile_dependencies": exc.company_profile_dependencies},
-                ) from exc
-            expected_hash = str(proposal_hash)
-            if expected_hash != candidate["proposal_hash"]:
-                raise CollectionJobError(
-                    "collection_freeze_proposal_changed",
-                    "冻结候选已变化，请刷新任务并重新确认",
-                    status_code=409,
-                )
-            if candidate["degraded"] and not acknowledge_degraded:
-                raise CollectionJobError(
-                    "collection_freeze_degraded_ack_required",
-                    "候选包含降级数据，必须明确确认降级披露后才能冻结",
-                    status_code=409,
-                )
-            evaluated_at = self._aware_datetime(
-                candidate["evaluated_at"], fallback=job.completed_at
-            )
-            publisher = BundlePublisher(
-                MarketDataRepository(session), registry=self.registry
-            )
-            published: list[dict[str, Any]] = []
-            try:
-                for proposal in candidate["bundles"]:
-                    bundle = publisher.publish(
-                        symbol=proposal["symbol"],
-                        market=proposal["market"],
-                        as_of_date=date.fromisoformat(proposal["as_of_date"]),
-                        cutoff_at=self._aware_datetime(
-                            proposal["cutoff_at"], fallback=evaluated_at
-                        ),
-                        exchange_timezone=proposal["exchange_timezone"],
-                        published_by=published_by,
-                        now=evaluated_at,
-                        allow_degraded=bool(proposal["degraded"]),
-                        expected_manifest_hash=proposal["manifest_hash"],
-                    )
-                    published.append(
-                        {
-                            "symbol": proposal["symbol"],
-                            "as_of_date": proposal["as_of_date"],
-                            "bundle_id": bundle.id,
-                            "manifest_hash": bundle.manifest_hash,
-                        }
-                    )
-            except CompanyProfileDependencyError as exc:
-                raise CollectionJobError(
-                    "collection_input_version_pending",
-                    "输入版本待补齐：公司信息已更新，相关数据尚未按同一版本重建",
-                    status_code=409,
-                    details={"company_profile_dependencies": exc.company_profile_dependencies},
-                ) from exc
-            except (IncompleteBundleError, BundleIntegrityError, ValueError) as exc:
-                raise CollectionJobError(
-                    "collection_freeze_proposal_changed",
-                    "冻结候选在发布前发生变化，请刷新后重试",
-                    status_code=409,
-                ) from exc
-            confirmed_at = datetime.now(timezone.utc)
-            publication = {
-                "status": "published",
-                "proposal_hash": candidate["proposal_hash"],
-                "confirmed_at": confirmed_at.isoformat(),
-                "confirmed_by": published_by,
-                "bundles": published,
-            }
-            checkpoint["publication_candidate"] = candidate
-            checkpoint["publication"] = publication
-            job.checkpoint_json = checkpoint
-            job.updated_at = confirmed_at
-            return publication
-
-    @staticmethod
-    def _aware_datetime(value: Any, *, fallback: datetime | None) -> datetime:
-        resolved = value
-        if isinstance(resolved, str):
-            resolved = datetime.fromisoformat(resolved.replace("Z", "+00:00"))
-        if not isinstance(resolved, datetime):
-            resolved = fallback or datetime.now(timezone.utc)
-        if resolved.tzinfo is None:
-            resolved = resolved.replace(tzinfo=timezone.utc)
-        return resolved.astimezone(timezone.utc)
 
     @staticmethod
     def _local_today(exchange_timezone: str) -> date:

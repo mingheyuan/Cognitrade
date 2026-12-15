@@ -64,7 +64,7 @@ def test_pre_cancel_skips_acquisition(coordinator: MarketDataCollectionCoordinat
         job.cancel_requested = True
     with (
         patch.object(coordinator, "collector") as collect,
-        patch.object(coordinator, "_confirm_freeze_job") as freeze,
+        patch.object(coordinator.publication, "confirm_freeze") as freeze,
     ):
         coordinator.run_job_now(key)
     collect.assert_not_called()
@@ -119,7 +119,7 @@ def test_lost_lease_cannot_publish_after_archive(coordinator: MarketDataCollecti
 
 
 def test_manual_proposal_remains_pending(coordinator: MarketDataCollectionCoordinator) -> None:
-    with patch.object(coordinator, "_confirm_freeze_job") as confirm:
+    with patch.object(coordinator.publication, "confirm_freeze") as confirm:
         assert (
             await_collection_freeze(coordinator, "job", {"proposal_hash": "abc"}, False)
             is CollectionPhase.AWAITING_FREEZE
@@ -128,7 +128,7 @@ def test_manual_proposal_remains_pending(coordinator: MarketDataCollectionCoordi
 
 
 def test_auto_freeze_preserves_proposal_binding(coordinator: MarketDataCollectionCoordinator) -> None:
-    with patch.object(coordinator, "_confirm_freeze_job") as confirm:
+    with patch.object(coordinator.publication, "confirm_freeze") as confirm:
         assert (
             await_collection_freeze(coordinator, "job", {"proposal_hash": "abc"}, True)
             is CollectionPhase.FROZEN
@@ -143,7 +143,7 @@ def test_blocked_freeze_records_failure_without_undoing_acquisition(
 ) -> None:
     failure = CollectionJobError("collection_freeze_proposal_changed", "候选已变更")
     with (
-        patch.object(coordinator, "_confirm_freeze_job", side_effect=failure),
+        patch.object(coordinator.publication, "confirm_freeze", side_effect=failure),
         patch("research_system.market_data.collection.record_runtime_failure") as record,
     ):
         assert (

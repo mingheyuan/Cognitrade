@@ -122,7 +122,7 @@ def test_coverage_exposes_independent_dependency_pending_instead_of_only_native_
 
 
 def test_candidate_failure_is_structured_in_terminal_job_without_losing_acquisition(scenario):
-    assert scenario.coordinator._refresh_publication_candidate(scenario.job_id) is None
+    assert scenario.coordinator.publication.refresh_candidate(scenario.job_id) is None
     response = scenario.client.get(f"/api/v2/finance/market-data/collection-jobs/{scenario.job_id}")
     assert response.status_code == 200, response.text
     body = response.json()
@@ -134,7 +134,7 @@ def test_candidate_failure_is_structured_in_terminal_job_without_losing_acquisit
 
 
 def test_compact_job_polling_preserves_independent_dependency_reason(scenario):
-    scenario.coordinator._refresh_publication_candidate(scenario.job_id)
+    scenario.coordinator.publication.refresh_candidate(scenario.job_id)
     response = scenario.client.get("/api/v2/finance/market-data/collection-jobs")
     assert response.status_code == 200, response.text
     body = next(row for row in response.json()["items"] if row["id"] == scenario.job_id)

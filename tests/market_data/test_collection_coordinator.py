@@ -2261,7 +2261,7 @@ class CollectionCoordinatorTests(unittest.TestCase):
                     row.checkpoint_json = checkpoint
 
                 entered = Event()
-                original_candidate = refresher._publication_candidate
+                original_candidate = refresher.publication.propose_candidate
 
                 def blocking_candidate(*args, **kwargs):
                     entered.set()
@@ -2270,14 +2270,14 @@ class CollectionCoordinatorTests(unittest.TestCase):
 
                 with (
                     patch.object(
-                        refresher,
-                        "_publication_candidate",
+                        refresher.publication,
+                        "propose_candidate",
                         side_effect=blocking_candidate,
                     ),
                     ThreadPoolExecutor(max_workers=2) as executor,
                 ):
                     refresh = executor.submit(
-                        refresher._refresh_publication_candidate, job["id"]
+                        refresher.publication.refresh_candidate, job["id"]
                     )
                     self.assertTrue(entered.wait(timeout=5))
                     cancel = executor.submit(
@@ -2345,7 +2345,7 @@ class CollectionCoordinatorTests(unittest.TestCase):
         }
         with (
             patch.object(
-                coordinator, "_publication_candidate", return_value=fresh_candidate
+                coordinator.publication, "propose_candidate", return_value=fresh_candidate
             ),
             self.assertRaises(CollectionJobError) as captured,
         ):
