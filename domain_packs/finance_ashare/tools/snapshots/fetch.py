@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import inspect
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
-from typing import Any, NotRequired, TypedDict
+from typing import Any, NotRequired, Protocol, TypedDict
 
 from research_system.adapters.vendors.provider_execution import (
     classify_provider_exception,
@@ -643,3 +644,53 @@ def bind_recovery_evidence(
             cutoff_at=cutoff_at,
         )
     return bind_historical_failure(checked, as_of_date=as_of_date, cutoff_at=cutoff_at)
+
+
+class NativeFetchArguments(TypedDict):
+    ticker: str
+    industry: str | None
+    dependencies: dict[str, dict[str, object]] | None
+    options: dict[str, object] | None
+
+
+class SnapshotSkill(Protocol):
+    @property
+    def run(self) -> Callable[..., dict[str, object]]: ...
+
+
+def parse_skill_arguments(
+    skill: SnapshotSkill,
+    query: str,
+    symbol: str,
+    dependencies: dict[str, dict[str, object]] | None,
+    as_of_date: date | None,
+    cutoff_at: datetime | None,
+) -> dict[str, object]:
+    # Skill signatures differ. A live-only implementation cannot serve a
+    # historical request, even if it could return a current snapshot.
+    parameters = inspect.signature(skill.run).parameters
+    arguments: dict[str, object] = {"query": query, "symbol": symbol}
+    if "dependencies" in parameters:
+        arguments["dependencies"] = dependencies or {}
+    if as_of_date is not None and "as_of_date" in parameters:
+        arguments["as_of_date"] = as_of_date
+        if "cutoff_at" in parameters:
+            arguments["cutoff_at"] = cutoff_at
+    return arguments
+
+
+def parse_basic_industry(
+    dependencies: Mapping[str, Mapping[str, Any]] | None,
+) -> str | None:
+    if dependencies is None:
+        return None
+    basic = dependencies.get("0_basic")
+    if not basic:
+        return None
+    data = basic.get("data")
+    if not data:
+        return None
+    value = data.get("industry")
+    if not value:
+        return None
+    return str(value).strip() or None

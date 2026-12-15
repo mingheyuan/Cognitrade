@@ -59,12 +59,16 @@ from domain_packs.finance_ashare.tools.snapshots.cache import (
     SnapshotResults,
 )
 from domain_packs.finance_ashare.tools.snapshots.fetch import (
+    NativeFetchArguments,
+    SnapshotSkill,
     bind_recovery_evidence,
     build_fetch_options,
     build_scoped_capital_snapshot,
     build_timeout_snapshot,
     build_xueqiu_policy,
+    parse_basic_industry,
     parse_fetcher_snapshot,
+    parse_skill_arguments,
     project_uzi_symbol_snapshot,
 )
 from domain_packs.finance_ashare.tools.snapshots.fetch import (
@@ -215,7 +219,7 @@ class _BasicMarketSnapshotSkill(MarketSnapshotSkill):
         return load_with_retry
 
 
-_SYMBOL_SKILLS = {
+_SYMBOL_SKILLS: dict[str, Callable[..., SnapshotSkill]] = {
     "market": _BasicMarketSnapshotSkill,
     "fundamental": FundamentalSnapshotSkill,
     "notice": NoticeSnapshotSkill,
@@ -864,7 +868,7 @@ def _run_snapshot_skill_with_deadline(
     # can be projected and returned. Keep the existing 45s collection ceiling.
     return_margin = min(0.5, timeout_seconds * 0.1)
 
-    def run_with_collection_budget():
+    def run_with_collection_budget() -> dict[str, object]:
         remaining = deadline - monotonic() - return_margin
         if remaining <= 0:
             raise FutureTimeoutError("collection deadline reached before source start")
@@ -883,7 +887,7 @@ def _run_snapshot_skill_with_deadline(
         if occupies_mini_racer_lane:
             _UZI_MINI_RACER_TIMEOUT_ACTIVE.set()
 
-        def release_lane(_future) -> None:
+        def release_lane(_future: SnapshotFuture) -> None:
             if occupies_mini_racer_lane:
                 _UZI_MINI_RACER_TIMEOUT_ACTIVE.clear()
 
@@ -911,78 +915,44 @@ def _run_snapshot_skill(
     symbol: str,
     snapshot_type: str,
     provider_registry: VendorProviderRegistry | None = None,
-    dependencies: dict[str, dict[str, Any]] | None = None,
+    dependencies: dict[str, dict[str, object]] | None = None,
     research_profile: str | None = None,
     as_of_date: date | None = None,
     cutoff_at: datetime | None = None,
-) -> dict[str, Any]:
+) -> dict[str, object]:
     try:
-        if as_of_date is not None:
-            skill_cls = _SYMBOL_SKILLS[snapshot_type]
-            skill = _instantiate_skill(skill_cls, provider_registry)
-            kwargs: dict[str, Any] = {"query": query, "symbol": symbol}
-            parameters = inspect.signature(skill.run).parameters
-            if "as_of_date" not in parameters:
-                return historical_capability_gap_snapshot(
-                    query=query,
-                    symbol=symbol,
-                    snapshot_type=snapshot_type,
-                    as_of_date=as_of_date,
-                    cutoff_at=cutoff_at,
-                )
-            if "dependencies" in parameters:
-                kwargs["dependencies"] = dependencies or {}
-            kwargs["as_of_date"] = as_of_date
-            if "cutoff_at" in parameters:
-                kwargs["cutoff_at"] = cutoff_at
-            # Historical adapters often delegate to AkShare functions whose
-            # internal requests omit a timeout.  The current/native root route
-            # already installs this guard; PIT collection must do the same or
-            # one TLS handshake can keep a whole 220-slot fund job alive
-            # indefinitely.
-            with uzi_request_timeout_scope(
-                total_timeout_seconds=_uzi_per_fetcher_timeout_seconds(snapshot_type)
-            ):
-                snapshot = dict(normalize_json_value(skill.run(**kwargs)))
-            return _annotate_point_in_time_snapshot(
-                snapshot,
-                snapshot_type=snapshot_type,
-                as_of_date=as_of_date,
-                cutoff_at=cutoff_at,
-            )
-        if _uses_uzi_fetcher(snapshot_type):
-            raw_basic = (dependencies or {}).get("0_basic") or {}
-            industry = (
-                str((raw_basic.get("data") or {}).get("industry") or "").strip() or None
-            )
-            request_scope_kwargs = (
+        if as_of_date is None and _uses_uzi_fetcher(snapshot_type):
+            industry = parse_basic_industry(dependencies)
+            request_scope = (
                 {
                     "timeout_seconds": _UZI_SIMILAR_STOCKS_HTTP_TIMEOUT_SECONDS,
                     "total_timeout_seconds": _UZI_SIMILAR_STOCKS_TOTAL_TIMEOUT_SECONDS,
                 }
-                if snapshot_type == "similar_stocks"
-                else {}
+                if snapshot_type == "similar_stocks" else {}
             )
-            with uzi_request_timeout_scope(**request_scope_kwargs):
-                return dict(
-                    normalize_json_value(
-                        _run_uzi_fetcher_snapshot(
-                            query=query,
-                            symbol=symbol,
-                            snapshot_type=snapshot_type,
-                            provider_registry=provider_registry,
-                            industry=industry,
-                            dependencies=dependencies,
-                            research_profile=research_profile,
-                        )
-                    )
+            with uzi_request_timeout_scope(**request_scope):
+                snapshot = _run_uzi_fetcher_snapshot(
+                    query=query, symbol=symbol, snapshot_type=snapshot_type, provider_registry=provider_registry,
+                    industry=industry, dependencies=dependencies, research_profile=research_profile,
                 )
-        skill_cls = _SYMBOL_SKILLS[snapshot_type]
-        skill = _instantiate_skill(skill_cls, provider_registry)
-        kwargs: dict[str, Any] = {"query": query, "symbol": symbol}
-        if "dependencies" in inspect.signature(skill.run).parameters:
-            kwargs["dependencies"] = dependencies or {}
-        return dict(normalize_json_value(skill.run(**kwargs)))
+                return dict(normalize_json_value(snapshot))
+
+        skill = _instantiate_skill(_SYMBOL_SKILLS[snapshot_type], provider_registry)
+        arguments = parse_skill_arguments(skill, query, symbol, dependencies, as_of_date, cutoff_at)
+        if as_of_date is None:
+            return dict(normalize_json_value(skill.run(**arguments)))
+        if "as_of_date" not in arguments:
+            return historical_capability_gap_snapshot(
+                query=query, symbol=symbol, snapshot_type=snapshot_type,
+                as_of_date=as_of_date, cutoff_at=cutoff_at,
+            )
+        # Historical providers may omit a transport deadline. Their requests
+        # must inherit any shorter budget already set by the outer worker.
+        with uzi_request_timeout_scope(total_timeout_seconds=_uzi_per_fetcher_timeout_seconds(snapshot_type)):
+            snapshot = dict(normalize_json_value(skill.run(**arguments)))
+        return _annotate_point_in_time_snapshot(
+            snapshot, snapshot_type=snapshot_type, as_of_date=as_of_date, cutoff_at=cutoff_at,
+        )
     except Exception as exc:  # noqa: BLE001 - Bind a single failing skill to its requested historical cutoff.
         record_runtime_failure("snapshots.run_skill", exc)
         return _bind_historical_failure(_fetcher_failure_snapshot(
@@ -1031,7 +1001,7 @@ def _run_uzi_fetcher_snapshot(
         )
     )
     options = build_fetch_options(fetcher_id, settings, research_profile)
-    collect_kwargs = {
+    collect_kwargs: NativeFetchArguments = {
         "ticker": str(symbol or "").strip(),
         "industry": industry,
         "dependencies": dependencies,
@@ -1310,7 +1280,7 @@ def _peer_observation_count(data: dict[str, Any]) -> int:
     return max(local_count, global_count)
 
 
-def _instantiate_skill(skill_cls, provider_registry: VendorProviderRegistry | None):
+def _instantiate_skill(skill_cls: Callable[..., T], provider_registry: VendorProviderRegistry | None) -> T:
     if (
         provider_registry is not None
         and "provider_registry" in inspect.signature(skill_cls).parameters
