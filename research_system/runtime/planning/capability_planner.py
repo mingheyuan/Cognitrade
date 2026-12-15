@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import TypedDict, cast
 
 from research_system.runtime.domain_packs.registry import DomainPackRegistry
+from research_system.schemas.artifacts import ArtifactRecord
 from research_system.schemas.domain_pack import (
     CapabilityDefinition,
     CapabilityPlanningRequest,
@@ -1027,6 +1029,99 @@ class CapabilityPlanner:
         return node_id
 
 
+class _ArtifactPolicy(TypedDict):
+    allow_degraded: bool
+    allow_assumption_only: bool
+
+
+def _parse_artifact_policy(
+    request: CapabilityPlanningRequest, graph: ExecutionGraph
+) -> _ArtifactPolicy:
+    return {
+        "allow_degraded": bool(
+            request.metadata.get("allow_degraded_artifacts")
+            or graph.metadata.get("allow_degraded_artifacts")
+        ),
+        "allow_assumption_only": bool(
+            request.metadata.get("allow_assumption_only_artifacts")
+            or graph.metadata.get("allow_assumption_only_artifacts")
+        ),
+    }
+
+
+def _insert_new_nodes(
+    graph: ExecutionGraph, candidate: ExecutionGraph, parent_id: str | None, reason: str
+) -> list[ExecutionGraphPatchOperation]:
+    existing = {node.node_id for node in graph.nodes}
+    return [
+        ExecutionGraphPatchOperation(
+            op_type="insert_node",
+            node=node.model_copy(update={"parent_node_id": parent_id}, deep=True),
+            reason=reason,
+        )
+        for node in candidate.nodes
+        if node.node_kind == "subagent" and node.node_id not in existing
+    ]
+
+
+@dataclass(frozen=True)
+class _FrontierControls:
+    requested_artifacts: list[str]
+    preferred_capabilities: list[str]
+    retry_targets: list[str]
+
+    @classmethod
+    def from_request(cls, graph: ExecutionGraph) -> _FrontierControls:
+        controls = [
+            row for row in graph.metadata.get("control_requests") or () if isinstance(row, dict)
+        ]
+        requested = [
+            name
+            for row in controls
+            for name in _parse_output_names(row.get("requested_artifact_types"))
+        ]
+        preferred = [
+            name for row in controls for name in _parse_output_names(row.get("preferred_capabilities"))
+        ]
+        targets = [
+            target
+            for row in controls
+            if row.get("kind") == "request_retry"
+            and (target := str(row.get("target_node_id") or "").strip())
+        ]
+        return cls(requested, preferred, list(dict.fromkeys(targets)))
+
+    def retry_patch(self, revision: int) -> ExecutionGraphPatch:
+        return ExecutionGraphPatch(
+            base_revision=revision,
+            decision_type="continue",
+            policy_source="hybrid",
+            operations=[
+                ExecutionGraphPatchOperation(
+                    op_type="rerun_from",
+                    target_node_id=node_id,
+                    reason="Subagent requested a governed retry at the next safe point.",
+                )
+                for node_id in self.retry_targets
+            ],
+            notes=["Applied Subagent retry request at a safe point."],
+        )
+
+    def apply_preferences(self, request: CapabilityPlanningRequest) -> CapabilityPlanningRequest:
+        if not self.requested_artifacts and not self.preferred_capabilities:
+            return request
+        return request.model_copy(
+            update={
+                "required_artifact_types": list(
+                    dict.fromkeys([*request.required_artifact_types, *self.requested_artifacts])
+                ),
+                "preferred_capabilities": list(
+                    dict.fromkeys([*request.preferred_capabilities, *self.preferred_capabilities])
+                ),
+            }
+        )
+
+
 class CapabilityDynamicPlanner:
     """Materialize the next graph frontier from the current Board state."""
 
@@ -1038,66 +1133,41 @@ class CapabilityDynamicPlanner:
         *,
         graph: ExecutionGraph,
         compound: ExecutionNode,
-        artifacts,
+        artifacts: list[ArtifactRecord],
     ) -> ExecutionGraphPatch:
-        payload = compound.metadata.get("planning_request") or graph.metadata.get(
-            "planning_request"
-        )
+        payload = compound.metadata.get("planning_request") or graph.metadata.get("planning_request")
         if not isinstance(payload, dict):
-            raise CapabilityPlanningError(
-                f"lazy compound has no planning request: {compound.node_id}"
-            )
+            raise CapabilityPlanningError(f"lazy compound has no planning request: {compound.node_id}")
         request = CapabilityPlanningRequest.model_validate(payload)
-        allow_degraded = bool(
-            (request.metadata or {}).get("allow_degraded_artifacts")
-            or graph.metadata.get("allow_degraded_artifacts")
-        )
-        allow_assumption_only = bool(
-            (request.metadata or {}).get("allow_assumption_only_artifacts")
-            or graph.metadata.get("allow_assumption_only_artifacts")
-        )
+        policy = _parse_artifact_policy(request, graph)
         available = {
             *request.available_artifact_types,
             *self.planner.usable_artifact_types(
                 artifacts,
-                allow_degraded=allow_degraded,
-                allow_assumption_only=allow_assumption_only,
+                **policy,
             ),
         }
         usable_refs = self.planner.usable_artifact_refs(
             artifacts,
-            allow_degraded=allow_degraded,
-            allow_assumption_only=allow_assumption_only,
+            **policy,
         )
         request = request.model_copy(
             update={
                 "available_artifact_types": sorted(available),
                 "available_artifact_refs": [
-                    *list(request.available_artifact_refs),
+                    *request.available_artifact_refs,
                     *usable_refs,
                 ],
                 "metadata": {
-                    **dict(request.metadata or {}),
+                    **request.metadata,
                     "domain_version": graph.metadata.get("domain_version"),
                 },
             }
         )
         materialized = self.planner.build_graph(request)
-        existing_ids = {node.node_id for node in graph.nodes}
-        operations: list[ExecutionGraphPatchOperation] = []
-        for node in materialized.nodes:
-            if node.node_kind != "subagent" or node.node_id in existing_ids:
-                continue
-            operations.append(
-                ExecutionGraphPatchOperation(
-                    op_type="insert_node",
-                    node=node.model_copy(
-                        update={"parent_node_id": compound.node_id},
-                        deep=True,
-                    ),
-                    reason="capability planner materialized the next frontier",
-                )
-            )
+        operations = _insert_new_nodes(
+            graph, materialized, compound.node_id, "capability planner materialized the next frontier"
+        )
         if not operations:
             raise CapabilityPlanningError(
                 f"lazy compound produced no executable capabilities: {compound.node_id}"
@@ -1117,7 +1187,7 @@ class CapabilityDynamicPlanner:
         *,
         graph: ExecutionGraph,
         frontier: list[ExecutionNode],
-        artifacts,
+        artifacts: list[ArtifactRecord],
     ) -> ExecutionGraphPatch | None:
         """Ask the capability catalog for a replacement when a required output is absent."""
         payload = graph.metadata.get("planning_request")
@@ -1127,118 +1197,25 @@ class CapabilityDynamicPlanner:
         request = request.model_copy(
             update={
                 "metadata": {
-                    **dict(request.metadata or {}),
+                    **request.metadata,
                     "domain_version": graph.metadata.get("domain_version"),
                 }
             }
         )
-        control_requests = [
-            row
-            for row in list(graph.metadata.get("control_requests") or [])
-            if isinstance(row, dict)
-        ]
-        requested_artifacts = [
-            str(artifact_type).strip()
-            for row in control_requests
-            for artifact_type in list(row.get("requested_artifact_types") or [])
-            if str(artifact_type).strip()
-        ]
-        preferred_capabilities = [
-            str(capability).strip()
-            for row in control_requests
-            for capability in list(row.get("preferred_capabilities") or [])
-            if str(capability).strip()
-        ]
-        retry_targets = [
-            str(row.get("target_node_id") or "").strip()
-            for row in control_requests
-            if row.get("kind") == "request_retry" and str(row.get("target_node_id") or "").strip()
-        ]
-        if retry_targets:
-            return ExecutionGraphPatch(
-                base_revision=graph.revision,
-                decision_type="continue",
-                policy_source="hybrid",
-                operations=[
-                    ExecutionGraphPatchOperation(
-                        op_type="rerun_from",
-                        target_node_id=node_id,
-                        reason="Subagent requested a governed retry at the next safe point.",
-                    )
-                    for node_id in dict.fromkeys(retry_targets)
-                ],
-                notes=["Applied Subagent retry request at a safe point."],
-            )
-        if requested_artifacts or preferred_capabilities:
-            request = request.model_copy(
-                update={
-                    "required_artifact_types": list(
-                        dict.fromkeys(
-                            [*request.required_artifact_types, *requested_artifacts]
-                        )
-                    ),
-                    "preferred_capabilities": list(
-                        dict.fromkeys(
-                            [*request.preferred_capabilities, *preferred_capabilities]
-                        )
-                    ),
-                }
-            )
-        allow_degraded = bool(
-            (request.metadata or {}).get("allow_degraded_artifacts")
-            or graph.metadata.get("allow_degraded_artifacts")
-        )
-        allow_assumption_only = bool(
-            (request.metadata or {}).get("allow_assumption_only_artifacts")
-            or graph.metadata.get("allow_assumption_only_artifacts")
-        )
+        controls = _FrontierControls.from_request(graph)
+        if controls.retry_targets:
+            return controls.retry_patch(graph.revision)
+        request = controls.apply_preferences(request)
         active_types = self.planner.usable_artifact_types(
-            artifacts,
-            allow_degraded=allow_degraded,
-            allow_assumption_only=allow_assumption_only,
+            artifacts, **_parse_artifact_policy(request, graph)
         )
-        required = self.planner._required_artifact_types(
-            self.planner.registry.get(
-                request.domain_id,
-                version=(str(request.metadata.get("domain_version") or "").strip() or None),
-            ),
-            request,
-        )
-        missing = [artifact_type for artifact_type in required if artifact_type not in active_types]
+        version = str(request.metadata.get("domain_version") or "").strip() or None
+        manifest = self.planner.registry.get(request.domain_id, version=version)
+        required = self.planner._required_artifact_types(manifest, request)
+        missing = [name for name in required if name not in active_types]
         if not missing:
             return None
-        failed_subagents = [
-            node.executor
-            for node in graph.nodes
-            if node.node_kind == "subagent" and node.status == "failed" and node.executor
-        ]
-        if failed_subagents:
-            fallback_priority: list[str] = []
-            for failed_subagent in failed_subagents:
-                failed_definition = next(
-                    (
-                        item
-                        for item in self.planner.registry.capabilities(
-                            domain_id=request.domain_id,
-                            version=(str(request.metadata.get("domain_version") or "").strip() or None),
-                        )
-                        if item.subagent_type == failed_subagent
-                    ),
-                    None,
-                )
-                if failed_definition is None:
-                    continue
-                fallback_priority.extend(failed_definition.fallback_capabilities)
-                fallback_priority.extend(failed_definition.fallback_subagent_types)
-            request = request.model_copy(
-                update={
-                    "metadata": {
-                        **dict(request.metadata or {}),
-                        "exclude_subagent_types": failed_subagents,
-                        "fallback_priority": list(dict.fromkeys(fallback_priority)),
-                    }
-                }
-            )
+        request = self._exclude_failed_subagents(request, graph, version)
         request = request.model_copy(
             update={
                 "available_artifact_types": sorted(active_types),
@@ -1248,23 +1225,20 @@ class CapabilityDynamicPlanner:
         try:
             candidate_graph = self.planner.build_graph(request)
         except CapabilityPlanningError:
+            # The current graph remains valid when no replacement satisfies its constraints.
+            logging.getLogger(__name__).info(
+                "No replacement plan for revision %d with %d missing outputs",
+                graph.revision,
+                len(missing),
+            )
             return None
-        existing_ids = {node.node_id for node in graph.nodes}
-        operations: list[ExecutionGraphPatchOperation] = []
         parent_id = next(
             (node.node_id for node in graph.nodes if node.node_kind == "compound"),
             None,
         )
-        for node in candidate_graph.nodes:
-            if node.node_kind != "subagent" or node.node_id in existing_ids:
-                continue
-            operations.append(
-                ExecutionGraphPatchOperation(
-                    op_type="insert_node",
-                    node=node.model_copy(update={"parent_node_id": parent_id}, deep=True),
-                reason=f"执行前沿结束后仍缺少必需产物：{','.join(missing)}",
-                )
-            )
+        operations = _insert_new_nodes(
+            graph, candidate_graph, parent_id, f"执行前沿结束后仍缺少必需产物：{','.join(missing)}"
+        )
         if not operations:
             return None
         return ExecutionGraphPatch(
@@ -1273,6 +1247,43 @@ class CapabilityDynamicPlanner:
             policy_source="hybrid",
             operations=operations,
             notes=["Planner evaluated the Board at a safe point and added a replacement frontier."],
+        )
+
+    def _exclude_failed_subagents(
+        self, request: CapabilityPlanningRequest, graph: ExecutionGraph, version: str | None
+    ) -> CapabilityPlanningRequest:
+        failed_subagents = [
+            node.executor
+            for node in graph.nodes
+            if node.node_kind == "subagent" and node.status == "failed" and node.executor
+        ]
+        if not failed_subagents:
+            return request
+        fallback_priority: list[str] = []
+        for failed_subagent in failed_subagents:
+            failed_definition = next(
+                (
+                    item
+                    for item in self.planner.registry.capabilities(
+                        domain_id=request.domain_id,
+                        version=version,
+                    )
+                    if item.subagent_type == failed_subagent
+                ),
+                None,
+            )
+            if failed_definition is None:
+                continue
+            fallback_priority.extend(failed_definition.fallback_capabilities)
+            fallback_priority.extend(failed_definition.fallback_subagent_types)
+        return request.model_copy(
+            update={
+                "metadata": {
+                    **request.metadata,
+                    "exclude_subagent_types": failed_subagents,
+                    "fallback_priority": list(dict.fromkeys(fallback_priority)),
+                }
+            }
         )
 
 
