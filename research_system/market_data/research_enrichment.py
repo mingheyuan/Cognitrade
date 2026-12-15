@@ -110,6 +110,7 @@ from research_system.persistence.database import StrategyDatabase
 from research_system.runtime.domain_packs.finance import finance
 from research_system.runtime.domain_packs.providers import Cancellation
 from research_system.runtime.event_store import record_runtime_failure
+from research_system.runtime.providers.codex_provider import CodexProvider
 
 UziInputBudgetExceeded = finance.input_views.UziInputBudgetExceeded
 _model_output = finance.model_output
@@ -853,11 +854,22 @@ def _admit_whole_documents_within_budget(*, context, profile_scope, dimensions, 
     return final_ctx, final_scope, research_context, citation_receipt, prompt, deferred_ids
 
 
+def _provider_available(provider: object) -> bool:
+    if provider is None:
+        return False
+    if isinstance(provider, CodexProvider):
+        enabled = provider.available
+    else:
+        # Injected parsers may provide only parse(), with no availability flag.
+        enabled = bool(getattr(provider, "available", True))
+    return enabled
+
+
 def request_fact_proposals(provider, *, group_label, dimensions, inputs, deadline_at,
                            cancellation=None, profile="medium"):
     if reason := _stop_reason(deadline_at, cancellation):
         return {"status": reason, "proposals": []}
-    if provider is None or not getattr(provider, "available", True):
+    if not _provider_available(provider):
         return {"status": "provider_unavailable", "proposals": []}
     context = {key: inputs.get(key, {"allowed_urls": [], "documents": []}) for key in dimensions}
     profile_scope = inputs.get("_company_profile_scope") if "7_industry" in dimensions else None
