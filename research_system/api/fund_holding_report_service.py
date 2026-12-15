@@ -284,7 +284,7 @@ class FundHoldingReportService:
         if service is None:
             return None
         resolved_context = dict(context or {})
-        from research_system.strategies.runtime_pins import deployed_workflow_pins
+        from research_system.strategies import deployed_workflow_pins
         runtime_pins = deployed_workflow_pins(self.settings)
         published_pins = dict(resolved_context.get("published_workflow_pins") or {})
         for key, value in published_pins.items():
@@ -1089,7 +1089,7 @@ class FundHoldingReportService:
             # Legacy manifests did not pin the complete execution identity.
             # Preserve compatibility without claiming an exact pinned replay.
             return {}
-        from research_system.strategies.runtime_pins import deployed_workflow_pins
+        from research_system.strategies import deployed_workflow_pins
 
         deployed = deployed_workflow_pins(self.settings)
         mismatches = [key for key, value in deployed.items() if key in pins and pins[key] != value]

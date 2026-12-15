@@ -12,7 +12,7 @@ from research_system.api.dependencies import (
     require_principal,
 )
 from research_system.api.route_support import call_strategy_service as _call
-from research_system.strategies.contracts import BacktestMode
+from research_system.strategies import BacktestMode
 
 router = APIRouter(prefix="/finance", tags=["strategy backtests"])
 

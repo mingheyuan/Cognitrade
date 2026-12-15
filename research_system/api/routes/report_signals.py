@@ -20,8 +20,10 @@ from research_system.api.dependencies import (
 from research_system.api.errors import ApiError
 from research_system.api.route_support import call_strategy_service as _call
 from research_system.runtime import Settings
-from research_system.strategies.contracts import FORMAL_FACTOR_CATALOG
-from research_system.strategies.factors import summarize_uzi_factor_collection
+from research_system.strategies import (
+    FORMAL_FACTOR_CATALOG,
+    summarize_uzi_factor_collection,
+)
 
 router = APIRouter(prefix="/finance", tags=["strategy reports and signals"])
 

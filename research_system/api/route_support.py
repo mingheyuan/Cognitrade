@@ -7,8 +7,7 @@ from starlette.concurrency import run_in_threadpool
 from research_system.api.dependencies import ApiPrincipal
 from research_system.api.errors import ApiError
 from research_system.runtime import localize_public_error_fields
-from research_system.strategies.errors import StrategyDomainError
-from research_system.strategies.service import owner_scope
+from research_system.strategies import StrategyDomainError, owner_scope
 
 
 async def call_public_service(operation: Any, *args: Any, **kwargs: Any) -> Any:

@@ -12,8 +12,7 @@ from research_system.api.dependencies import (
 )
 from research_system.api.errors import ApiError
 from research_system.api.route_support import call_strategy_service as _call
-from research_system.strategies.contracts import BacktestMode
-from research_system.strategies.service import StrategyService
+from research_system.strategies import BacktestMode, StrategyService
 
 router = APIRouter(prefix="/finance", tags=["strategy workspace"])
 
