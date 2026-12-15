@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Iterable, Mapping
 from datetime import date, datetime
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NotRequired, TypedDict, cast
 
 from sqlalchemy import CursorResult, select, update
 from sqlalchemy.exc import IntegrityError
@@ -37,6 +37,62 @@ FUND_HOLDING_JOB_TYPE = "fund_holding_expansion"
 FUND_MARKET = "CN_FUND"
 FUND_EXCHANGE_TIMEZONE = "Asia/Shanghai"
 _FUND_CODE = re.compile(r"^(?:OF)?(?P<code>\d{6})(?:\.(?:OF|FUND))?$", re.IGNORECASE)
+
+
+class FundExpansionFailure(RuntimeError):
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        provider_status: str,
+        retryable: bool,
+        snapshot_id: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.provider_status = provider_status
+        self.retryable = retryable
+        self.snapshot_id = snapshot_id
+
+
+class FundClaim(TypedDict):
+    job_id: str
+    task_id: str
+    lease_owner: str
+    lease_until: datetime
+    tenant_id: str
+    user_id: str
+    actor_id: str
+    origin: str
+    subscription_id: str | None
+    fund_code: str
+    as_of_date: date
+    mode: str
+    max_concurrency: int
+    publish_when_complete: bool
+    investment_cycle: str
+    equity_dimensions: list[str]
+    retry_scope_by_symbol: dict[str, list[str]]
+    attempt: int
+    checkpoint: Mapping[str, Any]
+
+
+class FundChildRun(TypedDict):
+    job_id: str
+    symbols: list[str]
+    dimensions: list[str]
+    status: str
+    attempt: int
+    wait_for_existing: NotRequired[bool]
+
+
+def parse_fund_retry_scope(checkpoint: Mapping[str, Any]) -> dict[str, list[str]]:
+    return {
+        str(symbol): [str(dimension) for dimension in dimensions]
+        for symbol, dimensions in dict(checkpoint.get("retry_scope_by_symbol") or {}).items()
+    }
 
 
 def fund_dimension(registry: DimensionRegistry) -> str:

@@ -696,7 +696,7 @@ def _wait_for_parent_recovery(coordinator, job_id: str) -> dict:
 def test_parent_completion_and_candidate_are_committed_together(harness, monkeypatch):
     _database, _skill, _adapter, _equity, coordinator = harness
     parent = create_parent_job(coordinator, as_of_date=coordinator._local_today())
-    original = coordinator._complete_parent
+    original = coordinator.results.complete_parent
     observations = []
 
     def complete(*args, **kwargs):
@@ -710,7 +710,7 @@ def test_parent_completion_and_candidate_are_committed_together(harness, monkeyp
         assert state["can_confirm_freeze"]
         return result
 
-    monkeypatch.setattr(coordinator, "_complete_parent", complete)
+    monkeypatch.setattr(coordinator.results, "complete_parent", complete)
     coordinator.run_job_now(parent["id"])
     assert len(observations) == 1
 
