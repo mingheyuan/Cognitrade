@@ -11,19 +11,34 @@ from __future__ import annotations
 
 import importlib
 import multiprocessing as mp
+import os
 import sys
+from collections.abc import Callable, Mapping
 from copy import deepcopy
-from datetime import date, datetime, timedelta, timezone
+from dataclasses import dataclass, field
+from datetime import UTC, date, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from time import monotonic
+from typing import Any, Protocol
 from urllib.parse import urlsplit
 
 from research_system.adapters.vendors.tushare_native_rules import (
-    MACRO_GROWTH_QUERY, MACRO_GROWTH_TERMS, MACRO_GROWTH_VERSION,
-    macro_growth_provenance, macro_growth_signal, macro_growth_snippets, macro_evidence_status,
+    MACRO_GROWTH_QUERY,
+    MACRO_GROWTH_TERMS,
+    MACRO_GROWTH_VERSION,
+    macro_evidence_status,
+    macro_growth_provenance,
+    macro_growth_signal,
+    macro_growth_snippets,
 )
 from research_system.market_data.contracts import canonical_hash
+from research_system.market_data.publication_dates import (
+    Cancellation,
+    PublicationClient,
+    PublicationProof,
+    parse_publication_proof,
+)
 from research_system.runtime.event_store import record_runtime_failure
 
 VERSION = "uzi-pit-macro-archive-v2"
@@ -56,7 +71,13 @@ ARCHIVE_TERMS = {
 }
 
 
-def _native_topic_search(native_search, query, *, trusted, max_results):
+def _native_topic_search(
+    native_search: Any,
+    query: str,
+    *,
+    trusted: bool,
+    max_results: int,
+) -> list[object]:
     """Keep native transport/filtering while isolating its truncated cache key.
 
     Native search_trusted prepends over 100 characters of site restrictions;
@@ -64,32 +85,44 @@ def _native_topic_search(native_search, query, *, trusted, max_results):
     a full-query prefix, topics and historical dates share the same entry.
     """
     domains = native_search.trusted_domains_for("3_macro")[:6] if trusted else ()
-    combined = f"({' OR '.join(f'site:{domain}' for domain in domains)}) {query}" if domains else query
+    combined = (
+        f"({' OR '.join(f'site:{domain}' for domain in domains)}) {query}"
+        if domains
+        else query
+    )
     digest = sha256(combined.encode()).hexdigest()
     prefix = f"macro_topic_v1_{digest}"
-    return native_search.search(combined, max_results=max_results, cache_key_prefix=prefix)
+    rows: list[object] = native_search.search(
+        combined, max_results=max_results, cache_key_prefix=prefix
+    )
+    return rows
 
 
-def _search_publication(http, url, *, cutoff, lower, deadline_at, cancellation):
+def _search_publication(
+    http: PublicationClient,
+    url: str,
+    *,
+    cutoff: datetime,
+    lower: datetime,
+    deadline_at: float,
+    cancellation: Cancellation,
+) -> PublicationProof:
     """Check publisher dates, without substituting article text for DDGS text.
 
     A search retrieved today is not a historical search-index replay. Keep its
     capture time and version uncertainty explicit even for an older article.
     """
-    import json
-    import re
-
-    from bs4 import BeautifulSoup
-
-    from research_system.market_data.research_archive import parse_publication_time
-
     if not _url_ok(url):
         raise ValueError("invalid_source_url")
     remaining = deadline_at - monotonic()
     if remaining <= 0 or cancellation.is_set():
         raise TimeoutError("collection_stopped")
-    response = http.get(url, timeout=(min(5, remaining), min(8, remaining)),
-                        stream=True, allow_redirects=False)
+    response = http.get(
+        url,
+        timeout=(min(5, remaining), min(8, remaining)),
+        stream=True,
+        allow_redirects=False,
+    )
     try:
         response.raise_for_status()
         if 300 <= response.status_code < 400:
@@ -105,49 +138,21 @@ def _search_publication(http, url, *, cutoff, lower, deadline_at, cancellation):
         content = b"".join(chunks)
     finally:
         response.close()
-    soup = BeautifulSoup(content, "html.parser")
-    metadata = {str(row.get("name") or row.get("property") or "").lower():
-                str(row.get("content") or "") for row in soup.find_all("meta")}
-    for script in soup.find_all("script", type="application/ld+json"):
-        try:
-            payload = json.loads(script.string or script.get_text())
-        except (ValueError, TypeError):
-            continue
-        pending = [payload]
-        while pending:
-            value = pending.pop()
-            if isinstance(value, dict):
-                for key in ("datePublished", "dateModified"):
-                    if isinstance(value.get(key), str):
-                        metadata.setdefault(key.lower(), value[key])
-                pending.extend(item for item in value.values() if isinstance(item, (dict, list)))
-            elif isinstance(value, list):
-                pending.extend(value)
-    def stamp(keys):
-        return next((parsed for key in keys if (parsed := parse_publication_time(metadata.get(key)))), None)
-    published = stamp(("article:published_time", "pubdate", "publishdate", "publication_date",
-                       "firstpublishedtime", "datepublished", "publish_time", "date", "createdate"))
-    if published is None:
-        match = re.search(r"(?:发布时间|发布日期|发表时间|更新时间)\s*[:：]?\s*(\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?)",
-                          soup.get_text(" ", strip=True))
-        published = parse_publication_time(match.group(1).replace("/", "-")) if match else None
-    modified = stamp(("article:modified_time", "lastmodifiedtime", "last-modified", "modified_date", "datemodified"))
-    if published is None:
-        raise ValueError("source_publication_unknown")
-    if published > cutoff or (modified is not None and modified > cutoff):
-        raise ValueError("source_after_cutoff")
-    if published < lower:
-        raise ValueError("source_outside_window")
-    return {"published_at": published.isoformat(),
-            "modified_at": modified.isoformat() if modified else None,
-            "publication_basis": "publisher_page_metadata",
-            "publisher_page_hash": sha256(content).hexdigest(),
-            "historical_search_index_replayed": False,
-            "historical_summary_version_proven": False}
+    return parse_publication_proof(content, cutoff=cutoff, lower=lower)
 
 
-def acquire_search_macro(*, symbol, basic, as_of_date, cutoff_at, workspace_root,
-                         deadline_at, cancellation, search=None, http=None):
+def acquire_search_macro(
+    *,
+    symbol: str,
+    basic: Mapping[str, object] | None,
+    as_of_date: date | str,
+    cutoff_at: datetime,
+    workspace_root: str | Path,
+    deadline_at: float,
+    cancellation: Cancellation,
+    search: _MacroSearch | None = None,
+    http: PublicationClient | None = None,
+) -> dict[str, object]:
     """Run the native topic/search lanes for historical collection as well.
 
     The original queries, trusted domains and three-result/200-character limits
@@ -155,124 +160,298 @@ def acquire_search_macro(*, symbol, basic, as_of_date, cutoff_at, workspace_root
     they do not claim a historical version of today's search summaries.
     """
     import requests
-    import os
     from domain_packs.finance_ashare.vendor.uzi_3_9_2.source_priority import _bounded_enrichment
-    from research_system.adapters.vendors.tushare_native_rules import native_macro_signals
+    from research_system.adapters.vendors.tushare_native_rules import (
+        native_macro_signals,
+    )
 
-    if sha256((SCRIPTS / "fetch_macro.py").read_bytes()).hexdigest() != NATIVE_SOURCE_SHA256:
+    if (
+        sha256((SCRIPTS / "fetch_macro.py").read_bytes()).hexdigest()
+        != NATIVE_SOURCE_SHA256
+    ):
         raise ValueError("native_macro_source_changed")
     if search is None:
-        from domain_packs.finance_ashare.vendor.uzi_3_9_2.runtime import Uzi392FetcherRuntime
+        from domain_packs.finance_ashare.vendor.uzi_3_9_2.runtime import (
+            Uzi392FetcherRuntime,
+        )
+
         Uzi392FetcherRuntime(workspace_root=Path(workspace_root))
         native_search = importlib.import_module("lib.web_search")
-        def search(query, *, trusted, max_results):
-            return _native_topic_search(native_search, query, trusted=trusted, max_results=max_results)
+
+        def search(query: str, *, trusted: bool, max_results: int) -> list[object]:
+            return _native_topic_search(
+                native_search, query, trusted=trusted, max_results=max_results
+            )
+
     as_of = date.fromisoformat(str(as_of_date))
-    industry = str((basic or {}).get("industry") or "综合")
+    industry = _parse_industry(basic)
     lower = cutoff_at - timedelta(days=365)
-    snippets, trace, proofs, verified = {}, [], {}, {}
-    owned_http = http is None
-    if owned_http:
-        http = requests.Session()
-        http.headers.update({
-            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-        })
+    session = None
+    if http is None:
+        session = requests.Session()
+        http = session
+        session.headers.update(
+            {
+                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+                "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+            }
+        )
     try:
+        topics = _MacroTopics(
+            as_of,
+            industry,
+            cutoff_at,
+            lower,
+            deadline_at,
+            cancellation,
+            http,
+            search,
+            _bounded_enrichment,
+        )
+        topics.collect()
+    finally:
+        if session is not None:
+            session.close()
+    signals = native_macro_signals(topics.snippets, industry, as_of)
+    return _assemble_search_result(symbol, topics, signals)
+
+
+class _MacroSearch(Protocol):
+    def __call__(
+        self, query: str, *, trusted: bool, max_results: int
+    ) -> list[object]: ...
+
+
+class _BoundedSearch(Protocol):
+    def __call__(
+        self, read: Callable[[], dict[str, object]], *, timeout: float
+    ) -> Mapping[str, Any]: ...
+
+
+@dataclass
+class _MacroTopics:
+    day: date
+    industry: str
+    cutoff: datetime
+    lower: datetime
+    deadline: float
+    cancellation: Cancellation
+    http: PublicationClient
+    search: _MacroSearch
+    bounded: _BoundedSearch
+    snippets: dict[str, list[dict[str, str]]] = field(default_factory=dict, init=False)
+    trace: list[dict[str, object]] = field(default_factory=list, init=False)
+    proofs: dict[str, dict[str, object]] = field(default_factory=dict, init=False)
+    verified: dict[str, PublicationProof | Exception] = field(
+        default_factory=dict, init=False
+    )
+
+    def collect(self) -> None:
         for key, template in QUERIES.items():
-            if cancellation.is_set() or monotonic() >= deadline_at:
+            if self.cancellation.is_set() or monotonic() >= self.deadline:
                 break
-            original = template.format(year=as_of.year, industry=industry)
-            query = f"{original} after:{(as_of - timedelta(days=365)).isoformat()} before:{(as_of + timedelta(days=1)).isoformat()}"
-            attempt = {"source_id": "ddgs", "provider_id": SEARCH_VERSION, "topic": key,
-                       "original_query": original, "query": query, "publication_cutoff": cutoff_at.isoformat(),
-                       "cache_basis": "complete_query_sha256",
-                       "transport": "ddgs", "status": "no_data", "result_count": 0, "accepted_count": 0, "rejections": []}
-            trace.append(attempt)
-            rows = []
+            original = template.format(year=self.day.year, industry=self.industry)
+            query = (
+                f"{original} after:{(self.day - timedelta(days=365)).isoformat()} "
+                f"before:{(self.day + timedelta(days=1)).isoformat()}"
+            )
+            rejections: list[dict[str, str]] = []
+            attempt: dict[str, object] = {
+                "source_id": "ddgs",
+                "provider_id": SEARCH_VERSION,
+                "topic": key,
+                "original_query": original,
+                "query": query,
+                "publication_cutoff": self.cutoff.isoformat(),
+                "cache_basis": "complete_query_sha256",
+                "transport": "ddgs",
+                "status": "no_data",
+                "result_count": 0,
+                "accepted_count": 0,
+                "rejections": rejections,
+            }
+            self.trace.append(attempt)
+            rows: list[dict[str, str]] = []
             try:
-                timeout = min(max(float(os.environ.get("UZI_DDG_TIMEOUT", "10")), 1),
-                              max(0, deadline_at - monotonic() - 0.2))
-                reply = _bounded_enrichment(lambda query=query, key=key: {"rows": search(query, trusted=key in TRUSTED_KEYS, max_results=4)},
-                                            timeout=timeout)
-                if reply.get("_timeout"):
-                    raise TimeoutError("native_search_timeout")
-                if reply.get("error"):
-                    raise RuntimeError("native_search_failed")
-                results = reply["rows"]
+                trusted = key in TRUSTED_KEYS
+                results = self._query(query, trusted)
                 attempt["result_count"] = len(results)
                 for item in results[:4]:
-                    if cancellation.is_set() or monotonic() >= deadline_at:
+                    if self.cancellation.is_set() or monotonic() >= self.deadline:
                         break
                     if not isinstance(item, dict):
                         continue
                     if item.get("error"):
-                        attempt["status"] = "provider_unavailable"
-                        attempt["error_type"] = "NativeSearchError"
+                        attempt.update(
+                            status="provider_unavailable",
+                            error_type="NativeSearchError",
+                        )
                         continue
-                    url = str(item.get("url") or item.get("href") or "")
-                    body = str(item.get("body") or item.get("snippet") or "")[:200]
-                    if not body.strip():
-                        continue
-                    try:
-                        if not _url_ok(url, trusted=key in TRUSTED_KEYS):
-                            raise ValueError("source_outside_native_scope")
-                    except ValueError as exc:
-                        attempt["rejections"].append({"url": url, "reason": str(exc)})
-                        continue
-                    if url not in verified:
-                        try:
-                            verified[url] = _search_publication(http, url, cutoff=cutoff_at, lower=lower,
-                                deadline_at=deadline_at, cancellation=cancellation)
-                        except Exception as exc:  # noqa: BLE001 - Publication metadata comes from independent external source URLs.
-                            record_runtime_failure("macro.verify_publication", exc)
-                            verified[url] = exc
-                    proof = verified[url]
-                    if isinstance(proof, Exception):
-                        reason = str(proof) if type(proof) is ValueError else type(proof).__name__
-                        attempt["rejections"].append({"url": url, "reason": reason})
-                        continue
-                    row = {"title": str(item.get("title") or "")[:80], "body": body, "url": url,
-                           "date": proof["published_at"]}
-                    rows.append(row)
-                    digest = canonical_hash(row)
-                    proofs[digest] = {**row, "content_hash": digest, "observed_at": datetime.now(timezone.utc).isoformat(),
-                                      "metadata": proof}
-                    if len(rows) == 3:
-                        break
+                    row = self._parse_snippet(item, trusted, rejections)
+                    if row is not None:
+                        rows.append(row)
+                        digest = canonical_hash(row)
+                        self.proofs[digest] = {
+                            **row,
+                            "content_hash": digest,
+                            "observed_at": datetime.now(UTC).isoformat(),
+                            "metadata": self.verified[row["url"]],
+                        }
+                        if len(rows) == 3:
+                            break
                 attempt["accepted_count"] = len(rows)
                 if rows:
                     attempt["status"] = "available"
-            except (OSError, RuntimeError, ValueError, TypeError, KeyError, ImportError) as exc:  # Each external search has its own availability record.
+            except (
+                OSError,
+                RuntimeError,
+                ValueError,
+                TypeError,
+                KeyError,
+                ImportError,
+            ) as exc:
                 record_runtime_failure("macro.search", exc)
-                attempt.update(status="provider_unavailable", error_type=type(exc).__name__)
-            snippets[key] = rows
-    finally:
-        if owned_http:
-            http.close()
-    signals = native_macro_signals(snippets, industry, as_of)
+                attempt.update(
+                    status="provider_unavailable", error_type=type(exc).__name__
+                )
+            self.snippets[key] = rows
+
+    def _query(self, query: str, trusted: bool) -> list[object]:
+        timeout = min(
+            max(float(os.environ.get("UZI_DDG_TIMEOUT", "10")), 1),
+            max(0, self.deadline - monotonic() - 0.2),
+        )
+        reply = self.bounded(
+            lambda: {"rows": self.search(query, trusted=trusted, max_results=4)},
+            timeout=timeout,
+        )
+        if reply.get("_timeout"):
+            raise TimeoutError("native_search_timeout")
+        if reply.get("error"):
+            raise RuntimeError("native_search_failed")
+        results: list[object] = reply["rows"]
+        return results
+
+    def _parse_snippet(
+        self,
+        item: Mapping[str, Any],
+        trusted: bool,
+        rejections: list[dict[str, str]],
+    ) -> dict[str, str] | None:
+        url = str(item.get("url") or item.get("href") or "")
+        body = str(item.get("body") or item.get("snippet") or "")[:200]
+        if not body.strip():
+            return None
+        try:
+            if not _url_ok(url, trusted=trusted):
+                raise ValueError("source_outside_native_scope")
+        except ValueError as exc:
+            rejections.append({"url": url, "reason": str(exc)})
+            return None
+        if url not in self.verified:
+            try:
+                self.verified[url] = _search_publication(
+                    self.http,
+                    url,
+                    cutoff=self.cutoff,
+                    lower=self.lower,
+                    deadline_at=self.deadline,
+                    cancellation=self.cancellation,
+                )
+            except Exception as exc:  # noqa: BLE001 - Publication metadata comes from independent external source URLs.
+                record_runtime_failure("macro.verify_publication", exc)
+                self.verified[url] = exc
+        proof = self.verified[url]
+        if isinstance(proof, Exception):
+            reason = str(proof) if type(proof) is ValueError else type(proof).__name__
+            rejections.append({"url": url, "reason": reason})
+            return None
+        return {
+            "title": str(item.get("title") or "")[:80],
+            "body": body,
+            "url": url,
+            "date": proof["published_at"],
+        }
+
+
+def _parse_industry(basic: Mapping[str, object] | None) -> str:
+    industry = basic.get("industry") if basic else None
+    return str(industry or "综合")
+
+
+def _assemble_search_result(
+    symbol: str, topics: _MacroTopics, signals: Mapping[str, object],
+) -> dict[str, object]:
+    snippets, trace, proofs = topics.snippets, topics.trace, topics.proofs
     source = {"provider_id": SEARCH_VERSION, "source_id": "ddgs", "vendor": "ddgs"}
-    fields = {key: {"provider": SEARCH_VERSION, "origin": "derived", "source_interface": "native_ddgs_search",
-              "source_fields": [f"web_search_snippets.{'industry_macro' if key == 'industry_macro_impact' else key}"], "hypothesis": True,
-              "historical_summary_version_proven": False} for key in signals}
+    fields = {
+        key: {
+            "provider": SEARCH_VERSION,
+            "origin": "derived",
+            "source_interface": "native_ddgs_search",
+            "source_fields": [
+                f"web_search_snippets.{'industry_macro' if key == 'industry_macro_impact' else key}"
+            ],
+            "hypothesis": True,
+            "historical_summary_version_proven": False,
+        }
+        for key in signals
+    }
     if "growth_momentum" in fields:
-        fields["growth_momentum"].update(macro_growth_provenance(source_interface="native_ddgs_search"))
-    result = {"ticker": symbol, "data": {**signals, "web_search_snippets": snippets, "year": as_of.year, "industry": industry},
-              "source": "web_search:ddgs + heuristic sentiment", "fallback": False, "_source": source,
-              "_source_trace": trace, "field_sources": fields,
-              "_pipeline": {"dim_key": "3_macro", "quality": "partial"}} if signals else None
+        fields["growth_momentum"].update(
+            macro_growth_provenance(source_interface="native_ddgs_search")
+        )
+    result = (
+        {
+            "ticker": symbol,
+            "data": {
+                **signals,
+                "web_search_snippets": snippets,
+                "year": topics.day.year,
+                "industry": topics.industry,
+            },
+            "source": "web_search:ddgs + heuristic sentiment",
+            "fallback": False,
+            "_source": source,
+            "_source_trace": trace,
+            "field_sources": fields,
+            "_pipeline": {"dim_key": "3_macro", "quality": "partial"},
+        }
+        if signals
+        else None
+    )
     result = macro_evidence_status(result)
-    return {"version": SEARCH_VERSION, "result": result, "trace": trace, "evidence": list(proofs.values()),
-            "status": "cancelled" if cancellation.is_set() else "timed_out" if monotonic() >= deadline_at else "completed",
-            "historical_search_index_replayed": False, "historical_summary_version_proven": False}
+    return {
+        "version": SEARCH_VERSION,
+        "result": result,
+        "trace": trace,
+        "evidence": list(proofs.values()),
+        "status": "cancelled"
+        if topics.cancellation.is_set()
+        else "timed_out"
+        if monotonic() >= topics.deadline
+        else "completed",
+        "historical_search_index_replayed": False,
+        "historical_summary_version_proven": False,
+    }
 
 
-def _url_ok(url, *, trusted=False):
+def _url_ok(url: str, *, trusted: bool = False) -> bool:
     parsed = urlsplit(str(url))
     host = (parsed.hostname or "").lower()
-    return bool(parsed.scheme in {"https", "http"} and host and not parsed.username and not parsed.password
-                and (not trusted or any(host == domain or host.endswith("." + domain)
-                                        for domain in TRUSTED_DOMAINS)))
+    return bool(
+        parsed.scheme in {"https", "http"}
+        and host
+        and not parsed.username
+        and not parsed.password
+        and (
+            not trusted
+            or any(
+                host == domain or host.endswith("." + domain)
+                for domain in TRUSTED_DOMAINS
+            )
+        )
+    )
 
 
 def archive_recording(*, symbol, basic, documents, as_of_date):
