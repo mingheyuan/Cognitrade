@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from research_system.adapters.vendors import tushare_dimension_router as router
+from research_system.adapters.tushare import router
 from research_system.runtime.platform.settings import Settings
 
 

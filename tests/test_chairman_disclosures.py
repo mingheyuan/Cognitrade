@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from research_system.adapters.vendors import chairman_disclosures as chairman
-from research_system.adapters.vendors import tushare_dimension_router as router
+from research_system.adapters.tushare import router
 from domain_packs.finance_ashare.vendor.uzi_3_9_2 import source_priority
 from research_system.market_data.native_field_contracts import native_field_quality
 

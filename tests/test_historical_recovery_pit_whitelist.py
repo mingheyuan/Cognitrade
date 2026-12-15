@@ -499,10 +499,10 @@ def test_wave_2_1_timing_metadata_does_not_break_source_trace():
     token = source_priority._SOURCE_DEADLINE.set(monotonic() + 30.0)
     try:
         with patch(
-            "research_system.adapters.vendors.tushare_dimension_router.create_tushare_client",
+            "research_system.adapters.tushare.router.create_tushare_client",
             return_value=SimpleNamespace(timeout=15.0),
         ), patch(
-            "research_system.adapters.vendors.tushare_dimension_router._basic",
+            "research_system.adapters.tushare.router._basic",
             return_value={"price": 100.0},
         ):
             routed = collect_preferred_dimension(

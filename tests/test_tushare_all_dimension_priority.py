@@ -3,7 +3,7 @@ from unittest.mock import patch
 from threading import Event
 from time import monotonic
 
-from research_system.adapters.vendors import tushare_dimension_router as router
+from research_system.adapters.tushare import router
 from research_system.adapters.vendors.provider_execution import execute_provider_chain
 from research_system.adapters.vendors.provider_registry import ProviderSpec
 from research_system.runtime.platform.settings import Settings

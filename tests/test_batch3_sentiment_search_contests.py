@@ -8,7 +8,7 @@ from unittest.mock import MagicMock
 import pandas as pd
 import pytest
 
-from research_system.adapters.vendors import tushare_dimension_router as router
+from research_system.adapters.tushare import router
 from research_system.adapters.vendors import unified_web_search as uws
 from research_system.adapters.vendors.uzi_contest_adapter import UziContestAdapter
 from research_system.adapters.vendors.uzi_web_search_adapter import UziWebSearchAdapter

@@ -170,7 +170,7 @@ def test_8_materials_early_break_skips_secondary_source():
         return proxy_client if kwargs.get("source_id") == "tushare_proxy" else official_client
 
     with patch(
-        "research_system.adapters.vendors.tushare_dimension_router.create_tushare_client",
+        "research_system.adapters.tushare.router.create_tushare_client",
         side_effect=_client_factory,
     ):
         result = collect_preferred_dimension(

@@ -135,7 +135,7 @@ def test_slow_preferred_sources_leave_budget_for_third(tmp_path):
 
 def test_full_native_route_uses_same_chain_and_blocks_old_all_market_slice(tmp_path):
     snapshot={"facts":{"availability":"no_data","margin_coverage":{"status":"sources_unavailable"}},
-              "source":{"source_id":"akshare","provider_id":"akshare_margin"},"source_trace":[]}
+              "source":{"source_id":"akshare","provider_id":"akshare_margin"},"source_trace":[],"field_sources":{}}
     with patch.object(capital.CapitalFlowSnapshotSkill,"run",return_value=snapshot):
         result=run_preferred_dimension("12_capital_flow","002371.SZ",
             lambda:{"data":{"margin_recent":[{"证券代码":"000001","融资余额":999}],"main_5d":"+1亿"},"source":"native"},

@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from domain_packs.finance_ashare.vendor.uzi_3_9_2 import source_priority
+from research_system.adapters.tushare import router as ts_router
 from research_system.adapters.vendors import tushare_dimension_router as router
 from research_system.adapters.vendors.controller_pledge import derive_controller_pledge
 from research_system.market_data.uzi_adapter import UziSnapshotAdapter
@@ -92,7 +93,7 @@ class ControllerPledgeBoundariesTests(unittest.TestCase):
                 return {"data": {"pledge": [{"质押比例": 99}],
                                  "insider_trades_1y": [{"name": "张三"}]}}
 
-            with patch.object(router, "create_tushare_client",
+            with patch.object(ts_router, "create_tushare_client",
                               side_effect=lambda *_, **kw: Client(kw["source_id"])), patch(
                 "research_system.adapters.vendors.chairman_disclosures.get_catalog",
                 side_effect=TimeoutError("disclosure network isolated in pledge unit test"),

@@ -4,7 +4,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from research_system.adapters.vendors import tushare_dimension_router as router
+from research_system.adapters.tushare import router
 from research_system.adapters.akshare.pit_context import AkSharePitContextAdapter
 from research_system.adapters.vendors.uzi_valuation_sources import POLICY, complete
 from research_system.runtime.platform.settings import Settings

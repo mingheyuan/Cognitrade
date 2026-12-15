@@ -7,10 +7,9 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from research_system.adapters.tushare import fx
+from research_system.adapters.tushare import fx, router
 from research_system.adapters.tushare import global_financials as financials
 from research_system.adapters.tushare.client import TushareClientError
-from research_system.adapters.vendors import tushare_dimension_router as router
 from research_system.runtime.platform.settings import Settings
 
 

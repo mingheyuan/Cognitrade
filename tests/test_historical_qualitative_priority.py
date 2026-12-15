@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pandas as pd
 import pytest
 
-from research_system.adapters.vendors import tushare_dimension_router as router
+from research_system.adapters.tushare import router
 
 DAY = date(2026, 9, 24)
 CUTOFF = datetime(2026, 9, 24, 15, 59, 59, tzinfo=timezone.utc)

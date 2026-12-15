@@ -137,8 +137,7 @@ def test_futures_requires_two_observed_days_and_preserves_real_zero(historical, 
 
 
 def test_router_stock_priority_does_not_query_official_after_complete_proxy(monkeypatch):
-    import research_system.adapters.vendors.tushare_dimension_router as router
-    from research_system.adapters.tushare import session
+    from research_system.adapters.tushare import router, session
     from research_system.runtime.platform.settings import Settings
     calls = []
     class Client:
@@ -160,8 +159,7 @@ def test_router_stock_priority_does_not_query_official_after_complete_proxy(monk
 
 
 def test_official_inventory_replaces_failed_proxy_observation_atomically(monkeypatch):
-    import research_system.adapters.vendors.tushare_dimension_router as router
-    from research_system.adapters.tushare import session
+    from research_system.adapters.tushare import router, session
     from research_system.runtime.platform.settings import Settings
     calls = []
     class Client:

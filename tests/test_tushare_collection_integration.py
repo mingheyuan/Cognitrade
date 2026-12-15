@@ -8,6 +8,7 @@ import pytest
 from domain_packs.finance_ashare.skills.market_snapshot.skill import MarketSnapshotSkill
 from domain_packs.finance_ashare.skills.uzi_source_snapshot.skill import ValuationSnapshotSkill
 from domain_packs.finance_ashare.tools import snapshot_collector
+from research_system.adapters.tushare import router as ts_router
 from research_system.adapters.vendors import tushare_dimension_router
 from research_system.adapters.vendors.provider_registry import VendorProviderRegistry
 from research_system.adapters.vendors.tushare_utils import tushare_code
@@ -116,7 +117,7 @@ def test_preferred_kline_prices_indicators_returns_and_provenance_share_qfq_basi
     from research_system.runtime import event_store as otel
 
     client = adjusted_client()
-    monkeypatch.setattr(tushare_dimension_router, 'create_tushare_client', lambda *_args, **_kwargs: client)
+    monkeypatch.setattr(ts_router, 'create_tushare_client', lambda *_args, **_kwargs: client)
     monkeypatch.setattr('research_system.adapters.tushare.market.create_tushare_client',
                         lambda *_args, **_kwargs: client)
     result = tushare_dimension_router.collect_preferred_dimension('2_kline', '002371.SZ',
@@ -158,7 +159,7 @@ def test_preferred_kline_prices_indicators_returns_and_provenance_share_qfq_basi
 def test_preferred_kline_incomplete_proxy_factors_fall_through_to_official(tmp_path, monkeypatch):
     clients = {'tushare_proxy': adjusted_client(factors_missing=True), 'tushare': adjusted_client()}
     factory = lambda *_args, **kwargs: clients[kwargs['source_id']]
-    monkeypatch.setattr(tushare_dimension_router, 'create_tushare_client', factory)
+    monkeypatch.setattr(ts_router, 'create_tushare_client', factory)
     monkeypatch.setattr('research_system.adapters.tushare.market.create_tushare_client', factory)
     result = tushare_dimension_router.collect_preferred_dimension('2_kline', '002371.SZ',
         settings=configured(tmp_path), as_of_date=date(2026, 9, 24))
