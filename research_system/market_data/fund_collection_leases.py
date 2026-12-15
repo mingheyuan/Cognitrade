@@ -17,6 +17,7 @@ from research_system.market_data.collection_publication import parse_freeze_time
 from research_system.market_data.contracts import CollectionStatus
 from research_system.market_data.fund_collection_jobs import (
     lock_fund_job,
+    parent_task,
     parse_agent_recovery,
     parse_fund_checkpoint,
 )
@@ -29,6 +30,33 @@ from research_system.persistence.database import StrategyDatabase
 LEASE_DURATION = timedelta(minutes=3)
 RENEW_INTERVAL_SECONDS = 10.0
 DURABLE_SIGNAL_POLL_SECONDS = 0.25
+
+
+class FundExpansionCancelled(RuntimeError):
+    pass
+
+
+class FundExpansionLeaseLost(RuntimeError):
+    """Stop a reclaimed ordinary fund worker without stale writes."""
+
+
+class CancellationView:
+    def __init__(self, *events: Event) -> None:
+        self._events = events
+
+    def is_set(self) -> bool:
+        return any(event.is_set() for event in self._events)
+
+    def wait(self, timeout: float | None = None) -> bool:
+        if self.is_set():
+            return True
+        deadline = None if timeout is None else monotonic() + max(timeout, 0.0)
+        while not self.is_set():
+            remaining = None if deadline is None else max(deadline - monotonic(), 0.0)
+            if remaining == 0.0:
+                return False
+            self._events[0].wait(0.05 if remaining is None else min(0.05, remaining))
+        return True
 
 
 def parse_recovery_deadline(value: object) -> datetime | None:
@@ -80,6 +108,26 @@ def active_parent_pair(
 class FundCollectionLeases:
     database: StrategyDatabase
     collection_time: Callable[[], datetime]
+
+    def raise_if_cancelled(
+        self, parent_job_id: str, cancellation: Event | CancellationView, *, lease_owner: str,
+    ) -> None:
+        signalled = cancellation.is_set()
+        if signalled and not isinstance(cancellation, CancellationView):
+            raise FundExpansionCancelled()
+        # The combined signal can also mean lease loss. Only a live owner may write cancellation.
+        with self.database.session() as session:
+            parent = session.get(MarketDataCollectionJob, parent_job_id)
+            if parent is None:
+                raise FundExpansionLeaseLost()
+            task = parent_task(session, parent_job_id)
+            if not owns_active_parent_lease(
+                parent, task, lease_owner=lease_owner, now=self.collection_time(), allow_cancel_requested=True,
+            ):
+                raise FundExpansionLeaseLost()
+            cancelled = bool(parent.cancel_requested)
+        if signalled or cancelled:
+            raise FundExpansionCancelled()
 
     def renew_lease(
         self,

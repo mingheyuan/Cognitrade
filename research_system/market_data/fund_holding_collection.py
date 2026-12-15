@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -12,7 +11,6 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select, update
-from sqlalchemy.exc import SQLAlchemyError
 
 from research_system.common.timeutil import utc_now
 from research_system.contracts.collection_jobs import (
@@ -45,7 +43,6 @@ from research_system.market_data.collection_reuse import profile_dependencies_pe
 from research_system.market_data.collection_store import CollectionStore
 from research_system.market_data.contracts import (
     CollectionStatus,
-    SnapshotStatus,
     canonical_hash,
     require_aware_utc,
 )
@@ -64,13 +61,19 @@ from research_system.market_data.fund_collection_jobs import (
     FundClaim,
     FundExpansionFailure,
     create_or_replay_fund,
-    fund_dimension,
     parse_fund_launch,
+)
+from research_system.market_data.fund_collection_leases import (
+    CancellationView,
+    FundExpansionCancelled,
+    FundExpansionLeaseLost,
 )
 from research_system.market_data.fund_collection_recovery import FundCollectionRecovery
 from research_system.market_data.fund_collection_results import FundCollectionResults
 from research_system.market_data.fund_collection_resume import select_pending
-from research_system.market_data.ingestion import SnapshotIngestionService
+from research_system.market_data.fund_collection_snapshots import (
+    FundCollectionSnapshots,
+)
 from research_system.market_data.job_diagnostics import (
     fund_gap_dimensions,
     project_fund_parent_status,
@@ -93,7 +96,6 @@ from research_system.runtime.core.id_utils import generate_ulid
 from research_system.runtime.domain_packs.finance import finance
 from research_system.runtime.event_store import record_runtime_failure, trace_collection
 
-_A_SHARE_SYMBOL = re.compile(r"^(?P<code>\d{6})\.(?P<exchange>SH|SZ|BJ)$")
 FundSnapshotLoader = Callable[..., Mapping[str, Any]]
 Clock = Callable[[], datetime]
 bundle_proposal_requires_degraded_ack = fund_collection_publication.bundle_proposal_requires_degraded_ack
@@ -102,33 +104,6 @@ bundle_proposal_requires_degraded_ack = fund_collection_publication.bundle_propo
 def parse_subscription_candidate(job: MarketDataCollectionJob) -> Mapping[str, Any] | None:
     candidate: Mapping[str, Any] | None = dict(job.checkpoint_json or {}).get("publication_candidate")
     return candidate
-
-
-class _FundExpansionCancelled(RuntimeError):
-    pass
-
-
-class _FundExpansionLeaseLost(RuntimeError):
-    """Stop a reclaimed ordinary fund worker without stale writes."""
-
-
-class _CancellationView:
-    def __init__(self, *events: Event) -> None:
-        self._events = events
-
-    def is_set(self) -> bool:
-        return any(event.is_set() for event in self._events)
-
-    def wait(self, timeout: float | None = None) -> bool:
-        if self.is_set():
-            return True
-        deadline = None if timeout is None else monotonic() + max(timeout, 0.0)
-        while not self.is_set():
-            remaining = None if deadline is None else max(deadline - monotonic(), 0.0)
-            if remaining == 0.0:
-                return False
-            self._events[0].wait(0.05 if remaining is None else min(0.05, remaining))
-        return True
 
 
 class FundHoldingCollectionCoordinator:
@@ -189,6 +164,10 @@ class FundHoldingCollectionCoordinator:
         )
         self.results = FundCollectionResults(
             database, self._lock, self._collection_time, self._local_today, self.publication,
+        )
+        self.snapshots = FundCollectionSnapshots(
+            database, registry, self.leases, self.results, self._collection_time, self._local_today,
+            self._collect_current_fund_snapshot, self._collect_historical_fund_snapshot,
         )
         self.recovery = FundCollectionRecovery(
             database, self.equity_collection, self.publication, self._collection_time, self._local_today,
@@ -540,24 +519,26 @@ class FundHoldingCollectionCoordinator:
                 daemon=True,
             )
             heartbeat.start()
-            worker_cancellation = _CancellationView(
+            worker_cancellation = CancellationView(
                 cancellation,
                 durable_cancel,
                 lease_lost,
             )
-            snapshot, bundle, holdings = self._prepare_holdings(claimed, worker_cancellation)
+            snapshot, bundle, holdings = self.snapshots.prepare_holdings(
+                claimed, worker_cancellation, self.adapter,
+            )
             if worker_cancellation.is_set():
-                raise _FundExpansionCancelled()
+                raise FundExpansionCancelled()
             child_runs = self._run_equity_children(
                 claimed, holdings=holdings, cancellation=worker_cancellation,
             )
             self._settle_holdings(claimed, worker_cancellation, snapshot, bundle, holdings, child_runs)
             if claimed["publish_when_complete"]:
                 self._confirm_subscription(job_id)
-        except _FundExpansionLeaseLost as exc:
+        except FundExpansionLeaseLost as exc:
             # The new owner is solely responsible for the terminal transition.
             record_runtime_failure("fund.collection_lease_lost", exc)
-        except _FundExpansionCancelled:
+        except FundExpansionCancelled:
             if not lease_lost.is_set():
                 self.results.cancel_parent(
                     job_id,
@@ -588,66 +569,12 @@ class FundHoldingCollectionCoordinator:
             if heartbeat is not None:
                 heartbeat.join(timeout=1.0)
 
-    def _prepare_holdings(
-        self, claimed: FundClaim, worker_cancellation: _CancellationView,
-    ) -> tuple[MarketDataSnapshot, MarketDataBundle | None, list[Mapping[str, Any]]]:
-        if worker_cancellation.is_set():
-            raise _FundExpansionCancelled()
-        snapshot = self._resolve_or_collect_parent(
-            claimed, cancellation=worker_cancellation
-        )
-        if not self.results.checkpoint_parent_snapshot(
-            claimed["job_id"],
-            claimed["task_id"],
-            snapshot,
-            lease_owner=claimed["lease_owner"],
-        ):
-            raise _FundExpansionLeaseLost()
-        if snapshot.status != SnapshotStatus.AVAILABLE.value:
-            validation = dict(snapshot.validation_json or {})
-            errors = list(
-                validation.get("semantic_errors") or validation.get("errors") or []
-            )
-            provider_errors = list(validation.get("provider_errors") or [])
-            reconstruction = dict(validation.get("historical_reconstruction") or {})
-            historical_retryable = bool(reconstruction.get("retryable"))
-            raise FundExpansionFailure(
-                "fund_top_holdings_contract_gap",
-                "; ".join(str(item) for item in [*errors, *provider_errors])[:4000]
-                or "基金快照未形成精确十只 A 股持仓",
-                provider_status=(
-                    "historical_provider_error"
-                    if historical_retryable
-                    else snapshot.status
-                ),
-                retryable=(
-                    claimed["as_of_date"] == self._local_today()
-                    or historical_retryable
-                ),
-                snapshot_id=snapshot.id,
-            )
-        bundle = (
-            self._ensure_parent_bundle(claimed, snapshot)
-            if claimed["publish_when_complete"]
-            else None
-        )
-        holdings = self._holdings(snapshot)
-        if not self.results.checkpoint_parent_bundle_and_holdings(
-            claimed["job_id"],
-            claimed["task_id"],
-            bundle=bundle,
-            holdings=holdings,
-            lease_owner=claimed["lease_owner"],
-        ):
-            raise _FundExpansionLeaseLost()
-        return snapshot, bundle, holdings
-
     def _settle_holdings(
-        self, claimed: FundClaim, worker_cancellation: _CancellationView,
+        self, claimed: FundClaim, worker_cancellation: CancellationView,
         snapshot: MarketDataSnapshot, bundle: MarketDataBundle | None, holdings: list[Mapping[str, Any]],
         child_runs: list[FundChildRun],
     ) -> None:
-        self._raise_if_parent_cancelled(
+        self.leases.raise_if_cancelled(
             claimed["job_id"],
             worker_cancellation,
             lease_owner=claimed["lease_owner"],
@@ -662,7 +589,7 @@ class FundHoldingCollectionCoordinator:
         }
         stock_bundles: dict[str, dict[str, str]] = {}
         for holding in holdings:
-            self._raise_if_parent_cancelled(
+            self.leases.raise_if_cancelled(
                 claimed["job_id"],
                 worker_cancellation,
                 lease_owner=claimed["lease_owner"],
@@ -688,7 +615,7 @@ class FundHoldingCollectionCoordinator:
             for symbol, dimensions in remaining.items()
         )
         with self._lock:
-            self._raise_if_parent_cancelled(
+            self.leases.raise_if_cancelled(
                 claimed["job_id"],
                 worker_cancellation,
                 lease_owner=claimed["lease_owner"],
@@ -704,7 +631,7 @@ class FundHoldingCollectionCoordinator:
                 stock_bundles=stock_bundles,
             )
             if not completed:
-                raise _FundExpansionLeaseLost()
+                raise FundExpansionLeaseLost()
 
     def _confirm_subscription(self, job_id: str) -> None:
         # Completion commits the candidate. Confirm only what readers can also see.
@@ -775,133 +702,11 @@ class FundHoldingCollectionCoordinator:
                 "checkpoint": checkpoint,
             }
 
-    def _resolve_or_collect_parent(
-        self,
-        claimed: FundClaim,
-        *,
-        cancellation: Event | _CancellationView,
-    ):
-        snapshot = self._checkpoint_snapshot(claimed)
-        if snapshot is not None:
-            return snapshot
-        current_date = self._local_today()
-        # ``force_all`` means a real provider refresh for current and
-        # historical dates alike.  Only a checkpoint from this same durable
-        # job may short-circuit it (after the audit validation above).
-        allow_existing = claimed["mode"] == "missing_or_stale"
-        if allow_existing:
-            with self.database.session() as session:
-                now = self._collection_time()
-                repository = MarketDataRepository(session)
-                snapshot = SnapshotResolver(
-                    repository, registry=self.registry
-                ).resolve_snapshot(
-                    symbol=claimed["fund_code"],
-                    market=FUND_MARKET,
-                    dimension=fund_dimension(self.registry),
-                    as_of_date=claimed["as_of_date"],
-                    cutoff_at=now if claimed["as_of_date"] == current_date else None,
-                    exchange_timezone=FUND_EXCHANGE_TIMEZONE,
-                    now=now,
-                )
-                if snapshot is not None and self._parent_snapshot_audit_valid(
-                    repository, snapshot
-                ):
-                    return snapshot
-        historical = claimed["as_of_date"] != current_date
-        if cancellation.is_set():
-            raise _FundExpansionCancelled()
-        try:
-            collection_started_at = self._collection_time()
-            raw = (
-                self._collect_historical_fund_snapshot(
-                    claimed,
-                    cancellation=cancellation,
-                )
-                if historical
-                else self._collect_current_fund_snapshot(
-                    claimed,
-                    cancellation=cancellation,
-                )
-            )
-            self._raise_if_parent_cancelled(
-                claimed["job_id"],
-                cancellation,
-                lease_owner=claimed["lease_owner"],
-            )
-            observed_at = self._collection_time()
-            if observed_at < collection_started_at:
-                raise FundExpansionFailure(
-                    "fund_collection_clock_invalid",
-                    "基金采集完成时间早于开始时间，无法形成可信观测窗口",
-                    provider_status="clock_invalid",
-                    retryable=False,
-                )
-            observed_as_of_date = observed_at.astimezone(
-                ZoneInfo(FUND_EXCHANGE_TIMEZONE)
-            ).date()
-            ingest = self.adapter.adapt(
-                raw,
-                fund_code=claimed["fund_code"],
-                # A live response belongs to the Shanghai date on which the
-                # provider call completed.  Never backdate data observed after
-                # midnight into the previous day's PIT snapshot.
-                as_of_date=(
-                    claimed["as_of_date"] if historical else observed_as_of_date
-                ),
-                exchange_timezone=FUND_EXCHANGE_TIMEZONE,
-                top_n=10,
-                observed_at=observed_at,
-                collection_task_id=claimed["task_id"],
-                provider_attempt_id=f"{claimed['task_id']}:{claimed['attempt']}",
-            )
-            with self.database.session() as session:
-                job = fund_collection_jobs.lock_fund_job(session, claimed["job_id"])
-                task = session.get(MarketDataCollectionTask, claimed["task_id"])
-                if (
-                    job is None
-                    or task is None
-                    or not fund_collection_leases.owns_active_parent_lease(
-                        job,
-                        task,
-                        lease_owner=claimed["lease_owner"],
-                        now=self._collection_time(),
-                    )
-                ):
-                    if job is not None and job.cancel_requested:
-                        raise _FundExpansionCancelled()
-                    raise _FundExpansionLeaseLost()
-                persisted = SnapshotIngestionService(
-                    MarketDataRepository(session), registry=self.registry
-                ).ingest(ingest)
-            if not historical and observed_as_of_date != claimed["as_of_date"]:
-                raise FundExpansionFailure(
-                    "fund_collection_crossed_market_day",
-                    "基金实时采集跨越上海午夜；结果已按次日落库，禁止回填到前一日",
-                    provider_status="market_day_advanced",
-                    retryable=False,
-                    snapshot_id=persisted.id,
-                )
-            return persisted
-        except (
-            FundExpansionFailure,
-            _FundExpansionCancelled,
-            _FundExpansionLeaseLost,
-        ):
-            raise
-        except (SQLAlchemyError, OSError, RuntimeError, ValueError, KeyError, TypeError, ImportError) as exc:  # Translate provider, validation and persistence failures at parent acquisition.
-            raise FundExpansionFailure(
-                "fund_snapshot_collection_failed",
-                f"{exc.__class__.__name__}: 当前基金持仓采集失败",
-                provider_status="provider_error",
-                retryable=True,
-            ) from exc
-
     def _collect_historical_fund_snapshot(
         self,
         claimed: FundClaim,
         *,
-        cancellation: Event | _CancellationView,
+        cancellation: Event | CancellationView,
     ) -> Mapping[str, Any]:
         loader = self.fund_snapshot_loader
         if loader is None:
@@ -943,7 +748,7 @@ class FundHoldingCollectionCoordinator:
         self,
         claimed: FundClaim,
         *,
-        cancellation: Event | _CancellationView,
+        cancellation: Event | CancellationView,
     ) -> Mapping[str, Any]:
         loader = self.fund_snapshot_loader
         if loader is None:
@@ -975,154 +780,12 @@ class FundHoldingCollectionCoordinator:
             raise TypeError("FundSnapshotSkill must return a mapping")
         return payload
 
-    def _checkpoint_snapshot(self, claimed: FundClaim):
-        snapshot_id = str(claimed["checkpoint"].get("parent_snapshot_id") or "").strip()
-        if not snapshot_id:
-            return None
-        with self.database.session() as session:
-            repository = MarketDataRepository(session)
-            snapshot = repository.get_snapshot(snapshot_id)
-            if snapshot is None:
-                return None
-            if (
-                snapshot.symbol != claimed["fund_code"]
-                or snapshot.market != FUND_MARKET
-                or snapshot.dimension != fund_dimension(self.registry)
-                or snapshot.as_of_date != claimed["as_of_date"]
-                or snapshot.contract_version != self.registry.contract_version
-                or snapshot.status != SnapshotStatus.AVAILABLE.value
-                or snapshot.revoked_at is not None
-            ):
-                return None
-            if not self._parent_snapshot_audit_valid(repository, snapshot):
-                return None
-            return snapshot
-
-    @staticmethod
-    def _parent_snapshot_audit_valid(
-        repository: MarketDataRepository,
-        snapshot: Any,
-    ) -> bool:
-        """Revalidate persisted lineage/evidence before expanding child jobs."""
-
-        from research_system.market_data.fund_holdings_contracts import (
-            FundHoldingsSemanticError,
-            validate_persisted_fund_top_holdings,
-        )
-
-        try:
-            validate_persisted_fund_top_holdings(
-                snapshot,
-                evidence=repository.list_snapshot_evidence(snapshot.id),
-            )
-        except (FundHoldingsSemanticError, TypeError, ValueError):
-            return False
-        return True
-
-    def _ensure_parent_bundle(self, claimed: FundClaim, snapshot):
-        bundle_id = str(claimed["checkpoint"].get("parent_bundle_id") or "").strip()
-        with self.database.session() as session:
-            repository = MarketDataRepository(session)
-            candidates = []
-            if bundle_id:
-                candidates.append(repository.get_bundle(bundle_id))
-            candidates.extend(
-                repository.list_bundles(
-                    symbol=claimed["fund_code"],
-                    market=FUND_MARKET,
-                    as_of_date=claimed["as_of_date"],
-                    include_invalidated=False,
-                    limit=20,
-                )
-            )
-            seen: set[str] = set()
-            for bundle in candidates:
-                if bundle is None or bundle.id in seen:
-                    continue
-                seen.add(bundle.id)
-                items = repository.list_bundle_items(bundle.id)
-                if (
-                    bundle.invalidated_at is None
-                    and bundle.symbol == claimed["fund_code"]
-                    and bundle.market == FUND_MARKET
-                    and bundle.as_of_date == claimed["as_of_date"]
-                    and bundle.contract_version == self.registry.contract_version
-                    and len(items) == 1
-                    and items[0].snapshot_id == snapshot.id
-                ):
-                    return bundle
-        now = self._collection_time()
-        try:
-            with self.database.session() as session:
-                return BundlePublisher(
-                    MarketDataRepository(session), registry=self.registry
-                ).publish(
-                    symbol=claimed["fund_code"],
-                    market=FUND_MARKET,
-                    as_of_date=claimed["as_of_date"],
-                    cutoff_at=now
-                    if claimed["as_of_date"] == self._local_today()
-                    else None,
-                    exchange_timezone=FUND_EXCHANGE_TIMEZONE,
-                    published_by="fund_holding_collection",
-                    now=now,
-                )
-        except IncompleteBundleError as exc:
-            raise FundExpansionFailure(
-                "fund_top_holdings_bundle_incomplete",
-                "基金前十大持仓未满足单槽 PIT Bundle 合同："
-                + ", ".join(exc.missing_dimensions + exc.blocked_dimensions),
-                provider_status="bundle_incomplete",
-                retryable=claimed["as_of_date"] == self._local_today(),
-                snapshot_id=snapshot.id,
-            ) from exc
-
-    def _holdings(self, snapshot: MarketDataSnapshot) -> list[Mapping[str, Any]]:
-        from research_system.market_data.fund_holdings_contracts import (
-            validate_fund_top_holdings_payload,
-        )
-
-        validated = validate_fund_top_holdings_payload(
-            dict(snapshot.payload_json or {})
-        )
-        holdings: list[Mapping[str, Any]] = [
-            item.model_dump(mode="json", exclude_none=False)
-            for item in validated.holdings
-        ]
-        if len(holdings) != 10:
-            raise FundExpansionFailure(
-                "fund_top_holdings_not_exact",
-                "基金持仓扩展必须冻结精确十只 A 股",
-                provider_status="strict_contract_gap",
-                retryable=False,
-                snapshot_id=snapshot.id,
-            )
-        seen: set[str] = set()
-        for holding in holdings:
-            symbol = str(holding.get("symbol") or "").upper()
-            match = _A_SHARE_SYMBOL.fullmatch(symbol)
-            if (
-                match is None
-                or str(holding.get("market") or "") != "CN_EQUITY"
-                or str(holding.get("status") or "") != "available"
-                or symbol in seen
-            ):
-                raise FundExpansionFailure(
-                    "fund_top_holdings_identity_invalid",
-                    "基金持仓包含非 A 股、重复或不可用标的",
-                    provider_status="strict_contract_gap",
-                    retryable=False,
-                    snapshot_id=snapshot.id,
-                )
-            seen.add(symbol)
-        return holdings
-
     def _run_equity_children(
         self,
         claimed: FundClaim,
         *,
         holdings: list[Mapping[str, Any]],
-        cancellation: Event | _CancellationView,
+        cancellation: Event | CancellationView,
     ) -> list[FundChildRun]:
         recovered_runs = self._resume_pending_equity_children(
             claimed,
@@ -1187,7 +850,7 @@ class FundHoldingCollectionCoordinator:
 
         child_runs: list[FundChildRun] = []
         for dimensions, symbols in sorted(groups.items(), key=lambda item: item[1]):
-            self._raise_if_parent_cancelled(
+            self.leases.raise_if_cancelled(
                 claimed["job_id"],
                 cancellation,
                 lease_owner=claimed["lease_owner"],
@@ -1228,9 +891,9 @@ class FundHoldingCollectionCoordinator:
                 run,
                 lease_owner=claimed["lease_owner"],
             ):
-                raise _FundExpansionLeaseLost()
+                raise FundExpansionLeaseLost()
             self.equity_collection.run_job_now(child["id"])
-            self._raise_if_parent_cancelled(
+            self.leases.raise_if_cancelled(
                 claimed["job_id"],
                 cancellation,
                 lease_owner=claimed["lease_owner"],
@@ -1248,7 +911,7 @@ class FundHoldingCollectionCoordinator:
                 run,
                 lease_owner=claimed["lease_owner"],
             ):
-                raise _FundExpansionLeaseLost()
+                raise FundExpansionLeaseLost()
         return child_runs
 
     def _child_idempotency_key(
@@ -1295,7 +958,7 @@ class FundHoldingCollectionCoordinator:
         self,
         claimed: FundClaim,
         *,
-        cancellation: Event | _CancellationView,
+        cancellation: Event | CancellationView,
     ) -> list[FundChildRun]:
         """Reclaim queued/running children exclusively owned by this parent.
 
@@ -1321,7 +984,7 @@ class FundHoldingCollectionCoordinator:
                     now=now,
                 )
             ):
-                raise _FundExpansionLeaseLost()
+                raise FundExpansionLeaseLost()
             checkpoint_ids = (
                 {
                     str(job_id)
@@ -1418,7 +1081,7 @@ class FundHoldingCollectionCoordinator:
 
         recovered: list[FundChildRun] = []
         for run in pending:
-            self._raise_if_parent_cancelled(
+            self.leases.raise_if_cancelled(
                 claimed["job_id"],
                 cancellation,
                 lease_owner=claimed["lease_owner"],
@@ -1429,7 +1092,7 @@ class FundHoldingCollectionCoordinator:
                 run,
                 lease_owner=claimed["lease_owner"],
             ):
-                raise _FundExpansionLeaseLost()
+                raise FundExpansionLeaseLost()
             if run.pop("wait_for_existing", False):
                 completed = self._wait_for_equity_child_or_reclaim(
                     claimed,
@@ -1438,7 +1101,7 @@ class FundHoldingCollectionCoordinator:
                 )
             else:
                 self.equity_collection.run_job_now(run["job_id"])
-                self._raise_if_parent_cancelled(
+                self.leases.raise_if_cancelled(
                     claimed["job_id"],
                     cancellation,
                     lease_owner=claimed["lease_owner"],
@@ -1456,7 +1119,7 @@ class FundHoldingCollectionCoordinator:
                 run,
                 lease_owner=claimed["lease_owner"],
             ):
-                raise _FundExpansionLeaseLost()
+                raise FundExpansionLeaseLost()
         return recovered
 
     def _wait_for_equity_child_or_reclaim(
@@ -1464,7 +1127,7 @@ class FundHoldingCollectionCoordinator:
         claimed: FundClaim,
         child_job_id: str,
         *,
-        cancellation: Event | _CancellationView,
+        cancellation: Event | CancellationView,
         timeout_seconds: float = 7_200,
     ) -> dict[str, Any]:
         """Reuse one live child; reclaim it only after every lease expires."""
@@ -1477,7 +1140,7 @@ class FundHoldingCollectionCoordinator:
             CollectionStatus.CANCELLED.value,
         }
         while True:
-            self._raise_if_parent_cancelled(
+            self.leases.raise_if_cancelled(
                 str(claimed["job_id"]),
                 cancellation,
                 lease_owner=str(claimed["lease_owner"]),
@@ -1553,48 +1216,6 @@ class FundHoldingCollectionCoordinator:
             if monotonic() >= deadline:
                 raise TimeoutError("fund child durable wait timed out")
             Event().wait(0.25)
-
-    def _raise_if_parent_cancelled(
-        self,
-        parent_job_id: str,
-        cancellation: Event | _CancellationView,
-        *,
-        lease_owner: str,
-    ) -> None:
-        if cancellation.is_set():
-            if isinstance(cancellation, _CancellationView):
-                # Distinguish a durable lease loss from an explicit cancel;
-                # only the current owner may write the cancelled state.
-                with self.database.session() as session:
-                    parent = session.get(MarketDataCollectionJob, parent_job_id)
-                    if parent is None:
-                        raise _FundExpansionLeaseLost()
-                    task = fund_collection_jobs.parent_task(session, parent_job_id)
-                    if not fund_collection_leases.owns_active_parent_lease(
-                        parent,
-                        task,
-                        lease_owner=lease_owner,
-                        now=self._collection_time(),
-                        allow_cancel_requested=True,
-                    ):
-                        raise _FundExpansionLeaseLost()
-            raise _FundExpansionCancelled()
-        with self.database.session() as session:
-            parent = session.get(MarketDataCollectionJob, parent_job_id)
-            if parent is None:
-                raise _FundExpansionLeaseLost()
-            task = fund_collection_jobs.parent_task(session, parent_job_id)
-            if not fund_collection_leases.owns_active_parent_lease(
-                parent,
-                task,
-                lease_owner=lease_owner,
-                now=self._collection_time(),
-                allow_cancel_requested=True,
-            ):
-                raise _FundExpansionLeaseLost()
-            cancelled = bool(parent.cancel_requested)
-        if cancelled:
-            raise _FundExpansionCancelled()
 
     def _missing_equity_dimensions(
         self,

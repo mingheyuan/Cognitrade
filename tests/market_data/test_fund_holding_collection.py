@@ -2330,7 +2330,7 @@ def test_invalid_checkpoint_and_resolver_snapshot_are_recollected() -> None:
         skill.calls.clear()
 
         assert (
-            coordinator._checkpoint_snapshot(
+            coordinator.snapshots.checkpoint_snapshot(
                 {
                     "checkpoint": {"parent_snapshot_id": snapshot_id},
                     "fund_code": "020464",
