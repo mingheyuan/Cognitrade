@@ -1,15 +1,25 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Mapping
-from datetime import date, datetime, timezone
+from collections.abc import Iterable, Mapping, Sequence
+from datetime import date, datetime
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
+from research_system.common.failures import record_runtime_failure
+from research_system.common.timeutil import as_aware_utc, parse_calendar_date
 from research_system.market_data.contracts import (
     EvidenceGrade,
+    EvidenceInput,
     SnapshotIngestInput,
     SnapshotStatus,
     canonical_hash,
@@ -24,10 +34,11 @@ from research_system.market_data.dimension_contracts import (
     ItemCountRequirement,
     ItemStatusRequirement,
 )
+from research_system.market_data.models import MarketDataEvidence, MarketDataSnapshot
 
 FUND_HOLDINGS_CONTRACT_VERSION = "cognitrade-fund-top-holdings-pit-v1"
 FUND_TOP_HOLDINGS_DIMENSION = "fund_top_holdings"
-FUND_TOP_HOLDINGS_COUNT = 10
+FUND_TOP_HOLDINGS_COUNT: Literal[10] = 10
 
 
 class FundTopHolding(BaseModel):
@@ -136,8 +147,8 @@ class FundTopHoldingsPayload(BaseModel):
 
     @field_validator("cutoff_at", "availability_at")
     @classmethod
-    def _aware_times(cls, value: datetime, info) -> datetime:
-        return require_aware_utc(value, field_name=info.field_name)
+    def _aware_times(cls, value: datetime, info: ValidationInfo) -> datetime:
+        return require_aware_utc(value, field_name=str(info.field_name))
 
     @model_validator(mode="after")
     def _strict_pit_and_top_ten(self) -> FundTopHoldingsPayload:
@@ -160,6 +171,10 @@ class FundTopHoldingsPayload(BaseModel):
             raise ValueError("holding disclosure dates must match the parent snapshot")
         if any(item.holding_source != self.holding_source for item in self.holdings):
             raise ValueError("holding sources must match the parent snapshot")
+        self._validate_disclosure_weights()
+        return self
+
+    def _validate_disclosure_weights(self) -> None:
         if self.is_fund_of_funds != (
             self.holding_source == "target_etf_lookthrough"
         ):
@@ -186,7 +201,6 @@ class FundTopHoldingsPayload(BaseModel):
                 )
         if sum(item.fund_weight_pct for item in self.holdings) > 100.000001:
             raise ValueError("top-ten effective fund weights cannot exceed 100%")
-        return self
 
 
 FUND_TOP_HOLDINGS_CONTRACT = DimensionContract(
@@ -381,19 +395,21 @@ def validate_fund_top_holdings_ingest(
         if isinstance(item, SnapshotIngestInput)
         else SnapshotIngestInput.model_validate(item)
     )
+    return _validate_record(ingest, ingest.evidence)
+
+
+def _validate_record(
+    snapshot: MarketDataSnapshot | SnapshotIngestInput, evidence: Iterable[object],
+) -> FundTopHoldingsPayload:
+    if isinstance(snapshot, MarketDataSnapshot):
+        payload, manifest = snapshot.payload_json, snapshot.query_manifest_json
+    else:
+        payload, manifest = snapshot.payload, snapshot.query_manifest
     return _validate_semantics(
-        symbol=ingest.symbol,
-        market=ingest.market,
-        exchange_timezone=ingest.exchange_timezone,
-        dimension=ingest.dimension,
-        contract_version=ingest.contract_version,
-        as_of_date=ingest.as_of_date,
-        status=ingest.status,
-        published_at=ingest.published_at,
-        effective_at=ingest.effective_at,
-        payload=ingest.payload,
-        query_manifest=ingest.query_manifest,
-        evidence=ingest.evidence,
+        symbol=snapshot.symbol, market=snapshot.market, exchange_timezone=snapshot.exchange_timezone,
+        dimension=snapshot.dimension, contract_version=snapshot.contract_version, as_of_date=snapshot.as_of_date,
+        status=snapshot.status, published_at=snapshot.published_at, effective_at=snapshot.effective_at,
+        payload=payload, query_manifest=manifest, evidence=evidence,
     )
 
 
@@ -404,6 +420,9 @@ def validate_persisted_fund_top_holdings(
 ) -> FundTopHoldingsPayload:
     """Re-run fund semantics from persisted rows before Bundle use."""
 
+    if isinstance(snapshot, (MarketDataSnapshot, SnapshotIngestInput)):
+        return _validate_record(snapshot, evidence)
+    # External row exports may use either the database or the ingestion field names.
     return _validate_semantics(
         symbol=_row_value(snapshot, "symbol"),
         market=_row_value(snapshot, "market"),
@@ -414,12 +433,17 @@ def validate_persisted_fund_top_holdings(
         status=_row_value(snapshot, "status"),
         published_at=_row_value(snapshot, "published_at"),
         effective_at=_row_value(snapshot, "effective_at"),
-        payload=_row_value(snapshot, "payload_json", fallback="payload") or {},
-        query_manifest=(
-            _row_value(snapshot, "query_manifest_json", fallback="query_manifest") or {}
-        ),
+        payload=_row_value(snapshot, "payload_json", fallback="payload"),
+        query_manifest=_row_value(snapshot, "query_manifest_json", fallback="query_manifest"),
         evidence=evidence,
     )
+
+
+def _parse_stored_payload(payload: Any) -> FundTopHoldingsPayload:
+    try:
+        return validate_fund_top_holdings_payload(dict(payload or {}))
+    except (TypeError, ValueError) as exc:
+        raise FundHoldingsSemanticError((str(exc),)) from exc
 
 
 def _validate_semantics(
@@ -438,10 +462,7 @@ def _validate_semantics(
     evidence: Iterable[Any],
 ) -> FundTopHoldingsPayload:
     errors: list[str] = []
-    try:
-        resolved = validate_fund_top_holdings_payload(dict(payload or {}))
-    except (TypeError, ValueError) as exc:  # Pydantic reports invalid fields and missing keys at the payload boundary.
-        raise FundHoldingsSemanticError((str(exc),)) from exc
+    resolved = _parse_stored_payload(payload)
     normalized_status = (
         status.value if isinstance(status, SnapshotStatus) else str(status or "")
     )
@@ -457,7 +478,7 @@ def _validate_semantics(
         errors.append("snapshot dimension does not match fund top-holdings contract")
     if str(contract_version or "") != FUND_HOLDINGS_CONTRACT_VERSION:
         errors.append("snapshot contract version does not match fund top-holdings contract")
-    if _date_value(as_of_date) != resolved.analysis_as_of_date:
+    if parse_calendar_date(as_of_date) != resolved.analysis_as_of_date:
         errors.append("snapshot as_of_date does not match payload analysis_as_of_date")
     cutoff_local_date = resolved.cutoff_at.astimezone(
         ZoneInfo("Asia/Shanghai")
@@ -466,117 +487,143 @@ def _validate_semantics(
         errors.append("payload cutoff_at is outside analysis_as_of_date")
     if _datetime_value(published_at) != resolved.availability_at:
         errors.append("snapshot published_at must equal payload availability_at")
-    if _date_value(effective_at) != resolved.disclosure_date:
+    if parse_calendar_date(effective_at) != resolved.disclosure_date:
         errors.append("snapshot effective_at date must equal disclosure_date")
 
-    manifest = dict(query_manifest or {}) if isinstance(query_manifest, Mapping) else {}
-    coverage = manifest.get("coverage") if isinstance(manifest.get("coverage"), Mapping) else {}
-    if coverage.get("selection_rule") != "latest_disclosure_published_by_cutoff":
-        errors.append("query manifest lacks the strict latest-disclosure selection rule")
-    if coverage.get("holding_source") != resolved.holding_source:
-        errors.append("query manifest holding_source does not match payload")
-    selection = manifest.get("selection") if isinstance(manifest.get("selection"), Mapping) else {}
-    if selection.get("complete") is not True:
-        errors.append("query manifest candidate selection is not complete")
-    if _datetime_value(selection.get("cutoff_at")) != resolved.cutoff_at:
-        errors.append("query manifest selection cutoff does not match payload")
-    lineage_ids = {item.source_id for item in resolved.lineage}
-    selected_ids = {
-        str(value).strip() for value in list(selection.get("selected_source_ids") or [])
-    }
-    if selected_ids != lineage_ids:
-        errors.append("query manifest selected sources do not match payload lineage")
-
-    native_refs = [
-        dict(value)
-        for value in list(manifest.get("native_source_refs") or [])
-        if isinstance(value, Mapping)
-    ]
-    native_refs_by_id = {
-        str(ref.get("id") or ref.get("uri") or ref.get("locator") or "").strip(): ref
-        for ref in native_refs
-        if str(ref.get("id") or ref.get("uri") or ref.get("locator") or "").strip()
-    }
-
-    evidence_by_source: dict[str, list[Any]] = {}
-    for proof in evidence:
-        metadata = _evidence_metadata(proof)
-        metadata = dict(metadata) if isinstance(metadata, Mapping) else {}
-        source_id = str(metadata.get("source_id") or "").strip()
-        if source_id:
-            evidence_by_source.setdefault(source_id, []).append(proof)
-    for lineage in resolved.lineage:
-        proofs = evidence_by_source.get(lineage.source_id, [])
-        if not proofs:
-            errors.append(f"lineage source {lineage.source_id} has no bound evidence")
-            continue
-        matching = False
-        for proof in proofs:
-            metadata = _evidence_metadata(proof)
-            paths = {str(path) for path in list(metadata.get("field_paths") or [])}
-            grade = _row_value(proof, "grade")
-            grade_value = grade.value if isinstance(grade, EvidenceGrade) else str(grade or "")
-            immutable = bool(_row_value(proof, "immutable_proof"))
-            published = _datetime_value(_row_value(proof, "published_at"))
-            has_content = bool(
-                _row_value(proof, "content_hash")
-                or _row_value(proof, "content_ref")
-                or _row_value(proof, "inline_content")
-            )
-            if published != lineage.published_at or not {"holdings", "lineage"}.issubset(paths):
-                continue
-            if grade_value not in {EvidenceGrade.A.value, EvidenceGrade.B.value}:
-                continue
-            if grade_value == EvidenceGrade.B.value and not immutable:
-                continue
-            if not has_content or metadata.get("immutable_content") is not True:
-                continue
-            if grade_value == EvidenceGrade.B.value:
-                native_ref = native_refs_by_id.get(lineage.source_id)
-                if native_ref is None or not _official_immutable_source(native_ref):
-                    continue
-                native_hash = str(native_ref.get("content_hash") or "").lower()
-                native_content_ref = str(native_ref.get("content_ref") or "").strip()
-                proof_hash = str(_row_value(proof, "content_hash") or "").lower()
-                proof_content_ref = str(_row_value(proof, "content_ref") or "").strip()
-                proof_source_url = str(_row_value(proof, "source_url") or "").strip()
-                if (
-                    proof_hash != native_hash
-                    or proof_content_ref != native_content_ref
-                    or proof_source_url != native_content_ref
-                ):
-                    continue
-                expected_binding_hash = canonical_hash(
-                    {
-                        "lineage": lineage.model_dump(mode="json"),
-                        "holdings": [
-                            holding.model_dump(mode="json")
-                            for holding in resolved.holdings
-                        ],
-                    }
-                )
-                if (
-                    metadata.get("normalized_holdings_binding_hash")
-                    != expected_binding_hash
-                ):
-                    continue
-            matching = True
-            break
-        if not matching:
-            errors.append(
-                f"lineage source {lineage.source_id} lacks eligible immutable field evidence"
-            )
+    native_refs = _parse_manifest(query_manifest, resolved, errors)
+    _check_bound_evidence(resolved, evidence, native_refs, errors)
     if errors:
         raise FundHoldingsSemanticError(errors)
     return resolved
 
 
-def _official_immutable_source(source: Mapping[str, Any]) -> bool:
+def _parse_manifest(
+    raw: object, resolved: FundTopHoldingsPayload, errors: list[str],
+) -> dict[str, Mapping[str, Any]]:
+    manifest = dict(raw) if isinstance(raw, Mapping) else {}
+    raw_coverage = manifest.get("coverage")
+    coverage = raw_coverage if isinstance(raw_coverage, Mapping) else {}
+    if coverage.get("selection_rule") != "latest_disclosure_published_by_cutoff":
+        errors.append("query manifest lacks the strict latest-disclosure selection rule")
+    if coverage.get("holding_source") != resolved.holding_source:
+        errors.append("query manifest holding_source does not match payload")
+    raw_selection = manifest.get("selection")
+    selection = raw_selection if isinstance(raw_selection, Mapping) else {}
+    if selection.get("complete") is not True:
+        errors.append("query manifest candidate selection is not complete")
+    if _datetime_value(selection.get("cutoff_at")) != resolved.cutoff_at:
+        errors.append("query manifest selection cutoff does not match payload")
+    selected_ids = {
+        str(value).strip() for value in list(selection.get("selected_source_ids") or [])
+    }
+    if selected_ids != {item.source_id for item in resolved.lineage}:
+        errors.append("query manifest selected sources do not match payload lineage")
+    return {
+        source_id: dict(ref)
+        for ref in list(manifest.get("native_source_refs") or [])
+        if isinstance(ref, Mapping) and (source_id := fund_source_id(ref))
+    }
+
+
+def _check_bound_evidence(
+    resolved: FundTopHoldingsPayload, evidence: Iterable[object],
+    native_refs: Mapping[str, Mapping[str, Any]], errors: list[str],
+) -> None:
+    grouped: dict[str, list[tuple[object, Mapping[str, Any]]]] = {}
+    for proof in evidence:
+        metadata = _evidence_metadata(proof)
+        source_id = str(metadata.get("source_id") or "").strip()
+        if source_id:
+            grouped.setdefault(source_id, []).append((proof, metadata))
+    for lineage in resolved.lineage:
+        proofs = grouped.get(lineage.source_id)
+        if not proofs:
+            errors.append(f"lineage source {lineage.source_id} has no bound evidence")
+        elif not any(
+            _eligible_evidence(proof, metadata, lineage, resolved, native_refs.get(lineage.source_id))
+            for proof, metadata in proofs
+        ):
+            errors.append(
+                f"lineage source {lineage.source_id} lacks eligible immutable field evidence"
+            )
+
+
+def _eligible_evidence(
+    proof: object,
+    metadata: Mapping[str, Any],
+    lineage: FundHoldingsLineage,
+    resolved: FundTopHoldingsPayload,
+    native_ref: Mapping[str, Any] | None,
+) -> bool:
+    paths = {str(path) for path in list(metadata.get("field_paths") or [])}
+    if isinstance(proof, (EvidenceInput, MarketDataEvidence)):
+        grade = proof.grade
+        immutable = proof.immutable_proof
+        published = _datetime_value(proof.published_at)
+        has_content = bool(proof.content_hash or proof.content_ref or proof.inline_content)
+    else:
+        grade = _row_value(proof, "grade")
+        immutable = bool(_row_value(proof, "immutable_proof"))
+        published = _datetime_value(_row_value(proof, "published_at"))
+        has_content = bool(
+            _row_value(proof, "content_hash") or _row_value(proof, "content_ref")
+            or _row_value(proof, "inline_content")
+        )
+    if published != lineage.published_at or not {"holdings", "lineage"}.issubset(paths):
+        return False
+    if not has_content or metadata.get("immutable_content") is not True:
+        return False
+    grade_value = grade.value if isinstance(grade, EvidenceGrade) else str(grade or "")
+    if grade_value == EvidenceGrade.A.value:
+        return True
+    if grade_value != EvidenceGrade.B.value or not immutable or native_ref is None:
+        return False
+    return _matches_disclosure(proof, metadata, lineage, resolved, native_ref)
+
+
+def _matches_disclosure(
+    proof: object,
+    metadata: Mapping[str, Any],
+    lineage: FundHoldingsLineage,
+    resolved: FundTopHoldingsPayload,
+    native_ref: Mapping[str, Any],
+) -> bool:
+    if not official_immutable_source(native_ref):
+        return False
+    native_hash = str(native_ref.get("content_hash") or "").lower()
+    native_ref_url = str(native_ref.get("content_ref") or "").strip()
+    if isinstance(proof, (EvidenceInput, MarketDataEvidence)):
+        content_hash, reference, url = proof.content_hash, proof.content_ref, proof.source_url
+    else:
+        content_hash = _row_value(proof, "content_hash")
+        reference = _row_value(proof, "content_ref")
+        url = _row_value(proof, "source_url")
+    if (
+        str(content_hash or "").lower() != native_hash
+        or str(reference or "").strip() != native_ref_url
+        or str(url or "").strip() != native_ref_url
+    ):
+        return False
+    expected = holdings_binding_hash(
+        lineage, [holding.model_dump(mode="json") for holding in resolved.holdings],
+    )
+    return metadata.get("normalized_holdings_binding_hash") == expected
+
+
+def holdings_binding_hash(
+    lineage: FundHoldingsLineage, holdings: Sequence[Mapping[str, object]],
+) -> str:
+    return canonical_hash({"lineage": lineage.model_dump(mode="json"), "holdings": holdings})
+
+
+def fund_source_id(source: Mapping[str, Any]) -> str:
+    return str(source.get("id") or source.get("uri") or source.get("locator") or "").strip()
+
+
+def official_immutable_source(source: Mapping[str, Any]) -> bool:
     content_hash = str(source.get("content_hash") or "").strip()
     content_ref = str(source.get("content_ref") or "").strip()
-    source_id = str(
-        source.get("id") or source.get("uri") or source.get("locator") or ""
-    ).strip()
+    source_id = fund_source_id(source)
     return bool(
         source.get("immutable_proof") is True
         and re.fullmatch(r"[0-9a-fA-F]{64}", content_hash)
@@ -593,37 +640,26 @@ def _row_value(row: Any, field: str, *, fallback: str | None = None) -> Any:
         if field in row:
             return row.get(field)
         return row.get(fallback) if fallback else None
+    # External row objects may expose only selected columns.
     value = getattr(row, field, None)
     return value if value is not None or fallback is None else getattr(row, fallback, None)
 
 
-def _evidence_metadata(row: Any) -> dict[str, Any]:
-    """Read Pydantic or persisted evidence without hitting SQLAlchemy MetaData.
-
-    Declarative SQLAlchemy models expose a class-level ``metadata`` attribute,
-    while the persisted JSON column is named ``metadata_json``.  Prefer the
-    persisted column when present; ``EvidenceInput`` continues to use its
-    ordinary ``metadata`` mapping.
-    """
-
-    if isinstance(row, Mapping):
+def _evidence_metadata(row: object) -> Mapping[str, Any]:
+    # SQLAlchemy's class-level metadata is unrelated to the stored JSON evidence.
+    value: object
+    if isinstance(row, MarketDataEvidence):
+        value = row.metadata_json
+    elif isinstance(row, EvidenceInput):
+        value = row.metadata
+    elif isinstance(row, Mapping):
         value = row.get("metadata_json", row.get("metadata"))
     else:
+        # An external row object can expose either column convention.
         value = getattr(row, "metadata_json", None)
         if value is None:
             value = getattr(row, "metadata", None)
     return dict(value) if isinstance(value, Mapping) else {}
-
-
-def _date_value(value: Any) -> date | None:
-    if isinstance(value, datetime):
-        return value.date()
-    if isinstance(value, date):
-        return value
-    try:
-        return date.fromisoformat(str(value or "")[:10])
-    except ValueError:
-        return None
 
 
 def _datetime_value(value: Any) -> datetime | None:
@@ -632,15 +668,12 @@ def _datetime_value(value: Any) -> datetime | None:
     else:
         try:
             resolved = datetime.fromisoformat(str(value or "").replace("Z", "+00:00"))
-        except ValueError:
+        except ValueError as exc:
+            # The caller records the publication or cutoff mismatch in the ordered error list.
+            record_runtime_failure("fund.evidence_timestamp", exc)
             return None
-    if resolved.tzinfo is None or resolved.utcoffset() is None:
-        # SQLite drops timezone information from DateTime(timezone=True).
-        # Market-data persistence normalizes timestamps to UTC before writing,
-        # so a naive value read from that boundary represents UTC rather than an
-        # unknowable local time.
-        resolved = resolved.replace(tzinfo=timezone.utc)
-    return require_aware_utc(resolved)
+    # SQLite timestamps are normalized to UTC before the offset is lost.
+    return as_aware_utc(resolved)
 
 
 def payload_as_json(payload: FundTopHoldingsPayload) -> dict[str, Any]:
@@ -659,6 +692,9 @@ __all__ = [
     "FundHoldingsSemanticError",
     "FundTopHolding",
     "FundTopHoldingsPayload",
+    "fund_source_id",
+    "holdings_binding_hash",
+    "official_immutable_source",
     "payload_as_json",
     "validate_fund_top_holdings_ingest",
     "validate_fund_top_holdings_payload",

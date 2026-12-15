@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time
@@ -31,6 +30,9 @@ from research_system.market_data.fund_holdings_contracts import (
     FundHoldingsLineage,
     FundTopHolding,
     FundTopHoldingsPayload,
+    fund_source_id,
+    holdings_binding_hash,
+    official_immutable_source,
     payload_as_json,
     validate_fund_top_holdings_ingest,
 )
@@ -343,7 +345,7 @@ class FundTopHoldingsSnapshotAdapter:
             if ref is None:
                 errors.append(f"required_lineage_source_missing:{source_type}")
                 continue
-            source_id = _source_id(ref)
+            source_id = fund_source_id(ref)
             provider = str(ref.get("provider") or "fund_snapshot_skill").strip()
             if not source_id or not provider:
                 errors.append(f"lineage_source_identity_missing:{source_type}")
@@ -390,7 +392,7 @@ class FundTopHoldingsSnapshotAdapter:
         self, ref: Mapping[str, Any], candidate: Mapping[str, Any], role: _Role, window: _HoldingWindow,
     ) -> tuple[datetime, _TimeBasis] | None:
         explicit = self._source_publication(ref, candidate, role=role)
-        immutable = self._immutable_source(ref)
+        immutable = official_immutable_source(ref)
         first_seen = self._timestamp(
             ref.get("first_seen_at") or ref.get("retrieved_at") or ref.get("observed_at")
         )
@@ -434,7 +436,7 @@ class FundTopHoldingsSnapshotAdapter:
         records = [row.model_dump(mode="json") for row in holdings]
         return [
             _bind_evidence(
-                item, next(ref for ref in provenance.references if _source_id(ref) == item.source_id),
+                item, next(ref for ref in provenance.references if fund_source_id(ref) == item.source_id),
                 document, records, observed_at, grade,
             )
             for item in provenance.lineage
@@ -585,21 +587,6 @@ class FundTopHoldingsSnapshotAdapter:
             values.append(candidate.get("holdings_published_at"))
         return next((parsed for value in values if (parsed := cls._timestamp(value))), None)
 
-    @staticmethod
-    def _immutable_source(source: Mapping[str, Any]) -> bool:
-        content_hash = str(source.get("content_hash") or "").strip()
-        content_ref = str(source.get("content_ref") or "").strip()
-        source_id = _source_id(source)
-        return bool(
-            source.get("immutable_proof") is True
-            and re.fullmatch(r"[0-9a-fA-F]{64}", content_hash)
-            and source_id == content_ref
-            and re.fullmatch(
-                r"https://pdf\.dfcfw\.com/pdf/H2_[A-Za-z0-9_-]+_1\.pdf",
-                content_ref,
-            )
-        )
-
     @classmethod
     def _observed_at(
         cls,
@@ -656,13 +643,8 @@ def _bind_evidence(
     item: FundHoldingsLineage, source: Mapping[str, Any], document: _FundDocument,
     records: Sequence[Mapping[str, object]], observed_at: datetime, grade: EvidenceGrade,
 ) -> EvidenceInput:
-    normalized_holdings_binding_hash = canonical_hash(
-        {
-            "lineage": item.model_dump(mode="json"),
-            "holdings": records,
-        }
-    )
-    native_pdf = FundTopHoldingsSnapshotAdapter._immutable_source(source)
+    normalized_holdings_binding_hash = holdings_binding_hash(item, records)
+    native_pdf = official_immutable_source(source)
     content_hash = (
         str(source.get("content_hash") or "").strip().lower()
         if native_pdf
@@ -703,10 +685,6 @@ def _bind_evidence(
             "normalized_holdings_binding_hash": normalized_holdings_binding_hash,
         },
     )
-
-
-def _source_id(source: Mapping[str, Any]) -> str:
-    return str(source.get("id") or source.get("uri") or source.get("locator") or "").strip()
 
 
 def _parse_target(candidate: Mapping[str, Any]) -> Mapping[str, Any] | None:
