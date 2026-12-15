@@ -55,10 +55,13 @@ class FreezePayload(TypedDict):
     bundles: list[BundleProposal]
 
 
-class FreezeCandidate(FreezeReference, FreezePayload):
+class FreezeDecision(FreezeReference):
+    degraded: bool
+
+
+class FreezeCandidate(FreezeDecision, FreezePayload):
     bundle_count: int
     missing_dimensions: list[str]
-    degraded: bool
     quality: str
 
 
@@ -87,17 +90,19 @@ class FreezeWindow:
         }
         return cls(evaluated_at, cutoffs)
 
+    def cutoff_for(self, symbol: str, as_of: date, local_day: date) -> datetime | None:
+        saved = self.cutoffs.get((symbol, as_of.isoformat()))
+        if saved:
+            return parse_freeze_time(saved, fallback=self.evaluated_at)
+        return self.evaluated_at if as_of == local_day else None
+
     def propose_bundles(self, publisher: BundlePublisher, job: MarketDataCollectionJob) -> list[BundleProposal]:
         bundles: list[BundleProposal] = []
         for symbol in sorted(str(item).strip().upper() for item in (job.symbols_json or [])):
             market, exchange_timezone = market_scope(symbol)
             local_day = self.evaluated_at.astimezone(ZoneInfo(exchange_timezone)).date()
             for as_of in date_range(job.start_date, job.end_date):
-                saved = self.cutoffs.get((symbol, as_of.isoformat()))
-                cutoff_at = (
-                    parse_freeze_time(saved, fallback=self.evaluated_at) if saved
-                    else self.evaluated_at if as_of == local_day else None
-                )
+                cutoff_at = self.cutoff_for(symbol, as_of, local_day)
                 proposal = publisher.propose(
                     symbol=symbol, market=market, as_of_date=as_of,
                     cutoff_at=cutoff_at, exchange_timezone=exchange_timezone, now=self.evaluated_at,
@@ -131,7 +136,7 @@ def blocked_publication(exc: Exception) -> dict[str, object]:
     }
 
 
-def verify_candidate(candidate: FreezeCandidate, proposal_hash: str, acknowledge_degraded: bool) -> None:
+def verify_candidate(candidate: FreezeDecision, proposal_hash: str, acknowledge_degraded: bool) -> None:
     if str(proposal_hash) != candidate["proposal_hash"]:
         raise CollectionJobError(
             "collection_freeze_proposal_changed", "冻结候选已变化，请刷新任务并重新确认", status_code=409,

@@ -8,7 +8,10 @@ from unittest.mock import patch
 import pytest
 from sqlalchemy import delete, select, update
 
-from research_system.market_data import fund_collection_jobs
+from research_system.market_data import (
+    fund_collection_jobs,
+    fund_collection_publication,
+)
 from research_system.market_data.bundles import BundlePublisher
 from research_system.market_data.collection import (
     CollectionJobError,
@@ -1666,10 +1669,10 @@ def test_fund_freeze_scope_locks_ignore_opposite_holding_order() -> None:
         for symbol in ("600002.SH", "600001.SH")
     ]
 
-    forward = FundHoldingCollectionCoordinator._publication_lock_scopes(
+    forward = fund_collection_publication.publication_lock_scopes(
         {"bundles": [parent, *holdings]}
     )
-    reverse = FundHoldingCollectionCoordinator._publication_lock_scopes(
+    reverse = fund_collection_publication.publication_lock_scopes(
         {"bundles": [parent, *reversed(holdings)]}
     )
 
@@ -1767,8 +1770,8 @@ def test_stale_confirmation_persists_refreshed_candidate_for_next_attempt(
 
     with (
         patch.object(
-            coordinator,
-            "_publication_candidate",
+            coordinator.publication,
+            "propose_candidate",
             return_value=new_candidate,
         ),
         pytest.raises(CollectionJobError) as captured,
