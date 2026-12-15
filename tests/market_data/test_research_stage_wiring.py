@@ -32,7 +32,7 @@ def stage(tmp_path, monkeypatch):
         start_date=today, end_date=today, dimensions=["3_macro"],
         include_research_archive=True, submit=False,
     )
-    monkeypatch.setattr(coordinator, "_fence_collection_worker", lambda *args, **kw: True)
+    monkeypatch.setattr(coordinator.leases, "fence_collection_worker", lambda *args, **kw: True)
     clock = [10.0]
     monkeypatch.setattr(collection, "monotonic", lambda: clock[0])
     calls = []
@@ -89,8 +89,8 @@ def test_research_stage_times_are_independent_but_budget_is_shared(stage, monkey
 
     monkeypatch.setattr(collection, "datetime", FakeDateTime)
     if recovery:
-        monkeypatch.setattr(coordinator, "_fence_agent_worker", lambda *a, **kw: True)
-        monkeypatch.setattr(coordinator, "_fence_collection_worker", Mock(side_effect=AssertionError("wrong lease")))
+        monkeypatch.setattr(coordinator.leases, "fence_agent_worker", lambda *a, **kw: True)
+        monkeypatch.setattr(coordinator.leases, "fence_collection_worker", Mock(side_effect=AssertionError("wrong lease")))
 
     def auxiliary(*args, **kwargs):
         calls.append(("auxiliary", kwargs))
@@ -157,8 +157,8 @@ def test_settlement_keeps_independent_research_stage_results():
 def test_explicit_agent_recovery_uses_its_own_fence_and_same_three_stages(stage, monkeypatch):
     coordinator, job, _provider, _source, _clock, calls = stage
     collection_fence = Mock(side_effect=AssertionError("recovery does not own collection lease"))
-    monkeypatch.setattr(coordinator, "_fence_collection_worker", collection_fence)
-    monkeypatch.setattr(coordinator, "_fence_agent_worker", lambda *args, **kwargs: True)
+    monkeypatch.setattr(coordinator.leases, "fence_collection_worker", collection_fence)
+    monkeypatch.setattr(coordinator.leases, "fence_agent_worker", lambda *args, **kwargs: True)
     result = coordinator._run_research_archive_stage(
         job["id"], worker_id="agent", cancellation=SimpleNamespace(is_set=lambda: False),
         recovery=True,
@@ -174,7 +174,7 @@ def test_explicit_agent_recovery_uses_its_own_fence_and_same_three_stages(stage,
 @pytest.mark.parametrize("cancelled,lost", [(True, False), (False, True)])
 def test_recovery_cancel_or_lost_lease_cannot_start_research(stage, monkeypatch, cancelled, lost):
     coordinator, job, *_rest, calls = stage
-    monkeypatch.setattr(coordinator, "_fence_agent_worker", lambda *args, **kwargs: not lost)
+    monkeypatch.setattr(coordinator.leases, "fence_agent_worker", lambda *args, **kwargs: not lost)
     result = coordinator._run_research_archive_stage(
         job["id"], worker_id="agent", cancellation=SimpleNamespace(is_set=lambda: cancelled),
         recovery=True,

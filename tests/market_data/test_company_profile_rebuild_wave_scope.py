@@ -186,7 +186,7 @@ def test_loaded_sqlite_job_fence_uses_sql_lease_conditions_without_python_date_c
         loaded = session.get(MarketDataCollectionJob, state["job_id"])
         assert loaded.lease_until.tzinfo is None  # Actual SQLite ORM shape.
         before = (loaded.updated_at, loaded.lease_until, loaded.lease_owner, loaded.status, loaded.cancel_requested)
-        assert coordinator._fence_collection_worker(session, state["job_id"], "worker",
+        assert coordinator.leases.fence_collection_worker(session, state["job_id"], "worker",
             allow_cancel_requested=allow_cancel) is expected
         session.refresh(loaded)
         assert (loaded.updated_at, loaded.lease_until, loaded.lease_owner, loaded.status, loaded.cancel_requested) == before

@@ -151,7 +151,7 @@ def test_explicit_basic_and_legacy_whole_job_call_still_allow_profile_revision(c
 def test_collection_stage_passes_its_fixed_authority_to_research_for_both_owners(stage, monkeypatch, recovery):
     coordinator, job, _provider, _source, _clock, calls = stage
     if recovery:
-        monkeypatch.setattr(coordinator, "_fence_agent_worker", lambda *args, **kwargs: True)
+        monkeypatch.setattr(coordinator.leases, "fence_agent_worker", lambda *args, **kwargs: True)
     task_ids = tuple(row["id"] for row in job["tasks"])
     coordinator._run_research_archive_stage(job["id"], worker_id="worker", cancellation=Event(),
         recovery=recovery, task_ids=task_ids)

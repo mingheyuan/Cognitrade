@@ -1554,7 +1554,7 @@ class CollectionCoordinatorTests(unittest.TestCase):
             task.lease_until = original_until
 
         self.assertTrue(
-            self.coordinator._renew_collection_lease(job["id"], "current-worker")
+            self.coordinator.leases.renew_collection_lease(job["id"], "current-worker")
         )
         with self.database.session() as session:
             row = session.get(MarketDataCollectionJob, job["id"])
@@ -1571,7 +1571,7 @@ class CollectionCoordinatorTests(unittest.TestCase):
             task.lease_owner = "replacement-worker"
 
         self.assertFalse(
-            self.coordinator._renew_collection_lease(job["id"], "current-worker")
+            self.coordinator.leases.renew_collection_lease(job["id"], "current-worker")
         )
 
     def test_heartbeat_thread_renews_and_signals_owner_loss(self) -> None:
@@ -1584,16 +1584,16 @@ class CollectionCoordinatorTests(unittest.TestCase):
 
         with (
             patch(
-                "research_system.market_data.collection."
+                "research_system.market_data.collection_leases."
                 "COLLECTION_LEASE_HEARTBEAT_SECONDS",
                 0.001,
             ),
             patch.object(
-                self.coordinator,
-                "_renew_collection_lease",
+                self.coordinator.leases,
+                "renew_collection_lease",
                 side_effect=renew_current_owner,
             ),
-            self.coordinator._lease_heartbeat(
+            self.coordinator.leases.lease_heartbeat(
                 "job",
                 "worker",
                 recovery=False,
@@ -1605,16 +1605,16 @@ class CollectionCoordinatorTests(unittest.TestCase):
 
         with (
             patch(
-                "research_system.market_data.collection."
+                "research_system.market_data.collection_leases."
                 "COLLECTION_LEASE_HEARTBEAT_SECONDS",
                 0.001,
             ),
             patch.object(
-                self.coordinator,
-                "_renew_agent_recovery_lease",
+                self.coordinator.leases,
+                "renew_agent_recovery_lease",
                 return_value=False,
             ) as renew_agent,
-            self.coordinator._lease_heartbeat(
+            self.coordinator.leases.lease_heartbeat(
                 "job",
                 "agent",
                 recovery=True,
@@ -1626,16 +1626,16 @@ class CollectionCoordinatorTests(unittest.TestCase):
 
         with (
             patch(
-                "research_system.market_data.collection."
+                "research_system.market_data.collection_leases."
                 "COLLECTION_LEASE_HEARTBEAT_SECONDS",
                 0.001,
             ),
             patch.object(
-                self.coordinator,
-                "_renew_collection_lease",
+                self.coordinator.leases,
+                "renew_collection_lease",
                 side_effect=RuntimeError("database unavailable"),
             ),
-            self.coordinator._lease_heartbeat(
+            self.coordinator.leases.lease_heartbeat(
                 "job",
                 "worker",
                 recovery=False,
@@ -1700,7 +1700,7 @@ class CollectionCoordinatorTests(unittest.TestCase):
         coordinator = MarketDataCollectionCoordinator(
             self.database, collector=blocking_collector
         )
-        heartbeat = coordinator._heartbeat_lease
+        heartbeat = coordinator.leases.heartbeat_lease
 
         def expire_while_provider_is_running(job_id, worker_id, stop, signals, *, recovery, lease_deadline):
             # Exercise loss during a provider call, not whether DB setup happens
@@ -1729,15 +1729,15 @@ class CollectionCoordinatorTests(unittest.TestCase):
         )
 
         with (
-            patch.object(coordinator, "_heartbeat_lease", side_effect=expire_while_provider_is_running),
+            patch.object(coordinator.leases, "heartbeat_lease", side_effect=expire_while_provider_is_running),
             patch(
-                "research_system.market_data.collection."
+                "research_system.market_data.collection_leases."
                 "COLLECTION_LEASE_HEARTBEAT_SECONDS",
                 0.005,
             ),
             patch.object(
-                coordinator,
-                "_renew_collection_lease",
+                coordinator.leases,
+                "renew_collection_lease",
                 side_effect=RuntimeError("database unavailable"),
             ),
             ThreadPoolExecutor(max_workers=1) as executor,
@@ -1788,7 +1788,7 @@ class CollectionCoordinatorTests(unittest.TestCase):
             task.lease_until = expired
 
         self.assertFalse(
-            self.coordinator._renew_collection_lease(job["id"], "expired-worker")
+            self.coordinator.leases.renew_collection_lease(job["id"], "expired-worker")
         )
         self.coordinator._finish_job(job["id"], worker_id="expired-worker")
         self.coordinator._fail_job(
@@ -1809,7 +1809,7 @@ class CollectionCoordinatorTests(unittest.TestCase):
             }
             row.checkpoint_json = checkpoint
         self.assertFalse(
-            self.coordinator._renew_agent_recovery_lease(job["id"], "expired-agent")
+            self.coordinator.leases.renew_agent_recovery_lease(job["id"], "expired-agent")
         )
         self.coordinator._fail_agent_recovery(
             job["id"], "expired", worker_id="expired-agent"
@@ -2065,7 +2065,7 @@ class CollectionCoordinatorTests(unittest.TestCase):
             row.checkpoint_json = checkpoint
 
         self.assertTrue(
-            coordinator._renew_agent_recovery_lease(job["id"], "current-agent")
+            coordinator.leases.renew_agent_recovery_lease(job["id"], "current-agent")
         )
         renewed = coordinator.get_job(job["id"], tenant_id="tenant", user_id="user")[
             "agent_recovery"
@@ -2119,7 +2119,7 @@ class CollectionCoordinatorTests(unittest.TestCase):
         self.assertEqual(persisted["status"], "running")
         self.assertEqual(persisted["lease_owner"], "replacement-agent")
         self.assertFalse(
-            coordinator._renew_agent_recovery_lease(job["id"], "current-agent")
+            coordinator.leases.renew_agent_recovery_lease(job["id"], "current-agent")
         )
 
     def test_delayed_cancelled_future_cannot_cancel_new_agent_owner(self) -> None:

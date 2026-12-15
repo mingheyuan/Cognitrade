@@ -2,21 +2,20 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
-from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta, timezone
 from enum import StrEnum
-from threading import Event, Lock, RLock, Thread
+from threading import Event, Lock, RLock
 from time import monotonic
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from pydantic import JsonValue
 from sqlalchemy import func, select, update
-from sqlalchemy.exc import OperationalError, SQLAlchemyError
+from sqlalchemy.exc import OperationalError
 
 from research_system.contracts.collection_jobs import (
     CollectionJobProgress,
@@ -25,6 +24,7 @@ from research_system.contracts.collection_jobs import (
     ProviderProgress,
 )
 from research_system.market_data import (
+    collection_leases,
     collection_queries,
     collection_store,
     collection_tasks,
@@ -114,10 +114,8 @@ DEFAULT_COLLECTION_CONCURRENCY = collection_store.DEFAULT_COLLECTION_CONCURRENCY
 MIN_COLLECTION_CONCURRENCY = collection_queries.MIN_COLLECTION_CONCURRENCY
 MAX_COLLECTION_CONCURRENCY = collection_queries.MAX_COLLECTION_CONCURRENCY
 TERMINAL_COLLECTION_STATUSES = collection_queries.TERMINAL_COLLECTION_STATUSES
-# Long provider calls keep ownership alive through a dedicated heartbeat. A
-# short lease bounds how long a crashed process can leave a task looking active.
-COLLECTION_LEASE_DURATION = timedelta(minutes=3)
-COLLECTION_LEASE_HEARTBEAT_SECONDS = 10.0
+COLLECTION_LEASE_DURATION = collection_leases.COLLECTION_LEASE_DURATION
+COLLECTION_LEASE_HEARTBEAT_SECONDS = collection_leases.COLLECTION_LEASE_HEARTBEAT_SECONDS
 UZI_BASIC_DEPENDENT_SNAPSHOT_TYPES = frozenset(
     {"macro", "industry", "futures", "policy"}
 )
@@ -131,14 +129,6 @@ class _CancellationView:
 
     def is_set(self) -> bool:
         return any(event.is_set() for event in self._events)
-
-
-class _LeaseSignals:
-    """Keep durable cancellation distinct from ownership/lease loss."""
-
-    def __init__(self) -> None:
-        self.lost = Event()
-        self.cancel_requested = Event()
 
 
 class CollectionPhase(StrEnum):
@@ -687,6 +677,7 @@ class MarketDataCollectionCoordinator:
     ) -> None:
         self.database = database
         self.store = collection_store.CollectionStore(database)
+        self.leases = collection_leases.CollectionLeases(database)
         self.collector = collector
         self.registry = registry
         self.settings = settings
@@ -890,7 +881,7 @@ class MarketDataCollectionCoordinator:
                     continue
                 if (
                     job.status == CollectionStatus.RUNNING.value
-                    and not self._lease_expired(job.lease_until, now=now)
+                    and not collection_leases.lease_expired(job.lease_until, now=now)
                 ):
                     # Another worker still owns an unexpired durable lease.
                     # Startup must not create a duplicate provider wave.
@@ -1052,7 +1043,7 @@ class MarketDataCollectionCoordinator:
                         == "published"
                     ):
                         continue
-                    if status == "running" and not self._lease_expired(
+                    if status == "running" and not collection_leases.lease_expired(
                         recovery.get("lease_until"), now=now
                     ):
                         continue
@@ -1571,191 +1562,6 @@ class MarketDataCollectionCoordinator:
             ):
                 self._cancellations.pop(job_id, None)
 
-    @contextmanager
-    def _lease_heartbeat(
-        self,
-        job_id: str,
-        worker_id: str,
-        *,
-        recovery: bool,
-        lease_deadline: datetime,
-    ) -> Iterator[_LeaseSignals]:
-        """Renew one durable worker lease until the guarded operation exits."""
-
-        stop = Event()
-        signals = _LeaseSignals()
-        heartbeat = Thread(
-            target=self._heartbeat_lease,
-            args=(job_id, worker_id, stop, signals),
-            kwargs={"recovery": recovery, "lease_deadline": lease_deadline},
-            name=f"market-data-lease-{job_id}",
-            daemon=True,
-        )
-        heartbeat.start()
-        try:
-            yield signals
-        finally:
-            stop.set()
-            heartbeat.join(timeout=1.0)
-
-    def _heartbeat_lease(
-        self,
-        job_id: str,
-        worker_id: str,
-        stop: Event,
-        signals: _LeaseSignals,
-        *,
-        recovery: bool,
-        lease_deadline: datetime,
-    ) -> None:
-        renew = (
-            self._renew_agent_recovery_lease
-            if recovery
-            else self._renew_collection_lease
-        )
-        deadline = self._aware_datetime(lease_deadline, fallback=None)
-        while True:
-            remaining = max(
-                0.0, (deadline - datetime.now(timezone.utc)).total_seconds()
-            )
-            if remaining <= 0:
-                signals.lost.set()
-                return
-            if stop.wait(min(COLLECTION_LEASE_HEARTBEAT_SECONDS, remaining)):
-                return
-            try:
-                if renew(job_id, worker_id):
-                    deadline = datetime.now(timezone.utc) + COLLECTION_LEASE_DURATION
-                    continue
-            except (SQLAlchemyError, OSError, RuntimeError) as exc:  # Keep the existing lease deadline on transient database failure.
-                record_runtime_failure("market.renew_lease", exc)
-                if datetime.now(timezone.utc) >= deadline:
-                    signals.lost.set()
-                    return
-                continue
-            try:
-                cancelled = self._durable_worker_cancel_requested(
-                    job_id, worker_id, recovery=recovery
-                )
-            except (SQLAlchemyError, OSError, RuntimeError) as exc:  # A failed cancellation read still loses the write lease.
-                record_runtime_failure("market.cancel_check", exc)
-                cancelled = False
-            if cancelled:
-                signals.cancel_requested.set()
-            else:
-                signals.lost.set()
-            return
-
-    def _durable_worker_cancel_requested(
-        self, job_id: str, worker_id: str, *, recovery: bool
-    ) -> bool:
-        with self.database.session() as session:
-            job = session.get(MarketDataCollectionJob, job_id)
-            if job is None:
-                return False
-            if not recovery:
-                return bool(job.cancel_requested or job.status == "cancelled")
-            stage = dict(dict(job.checkpoint_json or {}).get("agent_recovery") or {})
-            return bool(
-                job.cancel_requested
-                or stage.get("status") in {"cancelling", "cancelled"}
-                and stage.get("lease_owner") in {None, worker_id}
-            )
-
-    def _renew_collection_lease(self, job_id: str, worker_id: str) -> bool:
-        now = datetime.now(timezone.utc)
-        lease_until = now + COLLECTION_LEASE_DURATION
-        with self.database.session() as session:
-            renewed = session.execute(
-                update(MarketDataCollectionJob)
-                .where(
-                    MarketDataCollectionJob.id == job_id,
-                    MarketDataCollectionJob.job_type.in_(EQUITY_COLLECTION_JOB_TYPES),
-                    MarketDataCollectionJob.status == CollectionStatus.RUNNING.value,
-                    MarketDataCollectionJob.lease_owner == worker_id,
-                    MarketDataCollectionJob.lease_until.is_not(None),
-                    MarketDataCollectionJob.lease_until > now,
-                    MarketDataCollectionJob.cancel_requested.is_(False),
-                )
-                .values(updated_at=now, lease_until=lease_until)
-            )
-            if renewed.rowcount != 1:
-                return False
-            session.execute(
-                update(MarketDataCollectionTask)
-                .where(
-                    MarketDataCollectionTask.job_id == job_id,
-                    MarketDataCollectionTask.status == CollectionStatus.RUNNING.value,
-                    MarketDataCollectionTask.lease_owner == worker_id,
-                )
-                .values(updated_at=now, lease_until=lease_until)
-            )
-            return True
-
-    def _renew_agent_recovery_lease(self, job_id: str, worker_id: str) -> bool:
-        now = datetime.now(timezone.utc)
-        with self.database.session() as session:
-            job = collection_store.lock_equity_job(session, job_id)
-            if job is None:
-                return False
-            checkpoint = dict(job.checkpoint_json or {})
-            recovery = dict(checkpoint.get("agent_recovery") or {})
-            if (
-                recovery.get("status") != "running"
-                or recovery.get("lease_owner") != worker_id
-                or self._lease_expired(recovery.get("lease_until"), now=now)
-                or job.cancel_requested
-            ):
-                return False
-            recovery["lease_until"] = iso(now + COLLECTION_LEASE_DURATION)
-            checkpoint["agent_recovery"] = recovery
-            job.checkpoint_json = checkpoint
-            job.updated_at = now
-            return True
-
-    @staticmethod
-    def _fence_collection_worker(
-        session,
-        job_id: str,
-        worker_id: str,
-        *,
-        allow_cancel_requested: bool = False,
-    ) -> bool:
-        now = datetime.now(timezone.utc)
-        conditions = [
-            MarketDataCollectionJob.id == job_id,
-            MarketDataCollectionJob.job_type.in_(EQUITY_COLLECTION_JOB_TYPES),
-            MarketDataCollectionJob.status == CollectionStatus.RUNNING.value,
-            MarketDataCollectionJob.lease_owner == worker_id,
-            MarketDataCollectionJob.lease_until.is_not(None),
-            MarketDataCollectionJob.lease_until > now,
-        ]
-        if not allow_cancel_requested:
-            conditions.append(MarketDataCollectionJob.cancel_requested.is_(False))
-        owned = session.execute(
-            update(MarketDataCollectionJob)
-            .where(*conditions)
-            .values(updated_at=MarketDataCollectionJob.updated_at)
-            # SQL owns the lease comparison, including when SQLite loaded a
-            # naive datetime into this session during an earlier fence check.
-            .execution_options(synchronize_session=False)
-        )
-        return owned.rowcount == 1
-
-    @classmethod
-    def _fence_agent_worker(cls, session, job_id: str, worker_id: str) -> bool:
-        job = collection_store.lock_equity_job(session, job_id)
-        if job is None:
-            return False
-        recovery = dict(dict(job.checkpoint_json or {}).get("agent_recovery") or {})
-        return (
-            recovery.get("lease_owner") == worker_id
-            and recovery.get("status") in {"running", "cancelling"}
-            and not cls._lease_expired(
-                recovery.get("lease_until"), now=datetime.now(timezone.utc)
-            )
-        )
-
     def list_jobs(
         self,
         *,
@@ -1856,7 +1662,7 @@ class MarketDataCollectionCoordinator:
                 job.checkpoint_json = checkpoint
                 job.updated_at = started_at
 
-            with self._lease_heartbeat(
+            with self.leases.lease_heartbeat(
                 job_id,
                 worker_id,
                 recovery=True,
@@ -1890,7 +1696,7 @@ class MarketDataCollectionCoordinator:
             cancelled = False
             with self._lock:
                 with self.database.session() as session:
-                    if not self._fence_agent_worker(session, job_id, worker_id):
+                    if not self.leases.fence_agent_worker(session, job_id, worker_id):
                         return
                     job = session.get(MarketDataCollectionJob, job_id)
                     if job is None:
@@ -1994,7 +1800,7 @@ class MarketDataCollectionCoordinator:
     ) -> None:
         now = datetime.now(timezone.utc)
         with self._lock, self.database.session() as session:
-            if worker_id is not None and not self._fence_agent_worker(
+            if worker_id is not None and not self.leases.fence_agent_worker(
                 session, job_id, worker_id
             ):
                 return
@@ -2044,7 +1850,7 @@ class MarketDataCollectionCoordinator:
     ) -> None:
         now = datetime.now(timezone.utc)
         with self._lock, self.database.session() as session:
-            if worker_id is not None and not self._fence_agent_worker(
+            if worker_id is not None and not self.leases.fence_agent_worker(
                 session, job_id, worker_id
             ):
                 return
@@ -2074,14 +1880,14 @@ class MarketDataCollectionCoordinator:
     @trace_collection
     def _run_job(self, job_id: str, cancellation: Event) -> None:
         worker_id = f"market-data:{generate_ulid()}"
-        signals: _LeaseSignals | None = None
+        signals: collection_leases.LeaseSignals | None = None
         try:
             claim = claim_collection(self.database, job_id, worker_id)
             if isinstance(claim, CollectionPhase):
                 if claim is CollectionPhase.CANCELLED:
                     self._finish_job(job_id, cancelled=True)
                 return
-            with self._lease_heartbeat(
+            with self.leases.lease_heartbeat(
                 job_id, worker_id, recovery=False, lease_deadline=claim.lease_deadline,
             ) as signals:
                 cancelled = _CancellationView(cancellation, signals.lost, signals.cancel_requested)
@@ -2125,7 +1931,7 @@ class MarketDataCollectionCoordinator:
 
     def _checkpoint_source_settlement(self, job_id: str, *, worker_id: str) -> bool:
         with self.database.session() as session:
-            if not self._fence_collection_worker(
+            if not self.leases.fence_collection_worker(
                 session, job_id, worker_id, allow_cancel_requested=True,
             ):
                 return False
@@ -2144,8 +1950,8 @@ class MarketDataCollectionCoordinator:
         task_ids = tuple(task_ids)
         def owns_worker(session):
             return (
-                self._fence_agent_worker(session, job_id, worker_id)
-                if recovery else self._fence_collection_worker(
+                self.leases.fence_agent_worker(session, job_id, worker_id)
+                if recovery else self.leases.fence_collection_worker(
                     session, job_id, worker_id, allow_cancel_requested=True,
                 )
             )
@@ -2331,7 +2137,7 @@ class MarketDataCollectionCoordinator:
         worker_id: str,
     ) -> None:
         with self.database.session() as session:
-            if not self._fence_collection_worker(session, spec["job_id"], worker_id):
+            if not self.leases.fence_collection_worker(session, spec["job_id"], worker_id):
                 return
             task = session.get(MarketDataCollectionTask, spec["id"])
             if (
@@ -2416,7 +2222,7 @@ class MarketDataCollectionCoordinator:
         worker_id: str | None = None,
     ) -> CollectionPhase:
         with self.database.session() as session:
-            if worker_id is not None and not self._fence_collection_worker(
+            if worker_id is not None and not self.leases.fence_collection_worker(
                 session,
                 job_id,
                 worker_id,
@@ -2501,7 +2307,7 @@ class MarketDataCollectionCoordinator:
         with self.database.session() as session:
             if worker_id is not None and (
                 job_id is None
-                or not self._fence_collection_worker(
+                or not self.leases.fence_collection_worker(
                     session,
                     job_id,
                     worker_id,
@@ -2541,7 +2347,7 @@ class MarketDataCollectionCoordinator:
         with self.database.session() as session:
             if worker_id is not None and (
                 job_id is None
-                or not self._fence_collection_worker(session, job_id, worker_id)
+                or not self.leases.fence_collection_worker(session, job_id, worker_id)
             ):
                 return
             task = session.get(MarketDataCollectionTask, task_id)
@@ -2610,7 +2416,7 @@ class MarketDataCollectionCoordinator:
             exc, stage="worker"
         )
         with self.database.session() as session:
-            if worker_id is not None and not self._fence_collection_worker(
+            if worker_id is not None and not self.leases.fence_collection_worker(
                 session,
                 job_id,
                 worker_id,
@@ -2714,7 +2520,7 @@ class MarketDataCollectionCoordinator:
             updated_at=iso(now),
         )
         with self.database.session() as session:
-            if not self._fence_collection_worker(session, job_id, worker_id):
+            if not self.leases.fence_collection_worker(session, job_id, worker_id):
                 return
             job = session.get(MarketDataCollectionJob, job_id)
             if job is None:
@@ -3000,22 +2806,6 @@ class MarketDataCollectionCoordinator:
         if resolved.tzinfo is None:
             resolved = resolved.replace(tzinfo=timezone.utc)
         return resolved.astimezone(timezone.utc)
-
-    @staticmethod
-    def _lease_expired(value: Any, *, now: datetime) -> bool:
-        if value is None:
-            return True
-        resolved = value
-        if isinstance(resolved, str):
-            try:
-                resolved = datetime.fromisoformat(resolved.replace("Z", "+00:00"))
-            except ValueError:
-                return True
-        if not isinstance(resolved, datetime):
-            return True
-        if resolved.tzinfo is None:
-            resolved = resolved.replace(tzinfo=timezone.utc)
-        return resolved.astimezone(timezone.utc) <= now.astimezone(timezone.utc)
 
     @staticmethod
     def _local_today(exchange_timezone: str) -> date:

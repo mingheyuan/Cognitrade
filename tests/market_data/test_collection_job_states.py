@@ -98,7 +98,7 @@ def test_failed_settlement_stops_before_archiving(coordinator: MarketDataCollect
 
 def test_lost_lease_cannot_publish_after_archive(coordinator: MarketDataCollectionCoordinator) -> None:
     key = queue_job(coordinator)
-    heartbeat = coordinator._lease_heartbeat
+    heartbeat = coordinator.leases.lease_heartbeat
 
     @contextmanager
     def lose_at_exit(
@@ -109,7 +109,7 @@ def test_lost_lease_cannot_publish_after_archive(coordinator: MarketDataCollecti
             signals.lost.set()
 
     with (
-        patch.object(coordinator, "_lease_heartbeat", lose_at_exit),
+        patch.object(coordinator.leases, "lease_heartbeat", lose_at_exit),
         patch.object(coordinator, "_run_research_archive_stage") as archive,
         patch.object(coordinator, "_finish_job") as finish,
     ):
