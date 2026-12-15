@@ -22,6 +22,7 @@ from domain_packs.finance_ashare.reporting import (
     render_uzi_native_html,
     render_uzi_native_pdf,
 )
+from research_system.common.timeutil import utc_now_iso
 from research_system.market_data.report_inputs import (
     ReportInputError,
     bundle_hashes_for_symbols,
@@ -37,8 +38,6 @@ from research_system.runtime.presentation.display import (
 from research_system.runtime.storage.jsonl import append_jsonl, read_json, write_json
 from research_system.schemas.artifacts import ArtifactProducer, ArtifactRecord
 from research_system.schemas.protocol import RequestEnvelope
-
-from research_system.common.timeutil import utc_now_iso
 
 _BATCH_FILE = "fund_holding_batch.json"
 _TERMINAL_ITEM_STATUSES = {
@@ -1102,7 +1101,9 @@ class FundHoldingReportService:
         return {key: pins[key] for key in (*deployed, "research_profile") if key in pins}
 
     def _holding_input_preflight(self, state: dict[str, Any], symbol: str) -> dict[str, Any] | None:
-        from research_system.market_data.research_readiness import report_start_preflight
+        from research_system.market_data.research_readiness import (
+            report_start_preflight,
+        )
 
         manifest = self._manifest_for_state(state)
         if not isinstance(manifest, dict):

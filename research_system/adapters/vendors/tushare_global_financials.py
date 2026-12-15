@@ -10,10 +10,9 @@ from copy import deepcopy
 from datetime import date
 
 from research_system.common.numbers import to_float
+from research_system.common.timeutil import parse_date_prefix_iso
 
 from .tushare_client import create_tushare_client
-
-from research_system.common.timeutil import parse_date_prefix_iso
 
 
 def merge_annual_facts(primary, secondary, *, provider):
