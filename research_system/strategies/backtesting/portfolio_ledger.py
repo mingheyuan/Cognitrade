@@ -66,7 +66,7 @@ def run_exchange_single_asset(
             total_fees += fees.total
             turnover += gross
             trades.append(
-                _trade_payload(
+                trade_payload(
                     instrument=instrument,
                     day=day,
                     side=side,
@@ -88,7 +88,7 @@ def run_exchange_single_asset(
                 "market_value": round(quantity * float(bar["close"]), 6),
             }
         )
-    return _result(
+    return summarize_ledger(
         initial_cash=initial_cash,
         curve=curve,
         trades=trades,
@@ -162,7 +162,7 @@ def run_otc_single_asset(
             total_fees += fees.total
             turnover += gross
             trades.append(
-                _trade_payload(
+                trade_payload(
                     instrument=instrument,
                     day=day,
                     side=str(order["side"]),
@@ -333,7 +333,7 @@ def run_otc_single_asset(
                 }
             )
         curve.append(curve_row)
-    return _result(
+    return summarize_ledger(
         initial_cash=initial_cash,
         curve=curve,
         trades=trades,
@@ -509,7 +509,7 @@ def run_holdings_portfolio(
                     reason="forced_or_rebalance_exit" if symbol in forced_sell else "target_weight_rebalance",
                 )
                 trades.append(
-                    _trade_payload(
+                    trade_payload(
                         instrument=instruments[symbol],
                         day=day,
                         side="sell",
@@ -546,7 +546,7 @@ def run_holdings_portfolio(
                     reason="technical_entry_or_rebalance",
                 )
                 trades.append(
-                    _trade_payload(
+                    trade_payload(
                         instrument=instruments[symbol],
                         day=day,
                         side="buy",
@@ -577,7 +577,7 @@ def run_holdings_portfolio(
                 pending_events[symbol] = event
         previous_report_id = report_id
         previous_fund_state = fund_state
-    return _result(
+    return summarize_ledger(
         initial_cash=initial_cash,
         curve=curve,
         trades=trades,
@@ -617,7 +617,7 @@ def _portfolio_event(
     }
 
 
-def _trade_payload(
+def trade_payload(
     *,
     instrument: TradableInstrument,
     day: date,
@@ -657,7 +657,7 @@ def _trade_payload(
     return payload
 
 
-def _result(
+def summarize_ledger(
     *,
     initial_cash: float,
     curve: list[dict[str, Any]],
@@ -700,7 +700,7 @@ def _result(
     }
 
 
-def _require_as_of_date(row: dict[str, Any], source: str) -> str:
+def require_as_of_date(row: dict[str, Any], source: str) -> str:
     value = row.get("as_of_date")
     if not value:
         raise ValueError(f"{source} missing required as_of_date")
@@ -711,7 +711,7 @@ def _latest_signal(rows: list[dict[str, Any]], day: str) -> dict[str, Any] | Non
     latest = max(
         (row for row in rows if str(row["effective_from"]) <= day),
         key=lambda row: (
-            _require_as_of_date(row, "signal/report"),
+            require_as_of_date(row, "signal/report"),
             int(row.get("revision") or 0),
             str(row["effective_from"]),
         ),
@@ -728,7 +728,7 @@ def _latest_effective(rows: list[dict[str, Any]], day: str) -> dict[str, Any] | 
     return max(
         (row for row in rows if str(row["effective_date"]) <= day),
         key=lambda row: (
-            _require_as_of_date(row, "signal/report"),
+            require_as_of_date(row, "signal/report"),
             int(row.get("revision") or 0),
             str(row["effective_date"]),
         ),

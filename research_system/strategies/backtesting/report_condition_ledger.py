@@ -12,9 +12,9 @@ from research_system.contracts.execution_plan import ExecutionPlan
 from research_system.strategies.backtesting.adapters import ExchangeExecutionAdapter
 from research_system.strategies.backtesting.instruments import TradableInstrument
 from research_system.strategies.backtesting.portfolio_ledger import (
-    _require_as_of_date,
-    _result,
-    _trade_payload,
+    require_as_of_date,
+    summarize_ledger,
+    trade_payload,
 )
 from research_system.strategies.errors import StrategyDomainError
 from research_system.strategies.trading_calendar import trading_dates
@@ -34,7 +34,7 @@ def _latest(rows: list[dict[str, Any]], day: str) -> dict[str, Any] | None:
     return max(
         (row for row in rows if str(row["effective_from"]) <= day),
         key=lambda row: (
-            _require_as_of_date(row, "report_condition_signal"),
+            require_as_of_date(row, "report_condition_signal"),
             int(row.get("revision") or 0),
             str(row["effective_from"]),
         ),
@@ -323,7 +323,7 @@ def run_report_conditions(
                 closed_today.add(symbol)
             fees_total += fees.total
             turnover += gross
-            trade = _trade_payload(
+            trade = trade_payload(
                 instrument=instruments[symbol],
                 day=day,
                 side=side,
@@ -449,7 +449,7 @@ def run_report_conditions(
             fees_total += fees.total
             turnover += gross
             order_date = str(signal.get("as_of_date") or signal["effective_from"])
-            trade = _trade_payload(
+            trade = trade_payload(
                 instrument=instruments[symbol],
                 day=day,
                 side="buy",
@@ -660,7 +660,7 @@ def run_report_conditions(
                         reason="entry_condition_met",
                         budget=pending[symbol]["budget"],
                     )
-    result = _result(
+    result = summarize_ledger(
         initial_cash=initial_cash,
         curve=curve,
         trades=trades,
