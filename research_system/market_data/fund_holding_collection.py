@@ -31,6 +31,7 @@ from research_system.market_data.collection import (
     iso,
     market_scope,
 )
+from research_system.market_data.collection_reuse import profile_dependencies_pending
 from research_system.market_data.contracts import (
     CollectionStatus,
     SnapshotStatus,
@@ -4256,7 +4257,7 @@ class FundHoldingCollectionCoordinator:
             scope = (symbol, market, zone, job.start_date, registry.contract_version)
             if scope not in cache:
                 coverage = resolver.coverage(symbol, market, job.start_date, exchange_timezone=zone)
-                cache[scope] = MarketDataCollectionCoordinator._profile_dependencies_pending(session, coverage)
+                cache[scope] = profile_dependencies_pending(session, coverage)
             pending = cache[scope]
             if pending:
                 gaps[symbol] = [key for key in registry.dimension_ids if key in pending]

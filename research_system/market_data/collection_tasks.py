@@ -9,6 +9,10 @@ from typing import TYPE_CHECKING, Any, Protocol, TypedDict, cast
 
 from pydantic import ValidationError
 
+from research_system.market_data.collection_reuse import (
+    can_reuse_existing,
+    profile_dependencies_pending,
+)
 from research_system.market_data.contracts import (
     CollectionStatus,
     DimensionCoverage,
@@ -216,14 +220,15 @@ class CollectionDay:
         job = session.get(MarketDataCollectionJob, task.job_id)
         capability = capability_for_dimension(task.dimension)
         existing = session.get(MarketDataSnapshot, item.snapshot_id) if item.snapshot_id is not None else None
-        if coordinator._can_reuse_existing(
+        if can_reuse_existing(
+            coordinator,
             item,
             existing,
             dimension=task.dimension,
             historical=historical,
             as_of_date=self.as_of,
             mode=job.mode if job is not None else "force_all",
-            dependency_pending=task.dimension in coordinator._profile_dependencies_pending(session, coverage),
+            dependency_pending=task.dimension in profile_dependencies_pending(session, coverage),
         ):
             # A successful reuse decision already requires a persisted snapshot.
             return ReuseSnapshot(item, cast(MarketDataSnapshot, existing))

@@ -55,6 +55,11 @@ from research_system.market_data.collection_queries import (
     TERMINAL_COLLECTION_STATUSES,
     collection_job_payload,
 )
+from research_system.market_data.collection_reuse import (
+    can_reuse_existing,
+    needs_provider,
+    profile_dependencies_pending,
+)
 from research_system.market_data.collection_tasks import (
     CollectionDay,
     CollectionSpec,
@@ -66,7 +71,6 @@ from research_system.market_data.collection_tasks import (
 )
 from research_system.market_data.contracts import (
     CollectionStatus,
-    SnapshotStatus,
     canonical_hash,
     cutoff_at_for_date,
 )
@@ -76,7 +80,6 @@ from research_system.market_data.dimension_contracts import (
 )
 from research_system.market_data.historical import (
     capability_for_dimension,
-    historical_provider_revision,
     reconstruct_historical_snapshot,
 )
 from research_system.market_data.ingestion import (
@@ -85,7 +88,6 @@ from research_system.market_data.ingestion import (
 from research_system.market_data.kline_price_evidence import (
     BaoStockPriceEvidenceCollector,
     enrich_kline_snapshot,
-    has_complete_price_evidence,
 )
 from research_system.market_data.models import (
     MarketDataCollectionJob,
@@ -401,7 +403,7 @@ class CollectionWork:
             spec
             for spec in derivations
             if not self.cancellation.is_set()
-            and self.coordinator._needs_provider(spec, mode=self.claim.mode, as_of_date=as_of)
+            and needs_provider(self.coordinator, spec, mode=self.claim.mode, as_of_date=as_of)
         ]
         if active:
             # Historical derivation and all later archive stages share the same deadline.
@@ -414,7 +416,7 @@ class CollectionWork:
             spec
             for spec in specs
             if spec not in derivations
-            and self.coordinator._needs_provider(spec, mode=self.claim.mode, as_of_date=as_of)
+            and needs_provider(self.coordinator, spec, mode=self.claim.mode, as_of_date=as_of)
             and (
                 as_of == self.coordinator._local_today(spec["exchange_timezone"])
                 or capability_for_dimension(spec["dimension"]).can_reconstruct
@@ -2409,22 +2411,6 @@ class MarketDataCollectionCoordinator:
                 CollectionDay(attempt, as_of).persist_date()
             attempt.finish_attempt()
 
-    def _needs_provider(
-        self, spec: CollectionSpec, *, mode: str, as_of_date: date
-    ) -> bool:
-        """Return false before the provider wave when a fresh slot already exists."""
-
-        return bool(
-            self.dimensions_needing_collection(
-                symbol=spec["symbol"],
-                market=spec["market"],
-                exchange_timezone=spec["exchange_timezone"],
-                as_of_date=as_of_date,
-                dimensions=[spec["dimension"]],
-                mode=mode,
-            )
-        )
-
     def dimensions_needing_collection(
         self,
         *,
@@ -2463,7 +2449,7 @@ class MarketDataCollectionCoordinator:
                 cutoff_at=cutoff_at,
             )
             by_dimension = {item.dimension: item for item in coverage.dimensions}
-            dependency_pending = self._profile_dependencies_pending(session, coverage)
+            dependency_pending = profile_dependencies_pending(session, coverage)
             missing = []
             for dimension in requested:
                 existing = by_dimension.get(dimension)
@@ -2472,7 +2458,8 @@ class MarketDataCollectionCoordinator:
                     if existing and existing.snapshot_id
                     else None
                 )
-                if existing is None or not self._can_reuse_existing(
+                if existing is None or not can_reuse_existing(
+                    self,
                     existing,
                     snapshot,
                     dimension=dimension,
@@ -2483,108 +2470,6 @@ class MarketDataCollectionCoordinator:
                 ):
                     missing.append(dimension)
             return missing
-
-    @staticmethod
-    def _profile_dependencies_pending(session, coverage) -> set[str]:
-        """Use the same selected immutable rows as the acquisition decision.
-
-        No marker means legacy reuse is unchanged. This is dependency freshness,
-        not an additional native quality rule or authority to expand task scope.
-        """
-        basic_item = next((row for row in coverage.dimensions if row.dimension == "0_basic"), None)
-        basic = session.get(MarketDataSnapshot, basic_item.snapshot_id) if basic_item and basic_item.snapshot_id else None
-        if basic is None or "company_profile_revision" not in (basic.query_manifest_json or {}):
-            return set()
-        from research_system.market_data.company_profile_dependencies import (
-            check_company_profile_dependencies,
-        )
-        selected = [session.get(MarketDataSnapshot, row.snapshot_id)
-                    for row in coverage.dimensions if row.snapshot_id]
-        check = check_company_profile_dependencies([row for row in selected if row is not None])
-        return set(check["pending_dimensions"]) if check["status"] == "pending" else set()
-
-    def _can_reuse_existing(
-        self, coverage, snapshot, *, dimension: str, historical: bool,
-        as_of_date: date, mode: str, dependency_pending: bool = False,
-    ) -> bool:
-        """One reuse decision for both provider dispatch and result persistence.
-
-        Native report usability is not acquisition completeness: a nonempty
-        partial/error envelope can be usable while still needing explicit
-        historical recovery. Dispatch and persistence must agree on that case.
-        """
-        if mode != "missing_or_stale" or snapshot is None or dependency_pending:
-            return False
-        if dimension == "11_governance":
-            from research_system.adapters.vendors.controller_pledge import POLICY
-
-            # Refresh old company-total/raw-event and pre-status snapshots on
-            # explicit acquisition. Version 2 distinguishes successful absent
-            # outstanding records from query failures without rewriting the
-            # immutable evidence used by earlier reports.
-            payload = snapshot.payload_json or {}
-            normalized = payload.get("raw") if isinstance(payload.get("raw"), Mapping) else payload
-            if (normalized.get("controller_pledge_coverage") or {}).get("policy") != POLICY:
-                return False
-            from research_system.adapters.tushare.observations import has_data
-            from research_system.adapters.vendors.chairman_disclosures import (
-                POLICY as CHAIRMAN_POLICY,
-            )
-            if (not has_data(normalized.get("chairman_turnover"))
-                    and normalized.get("chairman_source_policy") != CHAIRMAN_POLICY):
-                # An explicit new acquisition must try the added disclosure
-                # source before reusing an old usable-but-incomplete audit.
-                return False
-        capability = capability_for_dimension(dimension)
-        outcome = str(
-            (snapshot.query_manifest_json or {}).get("collection_outcome") or ""
-        )
-        if snapshot.status == SnapshotStatus.VERIFIED_EMPTY.value and (
-            not historical or capability.can_reconstruct
-        ):
-            from research_system.market_data.native_projection import (
-                stored_native_payload,
-            )
-
-            # Prior adapters discarded real reports by date alias or treated
-            # a fund's reporting period as a publication date. Such old zero
-            # claims must be rechecked even if their empty envelope survived.
-            if historical and dimension in {"6_research", "6_fund_holders"} and (
-                (snapshot.query_manifest_json or {}).get("historical_provider_revision")
-                != historical_provider_revision(dimension)
-            ):
-                return False
-            # Old zero-count markers cannot recreate the upstream envelope.
-            # Explicit acquisition must refresh them, never fabricate data or
-            # rewrite the immutable snapshot used by an earlier report.
-            try:
-                if not stored_native_payload(snapshot):
-                    return False
-            except ValueError:
-                return False
-        if (dimension == "2_kline" and self.price_evidence_collector is not None
-                and not has_complete_price_evidence(snapshot, as_of_date)):
-            return False
-        if (
-            dimension == "11_governance"
-            and coverage.eligible
-            and snapshot.status == SnapshotStatus.AVAILABLE.value
-            and outcome == "partial"
-        ):
-            # Governance's usable audit partial is not a provider gap. Real
-            # failed refreshes still have data_gap/retryable_failure below.
-            return True
-        if snapshot.status == SnapshotStatus.DATA_GAP.value and (
-            not historical or capability.can_reconstruct
-        ):
-            # Legacy rows may lack collection_outcome. Native eligibility of
-            # their nonempty envelope must not hide an acquisition gap.
-            return False
-        if historical and capability.can_reconstruct and outcome in {
-            "partial", "retryable_failure", "unavailable",
-        }:
-            return False
-        return bool(coverage.eligible or (coverage.degraded and not capability.can_reconstruct))
 
     def _finish_job(
         self,

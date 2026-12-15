@@ -9,6 +9,7 @@ from sqlalchemy import select
 from research_system.adapters.vendors.controller_pledge import POLICY
 from research_system.adapters.vendors.chairman_disclosures import POLICY as CHAIRMAN_POLICY
 from research_system.market_data.collection import MarketDataCollectionCoordinator
+from research_system.market_data.collection_reuse import can_reuse_existing, needs_provider
 from research_system.market_data.contracts import SnapshotStatus
 from research_system.market_data.fund_holding_collection import (
     FundHoldingCollectionCoordinator,
@@ -176,7 +177,7 @@ def test_fund_schedules_all_thirty_native_eligible_but_missing_slots(outcome):
                 == DERIVATION_DIMENSIONS
             )
             for dimension in DERIVATION_DIMENSIONS:
-                assert equity._needs_provider(
+                assert needs_provider(equity,
                     {
                         "symbol": symbol,
                         "market": "CN_EQUITY",
@@ -215,7 +216,7 @@ def test_governance_partial_reuse_requires_controller_policy_in_both_entrypoints
             )
             assert row.status == "available"
             for historical in (True, False):
-                assert equity._can_reuse_existing(
+                assert can_reuse_existing(equity,
                     SimpleNamespace(eligible=True, degraded=False), row,
                     dimension="11_governance", historical=historical,
                     as_of_date=AS_OF, mode="missing_or_stale",
@@ -223,7 +224,7 @@ def test_governance_partial_reuse_requires_controller_policy_in_both_entrypoints
         assert fund._missing_equity_dimensions("600519.SH", AS_OF, ["11_governance"]) == (
             [] if current_policy else ["11_governance"]
         )
-        assert equity._needs_provider(
+        assert needs_provider(equity,
             {
                 "symbol": "600519.SH",
                 "market": "CN_EQUITY",

@@ -9,6 +9,7 @@ import pytest
 from research_system.adapters.vendors import chairman_disclosures as chairman
 from research_system.adapters.tushare import router
 from domain_packs.finance_ashare.vendor.uzi_3_9_2 import source_priority
+from research_system.market_data.collection_reuse import can_reuse_existing
 from research_system.market_data.native_field_contracts import native_field_quality
 
 TARGET = date(2026, 9, 24)
@@ -118,7 +119,7 @@ def test_explicit_collection_refreshes_legacy_missing_chairman(marker,value,expe
     coordinator=object.__new__(MarketDataCollectionCoordinator)
     raw={"controller_pledge_coverage":{"policy":POLICY},"chairman_source_policy":marker,"chairman_turnover":value}
     snapshot=SimpleNamespace(payload_json={"raw":raw},status="available",query_manifest_json={"collection_outcome":"partial"})
-    actual=coordinator._can_reuse_existing(SimpleNamespace(eligible=True,degraded=False),snapshot,
+    actual=can_reuse_existing(coordinator, SimpleNamespace(eligible=True,degraded=False),snapshot,
         dimension="11_governance",historical=True,as_of_date=TARGET,mode="missing_or_stale")
     assert actual is expected
 

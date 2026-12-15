@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from research_system.market_data.collection import MarketDataCollectionCoordinator
+from research_system.market_data.collection_reuse import can_reuse_existing
 from research_system.market_data.contracts import canonical_hash
 from research_system.market_data.models import MarketDataEvidence
 from research_system.market_data.report_inputs import DatabaseReportInputGateway, ReportInputError
@@ -98,7 +99,7 @@ def test_explicit_missing_collection_does_not_reuse_lost_empty_envelope(dimensio
     snapshot = SimpleNamespace(status="verified_empty", payload_json={},
                                query_manifest_json={"collection_outcome": "verified_empty"})
     coverage = SimpleNamespace(eligible=True, degraded=False)
-    assert coordinator._can_reuse_existing(coverage, snapshot, dimension=dimension, historical=historical,
+    assert can_reuse_existing(coordinator, coverage, snapshot, dimension=dimension, historical=historical,
                                            as_of_date=AS_OF, mode="missing_or_stale") == expected
 
 
@@ -134,7 +135,7 @@ def test_new_retained_empty_envelope_is_reused_without_provider_call():
         snapshot = SimpleNamespace(status=value.status.value, payload_json=value.payload,
                                    query_manifest_json=value.query_manifest)
         before = deepcopy(vars(snapshot))
-        assert coordinator._can_reuse_existing(SimpleNamespace(eligible=True, degraded=False), snapshot,
+        assert can_reuse_existing(coordinator, SimpleNamespace(eligible=True, degraded=False), snapshot,
             dimension="16_lhb", historical=True, as_of_date=date(2026, 9, 1), mode="missing_or_stale")
         assert vars(snapshot) == before
 
@@ -150,9 +151,9 @@ def test_legacy_false_zero_is_rechecked_once_after_adapter_fix(dimension):
         query_manifest_json={"collection_outcome": "verified_empty"})
     arguments = dict(dimension=dimension, historical=True, as_of_date=AS_OF, mode="missing_or_stale")
     coverage = SimpleNamespace(eligible=True, degraded=False)
-    assert not coordinator._can_reuse_existing(coverage, snapshot, **arguments)
+    assert not can_reuse_existing(coordinator, coverage, snapshot, **arguments)
     snapshot.query_manifest_json["historical_provider_revision"] = historical_provider_revision(dimension)
-    assert coordinator._can_reuse_existing(coverage, snapshot, **arguments)
+    assert can_reuse_existing(coordinator, coverage, snapshot, **arguments)
 
 
 def test_fund_revision_keeps_parent_order_weights_and_other_nine_stocks(inputs):
