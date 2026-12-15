@@ -1,14 +1,10 @@
 from __future__ import annotations
 
-import ctypes
-import gc
 import math
-import sqlite3
-import sys
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import nullcontext
 from copy import deepcopy
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -23,11 +19,9 @@ from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 from domain_packs.finance_ashare.holding_reports import freeze_fund_holdings
 from research_system.common import hashing
 from research_system.contracts.report_jobs import (
-    BatchWindow,
     ManifestReference,
     ReportDayOutcome,
     ReportJobError,
-    ReportStageFields,
     ReportJobProgress,
     ReportJobRequest,
 )
@@ -48,9 +42,12 @@ from research_system.strategies.database import StrategyDatabase
 from research_system.strategies.errors import StrategyConflict, StrategyDomainError
 from research_system.strategies.factors import (
     extract_uzi_score,
-    point_in_time_available,
 )
-from research_system.strategies.jobs.recovery import ReportJobRecovery, batch_terminal, recover_child_batch
+from research_system.strategies.jobs.recovery import ChildBatch, ReportJobRecovery
+from research_system.strategies.reports.batch_runner import (
+    DayResult, FundInput, JobControlRequested as _JobControlRequested, PreparedDay, ReportBatchRunner,
+    ReportDay, Reservation, find_day_reports, fund_from_run, pinned_fund_bundle, runtime_scope,
+)
 from research_system.strategies.jobs.scheduler import ReportScheduler
 from research_system.strategies.jobs.store import ReportJobStore
 from research_system.strategies.models import (
@@ -71,27 +68,6 @@ from research_system.common.numbers import first_float
 from research_system.common.timeutil import optional_timestamp_utc, parse_optional_date
 
 
-class _BatchObservation:
-    """Keep the first storage failure until the owned child has actually exited."""
-
-    def __init__(self) -> None:
-        self.error: Exception | None = None
-
-    @contextmanager
-    def track(self, operation: str) -> Iterator[None]:
-        try:
-            yield
-        except Exception as exc:  # noqa: BLE001 - A failed batch observation does not release the child lease.
-            record_runtime_failure(operation, exc)
-            self.error = self.error or exc
-
-
-class _JobControlRequested(RuntimeError):
-    def __init__(self, status: str) -> None:
-        super().__init__(status)
-        self.status = status
-
-
 def _job_error(exc: Exception, as_of_date: str | None) -> ReportJobError:
     return ReportJobError(
         as_of_date=as_of_date,
@@ -101,15 +77,6 @@ def _job_error(exc: Exception, as_of_date: str | None) -> ReportJobError:
             "timeout" if isinstance(exc, TimeoutError) else getattr(exc, "code", None) or type(exc).__name__
         ),
     )
-
-
-def _holding_failures(item: dict[str, Any]) -> Iterable[dict[str, Any]]:
-    yield from item.get("retry_history", ())
-    if item["status"] == "failed":
-        yield {
-            "child_run_id": item.get("child_run_id"),
-            "failure_reason_code": item.get("failure_reason_code") or "holding_stock_report_failed",
-        }
 
 
 def frozen_analysis_input_hashes(manifest: dict | None, symbols: Iterable[str]) -> dict[str, str]:
@@ -501,13 +468,6 @@ def _slim_holding_uzi_source(source: dict[str, Any]) -> dict[str, Any]:
 class ReportOrchestrationService:
     """Persistent daily-report coordinator; threads execute work but never own state."""
 
-    _DAILY_REPORT_BATCH_TIMEOUT_SECONDS = 30 * 60
-    _PROFILE_BATCH_TIMEOUT_SECONDS = {
-        "lite": 60 * 60,
-        "medium": 2 * 60 * 60,
-        "deep": 3 * 60 * 60,
-    }
-
     def __init__(
         self,
         database: StrategyDatabase,
@@ -534,6 +494,9 @@ class ReportOrchestrationService:
         self._worker_id = f"report-worker-{generate_ulid()}"
         self.jobs = ReportJobStore(database, self.repository, self._worker_id)
         self._heartbeat = self.jobs.heartbeat
+        self.batches = ReportBatchRunner(self.jobs, holding_report_service, self.historical_backfill_batch_timeout_seconds)
+        self._batch_timeout_seconds = self.batches.batch_timeout_seconds
+        self._record_batch_execution_progress = self.batches.record_batch_execution_progress
         self._lock = RLock()
         self._canonical_lock = RLock()
         self._executor = ThreadPoolExecutor(
@@ -598,7 +561,7 @@ class ReportOrchestrationService:
                     fund_code=assignment.fund_code,
                     as_of_date=start_date,
                     fund_bundle_id=fund_bundle_id,
-                    **self._runtime_scope(scope),
+                    **runtime_scope(scope),
                 )
                 if resolved is not None:
                     symbols = [str(row["symbol"]) for row in resolved["frozen"]["holdings"]]
@@ -871,7 +834,7 @@ class ReportOrchestrationService:
                         raise StrategyConflict("report_manifest_missing", f"{day} 没有可修订的原报告输入")
                     try:
                         input_revisions[day] = ManifestReference.model_validate(
-                            revise(batch_id, symbols=selected, **self._runtime_scope(scope))
+                            revise(batch_id, symbols=selected, **runtime_scope(scope))
                         )
                     except ReportInputError as exc:
                         raise StrategyConflict(exc.code, str(exc)) from exc
@@ -1039,19 +1002,19 @@ class ReportOrchestrationService:
                         as_of=as_of,
                         previous_batch_id=batches.get(as_of.isoformat()),
                     )
-                    report_id = str(result["report_set_id"])
+                    report_id = result.report_set_id
                     if report_id not in report_ids:
                         report_ids.append(report_id)
-                    if result["batch_id"]:
-                        batches[as_of.isoformat()] = str(result["batch_id"])
+                    if result.batch_id:
+                        batches[as_of.isoformat()] = result.batch_id
                     report_outcomes[as_of.isoformat()] = ReportDayOutcome(
                         report_set_id=report_id,
-                        status=result["report_status"],
-                        coverage=float(result["report_coverage"]),
+                        status=result.report_status,
+                        coverage=float(result.report_coverage),
                     )
                     if request.retry:
                         failed_symbols.difference_update(retry_symbols)
-                    failed_symbols.update(result["failed_symbols"])
+                    failed_symbols.update(result.failed_symbols)
                     completed += 1
                 except _JobControlRequested:
                     raise
@@ -1136,210 +1099,86 @@ class ReportOrchestrationService:
         request: ReportJobRequest,
         as_of: date,
         previous_batch_id: str | None,
-    ) -> dict[str, Any]:
+    ) -> DayResult:
+        return self.batches.run_day(
+            job_id=job_id, request=request, as_of=as_of, previous_batch_id=previous_batch_id,
+            prepare=self._prepare_day, reserve=self._reserve_day, publish=self._publish_day,
+            wait=self._wait_batch, record=self._record_batch_execution_progress, finalize=self._finish_day,
+        )
+
+    def _prepare_day(
+        self, job_id: str, request: ReportJobRequest, as_of: date, previous_batch_id: str | None,
+    ) -> PreparedDay | DayResult:
         scope = self.jobs.job_scope(job_id)
-        assignment_id = request.assignment_id
-        effective_date_policy = request.effective_date_policy
-        strategy_version_id = (request.strategy_version_id.strip() or None) if request.strategy_version_id is not None else None
+        version_id = (request.strategy_version_id.strip() or None) if request.strategy_version_id is not None else None
         has_bundle_boundary = bool(
             getattr(self.holding_report_service, "_has_fund_report_lineage", lambda: False)()
         )
         with self.database.session() as session:
             assignment, version, document = self._assignment_contract(
-                session,
-                scope,
-                assignment_id,
-                strategy_version_id=strategy_version_id,
+                session, scope, request.assignment_id, strategy_version_id=version_id,
             )
             pin_hash = self._pin_hash(document)
             uzi_pin_hash = self._uzi_pin_hash(document)
-            existing = session.scalar(
-                select(DailyReportSet)
-                .where(
-                    DailyReportSet.tenant_id == scope.tenant_id,
-                    DailyReportSet.user_id == scope.user_id,
-                    DailyReportSet.fund_code == assignment.fund_code,
-                    DailyReportSet.as_of_date == as_of,
-                    DailyReportSet.pin_set_hash == pin_hash,
-                    DailyReportSet.status.in_(["final", "final_partial", "blocked"]),
+            existing, building = find_day_reports(session, scope, assignment.fund_code, as_of, pin_hash)
+            if existing is not None and not request.retry and not has_bundle_boundary and not previous_batch_id:
+                self._recompute_signal(scope, assignment.id, existing.id, strategy_version_id=version.id)
+                return DayResult(
+                    existing.id, None, self._report_failed_symbols(session, existing.id),
+                    existing.status, existing.coverage,
                 )
-                .order_by(DailyReportSet.revision.desc())
-                .limit(1)
-            )
-            building = session.scalar(
-                select(DailyReportSet)
-                .where(
-                    DailyReportSet.tenant_id == scope.tenant_id,
-                    DailyReportSet.user_id == scope.user_id,
-                    DailyReportSet.fund_code == assignment.fund_code,
-                    DailyReportSet.as_of_date == as_of,
-                    DailyReportSet.pin_set_hash == pin_hash,
-                    DailyReportSet.status == ReportSetStatus.BUILDING.value,
-                )
-                .order_by(DailyReportSet.revision.desc())
-                .limit(1)
-            )
-            if (
-                existing is not None and not request.retry
-                and not has_bundle_boundary and not previous_batch_id
-            ):
-                self._recompute_signal(
-                    scope,
-                    assignment.id,
-                    existing.id,
-                    strategy_version_id=version.id,
-                )
-                return {
-                    "report_set_id": existing.id,
-                    "batch_id": None,
-                    "failed_symbols": self._report_failed_symbols(session, existing.id),
-                    "report_status": existing.status,
-                    "report_coverage": existing.coverage,
-                }
-            building_report_set_id = building.id if building is not None else None
-            building_source_run_id = building.source_run_id if building is not None else None
             if has_bundle_boundary and building is not None:
                 job = session.get(OrchestrationJob, job_id)
                 if job is None or building.id not in ReportJobProgress.from_db(job.progress_json).report_set_ids:
-                    building_report_set_id = None
-                    building_source_run_id = None
-
-        source_run_id = (request.source_run_id.strip() or None) if request.source_run_id is not None else None
-        if building_source_run_id:
-            source_run_id = building_source_run_id
-        pinned_fund_bundle_id = (request.fund_bundle_id.strip() or None) if request.fund_bundle_id is not None else None
-        if not request.full_rerun:
-            pinned_fund_bundle_id = (
-                request.fund_bundle_ids.get(as_of.isoformat())
-                or pinned_fund_bundle_id
+                    building = None
+            source_run_id = (request.source_run_id.strip() or None) if request.source_run_id is not None else None
+            day = ReportDay(
+                job_id, request, as_of, scope, assignment, version, document, pin_hash, uzi_pin_hash,
+                building.id if building is not None else None,
+                building.source_run_id if building is not None and building.source_run_id else source_run_id,
+                None if request.full_rerun else previous_batch_id,
             )
-        bundle_input = None
+        bundle_id = pinned_fund_bundle(request, as_of)
+        fund: FundInput | None
         if has_bundle_boundary:
-            bundle_input = self.holding_report_service.resolve_fund_input(
-                fund_code=assignment.fund_code,
-                as_of_date=as_of,
-                fund_bundle_id=pinned_fund_bundle_id,
-                **self._runtime_scope(scope),
-            )
-            pinned_fund_bundle_id = bundle_input["frozen"]["fund_bundle_id"]
-            with self.database.session() as session:
-                job = session.get(OrchestrationJob, job_id)
-                stored_request = ReportJobRequest.from_db(job.request_json)
-                pinned = {**stored_request.fund_bundle_ids, as_of.isoformat(): pinned_fund_bundle_id}
-                stored_request.fund_bundle_ids = pinned
-                job.request_json = stored_request.to_db()
-                request.fund_bundle_ids = pinned
-        if source_run_id is None and bundle_input is None:
-            source_run_id = self._find_latest_fund_run(scope, assignment.fund_code, as_of)
-        if source_run_id is None and bundle_input is None:
-            report_set_id = self._create_blocked_report(
-                scope,
-                assignment=assignment,
-                version=version,
-                as_of=as_of,
-                reason="point_in_time_fund_report_unavailable",
-                pin_hash=pin_hash,
-                effective_date_policy=effective_date_policy,
-            )
-            self._recompute_or_carry(
-                scope,
-                assignment_id=assignment.id,
-                report_set_id=report_set_id,
-                as_of=as_of,
-                strategy_version_id=version.id,
-            )
-            return {
-                "report_set_id": report_set_id,
-                "batch_id": None,
-                "failed_symbols": [],
-                **self._report_progress_snapshot(report_set_id),
-            }
-
-        if bundle_input is not None:
-            frozen = bundle_input["frozen"]
-            fund_payload = bundle_input["fund_payload"]
-            snapshot = {"artifact_id": frozen.get("source_artifact_id")}
-            pit_verified = True
+            fund = self.batches.resolve_bundle(day, bundle_id)
         else:
-            artifacts = self._run_artifacts(source_run_id, scope)
-            snapshot = next(
-                (row for row in reversed(artifacts) if row.get("artifact_type") == "fund_snapshot"),
-                None,
+            fund = fund_from_run(day, bundle_id, self.run_service, self._run_artifacts, freeze_fund_holdings)
+        if fund is None:
+            blocked_id = self._create_blocked_report(
+                scope, assignment=assignment, version=version, as_of=as_of,
+                reason="point_in_time_fund_report_unavailable", pin_hash=pin_hash,
+                effective_date_policy=request.effective_date_policy,
             )
-            if snapshot is None:
-                raise StrategyDomainError("fund_snapshot_unavailable", "来源运行没有 fund_snapshot", status_code=409)
-            frozen = freeze_fund_holdings(
-                [snapshot], fund_code=assignment.fund_code,
-                top_n=document.report_inputs.top_n, now=as_of,
-            )
-            pit_verified, availability = self._availability(snapshot, as_of)
-            fund_payload = {
-                **self._fund_candidate(snapshot, assignment.fund_code),
-                **self._fund_analysis(artifacts, assignment.fund_code),
-                "holding_source": frozen.get("holding_source"),
-                "is_fund_of_funds": frozen.get("is_fund_of_funds"),
-                "disclosure_date": frozen.get("disclosure_date"),
-                "disclosure_age_days": frozen.get("disclosure_age_days"),
-                "stale_level": frozen.get("stale_level"),
-                "report_allowed": pit_verified,
-                "critical_count": 0 if pit_verified else 1,
-                "point_in_time_verified": pit_verified,
-                "availability": availability,
-            }
-        if building_report_set_id is not None:
-            report_set_id = building_report_set_id
-        else:
-            try:
-                report_set_id = self._begin_report_set(
-                    scope,
-                    assignment=assignment,
-                    version=version,
-                    as_of=as_of,
-                    pin_hash=pin_hash,
-                    source_run_id=source_run_id,
-                    source_artifact_id=str(snapshot.get("artifact_id") or "") or None,
-                    fund_payload=fund_payload,
-                    top_n=document.report_inputs.top_n,
-                    initial_gaps=[] if pit_verified else ["point_in_time_unverified"],
-                    effective_date_policy=effective_date_policy,
-                )
-            except IntegrityError:
-                report_set_id = self._latest_report_set_id(
-                    scope,
-                    fund_code=assignment.fund_code,
-                    as_of=as_of,
-                    pin_hash=pin_hash,
-                )
-        if not pit_verified:
-            self._finalize_blocked_existing(report_set_id, reason="point_in_time_unverified")
-            self._recompute_or_carry(
-                scope,
-                assignment_id=assignment.id,
-                report_set_id=report_set_id,
-                as_of=as_of,
-                strategy_version_id=version.id,
-            )
-            return {
-                "report_set_id": report_set_id,
-                "batch_id": None,
-                "failed_symbols": [],
-                **self._report_progress_snapshot(report_set_id),
-            }
+            return self._blocked_day(day, blocked_id)
+        report_id = self.batches.open_day(day, fund, self._begin_report_set)
+        if not fund.verified:
+            self._finalize_blocked_existing(report_id, reason="point_in_time_unverified")
+            return self._blocked_day(day, report_id)
+        self.batches.record_inflight_batch(job_id, as_of, report_id, None)
+        symbols = [row["symbol"] for row in fund.frozen["holdings"] if row["supported"]]
+        manifest = self._report_manifest(day, fund, symbols)
+        return PreparedDay(day, fund, report_id, manifest, frozen_analysis_input_hashes(manifest, symbols))
 
-        self._record_inflight_batch(job_id, as_of, report_set_id, None)
+    def _blocked_day(self, day: ReportDay, report_id: str) -> DayResult:
+        self._recompute_or_carry(
+            day.scope, assignment_id=day.assignment.id, report_set_id=report_id,
+            as_of=day.as_of, strategy_version_id=day.version.id,
+        )
+        return self.batches.day_result(report_id, None, [])
 
-        selected_symbols = request.retry_symbols
-        if request.full_rerun:
-            previous_batch_id = None
-            selected_symbols = None
-        supported_holding_symbols = [row["symbol"] for row in frozen["holdings"] if row["supported"]]
+    def _report_manifest(
+        self, day: ReportDay, fund: FundInput, supported_holding_symbols: list[str],
+    ) -> dict[str, Any] | None:
+        assignment, document = day.assignment, day.document
+        request, scope, as_of, previous_batch_id = day.request, day.scope, day.as_of, day.previous_batch_id
         report_manifest = None
         revision = request.input_revisions.get(as_of.isoformat())
         if revision is not None:
             report_manifest = self.holding_report_service.load_revised_report_inputs(
                 revision.model_dump(exclude_unset=True), fund_code=assignment.fund_code,
                 symbols=supported_holding_symbols,
-                **self._runtime_scope(scope),
+                **runtime_scope(scope),
             )
         load_frozen_manifest = getattr(
             self.holding_report_service,
@@ -1358,7 +1197,7 @@ class ReportOrchestrationService:
         ):
             report_manifest = load_frozen_manifest(
                 previous_batch_id,
-                **self._runtime_scope(scope),
+                **runtime_scope(scope),
             )
         freeze_report_inputs = getattr(self.holding_report_service, "freeze_report_inputs", None)
         if not previous_batch_id and report_manifest is None and callable(freeze_report_inputs):
@@ -1366,15 +1205,15 @@ class ReportOrchestrationService:
                 supported_holding_symbols,
                 as_of_date=as_of,
                 profile=document.report_inputs.research_profile,
-                pin_set_hash=uzi_pin_hash,
-                **self._runtime_scope(scope),
+                pin_set_hash=day.uzi_pin_hash,
+                **runtime_scope(scope),
                 context={
-                    "orchestration_job_id": job_id,
+                    "orchestration_job_id": day.job_id,
                     "assignment_id": assignment.id,
                     "fund_code": assignment.fund_code,
-                    "source_run_id": source_run_id,
-                    "fund_bundle_id": pinned_fund_bundle_id,
-                    "holdings": list(frozen.get("holdings") or []),
+                    "source_run_id": fund.source_run_id,
+                    "fund_bundle_id": fund.bundle_id,
+                    "holdings": list(fund.frozen["holdings"]),
                     "published_workflow_pins": ({
                         "workflow_commit": document.pins.uzi_source_commit,
                         "skill_version": document.pins.uzi_methodology_version,
@@ -1384,120 +1223,32 @@ class ReportOrchestrationService:
                     } if is_report_conditions(document) else {}),
                 },
             )
-        analysis_input_hashes = frozen_analysis_input_hashes(
-            report_manifest,
-            supported_holding_symbols,
+        return report_manifest
+
+    def _reserve_day(self, prepared: PreparedDay, symbols: list[str] | None) -> Reservation:
+        day = prepared.day
+        return self._canonical_plan(
+            day.scope, job_id=day.job_id, holdings=prepared.fund.frozen["holdings"],
+            as_of=day.as_of, pin_hash=day.uzi_pin_hash, manifest_hashes=prepared.hashes,
+            claim_symbols=set(symbols) if symbols is not None else None,
         )
-        timeout_seconds = self._batch_timeout_seconds(
-            {"dates": request.dates, "research_profile": request.research_profile},
-            profile=document.report_inputs.research_profile,
+
+    def _publish_day(self, prepared: PreparedDay, batch: ChildBatch, owned: dict[str, str]) -> None:
+        day = prepared.day
+        self._publish_canonical_results(
+            day.scope, job_id=day.job_id, owned=owned, batch=batch,
+            as_of=day.as_of, pin_hash=day.uzi_pin_hash, report_manifest=prepared.manifest,
         )
 
-        def canonical_plan(symbols: list[str] | None):
-            return self._canonical_plan(
-                scope,
-                job_id=job_id,
-                holdings=frozen["holdings"],
-                as_of=as_of,
-                pin_hash=uzi_pin_hash,
-                manifest_hashes=analysis_input_hashes,
-                claim_symbols=set(symbols) if symbols is not None else None,
-            )
-
-        def publish(batch: dict[str, Any], owned: dict[str, str]) -> None:
-            self._publish_canonical_results(
-                scope, job_id=job_id, owned=owned, batch=batch,
-                as_of=as_of, pin_hash=uzi_pin_hash, report_manifest=report_manifest,
-            )
-
-        batch = None
-        if previous_batch_id:
-            batch, selected_symbols = recover_child_batch(
-                self.holding_report_service.detail(previous_batch_id, **self._runtime_scope(scope)),
-                selected_symbols,
-                record=lambda current: self._record_batch_execution_progress(job_id, current, stopping=False),
-                wait=lambda: self._wait_batch(
-                    previous_batch_id, scope, job_id=job_id, canonical_keys=set(), timeout_seconds=timeout_seconds,
-                ),
-                reserve=canonical_plan,
-                publish=publish,
-            )
-
-        if batch is None:
-            reuse, owned = canonical_plan(selected_symbols)
-            batch_options = {"fund_bundle_id": pinned_fund_bundle_id} if pinned_fund_bundle_id else {}
-            batch = self.holding_report_service.create_batch(
-                source_run_id,
-                fund_code=assignment.fund_code,
-                profile=document.report_inputs.research_profile,
-                source_artifact_id=str(snapshot.get("artifact_id") or "") or None,
-                confirm_stale=True,
-                force=bool(request.retry or selected_symbols),
-                top_n=document.report_inputs.top_n,
-                as_of_date=as_of,
-                pin_set_hash=uzi_pin_hash,
-                canonical_reuse=reuse,
-                report_manifest=report_manifest,
-                selected_symbols=selected_symbols,
-                **self._runtime_scope(scope),
-                **batch_options,
-            )
-            self._record_inflight_batch(job_id, as_of, report_set_id, batch["batch_id"])
-            batch = self._wait_batch(
-                batch["batch_id"], scope, job_id=job_id,
-                canonical_keys=set(owned.values()), timeout_seconds=timeout_seconds,
-            )
-            publish(batch, owned)
+    def _finish_day(self, prepared: PreparedDay, batch: ChildBatch) -> list[str]:
+        day = prepared.day
         failed_symbols = self._finalize_report_set(
-            scope,
-            report_set_id=report_set_id,
-            batch=batch,
-            frozen=frozen,
-            pin_hash=uzi_pin_hash,
-            as_of=as_of,
-            manifest_hashes=analysis_input_hashes,
-            report_manifest=report_manifest,
+            day.scope, report_set_id=prepared.report_set_id, batch=batch,
+            frozen=prepared.fund.frozen, pin_hash=day.uzi_pin_hash, as_of=day.as_of,
+            manifest_hashes=prepared.hashes, report_manifest=prepared.manifest,
         )
-        self._recompute_signal(
-            scope,
-            assignment.id,
-            report_set_id,
-            strategy_version_id=version.id,
-        )
-        gc.collect()
-        if sys.platform.startswith("linux"):
-            ctypes.CDLL("libc.so.6").malloc_trim(0)
-        return {
-            "report_set_id": report_set_id,
-            "batch_id": batch["batch_id"],
-            "failed_symbols": failed_symbols,
-            **self._report_progress_snapshot(report_set_id),
-        }
-
-    def _record_inflight_batch(
-        self, job_id: str, as_of: date, report_set_id: str, batch_id: str | None,
-    ) -> None:
-        """Expose persisted work before waiting; never replace sibling progress."""
-
-        with self.database.session() as session:
-            job = session.get(OrchestrationJob, job_id)
-            if job is None:
-                return
-            progress = ReportJobProgress.from_db(job.progress_json)
-            progress.report_set_ids = list(dict.fromkeys([*progress.report_set_ids, report_set_id]))
-            if batch_id:
-                progress.batches = {**progress.batches, as_of.isoformat(): batch_id}
-            job.progress_json = progress.to_db()
-
-    def _report_progress_snapshot(self, report_set_id: str) -> dict[str, Any]:
-        with self.database.session() as session:
-            report_set = session.get(DailyReportSet, report_set_id)
-            if report_set is None:
-                return {"report_status": "unknown", "report_coverage": 0.0}
-            return {
-                "report_status": report_set.status,
-                "report_coverage": float(report_set.coverage or 0.0),
-            }
+        self._recompute_signal(day.scope, day.assignment.id, prepared.report_set_id, strategy_version_id=day.version.id)
+        return failed_symbols
 
     def _begin_report_set(
         self,
@@ -1632,7 +1383,7 @@ class ReportOrchestrationService:
         scope: OwnerScope,
         *,
         report_set_id: str,
-        batch: dict[str, Any],
+        batch: Mapping[str, Any],
         frozen: dict[str, Any],
         pin_hash: str,
         as_of: date,
@@ -1846,35 +1597,6 @@ class ReportOrchestrationService:
                 metadata={"immutable": True, "canonical_reused": bool(item.get("canonical_reused"))},
             )
         )
-
-    def _latest_report_set_id(
-        self,
-        scope: OwnerScope,
-        *,
-        fund_code: str,
-        as_of: date,
-        pin_hash: str,
-    ) -> str:
-        with self.database.session() as session:
-            report_set = session.scalar(
-                select(DailyReportSet)
-                .where(
-                    DailyReportSet.tenant_id == scope.tenant_id,
-                    DailyReportSet.user_id == scope.user_id,
-                    DailyReportSet.fund_code == fund_code,
-                    DailyReportSet.as_of_date == as_of,
-                    DailyReportSet.pin_set_hash == pin_hash,
-                )
-                .order_by(DailyReportSet.revision.desc())
-                .limit(1)
-            )
-            if report_set is None:
-                raise StrategyDomainError(
-                    "daily_report_set_not_found",
-                    "并发日报创建后未找到可复用版本",
-                    status_code=500,
-                )
-            return report_set.id
 
     @staticmethod
     def _report_failed_symbols(session, report_set_id: str) -> list[str]:
@@ -2166,7 +1888,7 @@ class ReportOrchestrationService:
         *,
         job_id: str,
         owned: dict[str, str],
-        batch: dict[str, Any],
+        batch: Mapping[str, Any],
         as_of: date,
         pin_hash: str,
         report_manifest: dict[str, Any] | None = None,
@@ -2292,161 +2014,11 @@ class ReportOrchestrationService:
         job_id: str,
         canonical_keys: set[str] | None = None,
         timeout_seconds: int | None = None,
-    ) -> dict[str, Any]:
-        def poll(operation, *args, **kwargs):
-            for attempt in range(5):
-                try:
-                    return operation(*args, **kwargs)
-                except (OperationalError, sqlite3.OperationalError) as exc:
-                    message = str(exc.orig if isinstance(exc, OperationalError) else exc).lower()
-                    if attempt == 4 or not self.database.is_sqlite or not (
-                        "database is locked" in message or "database table is locked" in message
-                    ):
-                        raise
-                    time.sleep(0.05 * 2**attempt)
-
-        timeout_seconds = int(
-            timeout_seconds
-            if timeout_seconds is not None
-            else self._DAILY_REPORT_BATCH_TIMEOUT_SECONDS
+    ) -> ChildBatch:
+        return self.batches.wait_batch(
+            batch_id, scope, job_id=job_id, canonical_keys=canonical_keys, timeout_seconds=timeout_seconds,
+            heartbeat=self._heartbeat, refresh_keys=self._heartbeat_canonical, record=self._record_batch_execution_progress,
         )
-        deadline = time.monotonic() + timeout_seconds
-        next_heartbeat = time.monotonic()
-        pending_control: str | None = None
-        timed_out = False
-        cancel_sent = False
-        cancel_error: str | None = None
-        observation = _BatchObservation()
-        state: dict[str, Any] = {}
-        while True:
-            timed_out = timed_out or time.monotonic() >= deadline
-            refresh_due = time.monotonic() >= next_heartbeat
-            if refresh_due:
-                if not timed_out:
-                    with observation.track("reports.heartbeat"):
-                        control = poll(self._heartbeat, job_id)
-                        if control != JobStatus.RUNNING.value:
-                            pending_control = control
-                with observation.track("reports.canonical_heartbeat"):
-                    poll(self._heartbeat_canonical, job_id, canonical_keys or set())
-                next_heartbeat = time.monotonic() + 3.0
-            if (pending_control or timed_out or observation.error) and not cancel_sent and (refresh_due or not cancel_error):
-                try:
-                    self.holding_report_service.cancel(batch_id, **self._runtime_scope(scope))
-                    cancel_sent = True
-                    cancel_error = None
-                    refresh_due = True
-                except Exception as exc:  # noqa: BLE001 - A failed cancellation request does not end the child task.
-                    record_runtime_failure("reports.cancel_child", exc)
-                    # Keep ownership while the child is still active. A
-                    # control failure is not evidence that transport exited.
-                    cancel_error = f"{exc.__class__.__name__}: {exc}"
-            if not refresh_due:
-                time.sleep(0.25)
-                continue
-            with observation.track("reports.read_child"):
-                state = poll(self.holding_report_service.detail, batch_id, **self._runtime_scope(scope))
-            terminal = batch_terminal(state)
-            with observation.track("reports.write_progress"):
-                poll(
-                    self._record_batch_execution_progress,
-                    job_id, state, stopping=not terminal and bool(pending_control or timed_out or observation.error),
-                    cancel_error=None if terminal else cancel_error,
-                    observation_error=str(observation.error) if observation.error else None,
-                )
-            if terminal:
-                # Observation failure is not proof of child termination. Only
-                # this observed terminal state permits the parent to release
-                # ownership and re-raise the original failure (never rerun).
-                if observation.error is not None:
-                    raise observation.error
-                if pending_control:
-                    raise _JobControlRequested(pending_control)
-                if timed_out:
-                    raise TimeoutError(
-                        f"holding report batch timed out; cancellation was requested and workers exited: {batch_id}"
-                    )
-                return state
-            time.sleep(0.25)
-
-    def _record_batch_execution_progress(
-        self, job_id: str, state: dict[str, Any], *, stopping: bool,
-        cancel_error: str | None = None,
-        observation_error: str | None = None,
-    ) -> None:
-        """Persist a bounded summary, never raw Bundles or graph artifacts."""
-        holdings = [row for row in state.get("holdings") or [] if isinstance(row, dict)]
-        completed = sum(row.get("status") in {"completed", "completed_partial", "failed", "cancelled", "unsupported"}
-                        for row in holdings)
-        running = next((row for row in holdings if row.get("status") == "running"), {})
-        stage_progress = dict(running.get("progress") or state.get("progress") or {})
-        measured = [row["execution_metrics"] for row in holdings
-                    if isinstance(row.get("execution_metrics"), dict) and not row.get("canonical_reused")]
-        stage = "cancelling" if stopping else "holding_analysis" if state.get("status") == "running" else "batch_terminal"
-        action = "正在取消并等待持仓请求退出" if stopping else str(stage_progress.get("current_action") or (
-            f"正在执行持仓 {running.get('symbol')}" if running else f"持仓批次 {state.get('status')}"
-        ))
-        with self.database.write_session() as session:
-            job = session.get(OrchestrationJob, job_id)
-            if job is None:
-                return
-            progress = ReportJobProgress.from_db(job.progress_json)
-            progress.current_stage = stage
-            progress.current_action = action
-            progress.holding_completed = completed
-            progress.holding_total = len(holdings)
-            persistence_seconds = round(sum(
-                float(metrics.get("persistence_seconds") or 0) for metrics in measured
-            ), 6) if measured else None
-            progress.render_status = "not_executed_in_job"
-            reused = sum(bool(row.get("canonical_reused")) for row in holdings)
-            progress.cache_hit_count = reused
-            if reused:
-                progress.cache_reason = next((str(row["cache_reason"]) for row in holdings
-                                              if row.get("canonical_reused") and row.get("cache_reason")),
-                                             "canonical_key_match")
-            if observation_error:
-                progress.observation_error = observation_error
-            if batch_terminal(state):
-                # Recovery can observe the same terminal batch again before
-                # submitting a replacement. Keep each failed attempt once.
-                history = progress.retry_history
-                for item in holdings:
-                    for failure in _holding_failures(item):
-                        entry = {
-                            "as_of_date": progress.current_date, "batch_id": state["batch_id"],
-                            "symbol": item["symbol"], **failure,
-                        }
-                        if entry not in history:
-                            history.append(entry)
-                progress.retry_history = history
-            job.progress_json = progress.store_batch_observation(
-                ReportStageFields.model_validate(stage_progress),
-                persistence_seconds=persistence_seconds,
-                cancellation_error=cancel_error,
-            )
-            if job.lease_owner == self._worker_id:
-                job.lease_until = datetime.now(UTC) + timedelta(seconds=60)
-
-    def _batch_timeout_seconds(
-        self,
-        request: BatchWindow,
-        *,
-        profile: str | None = None,
-    ) -> int:
-        selected_profile = profile or request.get("research_profile")
-        profile_timeout = (
-            self._PROFILE_BATCH_TIMEOUT_SECONDS.get(
-                selected_profile.strip().lower(), self._DAILY_REPORT_BATCH_TIMEOUT_SECONDS
-            )
-            if selected_profile else self._DAILY_REPORT_BATCH_TIMEOUT_SECONDS
-        )
-        if len(request["dates"]) > 1:
-            return max(
-                self.historical_backfill_batch_timeout_seconds,
-                profile_timeout,
-            )
-        return profile_timeout
 
     def _run_artifacts(
         self,
@@ -2459,80 +2031,9 @@ class ReportOrchestrationService:
             run_id,
             artifact_type=artifact_type,
             status="active",
-            **self._runtime_scope(scope),
+            **runtime_scope(scope),
         )
         return [dict(row) for row in payload.get("artifacts") or [] if isinstance(row, dict)]
-
-    def _find_latest_fund_run(
-        self,
-        scope: OwnerScope,
-        fund_code: str,
-        as_of: date,
-    ) -> str | None:
-        rows = self.run_service.history(**self._runtime_scope(scope))
-        for row in rows:
-            if str(row.get("intent") or "") != "fund_research":
-                continue
-            run_id = str(row.get("run_id") or "")
-            if not run_id:
-                continue
-            try:
-                artifacts = self._run_artifacts(run_id, scope, artifact_type="fund_snapshot")
-            except (OSError, ValueError, SQLAlchemyError) as exc:
-                # Older runs remain candidates if this stored run cannot be read.
-                record_runtime_failure("reports.read_fund_run", exc)
-                continue
-            snapshot = artifacts[-1] if artifacts else None
-            if snapshot and self._fund_candidate(snapshot, fund_code):
-                available, _ = self._availability(snapshot, as_of)
-                if available:
-                    return run_id
-        return None
-
-    @staticmethod
-    def _fund_candidate(snapshot: dict[str, Any], fund_code: str) -> dict[str, Any]:
-        content = dict(snapshot.get("content") or {})
-        for row in content.get("funds") or []:
-            if isinstance(row, dict) and str(row.get("fund_code") or "") == str(fund_code):
-                return dict(row)
-        return {}
-
-    @staticmethod
-    def _fund_analysis(artifacts: list[dict[str, Any]], fund_code: str) -> dict[str, Any]:
-        artifact = next(
-            (row for row in reversed(artifacts) if row.get("artifact_type") == "fund_analysis"),
-            None,
-        )
-        content = dict((artifact or {}).get("content") or {})
-        for key in ("funds", "results", "analyses"):
-            for row in content.get(key) or []:
-                if isinstance(row, dict) and str(row.get("fund_code") or "") == str(fund_code):
-                    return dict(row)
-        return content if str(content.get("fund_code") or "") == str(fund_code) else {}
-
-    @staticmethod
-    def _availability(snapshot: dict[str, Any], as_of: date) -> tuple[bool, dict[str, Any]]:
-        created_at = str(snapshot.get("created_at") or "") or None
-        source_refs = [row for row in snapshot.get("source_refs") or [] if isinstance(row, dict)]
-        published_at = next((str(row.get("published_at")) for row in source_refs if row.get("published_at")), None)
-        first_seen_at = next(
-            (
-                str(row.get("first_seen_at") or row.get("retrieved_at"))
-                for row in source_refs
-                if row.get("first_seen_at") or row.get("retrieved_at")
-            ),
-            created_at,
-        )
-        available = point_in_time_available(
-            as_of_date=as_of,
-            published_at=published_at,
-            first_seen_at=first_seen_at,
-        )
-        return available, {
-            "published_at": published_at,
-            "first_seen_at": first_seen_at,
-            "retrieved_at": created_at or first_seen_at,
-        }
 
     @staticmethod
     def _record_evidence(
@@ -2783,16 +2284,6 @@ class ReportOrchestrationService:
             f"uzi:{symbol}:{as_of.isoformat()}:{pin_hash}:"
             f"{manifest_hash}:{input_hash}"
         )
-
-    @staticmethod
-    def _runtime_scope(scope: OwnerScope) -> dict[str, str | None]:
-        if ReportOrchestrationService._is_local(scope):
-            return {"user_id": None, "tenant_id": None}
-        return {"user_id": scope.user_id, "tenant_id": scope.tenant_id}
-
-    @staticmethod
-    def _is_local(scope: OwnerScope) -> bool:
-        return scope.tenant_id == "local" and scope.user_id == "local_development"
 
 
 def _integer(value: Any) -> int | None:
