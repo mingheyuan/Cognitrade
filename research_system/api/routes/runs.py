@@ -33,7 +33,7 @@ from research_system.api.route_support import (
     research_validation_capabilities,
 )
 from research_system.api.validation import safe_identifier, validate_research_request
-from research_system.runtime.presentation.display import localize_public_error_fields
+from research_system.runtime import localize_public_error_fields
 from research_system.schemas import RequestEnvelope, ResponseEnvelope
 
 RunStatusFilter = Literal[

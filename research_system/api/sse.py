@@ -8,10 +8,7 @@ from typing import Any, AsyncIterator
 
 from research_system.api.config import ApiConfig
 from research_system.api.errors import ApiError
-from research_system.runtime.platform.settings import Settings
-from research_system.runtime.presentation.display import localize_runtime_event
-from research_system.runtime.storage.jsonl import read_json
-
+from research_system.runtime import Settings, localize_runtime_event, read_json
 
 _TERMINAL_STATUSES = {"completed", "completed_partial", "cancelled", "failed", "timed_out", "gated"}
 _TERMINAL_DRAIN_POLLS = 4

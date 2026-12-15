@@ -17,9 +17,11 @@ from research_system.api.finance_market_data_service import (
     FinanceMarketDataError,
     FinanceMarketDataService,
 )
-from research_system.api.paper_trading_service import PaperTradingError, PaperTradingService
-from research_system.runtime.presentation.display import localize_public_error_fields
-
+from research_system.api.paper_trading_service import (
+    PaperTradingError,
+    PaperTradingService,
+)
+from research_system.runtime import localize_public_error_fields
 
 router = APIRouter(prefix="/finance", tags=["finance workspace"])
 

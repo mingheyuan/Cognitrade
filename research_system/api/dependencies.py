@@ -11,8 +11,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from research_system.api.config import ApiConfig
 from research_system.api.errors import ApiError
-from research_system.runtime.platform.settings import Settings
-
+from research_system.runtime import Settings
 
 _BEARER_AUTH = HTTPBearer(
     auto_error=False,

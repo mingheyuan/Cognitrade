@@ -6,8 +6,8 @@ import uuid
 from typing import Any
 
 from research_system.common import utc_now_iso
-from research_system.runtime.platform.settings import Settings
-from research_system.runtime.storage.jsonl import (
+from research_system.runtime import (
+    Settings,
     append_jsonl,
     read_json,
     read_jsonl,

@@ -3,11 +3,18 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends
 from starlette.concurrency import run_in_threadpool
 
-from research_system.api.dependencies import get_mutation_lock, get_repo_root, get_settings, require_role
-from research_system.runtime.diagnostics.doctoring.doctor import build_status, run_doctor
-from research_system.runtime.platform.checks import run_checks
-from research_system.runtime.presentation.display import localize_public_error_fields
-
+from research_system.api.dependencies import (
+    get_mutation_lock,
+    get_repo_root,
+    get_settings,
+    require_role,
+)
+from research_system.runtime import (
+    build_status,
+    localize_public_error_fields,
+    run_checks,
+    run_doctor,
+)
 
 router = APIRouter(tags=["system"])
 

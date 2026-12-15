@@ -4,12 +4,15 @@ from fastapi import APIRouter, Depends
 from starlette.concurrency import run_in_threadpool
 
 from research_system.api.agent_os_dashboard_service import AgentOSDashboardService
-from research_system.api.dependencies import ApiPrincipal, get_agent_os, require_principal
+from research_system.api.dependencies import (
+    ApiPrincipal,
+    get_agent_os,
+    require_principal,
+)
 from research_system.api.errors import ApiError, public_error_message
 from research_system.api.route_support import identity_scope_kwargs
 from research_system.api.validation import safe_identifier
-from research_system.runtime.presentation.display import localize_public_error_fields
-
+from research_system.runtime import localize_public_error_fields
 
 router = APIRouter(tags=["dashboards"])
 

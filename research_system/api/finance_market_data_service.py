@@ -14,7 +14,7 @@ from domain_packs.finance_ashare.tools.security_master import AShareSecurityMast
 from domain_packs.finance_ashare.tools.snapshot_collector import collect_snapshots
 from research_system.common import first_float
 from research_system.market_data.service import MarketDataServiceError
-from research_system.runtime.event_store import record_runtime_failure
+from research_system.runtime import record_runtime_failure
 
 _EXCHANGE_FUND_PREFIXES = ("50", "51", "52", "56", "58", "15", "16")
 _STOCK_ONLY_PREFIXES = ("60", "68", "30", "002", "003", "43", "83", "87", "92")

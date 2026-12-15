@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import json
-from pathlib import Path
 import secrets
+from dataclasses import dataclass, field
+from pathlib import Path
 
-from research_system.runtime.config.settings_env import load_settings_env_values
-
+from research_system.runtime import load_settings_env_values
 
 _DEFAULT_CORS_ORIGINS = (
     "http://127.0.0.1:4173",

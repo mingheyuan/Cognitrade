@@ -3,9 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-from research_system.runtime.agent_os import AgentOS
-from research_system.runtime.core.artifact_board import ArtifactBoard
-from research_system.runtime.storage.jsonl import read_json
+from research_system.runtime import AgentOS, ArtifactBoard, read_json
 
 
 class AgentOSDashboardService:
