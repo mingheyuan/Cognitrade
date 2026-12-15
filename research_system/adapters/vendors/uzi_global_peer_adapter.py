@@ -65,7 +65,7 @@ _COMPARABLE_METRICS = (
 )
 
 
-def _ratio(numerator: Any, denominator: Any) -> float | None:
+def calculate_peer_ratio(numerator: Any, denominator: Any) -> float | None:
     num = to_float(numerator)
     den = to_float(denominator)
     if num is None or den in (None, 0):
@@ -116,10 +116,10 @@ def normalize_yahoo_timeseries(symbol: str, payload: dict[str, Any]) -> dict[str
             periods.setdefault(period, {})[canonical_key] = value
 
     for facts in periods.values():
-        facts["gross_margin"] = _ratio(facts.get("gross_profit"), facts.get("revenue"))
-        facts["operating_margin"] = _ratio(facts.get("operating_income"), facts.get("revenue"))
-        facts["net_margin"] = _ratio(facts.get("net_income"), facts.get("revenue"))
-        facts["roe"] = _ratio(facts.get("net_income"), facts.get("equity"))
+        facts["gross_margin"] = calculate_peer_ratio(facts.get("gross_profit"), facts.get("revenue"))
+        facts["operating_margin"] = calculate_peer_ratio(facts.get("operating_income"), facts.get("revenue"))
+        facts["net_margin"] = calculate_peer_ratio(facts.get("net_income"), facts.get("revenue"))
+        facts["roe"] = calculate_peer_ratio(facts.get("net_income"), facts.get("equity"))
         ocf = to_float(facts.get("operating_cash_flow"))
         capex = to_float(facts.get("capital_expenditure"))
         if ocf is not None and capex is not None:
@@ -752,6 +752,7 @@ __all__ = [
     "apply_comparison_fx",
     "apply_yearly_fx",
     "build_global_peer_comparison",
+    "calculate_peer_ratio",
     "fetch_global_peer_comparison",
     "global_peers_enabled",
     "global_peers_to_comps",

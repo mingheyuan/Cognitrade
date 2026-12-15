@@ -30,7 +30,7 @@ class Queries:
         if api == "trade_cal":
             if self.calendar_fail:
                 raise ConnectionError("calendar unavailable")
-            start, end = margin._day(params["start_date"]), margin._day(params["end_date"])
+            start, end = margin.parse_margin_day(params["start_date"]), margin.parse_margin_day(params["end_date"])
             return [{"cal_date": day.strftime("%Y%m%d"), "is_open": int(day.weekday() < 5 and day not in self.closed)}
                     for i in range((end-start).days+1) if (day := start+timedelta(days=i))]
         return []

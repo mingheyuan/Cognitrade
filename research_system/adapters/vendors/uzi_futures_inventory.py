@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 from research_system.adapters.vendors.provider_execution import RESPONSE_ERRORS, record_source_failure
 from bs4 import ParserRejectedMarkup
 
-from .uzi_inventory_policy import POLICY_VERSION, _day, _product, normalize_futures_inventory_result
+from .uzi_inventory_policy import POLICY_VERSION, parse_inventory_day, inventory_product, normalize_futures_inventory_result
 
 # Public product IDs; the returned product code, exchange and unit are checked
 # again. An ID alone never proves the commodity or measurement scope.
@@ -29,7 +29,7 @@ def parse_99qh_receipts(html, *, product, target, source_url):
     data = json.loads(node.string if node else "null")["props"]["pageProps"]["data"]
     metadata = data["product"]
     expected_unit = "千克" if product in {"AU", "AG"} else "吨"
-    if (_product(metadata.get("code")) != product
+    if (inventory_product(metadata.get("code")) != product
         or metadata.get("qhExchangeName") != "上海期货交易所"
         or metadata.get("stockUnit") != expected_unit):
         raise ValueError("99qh product or unit mismatch")
@@ -38,14 +38,14 @@ def parse_99qh_receipts(html, *, product, target, source_url):
     records += [{"date": row[0], "total": row[1], "change": row[2]}
                 for row in data.get("list1Data", {}).get("list", [])
                 if isinstance(row, list) and len(row) >= 3]
-    records = [row for row in records if _day(row.get("date"))
-               and target-timedelta(days=45) <= _day(row["date"]) <= target]
+    records = [row for row in records if parse_inventory_day(row.get("date"))
+               and target-timedelta(days=45) <= parse_inventory_day(row["date"]) <= target]
     if not records:
         return None
-    latest = max(_day(row["date"]) for row in records)
+    latest = max(parse_inventory_day(row["date"]) for row in records)
     rows = []
     for row in records:
-        if _day(row["date"]) == latest:
+        if parse_inventory_day(row["date"]) == latest:
             selected = {"date": latest.isoformat(), "total": row.get("total"), "change": row.get("change")}
             if selected not in rows:
                 rows.append(selected)
@@ -90,7 +90,7 @@ def complete_futures_inventory_result(result, *, as_of_date=None, deadline=None,
     if not isinstance(result, dict) or not isinstance(result.get("data"), dict):
         return result
     data = result["data"]
-    contract = _product(data.get("contract_code") or data.get("ts_code"))
+    contract = inventory_product(data.get("contract_code") or data.get("ts_code"))
     if not contract or (data.get("inventory_status") or {}).get("status") == "observed":
         return result
     target = as_of_date or datetime.now(ZoneInfo("Asia/Shanghai")).date()

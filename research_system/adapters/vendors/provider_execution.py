@@ -243,7 +243,7 @@ def _parse_field_provenance(
     return result, provenance
 
 
-def _provenance_for_path(provenance: Mapping[str, Any] | None, path: str) -> object:
+def find_field_provenance(provenance: Mapping[str, Any] | None, path: str) -> object:
     if provenance is None:
         return None
     for key in sorted(provenance, key=len, reverse=True):
@@ -308,7 +308,7 @@ def merge_preferred_fields(
         elif _prefer_secondary(key, current, value):
             result[key] = value
             if key not in {"availability", "message", "data_gap", "unavailable_interfaces"}:
-                detail = _provenance_for_path(provenance, path)
+                detail = find_field_provenance(provenance, path)
                 field_sources[path] = (
                     {"provider": provider_id, **detail} if isinstance(detail, dict) else provider_id
                 )

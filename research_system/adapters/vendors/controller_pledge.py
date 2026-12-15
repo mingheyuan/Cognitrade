@@ -57,7 +57,7 @@ def _controller_names(value):
     return sorted(set(name for name in names if name))
 
 
-def _day(value):
+def parse_pledge_day(value):
     if isinstance(value, datetime):
         return value.date()
     if isinstance(value, date):
@@ -93,7 +93,7 @@ def derive_controller_pledge(basic_rows, detail_rows, *, ticker: str, cutoff: da
     or legal entity has its own denominator; cumulative observations are never
     summed, even if the API returns several pledge events from one announcement.
     """
-    cutoff = _day(cutoff)
+    cutoff = parse_pledge_day(cutoff)
     if cutoff is None:
         raise ValueError("controller pledge cutoff must be a valid date")
     ticker = str(ticker).strip().upper()
@@ -118,7 +118,7 @@ def derive_controller_pledge(basic_rows, detail_rows, *, ticker: str, cutoff: da
     for row in detail_rows or []:
         if not _same_ticker(row, ticker):
             continue
-        announced, started = _day(row.get("ann_date")), _day(row.get("start_date"))
+        announced, started = parse_pledge_day(row.get("ann_date")), parse_pledge_day(row.get("start_date"))
         if announced is None:
             unresolved_details += 1
             continue
@@ -151,7 +151,7 @@ def derive_controller_pledge(basic_rows, detail_rows, *, ticker: str, cutoff: da
         for row in details:
             if _name(row.get("holder_name")) != controller:
                 continue
-            visible.append((_day(row["ann_date"]), row))
+            visible.append((parse_pledge_day(row["ann_date"]), row))
         if not visible:
             missing.append(controller)
             problems[controller] = "no_visible_matching_pledge_detail"
@@ -217,8 +217,8 @@ def _verified_record(row):
     name = _name(row.get("controller_name"))
     if not name or _controller_names(name) != [name] or _name(row.get("holder_name")) != name:
         return False
-    announced, cutoff = _day(row.get("ann_date")), _day(row.get("target_cutoff"))
-    if announced is None or cutoff is None or announced > cutoff or _day(row.get("as_of")) != announced:
+    announced, cutoff = parse_pledge_day(row.get("ann_date")), parse_pledge_day(row.get("target_cutoff"))
+    if announced is None or cutoff is None or announced > cutoff or parse_pledge_day(row.get("as_of")) != announced:
         return False
     totals = _totals(row)
     if totals is None:
@@ -236,7 +236,7 @@ def _statistic(row, ticker=None):
     """A typed company statistic; absent numeric cells never mean zero."""
     if not isinstance(row, dict) or (ticker and not _same_ticker(row, ticker)):
         return None
-    day = _day(row.get("end_date"))
+    day = parse_pledge_day(row.get("end_date"))
     code = str(row.get("ts_code") or "").strip().upper()
     count = parse_bounded_float(row.get("pledge_count"))
     unrest, rest = parse_bounded_float(row.get("unrest_pledge")), parse_bounded_float(row.get("rest_pledge"))
@@ -259,7 +259,7 @@ def _zero_statistic(row):
 
 def _market_proof(rows, market_date, query_status, evidence, *, ticker, cutoff):
     """Accept only a caller-confirmed complete, recent all-market response."""
-    day = _day(market_date)
+    day = parse_pledge_day(market_date)
     evidence = evidence if isinstance(evidence, dict) else {}
     if (query_status != "success" or day is None or not 0 <= (cutoff - day).days <= _MAX_STAT_AGE_DAYS
             or evidence.get("complete") is not True or evidence.get("scope") != "all_market"
@@ -267,7 +267,7 @@ def _market_proof(rows, market_date, query_status, evidence, *, ticker, cutoff):
             or not isinstance(rows, (list, tuple)) or not rows):
         return None, []
     stats = [_statistic(row) for row in rows]
-    if any(row is None or _day(row["end_date"]) != day for row in stats):
+    if any(row is None or parse_pledge_day(row["end_date"]) != day for row in stats):
         return None, []
     codes = [row["ts_code"] for row in stats]
     if len(codes) != len(set(codes)):
@@ -296,7 +296,7 @@ def apply_pledge_status(data, *, ticker, cutoff, detail_query_status, stat_histo
     denominator. Empty detail results or failed requests alone never imply zero.
     Existing valid personal cumulative ratios remain authoritative.
     """
-    cutoff = _day(cutoff)
+    cutoff = parse_pledge_day(cutoff)
     if cutoff is None:
         raise ValueError("controller pledge cutoff must be a valid date")
     ticker = str(ticker).strip().upper()
@@ -330,9 +330,9 @@ def apply_pledge_status(data, *, ticker, cutoff, detail_query_status, stat_histo
             coverage.update(reason="pledge_queries_not_completed", status_category="unconfirmed")
         return result
     visible = [row for row in stat_history or [] if _same_ticker(row, ticker)
-               and _day(row.get("end_date")) is not None and _day(row["end_date"]) <= cutoff]
-    latest = max((_day(row["end_date"]) for row in visible), default=None)
-    latest_rows = [_statistic(row, ticker) for row in visible if _day(row["end_date"]) == latest]
+               and parse_pledge_day(row.get("end_date")) is not None and parse_pledge_day(row["end_date"]) <= cutoff]
+    latest = max((parse_pledge_day(row["end_date"]) for row in visible), default=None)
+    latest_rows = [_statistic(row, ticker) for row in visible if parse_pledge_day(row["end_date"]) == latest]
     latest_stat = None
     if latest_rows:
         if any(row is None for row in latest_rows) or any(row != latest_rows[0] for row in latest_rows):
@@ -355,18 +355,18 @@ def apply_pledge_status(data, *, ticker, cutoff, detail_query_status, stat_histo
     current_stat = next((row for row in market_stats if row["ts_code"] == ticker), None)
     zero_stat, method = None, None
     if current_stat and _zero_statistic(current_stat):
-        if latest_stat and (_day(latest_stat["end_date"]) > _day(current_stat["end_date"])
+        if latest_stat and (parse_pledge_day(latest_stat["end_date"]) > parse_pledge_day(current_stat["end_date"])
                             or (latest_stat["end_date"] == current_stat["end_date"] and latest_stat != current_stat)):
             coverage.update(reason="newer_company_statistic_conflicts_with_market_period", status_category="unconfirmed")
             return result
         zero_stat, method = current_stat, "direct_stat_zero"
     elif latest_stat and _zero_statistic(latest_stat) and latest == cutoff:
-        if current_stat and _day(current_stat["end_date"]) == cutoff and not _zero_statistic(current_stat):
+        if current_stat and parse_pledge_day(current_stat["end_date"]) == cutoff and not _zero_statistic(current_stat):
             coverage.update(reason="conflicting_company_statistics", status_category="unconfirmed")
             return result
         zero_stat, method = latest_stat, "direct_stat_zero"
     elif (latest_stat and _zero_statistic(latest_stat) and proof and proof["target_absent"]
-          and proof["all_rows_have_positive_pledge_count"] and _day(proof["statistics_date"]) >= latest):
+          and proof["all_rows_have_positive_pledge_count"] and parse_pledge_day(proof["statistics_date"]) >= latest):
         zero_stat, method = latest_stat, "inferred_zero"
     if zero_stat is None:
         coverage.update(reason="query_succeeded_no_controller_pledge_status_confirmed", status_category="unconfirmed")
@@ -421,11 +421,11 @@ def _verified_zero_record(row):
         or any(parse_bounded_float(row.get(key)) != 0 for key in ("pledge_ratio", "质押比例"))
     ):
         return False
-    cutoff, day = _day(row.get("target_cutoff")), _day(row.get("statistics_date"))
-    zero_day = _day(row.get("last_explicit_zero_date"))
+    cutoff, day = parse_pledge_day(row.get("target_cutoff")), parse_pledge_day(row.get("statistics_date"))
+    zero_day = parse_pledge_day(row.get("last_explicit_zero_date"))
     if cutoff is None or day is None or zero_day is None or not zero_day <= day <= cutoff:
         return False
-    if _day(row.get("as_of")) != day or (cutoff - day).days > _MAX_STAT_AGE_DAYS:
+    if parse_pledge_day(row.get("as_of")) != day or (cutoff - day).days > _MAX_STAT_AGE_DAYS:
         return False
     evidence = row.get("evidence")
     if not isinstance(evidence, dict) or any(evidence.get(key) != "success" for key in
@@ -435,12 +435,12 @@ def _verified_zero_record(row):
            ("detail_visible_row_count", "detail_unresolved_row_count")):
         return False
     zero = _statistic(evidence.get("explicit_zero_statistic"), str(row.get("ts_code") or "").upper())
-    if not row.get("ts_code") or not _zero_statistic(zero) or _day(zero["end_date"]) != zero_day:
+    if not row.get("ts_code") or not _zero_statistic(zero) or parse_pledge_day(zero["end_date"]) != zero_day:
         return False
     proof = evidence.get("market_universe")
     verified_market = isinstance(proof, dict) and (
         proof.get("query_status") == "success" and proof.get("complete") is True
-        and proof.get("scope") == "all_market" and _day(proof.get("statistics_date")) == day
+        and proof.get("scope") == "all_market" and parse_pledge_day(proof.get("statistics_date")) == day
         and isinstance(proof.get("row_count"), int) and not isinstance(proof.get("row_count"), bool)
         and proof["row_count"] > 0 and bool(re.fullmatch(r"[0-9a-f]{64}", str(proof.get("sha256") or "")))
         and bool(proof.get("source_provider")) and bool(proof.get("source_endpoint"))

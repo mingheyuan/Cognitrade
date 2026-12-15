@@ -38,7 +38,7 @@ def classify_foreign_ticker(ticker: str) -> tuple[str, str] | None:
     return None
 
 
-def _day(value):
+def parse_foreign_report_day(value):
     value = str(value or "").strip().replace("-", "")[:8]
     try:
         return datetime.strptime(value, "%Y%m%d").date()
@@ -97,7 +97,7 @@ def _cutoff(q):
 
 
 def _published(value, market):
-    day = _day(value)
+    day = parse_foreign_report_day(value)
     if day is None:
         return None
     raw = str(value).strip()
@@ -122,12 +122,12 @@ def _quotes(q, code, market, days):
     cache_key = (api, code, cutoff.isoformat())
     cached = getattr(q, "_foreign_quote_cache", {}).get(cache_key)
     if cached and cached[0] <= start:
-        return api, [row for row in cached[1] if _day(row["trade_date"]) >= start]
+        return api, [row for row in cached[1] if parse_foreign_report_day(row["trade_date"]) >= start]
     rows = _rows(q, api, ts_code=code, start_date=start.strftime("%Y%m%d"), end_date=q.target.strftime("%Y%m%d"),
                  **({"fields": "ts_code,trade_date,close,open,high,low,pre_close,change,pct_change,vol,amount,vwap,turnover_ratio,total_mv,pe,pb"} if market == "US" else {}))
     visible = {}
     for row in rows:
-        day = _day(row.get("trade_date"))
+        day = parse_foreign_report_day(row.get("trade_date"))
         # Hong Kong's final daily record is published around 18:00. US records
         # cannot exist before the New York close (including DST conversion).
         close = time(18) if market == "HK" else time(16)
@@ -141,13 +141,13 @@ def _quotes(q, code, market, days):
     return api, ordered
 
 
-def _financial_rows(q, code, market, historical):
+def fetch_financial_rows(q, code, market, historical):
     api = f"{market.lower()}_fina_indicator"
     cutoff = _cutoff(q)
     rows = _rows(q, api, ts_code=code, start_date=f"{q.target.year - 7}0101", end_date=q.target.strftime("%Y%m%d"))
     visible = []
     for row in rows:
-        period = _day(row.get("end_date"))
+        period = parse_foreign_report_day(row.get("end_date"))
         if not _matches(row, code) or not period or period > cutoff.astimezone(_ZONES[market]).date():
             continue
         publication = row.get("notice_date") if market == "US" else row.get("ann_date") or row.get("notice_date")
@@ -158,10 +158,10 @@ def _financial_rows(q, code, market, historical):
             _record_error(q, api, "PublicationEvidenceMissing")
             continue
         visible.append(row)
-    return api, sorted(visible, key=lambda r: (_day(r["end_date"]), str(r.get("notice_date") or r.get("ann_date") or "")))
+    return api, sorted(visible, key=lambda r: (parse_foreign_report_day(r["end_date"]), str(r.get("notice_date") or r.get("ann_date") or "")))
 
 
-def _currency(value):
+def normalize_report_currency(value):
     return {"美元": "USD", "港元": "HKD", "港币": "HKD", "人民币": "CNY", "人民币元": "CNY"}.get(str(value), value)
 
 
@@ -170,13 +170,13 @@ def _basic(q, code, market, historical):
     api = f"{market.lower()}_basic"
     basics = _rows(q, api, ts_code=code)
     basic = next((row for row in basics if _matches(row, code)), {})
-    listed = _day(basic.get("list_date"))
+    listed = parse_foreign_report_day(basic.get("list_date"))
     if listed and listed <= q.target:
         _put(data, "listed_date", listed.isoformat(), api, ["list_date"])
     if basic and not historical and (not listed or listed <= q.target):
         for source, field in (("name", "name"), ("fullname", "full_name"), ("enname", "english_name"), ("isin", "isin"), ("trade_unit", "lot_size")):
             _put(data, field, basic.get(source), api, [source])
-        _put(data, "currency", _currency(basic.get("curr_type")) if market == "HK" else "USD", api, ["curr_type"] if market == "HK" else ["market=US"])
+        _put(data, "currency", normalize_report_currency(basic.get("curr_type")) if market == "HK" else "USD", api, ["curr_type"] if market == "HK" else ["market=US"])
     quote_api, rows = _quotes(q, code, market, 20)
     if rows:
         last = rows[-1]
@@ -184,7 +184,7 @@ def _basic(q, code, market, historical):
                               ("pre_close", "prev_close"), ("vol", "volume"), ("amount", "turnover"),
                               ("pct_change" if market == "US" else "pct_chg", "change_pct"), ("pe", "pe"), ("pb", "pb"), ("turnover_ratio", "turnover_rate")):
             _put(data, field, to_float(last.get(source)), quote_api, [source, "trade_date"])
-        _put(data, "observed_at", datetime.combine(_day(last["trade_date"]), time(16, 10) if market == "HK" else time(16), _ZONES[market]).isoformat(), quote_api, ["trade_date"])
+        _put(data, "observed_at", datetime.combine(parse_foreign_report_day(last["trade_date"]), time(16, 10) if market == "HK" else time(16), _ZONES[market]).isoformat(), quote_api, ["trade_date"])
         data["quote_adjustment"] = "unadjusted"
         # US docs leave total_mv's unit/basis unspecified; never convert it to
         # native market_cap_raw (currency units) or invent pe_ttm from plain PE.
@@ -194,20 +194,20 @@ def _basic(q, code, market, historical):
             data["pe_basis"] = "reported_pe_unspecified"
         if market == "HK":
             data["volume_unit"] = "shares"
-    indicator_api, indicators = _financial_rows(q, code, market, historical)
+    indicator_api, indicators = fetch_financial_rows(q, code, market, historical)
     if indicators:
         latest = indicators[-1]
         _put(data, "eps", to_float(latest.get("basic_eps")), indicator_api, ["basic_eps", "end_date", "notice_date" if market == "US" else "ann_date"])
         if _present(data.get("eps")):
-            data["eps_currency"] = _currency(latest.get("currency_abbr") or latest.get("currency"))
-            data["eps_period"] = _day(latest["end_date"]).isoformat()
+            data["eps_currency"] = normalize_report_currency(latest.get("currency_abbr") or latest.get("currency"))
+            data["eps_period"] = parse_foreign_report_day(latest["end_date"]).isoformat()
     if data:
         data["code"] = code
         data["market"] = market
     return data
 
 
-def _annual(row):
+def is_annual_report(row):
     return (str(row.get("ind_type") or "").upper() in {"Q4", "Y"}
             or str(row.get("date_type") or "") == "年报"
             or str(row.get("report_type") or "").upper() in {"Q4", "年报", "年度"}
@@ -216,14 +216,14 @@ def _annual(row):
 
 def _financial(q, code, market, historical):
     data = {}
-    api, rows = _financial_rows(q, code, market, historical)
+    api, rows = fetch_financial_rows(q, code, market, historical)
     if rows:
         _put(data, "financial_indicator_raw", rows, api, ["*"])
         latest = rows[-1]
-        currency = _currency(latest.get("currency_abbr") or latest.get("currency"))
+        currency = normalize_report_currency(latest.get("currency_abbr") or latest.get("currency"))
         _put(data, "currency", currency, api, ["currency", "currency_abbr"])
-        data["financial_period"] = _day(latest["end_date"]).isoformat()
-        data["financial_basis"] = "annual" if _annual(latest) else "reported_interim"
+        data["financial_period"] = parse_foreign_report_day(latest["end_date"]).isoformat()
+        data["financial_basis"] = "annual" if is_annual_report(latest) else "reported_interim"
         data["financial_publication_basis"] = "notice_date" if market == "US" else "ann_date" if latest.get("ann_date") else "notice_date" if latest.get("notice_date") else "current_snapshot"
         published = latest.get("notice_date") or latest.get("ann_date")
         if published:
@@ -254,8 +254,8 @@ def _financial(q, code, market, historical):
         profit_yoy = to_float(latest.get(profit_key + "_yoy"))
         if profit_yoy is not None:
             _put(data, "profit_growth", f"{profit_yoy:.1f}%", api, [profit_key + "_yoy", "end_date"], "percentage_point_display")
-        annual_by_period = {_day(row["end_date"]): row for row in rows if _annual(row)
-                            and currency and _currency(row.get("currency_abbr") or row.get("currency")) == currency}
+        annual_by_period = {parse_foreign_report_day(row["end_date"]): row for row in rows if is_annual_report(row)
+                            and currency and normalize_report_currency(row.get("currency_abbr") or row.get("currency")) == currency}
         annual = [annual_by_period[key] for key in sorted(annual_by_period)][-6:]
         if annual:
             _put(data, "financial_years", [str(row.get("std_report_date") or row["end_date"])[:4] for row in annual], api, ["std_report_date", "end_date"])
@@ -273,7 +273,7 @@ def _financial(q, code, market, historical):
             statement_api = f"{market.lower()}_{kind}"
             params = {"period": rows[-1]["end_date"]} if rows else {"start_date": f"{q.target.year - 1}0101", "end_date": q.target.strftime("%Y%m%d")}
             statement = [r for r in _rows(q, statement_api, ts_code=code, **params)
-                         if _matches(r, code) and _day(r.get("end_date")) and _day(r["end_date"]) <= q.target]
+                         if _matches(r, code) and parse_foreign_report_day(r.get("end_date")) and parse_foreign_report_day(r["end_date"]) <= q.target]
             _put(data, f"{kind}_raw", statement, statement_api, ["*"])
     return data
 
@@ -285,7 +285,7 @@ def _kline(q, code, market):
         out = {key: to_float(row.get(source)) for key, source in (("open", "open"), ("high", "high"), ("low", "low"), ("close", "close"), ("volume", "vol"))}
         if any(out[key] is None or out[key] <= 0 for key in ("open", "high", "low", "close")) or out["volume"] is None or out["volume"] < 0:
             continue
-        out["date"] = _day(row["trade_date"]).isoformat()
+        out["date"] = parse_foreign_report_day(row["trade_date"]).isoformat()
         bars.append(out)
     if not bars:
         return {}
@@ -302,7 +302,7 @@ def _kline(q, code, market):
 
 def _valuation(q, code, market, historical):
     api, rows = _quotes(q, code, market, 1826)
-    history = [{"date": _day(row["trade_date"]).isoformat(), "pe": to_float(row.get("pe")), "pb": to_float(row.get("pb"))} for row in rows]
+    history = [{"date": parse_foreign_report_day(row["trade_date"]).isoformat(), "pe": to_float(row.get("pe")), "pb": to_float(row.get("pb"))} for row in rows]
     history = [row for row in history if row["pe"] is not None or row["pb"] is not None]
     data = {}
     if history:
@@ -319,7 +319,7 @@ def _valuation(q, code, market, historical):
         data["pe_basis"] = "reported_pe_unspecified"
         data["valuation_date"] = history[-1]["date"]
     if market == "HK":
-        indicator_api, indicators = _financial_rows(q, code, market, historical)
+        indicator_api, indicators = fetch_financial_rows(q, code, market, historical)
         if indicators:
             latest = indicators[-1]
             for source, field in (("pe_ttm", "pe"), ("pb_ttm", "pb"), ("dividend_rate", "dividend_yield")):
@@ -328,7 +328,7 @@ def _valuation(q, code, market, historical):
                 data["pe_ttm"] = data["pe"]
                 data["pe_basis"] = "TTM_financial_indicator_snapshot"
             if data:
-                data["financial_period"] = _day(latest["end_date"]).isoformat()
+                data["financial_period"] = parse_foreign_report_day(latest["end_date"]).isoformat()
                 _put(data, "financial_indicator_raw", latest, indicator_api, ["*"])
     if data:
         data["query_window"] = {"start": (q.target - timedelta(days=1826)).isoformat(), "end": q.target.isoformat()}
@@ -389,7 +389,7 @@ def load_foreign_snapshot(*, settings, source_id, symbol, snapshot_type, target_
         bars = kline.get("ohlcv") or []
         if bars:
             start = target_date - timedelta(days=max(1, history_days))
-            bars = [r for r in bars if _day(r.get("date")) and _day(r["date"]) >= start]
+            bars = [r for r in bars if parse_foreign_report_day(r.get("date")) and parse_foreign_report_day(r["date"]) >= start]
             if bars:
                 detail = kline["_field_provenance"]["ohlcv"]
                 facts["market_hist"] = {"symbol": code, "normalized_symbol": code, "bars": bars,

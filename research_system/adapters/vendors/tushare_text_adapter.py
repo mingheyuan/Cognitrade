@@ -91,7 +91,7 @@ def _visible(rows: list[dict], q, *, date_fields: tuple[str, ...], days: int) ->
     return sorted(visible, key=lambda row: row["_published_at"], reverse=True)
 
 
-def _context(dependencies: dict | None) -> dict:
+def extract_text_context(dependencies: dict | None) -> dict:
     def views(value):
         if not isinstance(value, dict):
             return
@@ -143,7 +143,7 @@ def _policy(q, dependencies) -> dict:
     rows = fetch_bounded_rows(q, "npr", days=365, cap=500, timed=True,
                          fields="pubtime,title,url,content_html,pcode,puborg,ptype")
     rows = _visible(rows, q, date_fields=("pubtime",), days=365)
-    industry = _context(dependencies).get("industry")
+    industry = extract_text_context(dependencies).get("industry")
     if not industry:
         if rows:
             _error(q, "npr", "IndustryContextMissing")
@@ -185,7 +185,7 @@ def _events(q, code: str, dependencies) -> dict:
     rows = [row for row in rows if _matches_stock(row, code) and row.get("title")]
     notices = [_snippet(row, source="tushare.anns_d") for row in rows]
     names = [str(row.get("name") or "") for row in rows[:5]]
-    names.append(_context(dependencies).get("name", ""))
+    names.append(extract_text_context(dependencies).get("name", ""))
     news = _news(q, code, names)
     if not notices and not news:
         return {}
@@ -231,7 +231,7 @@ def collect_macro_evidence(q, dependencies=None):
         MACRO_GROWTH_TERMS, macro_growth_provenance, macro_growth_snippets, native_macro_signals,
     )
 
-    industry = _context(dependencies).get("industry", "")
+    industry = extract_text_context(dependencies).get("industry", "")
     snippets = {}
     for api, date_field, fields in (("monetary_policy", "pub_date", "pub_date,title,url,pdf_url,content_html"),
                                     ("npr", "pubtime", "pubtime,title,url,content_html,pcode,puborg,ptype")):
@@ -284,7 +284,7 @@ def collect_macro_evidence(q, dependencies=None):
 
 
 def _sentiment(q, code: str, dependencies) -> dict:
-    context = _context(dependencies)
+    context = extract_text_context(dependencies)
     data: dict[str, Any] = {}
     provenance: dict[str, Any] = {}
     qa_snippets: list[dict[str, Any]] = []
@@ -512,4 +512,8 @@ def collect_text_dimension(dimension: str, q, code: str, dependencies=None, hist
     return {}
 
 
-__all__ = ["collect_text_dimension", "fetch_bounded_rows"]
+__all__ = [
+    "collect_text_dimension",
+    "extract_text_context",
+    "fetch_bounded_rows",
+]

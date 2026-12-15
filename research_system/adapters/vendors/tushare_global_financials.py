@@ -18,7 +18,7 @@ from .tushare_client import create_tushare_client
 
 def merge_annual_facts(primary, secondary, *, provider):
     """Fill identified (fiscal period, field) holes, only in the same currency."""
-    from .uzi_global_peer_adapter import _ratio
+    from .uzi_global_peer_adapter import calculate_peer_ratio
     out = deepcopy(primary or {})
     other = secondary or {}
     if not other.get("periods"):
@@ -45,7 +45,7 @@ def merge_annual_facts(primary, secondary, *, provider):
         for field, num, den in (("gross_margin", "gross_profit", "revenue"),
                                ("operating_margin", "operating_income", "revenue"),
                                ("net_margin", "net_income", "revenue"), ("roe", "net_income", "equity")):
-            value = _ratio(fields.get(num), fields.get(den))
+            value = calculate_peer_ratio(fields.get(num), fields.get(den))
             if value is not None:
                 fields[field] = value
                 provenance[f"periods.{period}.{field}"] = {"origin": "derived", "method": f"{num}/{den}*100",
@@ -63,11 +63,11 @@ def collect_preferred_global_financials(symbol, years=6, *, settings=None, as_of
 
     from .tushare_dimension_router import DimensionQueries, select_visible_rows
     from .tushare_foreign_equity_adapter import (
-        _annual,
-        _currency,
-        _day,
-        _financial_rows,
         classify_foreign_ticker,
+        fetch_financial_rows,
+        is_annual_report,
+        normalize_report_currency,
+        parse_foreign_report_day,
     )
     normalized = str(symbol).upper().replace(".SS", ".SH")
     is_a = bool(re.fullmatch(r"\d{6}\.(SH|SZ|BJ)", normalized))
@@ -99,8 +99,8 @@ def collect_preferred_global_financials(symbol, years=6, *, settings=None, as_of
                     tables.append((api, mapping, rows, "CNY"))
             else:
                 market, code = foreign
-                api, rows = _financial_rows(q, code, market, as_of_date is not None)
-                rows = [r for r in rows if _annual(r) and _day(r.get("end_date")) >= _day(start)]
+                api, rows = fetch_financial_rows(q, code, market, as_of_date is not None)
+                rows = [r for r in rows if is_annual_report(r) and parse_foreign_report_day(r.get("end_date")) >= parse_foreign_report_day(start)]
                 mapping = {"operate_income": "revenue", "gross_profit": "gross_profit"}
                 if market == "HK":
                     mapping.update(operate_profit="operating_income", total_parent_equity="equity", netcash_operate="operating_cash_flow")
@@ -108,7 +108,7 @@ def collect_preferred_global_financials(symbol, years=6, *, settings=None, as_of
             data = {"symbol": symbol, "basis": "annual", "source": provider, "periods": {}, "field_provenance": {}}
             for api, mapping, rows, known_currency in tables:
                 for row in sorted(rows, key=lambda r: str(r.get("notice_date") or r.get("f_ann_date") or r.get("ann_date") or "")):
-                    currency = known_currency or _currency(row.get("currency_abbr") or row.get("currency"))
+                    currency = known_currency or normalize_report_currency(row.get("currency_abbr") or row.get("currency"))
                     if not currency or data.get("currency") and data["currency"] != currency:
                         continue
                     data.setdefault("currency", currency)

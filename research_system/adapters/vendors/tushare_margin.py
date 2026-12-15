@@ -21,7 +21,7 @@ DISCLOSURE_RULE = "https://investor.szse.cn/knowledge/stock/margin/t20190724_568
 API_DOCUMENT = "https://tushare.pro/document/2?doc_id=59"
 
 
-def _day(value):
+def parse_margin_day(value):
     raw = str(value or "").replace("-", "")[:8]
     try:
         return date(int(raw[:4]), int(raw[4:6]), int(raw[6:8]))
@@ -63,7 +63,7 @@ def margin_trend(rows):
     pct = round(change / initial * 100, 4) if initial > 0 else None
     label = {"up": "上升", "down": "下降", "flat": "持平"}[direction]
     amount = f"{abs(pct):.2f}%" if pct is not None else f"{abs(change):,.2f}元（期初为0，不计算百分比）"
-    start, end = _day(first["trade_date"]).isoformat(), _day(last["trade_date"]).isoformat()
+    start, end = parse_margin_day(first["trade_date"]).isoformat(), parse_margin_day(last["trade_date"]).isoformat()
     return {
         "margin_trend": f"融资余额{label}{amount}（{start}～{end}，{len(rows)}条已披露记录）",
         "margin_trend_details": {
@@ -127,7 +127,7 @@ def project_margin(raw, ticker, target, cutoff, calendar_records, *,
     excluded = Counter()
     candidates = []
     for row in raw:
-        point = _day(row.get("trade_date"))
+        point = parse_margin_day(row.get("trade_date"))
         if row.get("ts_code") != ticker:
             excluded["other_security"] += 1
         elif point is None or not start <= point <= target:
@@ -139,7 +139,7 @@ def project_margin(raw, ticker, target, cutoff, calendar_records, *,
     calendar, calendar_ok = {}, False
     if candidates:
         for row in calendar_records:
-            point = _day(row.get("cal_date"))
+            point = parse_margin_day(row.get("cal_date"))
             flag = str(row.get("is_open"))
             if point is not None and start <= point <= target and flag in {"0", "1", "0.0", "1.0"}:
                 calendar[point] = flag in {"1", "1.0"}
@@ -148,7 +148,7 @@ def project_margin(raw, ticker, target, cutoff, calendar_records, *,
     sessions = sorted(point for point, opened in calendar.items() if opened)
     rows, conflicts = {}, set()
     for row in candidates:
-        point = _day(row["trade_date"])
+        point = parse_margin_day(row["trade_date"])
         supplied = row.get("published_at") or row.get("publish_time")
         if supplied:
             published = _timestamp(supplied)
@@ -183,8 +183,8 @@ def project_margin(raw, ticker, target, cutoff, calendar_records, *,
     visible = [row for day, row in sorted(rows.items()) if day not in conflicts][-20:]
     coverage.update(status="available" if visible else "no_visible_observations", calendar_complete=calendar_ok,
                     observations=len(visible), excluded_records=dict(excluded),
-                    observed_start=_day(visible[0]["trade_date"]).isoformat() if visible else None,
-                    observed_end=_day(visible[-1]["trade_date"]).isoformat() if visible else None,
+                    observed_start=parse_margin_day(visible[0]["trade_date"]).isoformat() if visible else None,
+                    observed_end=parse_margin_day(visible[-1]["trade_date"]).isoformat() if visible else None,
                     latest_available_at=visible[-1]["available_at"] if visible else None)
     result = {"margin_coverage": coverage}
     if not visible:

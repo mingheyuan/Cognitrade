@@ -757,8 +757,8 @@ def collect_preferred_dimension(
             ):
                 merged["insider_trades_1y"] = []
             for path in set(_paths(merged)) - before:
-                from .provider_execution import _provenance_for_path
-                detail = _provenance_for_path(provenance, path)
+                from .provider_execution import find_field_provenance
+                detail = find_field_provenance(provenance, path)
                 if isinstance(detail, dict):
                     field_sources[path] = {"provider": provider_id, **detail}
                     continue

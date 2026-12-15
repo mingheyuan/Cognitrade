@@ -16,7 +16,7 @@ BASIS = "registered_warehouse_receipt_inventory"
 LABEL = "仓单对应库存"
 
 
-def _day(value):
+def parse_inventory_day(value):
     raw = str(value or "").strip()[:10]
     if len(raw) == 8 and raw.isdigit():
         raw = f"{raw[:4]}-{raw[4:6]}-{raw[6:]}"
@@ -26,7 +26,7 @@ def _day(value):
         return None
 
 
-def _product(value):
+def inventory_product(value):
     return str(value or "").strip().upper().split(".")[0].removesuffix("0")
 
 
@@ -38,9 +38,9 @@ def _reported_inventory(detail, contract, target):
         return None, "inventory_scope_unverified"
     if detail.get("exchange") != "SHFE":
         return None, "inventory_exchange_unverified"
-    if not contract or _product(detail.get("ts_code")) != contract:
+    if not contract or inventory_product(detail.get("ts_code")) != contract:
         return None, "inventory_contract_mismatch"
-    observed = _day(detail.get("trade_date"))
+    observed = parse_inventory_day(detail.get("trade_date"))
     if not observed or not target-timedelta(days=45) <= observed <= target:
         return None, "inventory_date_out_of_window"
     records = detail.get("records")
@@ -49,7 +49,7 @@ def _reported_inventory(detail, contract, target):
     if interface == "99qh.warehouseTrend":
         if detail.get("source_schema") != "99qh-public-warehouseTrend-v1":
             return None, "inventory_scope_unverified"
-        if any(not isinstance(row, dict) or _day(row.get("date")) != observed for row in records):
+        if any(not isinstance(row, dict) or parse_inventory_day(row.get("date")) != observed for row in records):
             return None, "inventory_table_scope_mismatch"
         quantities = {to_nonnegative_float(row.get("total")) for row in records}
         if len(quantities) != 1 or None in quantities:
@@ -61,9 +61,9 @@ def _reported_inventory(detail, contract, target):
         return {"quantity": quantities.pop(), "unit": unit, "subtotal": None,
                 "observed_date": observed.isoformat()}, None
     if any(not isinstance(row, dict)
-           or _product(row.get("ts_code")) != contract
+           or inventory_product(row.get("ts_code")) != contract
            or str(row.get("exchange") or "").upper() not in {"SHFE", "SHF"}
-           or _day(row.get("trade_date")) != observed for row in records):
+           or parse_inventory_day(row.get("trade_date")) != observed for row in records):
         return None, "inventory_table_scope_mismatch"
     totals = []
     for row in records:
@@ -108,9 +108,9 @@ def normalize_futures_inventory_result(result, *, as_of_date=None):
               "as_of_date": target.isoformat(), "max_observation_age_days": 45}
     detail = data.get("inventory_detail")
     detail = detail if isinstance(detail, dict) else {}
-    contract = _product(data.get("contract_code") or data.get("ts_code"))
+    contract = inventory_product(data.get("contract_code") or data.get("ts_code"))
     measured, reason = _reported_inventory(detail, contract, target)
-    if data.get("ts_code") and _product(data["ts_code"]) != contract:
+    if data.get("ts_code") and inventory_product(data["ts_code"]) != contract:
         measured, reason = None, "inventory_contract_mismatch"
     sources = updated.get("field_sources")
     sources = sources if isinstance(sources, dict) else {}

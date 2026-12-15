@@ -11,7 +11,7 @@ import akshare as ak
 import requests
 
 from research_system.adapters.akshare.queries import TABLE_ERRORS, record_table_failure
-from .tushare_margin import SHANGHAI, _day, coverage_base, margin_cutoff, project_margin
+from .tushare_margin import SHANGHAI, parse_margin_day, coverage_base, margin_cutoff, project_margin
 from .tushare_utils import tushare_code, frame_records
 from .uzi_request_timeout import remaining_request_budget, uzi_request_timeout_scope
 
@@ -28,7 +28,7 @@ FIELDS = {"融资余额": "rzye", "融资买入额": "rzmre", "融资偿还额":
 def _calendar(refresh_day: date):
     # Refresh daily; never assume that weekdays are exchange sessions.
     rows = frame_records(ak.tool_trade_date_hist_sina())
-    return tuple(sorted({_day(row.get("trade_date")) for row in rows} - {None}))
+    return tuple(sorted({parse_margin_day(row.get("trade_date")) for row in rows} - {None}))
 
 
 def _daily(api, day, ticker):
@@ -47,7 +47,7 @@ def _daily(api, day, ticker):
         # SSE supplies its own observation date; SZSE's daily XLSX uses the
         # requested date. Retain that distinction instead of inventing a date column.
         supplied = row.get("信用交易日期")
-        if supplied is not None and _day(supplied) != day:
+        if supplied is not None and parse_margin_day(supplied) != day:
             rejected += 1
             continue
         mapped = {"ts_code": ticker, "trade_date": day.strftime("%Y%m%d"),

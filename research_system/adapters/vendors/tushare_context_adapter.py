@@ -77,9 +77,9 @@ def _macro(q, historical, dependencies=None, code=None):
             "query_window": {"start": start.isoformat(), "end": q.target.isoformat()},
             "observation_scope": "dated interest rates" if historical else "dated interest rates and current-version macro series",
             "macro_inputs_requiring_publication_proof": ["GDP", "CPI", "PPI", "M2", "PMI"] if historical else []} if observations else {}
-    from .tushare_text_adapter import _context, collect_macro_evidence
+    from .tushare_text_adapter import collect_macro_evidence, extract_text_context
     context_dependencies = dependencies
-    if code and not _context(dependencies).get("industry"):
+    if code and not extract_text_context(dependencies).get("industry"):
         members = [r for r in _members(q, ts_code=code, historical=historical) if r.get("ts_code") == code]
         if members:
             member = max(members, key=lambda r: compact(r["in_date"]))
