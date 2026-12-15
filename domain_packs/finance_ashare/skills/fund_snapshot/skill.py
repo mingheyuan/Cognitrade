@@ -28,11 +28,13 @@ from pypdf import PdfReader
 from pypdf.errors import PyPdfError
 
 from domain_packs.finance_ashare.tools.fund_master import FundSecurityMaster
+from research_system.adapters.akshare import queries
 from research_system.adapters.vendors.akshare_utils import (
     call_with_retry,
     coerce_numeric,
     normalize_value,
 )
+from research_system.contracts.providers import ProviderError
 from research_system.runtime.event_store import record_runtime_failure
 
 # AKShare loaders return tables or raise transport, decoding and column errors.
@@ -1351,11 +1353,12 @@ class FundSnapshotSkill:
     @staticmethod
     def _load_holdings(code: str, year: str):
         try:
-            return call_with_retry(
+            return queries.call_with_retry(
                 lambda: ak.fund_portfolio_hold_em(symbol=code, date=year),
                 retries=1,
+                delay_seconds=1.0,
             )
-        except Exception as exc:  # noqa: BLE001 - Retain the first provider failure before the existing direct source lookup.
+        except ProviderError as exc:
             record_runtime_failure("fund.akshare_holdings", exc)
             url = "https://fundf10.eastmoney.com/FundArchivesDatas.aspx"
             response = requests.get(
