@@ -969,176 +969,104 @@ class ReportInputService:
         return True
 
     def freeze_request(self, request: RequestEnvelope) -> RequestEnvelope:
-        """Return a request whose formal-report inputs are frozen and DB-backed.
-
-        The operation is idempotent.  Requests already carrying ``bundle_only``
-        inputs are validated again instead of resolving a newer Bundle.
-        """
-
+        """Freeze new formal requests and revalidate any pinned inputs without choosing a newer bundle."""
         if not self.is_formal_report(request):
             return request
-        if str(request.intent or "").strip() in _PROFILE_REQUIRED_INTENTS and not _research_profile(
-            request
-        ):
-            # Keep intake clarification side-effect free.  The resolved request
-            # is passed through this preflight again before graph construction.
+        if str(request.intent or "").strip() in _PROFILE_REQUIRED_INTENTS and not _research_profile(request):
             return request
-        constraints = dict(request.constraints or {})
-        pinned_manifest_id = str(constraints.get("report_manifest_id") or "").strip()
-        pinned_manifest_hash = str(constraints.get("report_manifest_hash") or "").strip()
-        if (
-            str(constraints.get("data_source_mode") or "") != "bundle_only"
-            and (pinned_manifest_id or pinned_manifest_hash)
-        ):
-            if not pinned_manifest_id or not pinned_manifest_hash:
+        constraints = request.constraints
+        if str(constraints.get("data_source_mode") or "") == "bundle_only":
+            return self._reload_supplied_manifest(request)
+        manifest_id = str(constraints.get("report_manifest_id") or "").strip()
+        manifest_hash = str(constraints.get("report_manifest_hash") or "").strip()
+        if manifest_id or manifest_hash:
+            if not manifest_id or not manifest_hash:
                 raise ReportInputError(
-                    "report_manifest_pin_incomplete",
-                    "精确报告输入必须同时提供 manifest ID 和 hash",
+                    "report_manifest_pin_incomplete", "精确报告输入必须同时提供 manifest ID 和 hash"
                 )
             loader = getattr(self.gateway, "load_frozen_report_manifest", None)
             if not callable(loader):
                 raise ReportInputError(
-                    "report_manifest_loader_unavailable",
-                    "当前报告输入网关不能加载已冻结 Manifest",
+                    "report_manifest_loader_unavailable", "当前报告输入网关不能加载已冻结 Manifest"
                 )
-            requested_symbols = self.request_symbols(request)
-            trusted = normalize_manifest(
-                loader(
-                    manifest_id=pinned_manifest_id,
-                    manifest_hash=pinned_manifest_hash,
-                    tenant_id=request.tenant_id,
-                    user_id=request.user_id,
-                ),
+            symbols = self.request_symbols(request)
+            payload = loader(
+                manifest_id=manifest_id,
+                manifest_hash=manifest_hash,
+                tenant_id=request.tenant_id,
+                user_id=request.user_id,
             )
-            trusted_slots = slots_for_manifest(trusted, symbols=requested_symbols)
-            trusted_projection = normalize_manifest(
-                trusted_slots["report_data_manifest"],
-                expected_symbols=requested_symbols,
-            )
-            validate_bundle_only_input(
-                snapshots=trusted_slots["snapshots"],
-                manifest=trusted_projection,
-                bundle=trusted_slots["market_data_bundle"],
-                symbols=requested_symbols,
-            )
-            slots = dict(request.slots or {})
-            slots.update(trusted_slots)
-            constraints.update(
-                {
-                    "data_source_mode": "bundle_only",
-                    "report_manifest_id": trusted["manifest_id"],
-                    "report_manifest_hash": trusted["manifest_hash"],
-                    "analysis_as_of_date": trusted["as_of_date"],
-                }
-            )
-            bundle_hashes = bundle_hashes_for_symbols(
-                trusted_projection,
-                requested_symbols,
-            )
-            if len(requested_symbols) == 1:
-                constraints["market_data_bundle_manifest_hash"] = bundle_hashes[
-                    requested_symbols[0]
-                ]
-            return request.model_copy(
-                update={"slots": slots, "constraints": constraints},
-                deep=False,
-            )
-        if str((request.constraints or {}).get("data_source_mode") or "") == "bundle_only":
-            supplied_manifest = (request.slots or {}).get("report_data_manifest")
-            validate_bundle_only_input(
-                snapshots=list((request.slots or {}).get("snapshots") or []),
-                manifest=supplied_manifest,
-                bundle=(request.slots or {}).get("market_data_bundle"),
-                symbols=self.request_symbols(request),
-            )
-            scoped_loader = getattr(
-                self.gateway,
-                "load_frozen_report_manifest_items",
-                None,
-            )
-            loader = (
-                scoped_loader
-                if callable(scoped_loader)
-                else getattr(self.gateway, "load_frozen_report_manifest", None)
-            )
-            if callable(loader):
-                requested_symbols = self.request_symbols(request)
-                manifest_id = str(
-                    (supplied_manifest or {}).get("manifest_id")
-                    or (supplied_manifest or {}).get("id")
-                    or ""
-                )
-                manifest_hash = str((supplied_manifest or {}).get("manifest_hash") or "")
-                if callable(scoped_loader):
-                    trusted_payload = scoped_loader(
-                        manifest_id=manifest_id,
-                        manifest_hash=manifest_hash,
-                        tenant_id=request.tenant_id,
-                        user_id=request.user_id,
-                        symbols=requested_symbols,
-                    )
-                else:
-                    trusted_payload = loader(
-                        manifest_id=manifest_id,
-                        manifest_hash=manifest_hash,
-                        tenant_id=request.tenant_id,
-                        user_id=request.user_id,
-                    )
-                trusted = normalize_manifest(trusted_payload)
-                # A fund batch freezes one immutable portfolio manifest, while
-                # each stock child consumes only its own Bundle. Always derive
-                # that child view from the DB-loaded parent; never trust the
-                # caller's projected rows or require the parent itself to be a
-                # single-symbol manifest.
-                trusted_slots = slots_for_manifest(
-                    trusted,
-                    symbols=requested_symbols,
-                )
-                trusted_projection = normalize_manifest(
-                    trusted_slots["report_data_manifest"],
-                    expected_symbols=requested_symbols,
-                )
-                validate_bundle_only_input(
-                    snapshots=trusted_slots["snapshots"],
-                    manifest=trusted_projection,
-                    bundle=trusted_slots["market_data_bundle"],
-                    symbols=requested_symbols,
-                )
-                slots = dict(request.slots or {})
-                slots.update(trusted_slots)
-                constraints = dict(request.constraints or {})
-                constraints.update(
-                    {
-                        "report_manifest_id": trusted["manifest_id"],
-                        "report_manifest_hash": trusted["manifest_hash"],
-                        "analysis_as_of_date": trusted["as_of_date"],
-                    }
-                )
-                bundle_hashes = bundle_hashes_for_symbols(
-                    trusted_projection,
-                    requested_symbols,
-                )
-                if len(requested_symbols) == 1:
-                    constraints["market_data_bundle_manifest_hash"] = bundle_hashes[
-                        requested_symbols[0]
-                    ]
-                return request.model_copy(
-                    update={"slots": slots, "constraints": constraints},
-                    deep=False,
-                )
-            return request
+            return self._project_verified_request(request, payload, symbols)
         symbols = self.request_symbols(request)
-        # Preserve the normal clarification path for a request that has not yet
-        # resolved its target.  Once accepted, every formal execution has symbols.
         if not symbols:
+            # Leave target clarification to intake before creating an immutable record.
             return request
+        return self._freeze_new_request(request, symbols)
+
+    def _reload_supplied_manifest(self, request: RequestEnvelope) -> RequestEnvelope:
+        symbols = self.request_symbols(request)
+        validate_bundle_only_input(
+            snapshots=list(request.slots.get("snapshots") or []),
+            manifest=request.slots.get("report_data_manifest"),
+            bundle=request.slots.get("market_data_bundle"),
+            symbols=symbols,
+        )
+        scoped_loader = getattr(self.gateway, "load_frozen_report_manifest_items", None)
+        loader = (
+            scoped_loader
+            if callable(scoped_loader)
+            else getattr(self.gateway, "load_frozen_report_manifest", None)
+        )
+        if not callable(loader):
+            return request
+        supplied = request.slots["report_data_manifest"]
+        args = {
+            "manifest_id": str(supplied.get("manifest_id") or supplied.get("id") or ""),
+            "manifest_hash": str(supplied.get("manifest_hash") or ""),
+            "tenant_id": request.tenant_id,
+            "user_id": request.user_id,
+        }
+        payload = scoped_loader(**args, symbols=symbols) if callable(scoped_loader) else loader(**args)
+        return self._project_verified_request(request, payload, symbols)
+
+    @staticmethod
+    def _project_verified_request(
+        request: RequestEnvelope, payload: Mapping[str, Any], symbols: Sequence[str]
+    ) -> RequestEnvelope:
+        # A stock child uses only its own rows, even if the database returned the entire fund portfolio.
+        trusted = normalize_manifest(payload)
+        trusted_slots = slots_for_manifest(trusted, symbols=symbols)
+        projection = trusted_slots["report_data_manifest"]
+        validate_bundle_only_input(
+            snapshots=trusted_slots["snapshots"],
+            manifest=projection,
+            bundle=trusted_slots["market_data_bundle"],
+            symbols=symbols,
+        )
+        constraints = dict(request.constraints)
+        constraints.update(
+            {
+                "data_source_mode": "bundle_only",
+                "report_manifest_id": trusted["manifest_id"],
+                "report_manifest_hash": trusted["manifest_hash"],
+                "analysis_as_of_date": trusted["as_of_date"],
+            }
+        )
+        hashes = bundle_hashes_for_symbols(projection, symbols)
+        if len(symbols) == 1:
+            constraints["market_data_bundle_manifest_hash"] = hashes[symbols[0]]
+        return request.model_copy(
+            update={"slots": {**request.slots, **trusted_slots}, "constraints": constraints}, deep=False
+        )
+
+    def _freeze_new_request(self, request: RequestEnvelope, symbols: Sequence[str]) -> RequestEnvelope:
+        slots = dict(request.slots)
+        constraints = dict(request.constraints)
         manifest = self.freeze_symbols(
             symbols,
             as_of_date=_request_as_of_date(
                 request,
-                exchange_timezone=str(
-                    getattr(self.gateway, "default_exchange_timezone", "Asia/Shanghai")
-                ),
+                exchange_timezone=str(getattr(self.gateway, "default_exchange_timezone", "Asia/Shanghai")),
             ),
             tenant_id=request.tenant_id,
             user_id=request.user_id,
@@ -1147,32 +1075,22 @@ class ReportInputService:
                 "request_id": request.request_id,
                 "intent": request.intent,
                 "research_profile": _research_profile(request),
-                "report_kind": (
-                    "single_stock" if len(symbols) == 1 else "portfolio"
-                ),
-                "market": (request.slots or {}).get("market")
-                or (request.constraints or {}).get("market"),
-                "markets": (request.slots or {}).get("markets")
-                or (request.constraints or {}).get("markets")
-                or {},
-                "holdings": list((request.slots or {}).get("portfolio_holdings") or []),
+                "report_kind": "single_stock" if len(symbols) == 1 else "portfolio",
+                "market": slots.get("market") or constraints.get("market"),
+                "markets": slots.get("markets") or constraints.get("markets") or {},
+                "holdings": list(slots.get("portfolio_holdings") or []),
             },
         )
-        slots = dict(request.slots or {})
         slots.update(slots_for_manifest(manifest))
-        constraints = dict(request.constraints or {})
         constraints.update(
             {
                 "data_source_mode": "bundle_only",
                 "report_manifest_hash": manifest["manifest_hash"],
-                "report_manifest_id": manifest.get("manifest_id"),
+                "report_manifest_id": manifest["manifest_id"],
                 "analysis_as_of_date": manifest["as_of_date"],
             }
         )
-        return request.model_copy(
-            update={"slots": slots, "constraints": constraints},
-            deep=False,
-        )
+        return request.model_copy(update={"slots": slots, "constraints": constraints}, deep=False)
 
     def freeze_symbols(
         self,
