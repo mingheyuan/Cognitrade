@@ -7,12 +7,17 @@ import akshare as ak
 import pandas as pd
 import requests
 
-from research_system.adapters.vendors.akshare_utils import (
+from research_system.adapters.akshare.queries import (
     call_with_retry,
+    record_table_failure,
+)
+from research_system.adapters.vendors import akshare_utils
+from research_system.adapters.vendors.akshare_utils import (
     coerce_numeric,
     normalize_ashare_symbol,
     normalize_value,
 )
+from research_system.contracts.providers import ProviderError
 
 
 class AkShareFundamentalAdapter:
@@ -28,7 +33,7 @@ class AkShareFundamentalAdapter:
     def get_fundamental_snapshot(
         self, *, symbol: str, as_of_date: date | None = None
     ) -> dict[str, Any]:
-        abstract_df = call_with_retry(
+        abstract_df = akshare_utils.call_with_retry(
             lambda: ak.stock_financial_abstract_ths(
                 symbol=symbol, indicator="鎸夋姤鍛婃湡"
             )
@@ -93,7 +98,7 @@ class AkShareFundamentalAdapter:
             banking_metrics.update(
                 {
                     key: value
-                    for key, value in dict(bank_special_indicators or {}).items()
+                    for key, value in bank_special_indicators.items()
                     if value is not None
                 }
             )
@@ -135,6 +140,7 @@ class AkShareFundamentalAdapter:
     def _try_get_balance_sheet(
         self, symbol: str, *, as_of_date: date | None = None
     ) -> tuple[dict[str, Any], str | None]:
+        # The optional balance sheet endpoint varies by SDK release.
         fetcher = getattr(ak, "stock_balance_sheet_by_report_em", None)
         if not callable(fetcher):
             return {}, "balance_sheet_provider_missing"
@@ -144,7 +150,8 @@ class AkShareFundamentalAdapter:
                 retries=1,
                 delay_seconds=0.5,
             )
-        except Exception:
+        except (ProviderError, OSError) as exc:
+            record_table_failure("balance_sheet", exc)
             return {}, "balance_sheet_unavailable"
         if frame is None or getattr(frame, "empty", True):
             return {}, "balance_sheet_missing"
@@ -202,7 +209,8 @@ class AkShareFundamentalAdapter:
                 retries=2,
                 delay_seconds=0.5,
             )
-        except Exception:
+        except (ProviderError, OSError) as exc:
+            record_table_failure("individual_info", exc)
             return {}, "individual_info_unavailable"
 
         info_payload: dict[str, Any] = {}
@@ -229,10 +237,12 @@ class AkShareFundamentalAdapter:
                 retries=2,
                 delay_seconds=0.5,
             )
-        except Exception:
+        except (ProviderError, OSError) as exc:
+            record_table_failure("financial_analysis", exc)
             return None
 
     def _try_get_new_metric_frame(self, func_name: str, symbol: str):
+        # Separate THS metric endpoints are optional in the installed SDK.
         func = getattr(ak, func_name, None)
         if func is None:
             return None
@@ -242,7 +252,8 @@ class AkShareFundamentalAdapter:
                 retries=2,
                 delay_seconds=0.5,
             )
-        except Exception:
+        except (ProviderError, OSError) as exc:
+            record_table_failure("financial_metric", exc)
             return None
 
     def _try_get_bank_peer_growth_comparison(self, symbol: str):
@@ -254,7 +265,8 @@ class AkShareFundamentalAdapter:
                 retries=2,
                 delay_seconds=0.5,
             )
-        except Exception:
+        except (ProviderError, OSError) as exc:
+            record_table_failure("bank_growth", exc)
             return None
 
     def _try_get_bank_peer_dupont_comparison(self, symbol: str):
@@ -266,7 +278,8 @@ class AkShareFundamentalAdapter:
                 retries=2,
                 delay_seconds=0.5,
             )
-        except Exception:
+        except (ProviderError, OSError) as exc:
+            record_table_failure("bank_dupont", exc)
             return None
 
     def _try_get_bank_peer_valuation_comparison(self, symbol: str):
@@ -276,7 +289,8 @@ class AkShareFundamentalAdapter:
                 retries=2,
                 delay_seconds=0.5,
             )
-        except Exception:
+        except (ProviderError, OSError) as exc:
+            record_table_failure("bank_valuation", exc)
             return None
 
     def _try_get_bank_special_indicators(self, symbol: str) -> dict[str, Any]:
@@ -286,7 +300,8 @@ class AkShareFundamentalAdapter:
                 retries=2,
                 delay_seconds=0.5,
             )
-        except Exception:
+        except (ProviderError, OSError) as exc:
+            record_table_failure("bank_indicators", exc)
             return {}
 
     def _fetch_bank_peer_valuation_comparison(self, symbol: str):

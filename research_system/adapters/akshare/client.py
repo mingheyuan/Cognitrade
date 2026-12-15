@@ -46,6 +46,16 @@ def initialize_akshare_js_runtime() -> None:
 def fetch_with_retry(
     fetch: Callable[[], T], *, attempts: int, delay_seconds: float, wait: Callable[[float], None]
 ) -> T:
+    return run_attempts(fetch, attempts, delay_seconds, wait, lambda error: error)
+
+
+def run_attempts(
+    fetch: Callable[[], T],
+    attempts: int,
+    delay_seconds: float,
+    wait: Callable[[float], None],
+    on_exhaustion: Callable[[Exception], Exception],
+) -> T:
     last_error: Exception | None = None
     for attempt in range(attempts):
         try:
@@ -59,4 +69,4 @@ def fetch_with_retry(
         else:
             return result
     assert last_error is not None
-    raise last_error
+    raise on_exhaustion(last_error)

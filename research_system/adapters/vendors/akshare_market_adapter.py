@@ -1,20 +1,22 @@
 from __future__ import annotations
 
-from typing import Any
 from datetime import UTC, date, datetime, timedelta
+from typing import Any
 
 import akshare as ak
 
-from research_system.adapters.vendors.akshare_utils import (
+from research_system.adapters.akshare.queries import (
     call_with_retry,
+    record_table_failure,
+)
+from research_system.adapters.vendors import akshare_utils
+from research_system.adapters.vendors.akshare_utils import (
     coerce_numeric,
     normalize_ashare_symbol,
     normalize_value,
 )
-from research_system.adapters.vendors.provider_execution import (
-    classify_provider_exception,
-    failure_facts,
-)
+from research_system.adapters.vendors.provider_execution import failure_facts
+from research_system.contracts.providers import ProviderError
 
 
 class AkShareMarketAdapter:
@@ -29,7 +31,7 @@ class AkShareMarketAdapter:
         self, *, symbol: str, start_date: str, end_date: str, adjust: str = ""
     ) -> dict[str, Any]:
         normalized_symbol = normalize_ashare_symbol(symbol)
-        hist_df = call_with_retry(
+        hist_df = akshare_utils.call_with_retry(
             lambda: ak.stock_zh_a_daily(
                 symbol=normalized_symbol,
                 start_date=start_date,
@@ -143,7 +145,7 @@ class AkShareMarketAdapter:
             and now - cls._spot_cache_at <= cls._spot_cache_ttl
         ):
             return cls._spot_cache_df
-        spot_df = call_with_retry(ak.stock_zh_a_spot)
+        spot_df = akshare_utils.call_with_retry(ak.stock_zh_a_spot)
         cls._spot_cache_df = spot_df
         cls._spot_cache_at = now
         return spot_df
@@ -157,8 +159,9 @@ class AkShareMarketAdapter:
                 retries=2,
                 delay_seconds=0.5,
             )
-        except Exception as exc:
-            return failure_facts(classify_provider_exception(exc)), []
+        except (ProviderError, OSError) as exc:
+            failure = record_table_failure("valuation", exc)
+            return failure_facts(failure.reason_code), []
         if valuation_df.empty:
             return {}, []
         normalized_rows: list[dict[str, Any]] = []
@@ -255,7 +258,8 @@ class AkShareMarketAdapter:
                 retries=1,
                 delay_seconds=0.2,
             )
-        except Exception:
+        except (ProviderError, OSError) as exc:
+            record_table_failure("individual_info", exc)
             frame = None
         if frame is None or getattr(frame, "empty", True):
             try:
@@ -264,7 +268,8 @@ class AkShareMarketAdapter:
                     retries=1,
                     delay_seconds=0.2,
                 )
-            except Exception:
+            except (AttributeError, ProviderError, OSError) as exc:
+                record_table_failure("security_names", exc)
                 return {}
             code_column = next(
                 (
@@ -290,8 +295,6 @@ class AkShareMarketAdapter:
             result = {"name": normalize_value(matched.iloc[0][name_column])}
             cls._identity_cache[normalized_symbol] = result
             return dict(result)
-        if frame is None or getattr(frame, "empty", True):
-            return {}
         item_column = "item" if "item" in frame.columns else frame.columns[0]
         value_column = "value" if "value" in frame.columns else frame.columns[-1]
         values = {

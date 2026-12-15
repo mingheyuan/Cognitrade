@@ -5,11 +5,16 @@ from typing import Any
 
 import akshare as ak
 
-from research_system.adapters.vendors.akshare_utils import (
+from research_system.adapters.akshare.queries import (
     call_with_retry,
+    record_table_failure,
+)
+from research_system.adapters.vendors import akshare_utils
+from research_system.adapters.vendors.akshare_utils import (
     normalize_ashare_symbol,
     normalize_value,
 )
+from research_system.contracts.providers import ProviderError
 
 
 class AkShareSentimentAdapter:
@@ -20,17 +25,17 @@ class AkShareSentimentAdapter:
     ) -> dict[str, Any]:
         market_symbol = normalize_ashare_symbol(symbol).upper()
         if as_of_date is None:
-            hot_detail_df = call_with_retry(
+            hot_detail_df = akshare_utils.call_with_retry(
                 lambda: ak.stock_hot_rank_detail_em(symbol=market_symbol),
                 retries=2,
                 delay_seconds=0.5,
             )
-            hot_latest_df = call_with_retry(
+            hot_latest_df = akshare_utils.call_with_retry(
                 lambda: ak.stock_hot_rank_latest_em(symbol=market_symbol),
                 retries=2,
                 delay_seconds=0.5,
             )
-            hot_keywords_df = call_with_retry(
+            hot_keywords_df = akshare_utils.call_with_retry(
                 lambda: ak.stock_hot_keyword_em(symbol=market_symbol),
                 retries=2,
                 delay_seconds=0.5,
@@ -41,7 +46,8 @@ class AkShareSentimentAdapter:
             news_df = call_with_retry(
                 lambda: ak.stock_news_em(symbol=symbol), retries=2, delay_seconds=0.5
             )
-        except Exception:
+        except (ProviderError, OSError) as exc:
+            record_table_failure("stock_news", exc)
             news_df = None
         if as_of_date is not None and news_df is not None:
             news_df = self._filter_news(news_df, as_of_date)
