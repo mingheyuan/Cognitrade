@@ -2,11 +2,10 @@ from __future__ import annotations
 
 """Periodic recovery for durable market-data jobs whose worker disappeared."""
 
-import logging
 from threading import Event, Thread
 from typing import Any
 
-LOGGER = logging.getLogger(__name__)
+from research_system.runtime.event_store import record_runtime_failure
 
 
 class MarketDataRecoveryScheduler:
@@ -61,8 +60,8 @@ class MarketDataRecoveryScheduler:
                 job_ids = coordinator.resume_pending(
                     resume_subscription_jobs=self.resume_subscription_jobs
                 )
-            except Exception:
-                LOGGER.exception("Market-data %s recovery scan failed", label)
+            except Exception as exc:  # noqa: BLE001 - The two recovery coordinators must run independently.
+                record_runtime_failure(f"market.recover_{label}", exc)
                 continue
             resumed[label] = [str(job_id) for job_id in (job_ids or [])]
         return resumed

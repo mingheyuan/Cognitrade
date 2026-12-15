@@ -52,6 +52,7 @@ from research_system.market_data.resolver import (
 )
 from research_system.market_data.uzi_adapter import UziSnapshotAdapter
 from research_system.market_data.uzi_gate import native_snapshot_usable
+from research_system.runtime.event_store import record_runtime_failure
 
 VERSION = "company-profile-dependency-rebuild-v1"
 SUPPORTED = {"3_macro": "macro", "7_industry": "industry", "4_peers": "peers",
@@ -558,7 +559,8 @@ def run_company_profile_dependency_rebuild(database, *, job_id, registry, collec
                             expected_basic=packet["basic"], cancellation=cancellation,
                             write_fence=write_fence, native_recompute=native_recompute)
                         result["recomputations"].append({"symbol": scope[0], "as_of_date": scope[3].isoformat(), **recomputed})
-            except Exception as exc:  # noqa: BLE001 - no provider text/URLs/settings in diagnostics
+            except Exception as exc:  # noqa: BLE001 - The next company scope can proceed independently of this revision.
+                record_runtime_failure("profile.rebuild_scope", exc)
                 if detail not in result["scopes"]:
                     result["scopes"].append(detail)
                 reason = exc.code if isinstance(exc, ResearchTextError) else getattr(exc, "reason", "dependency_rebuild_failed")

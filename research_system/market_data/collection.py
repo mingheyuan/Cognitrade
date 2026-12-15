@@ -17,7 +17,7 @@ LOGGER = logging.getLogger(__name__)
 
 from pydantic import ValidationError
 from sqlalchemy import func, select, update
-from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 
 from domain_packs.finance_ashare.tools.snapshot_collector import collect_snapshots
 from research_system.market_data.agent_recovery import (
@@ -51,7 +51,7 @@ from research_system.market_data.ingestion import (
     SnapshotIngestionService,
     observe_snapshot,
 )
-from research_system.runtime.event_store import trace_collection, telemetry_enabled
+from research_system.runtime.event_store import record_runtime_failure, trace_collection, telemetry_enabled
 from research_system.market_data.job_diagnostics import classify_collection_failure
 from research_system.market_data.kline_price_evidence import (
     BaoStockPriceEvidenceCollector,
@@ -1294,7 +1294,8 @@ class MarketDataCollectionCoordinator:
                 if renew(job_id, worker_id):
                     deadline = datetime.now(timezone.utc) + COLLECTION_LEASE_DURATION
                     continue
-            except Exception:  # noqa: BLE001 - retry transient DB errors
+            except (SQLAlchemyError, OSError, RuntimeError) as exc:  # Keep the existing lease deadline on transient database failure.
+                record_runtime_failure("market.renew_lease", exc)
                 if datetime.now(timezone.utc) >= deadline:
                     signals.lost.set()
                     return
@@ -1303,7 +1304,8 @@ class MarketDataCollectionCoordinator:
                 cancelled = self._durable_worker_cancel_requested(
                     job_id, worker_id, recovery=recovery
                 )
-            except Exception:  # noqa: BLE001 - fencing still protects final writes
+            except (SQLAlchemyError, OSError, RuntimeError) as exc:  # A failed cancellation read still loses the write lease.
+                record_runtime_failure("market.cancel_check", exc)
                 cancelled = False
             if cancelled:
                 signals.cancel_requested.set()
@@ -1645,6 +1647,7 @@ class MarketDataCollectionCoordinator:
         except DraftAgentRecoveryError as exc:
             self._fail_agent_recovery(job_id, exc.code, worker_id=worker_id)
         except Exception as exc:  # noqa: BLE001 - persist only a sanitized worker failure
+            record_runtime_failure("market.recover_job", exc)
             self._fail_agent_recovery(
                 job_id, exc.__class__.__name__, worker_id=worker_id
             )
@@ -2175,6 +2178,7 @@ class MarketDataCollectionCoordinator:
                         ),
                     )
                 except Exception as exc:  # noqa: BLE001 - provider failure becomes task state
+                    record_runtime_failure("market.provider_day", exc)
                     provider_errors[as_of] = exc
                     continue
                 record_provider_progress(
@@ -2250,6 +2254,7 @@ class MarketDataCollectionCoordinator:
                         worker_id=worker_id,
                     )
                 except Exception as exc:  # noqa: BLE001 - isolate one task from the batch
+                    record_runtime_failure("market.run_task", exc)
                     self._fail_task(
                         spec["id"],
                         exc,
@@ -2277,6 +2282,7 @@ class MarketDataCollectionCoordinator:
                 worker_id=worker_id,
             )
         except Exception as exc:  # noqa: BLE001 - worker boundary persists terminal failure
+            record_runtime_failure("market.run_job", exc)
             leases.close()
             if not lease_signals.lost.is_set():
                 self._fail_job(job_id, exc, worker_id=worker_id)
@@ -2411,6 +2417,7 @@ class MarketDataCollectionCoordinator:
                         progress_callback=lambda progress: persist(progress, stage_name="native_postfetch"))
                     persist(result, status=str(result.get("status") or "partial"), stage_name="native_postfetch")
                 except Exception as exc:  # noqa: BLE001 - preserve structured collection and disclose source failures
+                    record_runtime_failure("market.postfetch", exc)
                     persist({"reason_code": getattr(exc, "code", type(exc).__name__),
                              "message": str(exc)}, status="failed", stage_name="native_postfetch")
         with self.database.session() as session:
@@ -2430,6 +2437,7 @@ class MarketDataCollectionCoordinator:
                     task_ids=task_ids)
                 persist(result, status="cancelled" if cancellation.is_set() else "partial" if result["failed"] else "succeeded")
             except Exception as exc:  # noqa: BLE001 - retain structured data and disclose archive failure
+                record_runtime_failure("market.archive", exc)
                 persist({"reason_code": getattr(exc, "code", type(exc).__name__), "message": str(exc)}, status="failed")
 
         from research_system.market_data.company_profile_rebuild import (
@@ -2473,6 +2481,7 @@ class MarketDataCollectionCoordinator:
                 result = callback(lambda progress: persist(progress, stage_name=stage_name))
                 persist(result, status=str(result.get("status") or "partial"), stage_name=stage_name)
             except Exception as exc:  # noqa: BLE001 - one evidence stage cannot erase other successful stages
+                record_runtime_failure("market.research_stage", exc)
                 persist({"reason_code": getattr(exc, "code", type(exc).__name__),
                          "message": str(exc)}, status="failed", stage_name=stage_name)
 
@@ -2925,6 +2934,7 @@ class MarketDataCollectionCoordinator:
                             )
                         )
                 except Exception as exc:  # noqa: BLE001 - persist a per-date failure
+                    record_runtime_failure("market.persist_day", exc)
                     from research_system.market_data.macro_derivation import (
                         MacroDependencyError,
                     )

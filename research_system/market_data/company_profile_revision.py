@@ -54,6 +54,7 @@ from research_system.market_data.resolver import (
     _database_utc,
     _snapshot_pit_visibility_errors,
 )
+from research_system.runtime.event_store import record_runtime_failure
 
 COMPANY_PROFILE_VERSION = "company-profile-revision-v1"
 PROFILE_FIELDS = ("name", "industry", "main_business")
@@ -399,7 +400,7 @@ def _profile_lineage(repository, basic, cutoff, *, deadline_at=None, cancellatio
                 proposal, cited = _validate_proposal(fact, fact_scope)
             except CompanyProfileRefusal:
                 raise
-            except Exception:  # noqa: BLE001 - corrupt historical lineage must fail closed without echoing stored content
+            except (KeyError, TypeError, ValueError, IndexError):  # Reject malformed historical lineage without disclosing stored fields.
                 raise CompanyProfileRefusal("profile_lineage_fact_invalid") from None
             if proposal.field in fields:
                 raise CompanyProfileRefusal("profile_lineage_fact_invalid")
@@ -508,8 +509,9 @@ def persist_company_profile_revisions(repository, *, proposals, scope, authorize
                 accepted.append(proposal)
                 fields.add(proposal.field)
                 used_documents.update({(row["source_snapshot_id"], row["evidence_id"]): row for row in documents})
-            except Exception as exc:  # noqa: BLE001 - fixed diagnostics never expose model content
-                result["rejected"].append({"reason": getattr(exc, "reason", "proposal_invalid"), "error_type": type(exc).__name__})
+            except (KeyError, TypeError, ValueError, IndexError) as exc:  # Only malformed proposals or invalid document references are rejected here.
+                reason = exc.reason if isinstance(exc, CompanyProfileRefusal) else "proposal_invalid"
+                result["rejected"].append({"reason": reason, "error_type": type(exc).__name__})
         if not accepted:
             return result
         now = require_aware_utc(now or datetime.now(timezone.utc), field_name="now")
@@ -617,6 +619,7 @@ def persist_company_profile_revisions(repository, *, proposals, scope, authorize
         result.update(dependency_fingerprint=dependency_fingerprint, rebuild_required=rebuild)
         result["revisions"].append(_revision_result(revision, basic.id, len(accepted)))
     except Exception as exc:  # noqa: BLE001 - no raw model values, text, paths or arbitrary exception messages
+        record_runtime_failure("profile.persist_revision", exc)
         reason = exc.code if isinstance(exc, ResearchTextError) else getattr(exc, "reason", "profile_revision_failed")
         result["rejected"].append({"reason": reason, "error_type": type(exc).__name__})
     return result

@@ -8,6 +8,8 @@ from importlib.metadata import version
 from pathlib import Path
 from time import monotonic
 
+from research_system.runtime.event_store import record_runtime_failure
+
 TEXT_EXTRACTION_VERSION = "research-text-v1"
 MAX_EXTRACTED_TEXT_BYTES = 12 * 1024 * 1024
 INLINE_TEXT_BYTES = 240_000
@@ -44,7 +46,8 @@ def extract_pdf_text(reader, *, cancellation=None, deadline=float("inf")):
             raise ResearchTextError("archive_text_extraction_failed")
     except ResearchTextError:
         raise
-    except Exception:  # noqa: BLE001 - normalize extractor errors without retaining document content
+    except Exception as exc:  # noqa: BLE001 - Third-party PDF extractors must not leak raw document text on failure.
+        record_runtime_failure("archive.extract_pdf", exc)
         raise ResearchTextError("archive_text_extraction_failed") from None
     return "\n".join(texts), {
         "extractor": "pypdf", "extractor_version": version("pypdf"),

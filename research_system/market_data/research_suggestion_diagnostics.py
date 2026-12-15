@@ -11,6 +11,7 @@ from hashlib import sha256
 from pydantic import ValidationError
 
 from research_system.common.hashing import parse_sha256
+from research_system.runtime.event_store import record_runtime_failure
 
 VERSION = "uzi-suggestion-rejection-diagnostics-v1"
 _MAX_DIAGNOSTICS = 32  # A group admits at most 24 facts and 3 profile proposals.
@@ -120,5 +121,6 @@ def append_rejection_diagnostic(sink, *, index, kind, reason, context, suggestio
                   "validation": validation_rows, "validation_truncated": truncated,
                   "citation": _citation_details(context, suggestion)}
         sink.append(result)
-    except Exception:  # noqa: BLE001 - observability is not another adoption gate
+    except Exception as exc:  # noqa: BLE001 - A failed diagnostic must not change a refusal or stop sibling proposals.
+        record_runtime_failure("research.rejection_details", exc)
         sink.append({**base, "diagnostic_status": "details_unavailable"})

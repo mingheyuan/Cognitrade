@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 from research_system.adapters.vendors.baostock_socket_safety import baostock_session
 from research_system.common.symbols import parse_price_evidence_code
 from research_system.market_data.ingestion import _query_proof_errors
+from research_system.runtime.event_store import record_runtime_failure
 
 FIELDS = ("corporate_actions", "adjustment_factors")
 PROVIDER_VERSION = "baostock-price-evidence-v1"
@@ -107,7 +108,8 @@ class BaoStockPriceEvidenceCollector:
                     deadline=deadline,
                     normalizer=lambda row: _factor(row, start_date, end_date),
                 )
-        except Exception as exc:
+        except (OSError, RuntimeError, ValueError, ImportError) as exc:  # Record an unavailable BaoStock session separately from its query results.
+            record_runtime_failure("prices.session", exc)
             failure = _failure("baostock.session", {}, exc)
             dividend_sources.append(failure)
             factor_source = factor_source or failure
@@ -189,7 +191,8 @@ class BaoStockPriceEvidenceCollector:
                 "parameters": dict(parameters),
                 "date_filter": "operation_date_within_query_window",
             }
-        except Exception as exc:
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError, OverflowError) as exc:  # BaoStock session and row-stream failures are per query.
+            record_runtime_failure("prices.query", exc)
             return [], _failure(source_id, parameters, exc)
 
 

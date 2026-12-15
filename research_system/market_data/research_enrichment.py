@@ -104,6 +104,7 @@ from research_system.market_data.resolver import (
     _database_utc,
     _snapshot_pit_visibility_errors,
 )
+from research_system.runtime.event_store import record_runtime_failure
 
 ENRICHMENT_VERSION = "uzi-research-facts-v2"
 DOCUMENT_VIEW_VERSION = "uzi-research-document-view-v1"
@@ -410,7 +411,7 @@ def persist_fact_revisions(repository, *, proposals, registry, job_id: str, now=
             if any(row.field == proposal.field for row in groups[snapshot.id]):
                 raise FactRefusal("duplicate_field_proposal")
             groups[snapshot.id].append(proposal)
-        except Exception as exc:  # noqa: BLE001 - reject one proposal without authorizing unrelated edits
+        except (KeyError, TypeError, ValueError, IndexError) as exc:  # Limit proposal rejection to invalid data or missing referenced snapshots.
             rejected.append({
                 "snapshot_id": item.get("snapshot_id") if isinstance(item, dict) else None,
                 "field": item.get("field") if isinstance(item, dict) else None,
@@ -480,6 +481,7 @@ def persist_fact_revisions(repository, *, proposals, registry, job_id: str, now=
                     "native_projection": projection, "facts_count": len(facts),
                 })
         except Exception as exc:  # noqa: BLE001 - savepoint rolls back one rejected revision, retaining its reason
+            record_runtime_failure("research.fact_revision", exc)
             rejected.append({"snapshot_id": snapshot_id, "reason": getattr(exc, "reason", "revision_validation_failed"), "error_type": type(exc).__name__})
     return {"version": ENRICHMENT_VERSION, "revisions": revisions, "rejected": rejected}
 
@@ -881,6 +883,7 @@ def request_fact_proposals(provider, *, group_label, dimensions, inputs, deadlin
             output["suggestion_rejection_diagnostics"] = rejection_diagnostics
         return output
     except Exception as exc:  # noqa: BLE001 - retain the failed group's typed model diagnostics for manual recovery
+        record_runtime_failure("research.fact_proposal", exc)
         output = {"status": _stop_reason(deadline_at, cancellation) or "model_failed", "proposals": [],
                   "failure": model_failure_record(exc, stage=f"research_enrichment_{group_label}")}
         if isinstance(exc, UziInputBudgetExceeded):
@@ -956,6 +959,7 @@ def _scope_group_results(provider, *, requested, inputs, deadline_at, cancellati
             try:
                 output = future.result()
             except Exception as exc:  # noqa: BLE001 - one group must not discard sibling results
+                record_runtime_failure("research.scope_group", exc)
                 output = {"status": _stop_reason(deadline_at, cancellation) or "model_failed",
                           "proposals": [], "failure": model_failure_record(exc, stage=f"research_enrichment_{label}")}
             yield label, output
@@ -1161,6 +1165,7 @@ def run_research_enrichment(database, *, job_id, registry, provider, deadline_at
                 # Do not copy raw documents/large native graphs into job logs.
                 result["recomputations"].append({"symbol": symbol, "as_of_date": as_of.isoformat(), "snapshot_inputs": [{"dimension": key, "snapshot_id": row["snapshot_id"], "content_hash": row["content_hash"]} for key, row in sorted(prepared_rows.items())], **{key: value for key, value in recomputed.items() if key != "result"}})
             except Exception as exc:  # noqa: BLE001 - native recompute failure is not a model-output repair
+                record_runtime_failure("research.recompute", exc)
                 result["recomputations"].append({"symbol": symbol, "status": "failed", "failure": {
                     "stage": "research_native_recompute", "kind": "pipeline_failure",
                     "error_type": type(exc).__name__,

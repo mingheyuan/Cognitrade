@@ -32,7 +32,7 @@ from research_system.market_data.models import (
     MarketDataSnapshot,
 )
 from research_system.market_data.repository import MarketDataRepository
-from research_system.runtime.event_store import observe_data_fields, telemetry_enabled, telemetry_event
+from research_system.runtime.event_store import record_runtime_failure, observe_data_fields, telemetry_enabled, telemetry_event
 
 from research_system.common.timeutil import as_aware_utc
 
@@ -133,9 +133,8 @@ def observe_snapshot(snapshot, *, registry=DEFAULT_DIMENSION_REGISTRY, evidence=
                         "derivation_version": derivation.get("version"),
                         "input_snapshot_id": source.get("snapshot_id"),
                         "input_snapshot_hash": source.get("content_hash") or source.get("snapshot_hash")})
-    except Exception:
-        # Metadata projection is deliberately outside the ingestion contract.
-        pass
+    except Exception as exc:  # noqa: BLE001 - Telemetry is independent of the committed snapshot and its identity.
+        record_runtime_failure("snapshots.observe", exc)
 
 
 def _evidence_insert_if_absent(dialect_name: str, values: dict[str, Any]):

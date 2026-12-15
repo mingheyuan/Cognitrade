@@ -9,6 +9,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from research_system.runtime.event_store import record_runtime_failure
+
 VERSION = "native-report-execution-dependencies-v2"
 
 
@@ -66,6 +68,7 @@ def report_execution_dependencies(
                       missing_requests=exc.missing_requests,
                       missing_request_count=len(exc.missing_requests))
     except Exception as exc:  # noqa: BLE001 - non-authoritative native diagnostic boundary
+        record_runtime_failure("reports.probe_dependencies", exc)
         # Diagnostics must not turn malformed native inputs into a 500 for the
         # whole fund. Preserve the distinct computation failure without raw
         # values, exception text, or claiming it is a missing source response.

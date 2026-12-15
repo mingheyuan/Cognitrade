@@ -12,7 +12,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from research_system.market_data.bundles import (
     BundleIntegrityError,
@@ -38,7 +38,7 @@ from research_system.market_data.contracts import (
 )
 from research_system.market_data.dimension_contracts import DimensionRegistry
 from research_system.market_data.ingestion import SnapshotIngestionService
-from research_system.runtime.event_store import trace_collection
+from research_system.runtime.event_store import record_runtime_failure, trace_collection
 from research_system.market_data.job_diagnostics import (
     fund_gap_dimensions,
     fund_retryable_scope,
@@ -1441,7 +1441,8 @@ class FundHoldingCollectionCoordinator:
                     lease_deadline = self._collection_time() + _FUND_LEASE_DURATION
                     renew_at = monotonic() + _FUND_LEASE_RENEW_INTERVAL_SECONDS
                     continue
-            except Exception:  # noqa: BLE001 - retry transient DB failures
+            except (SQLAlchemyError, OSError, RuntimeError) as exc:  # A transient storage failure may be retried within the existing lease.
+                record_runtime_failure("fund.heartbeat", exc)
                 if self._collection_time() >= lease_deadline:
                     lost.set()
                     return
@@ -1613,6 +1614,7 @@ class FundHoldingCollectionCoordinator:
                 except _FundAgentRecoveryLeaseLost:
                     raise
                 except Exception as exc:  # noqa: BLE001 - isolate one holding and redact details
+                    record_runtime_failure("fund.recover_holding", exc)
                     child_summaries.append(
                         {
                             "job_id": child_id,
@@ -1838,6 +1840,7 @@ class FundHoldingCollectionCoordinator:
             # new owner's checkpoint or terminal status.
             return
         except Exception as exc:  # noqa: BLE001 - parent worker boundary
+            record_runtime_failure("fund.recovery_worker", exc)
             if self._agent_recovery_cancel_requested(
                 job_id,
                 cancellation,
@@ -2017,7 +2020,8 @@ class FundHoldingCollectionCoordinator:
                 lease_owner,
                 cancellation=cancellation,
             )
-        except Exception:  # noqa: BLE001 - deadline fences transient DB failures
+        except (SQLAlchemyError, OSError, RuntimeError) as exc:  # The existing deadline fences transient storage failures.
+            record_runtime_failure("fund.recovery_lease", exc)
             if self._collection_time() < deadline:
                 return True
             cancellation.set()
@@ -2383,6 +2387,7 @@ class FundHoldingCollectionCoordinator:
                     lease_owner=(claimed or {}).get("lease_owner"),
                 )
         except Exception as exc:  # noqa: BLE001 - worker boundary persists a safe summary
+            record_runtime_failure("fund.worker", exc)
             if not lease_lost.is_set():
                 self._fail_parent(
                     job_id,
@@ -2571,7 +2576,7 @@ class FundHoldingCollectionCoordinator:
             _FundExpansionLeaseLost,
         ):
             raise
-        except Exception as exc:
+        except (SQLAlchemyError, OSError, RuntimeError, ValueError, KeyError, TypeError, ImportError) as exc:  # Translate provider, validation and persistence failures at parent acquisition.
             raise _FundExpansionFailure(
                 "fund_snapshot_collection_failed",
                 f"{exc.__class__.__name__}: 当前基金持仓采集失败",

@@ -24,6 +24,7 @@ from research_system.adapters.vendors.tushare_native_rules import (
     macro_growth_provenance, macro_growth_signal, macro_growth_snippets, macro_evidence_status,
 )
 from research_system.market_data.contracts import canonical_hash
+from research_system.runtime.event_store import record_runtime_failure
 
 VERSION = "uzi-pit-macro-archive-v2"
 NATIVE_SOURCE_SHA256 = "213ed66a2141d7040c2e5157ab8d763f39d034124b877d3fd65e11eb2e82f55b"
@@ -214,17 +215,20 @@ def acquire_search_macro(*, symbol, basic, as_of_date, cutoff_at, workspace_root
                     try:
                         if not _url_ok(url, trusted=key in TRUSTED_KEYS):
                             raise ValueError("source_outside_native_scope")
-                        if url not in verified:
-                            try:
-                                verified[url] = _search_publication(http, url, cutoff=cutoff_at, lower=lower,
-                                    deadline_at=deadline_at, cancellation=cancellation)
-                            except Exception as exc:
-                                verified[url] = exc
-                        proof = verified[url]
-                        if isinstance(proof, Exception):
-                            raise proof
-                    except Exception as exc:
-                        attempt["rejections"].append({"url": url, "reason": str(exc) if type(exc) is ValueError else type(exc).__name__})
+                    except ValueError as exc:
+                        attempt["rejections"].append({"url": url, "reason": str(exc)})
+                        continue
+                    if url not in verified:
+                        try:
+                            verified[url] = _search_publication(http, url, cutoff=cutoff_at, lower=lower,
+                                deadline_at=deadline_at, cancellation=cancellation)
+                        except Exception as exc:  # noqa: BLE001 - Publication metadata comes from independent external source URLs.
+                            record_runtime_failure("macro.verify_publication", exc)
+                            verified[url] = exc
+                    proof = verified[url]
+                    if isinstance(proof, Exception):
+                        reason = str(proof) if type(proof) is ValueError else type(proof).__name__
+                        attempt["rejections"].append({"url": url, "reason": reason})
                         continue
                     row = {"title": str(item.get("title") or "")[:80], "body": body, "url": url,
                            "date": proof["published_at"]}
@@ -237,7 +241,8 @@ def acquire_search_macro(*, symbol, basic, as_of_date, cutoff_at, workspace_root
                 attempt["accepted_count"] = len(rows)
                 if rows:
                     attempt["status"] = "available"
-            except Exception as exc:
+            except (OSError, RuntimeError, ValueError, TypeError, KeyError, ImportError) as exc:  # Each external search has its own availability record.
+                record_runtime_failure("macro.search", exc)
                 attempt.update(status="provider_unavailable", error_type=type(exc).__name__)
             snippets[key] = rows
     finally:
@@ -448,7 +453,8 @@ def _native_worker(connection, recording):
             "source_sha256": source_hash, "source_path": str(source), "actual_source": ARCHIVE_BASIS,
             "host_extensions": {"growth_momentum": MACRO_GROWTH_VERSION},
             "calls": calls, "isolation_events": events, "contract_failures": failures}
-    except BaseException as exc:  # noqa: BLE001 - never expose document bodies or credentials
+    except BaseException as exc:  # noqa: BLE001 - The isolated child process must report even a native exit to its parent.
+        record_runtime_failure("macro.worker", exc)
         result = {"status": "isolation_failed" if events else "failed", "error_type": type(exc).__name__,
                   "isolation_events": events, "contract_failures": failures}
     try:

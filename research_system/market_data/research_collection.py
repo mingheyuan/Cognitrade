@@ -40,6 +40,7 @@ from research_system.market_data.resolver import (
     _database_utc,
     _snapshot_pit_visibility_errors,
 )
+from research_system.runtime.event_store import record_runtime_failure
 
 
 def recover_research_documents(
@@ -426,6 +427,7 @@ def recover_research_documents(
                             }
                         )
         except Exception as exc:  # noqa: BLE001 - other source scopes remain independently recoverable
+            record_runtime_failure("research.collect_scope", exc)
             attempt = {
                 "symbol": symbol,
                 "dimension": dimension,

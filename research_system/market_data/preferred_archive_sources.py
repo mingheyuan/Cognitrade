@@ -7,6 +7,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 
 from research_system.market_data.contracts import canonical_hash, cutoff_at_for_date
+from research_system.runtime.event_store import record_runtime_failure
 
 
 def acquire_preferred_archive_source(*, dimension, symbol, as_of_date, settings):
@@ -55,7 +56,8 @@ def complete_macro_source_fallback(receipt, *, basic, as_of_date, exchange_timez
         fallback = acquire_search_macro(symbol=receipt["symbol"], basic=basic, as_of_date=as_of_date,
             cutoff_at=cutoff_at_for_date(as_of_date, exchange_timezone), workspace_root=settings.workspace_root,
             deadline_at=deadline_at, cancellation=cancellation)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - Record an unavailable external search independently of the retained receipt.
+        record_runtime_failure("macro.search_fallback", exc)
         from research_system.market_data.native_macro import SEARCH_VERSION
         fallback = {"version": SEARCH_VERSION, "result": None, "evidence": [], "status": "failed",
                     "trace": [{"source_id": "ddgs", "provider_id": SEARCH_VERSION,

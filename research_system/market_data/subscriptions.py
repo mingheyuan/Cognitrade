@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import logging
 from collections.abc import Iterable
 from datetime import datetime, time, timedelta, timezone
 from threading import Event, Thread
@@ -21,9 +20,8 @@ from research_system.market_data.dimension_contracts import (
     DimensionRegistry,
 )
 from research_system.market_data.models import MarketDataSubscription
+from research_system.runtime.event_store import record_runtime_failure
 from research_system.strategies.database import StrategyDatabase
-
-LOGGER = logging.getLogger(__name__)
 
 
 class SubscriptionError(RuntimeError):
@@ -200,6 +198,7 @@ class MarketDataSubscriptionService:
                     subscription_claim_until=spec["claim_until"],
                 )
             except Exception as exc:  # noqa: BLE001 - one subscription must not stop the tick
+                record_runtime_failure("subscriptions.create_job", exc)
                 self._record_tick_failure(spec, exc, current=current)
                 continue
             created.append(job["id"])
@@ -442,8 +441,8 @@ class MarketDataSubscriptionScheduler:
         while not self._stop.is_set():
             try:
                 self.service.tick()
-            except Exception:
-                LOGGER.exception("Market-data subscription tick failed")
+            except Exception as exc:  # noqa: BLE001 - The scheduler must survive a failed subscription scan.
+                record_runtime_failure("subscriptions.tick", exc)
             self._stop.wait(self.interval_seconds)
 
 

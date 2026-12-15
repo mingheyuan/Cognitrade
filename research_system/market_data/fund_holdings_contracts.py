@@ -440,7 +440,7 @@ def _validate_semantics(
     errors: list[str] = []
     try:
         resolved = validate_fund_top_holdings_payload(dict(payload or {}))
-    except Exception as exc:  # Pydantic exposes the complete field paths in str(exc).
+    except (TypeError, ValueError) as exc:  # Pydantic reports invalid fields and missing keys at the payload boundary.
         raise FundHoldingsSemanticError((str(exc),)) from exc
     normalized_status = (
         status.value if isinstance(status, SnapshotStatus) else str(status or "")

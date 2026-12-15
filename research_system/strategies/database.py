@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from threading import RLock, local
 from typing import Iterator
@@ -149,14 +149,14 @@ class StrategyDatabase:
             if self._shared_connection or self._state.write_depth:
                 self._state.parent = session
             try:
-                if self._state.write_depth:
-                    # A nested session may issue the writer's first statement.
-                    session.begin()
-                yield session
-                session.commit()
-            except Exception:
-                session.rollback()
-                raise
+                with ExitStack() as rollback:
+                    rollback.callback(session.rollback)
+                    if self._state.write_depth:
+                        # A nested session may issue the writer's first statement.
+                        session.begin()
+                    yield session
+                    session.commit()
+                    rollback.pop_all()
             finally:
                 self._state.parent = parent
                 session.close()

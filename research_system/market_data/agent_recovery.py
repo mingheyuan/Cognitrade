@@ -34,6 +34,7 @@ from research_system.market_data.repository import MarketDataRepository
 from research_system.market_data.research_collection import recover_research_documents
 from research_system.market_data.resolver import SnapshotResolver, _database_utc
 from research_system.market_data.uzi_adapter import UziSnapshotAdapter
+from research_system.runtime.event_store import record_runtime_failure
 from research_system.runtime.platform.settings import Settings
 from research_system.strategies.database import StrategyDatabase
 
@@ -303,6 +304,7 @@ def _recover_with_scoped_providers(
                 ),
             )
         except Exception as exc:  # noqa: BLE001 - one provider wave must not hide Agent fallback
+            record_runtime_failure("market.recovery_wave", exc)
             failures.append(
                 {
                     "symbol": scope["symbol"],

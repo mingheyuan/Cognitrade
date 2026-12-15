@@ -35,6 +35,7 @@ from research_system.market_data.models import (
     MarketDataEvidence,
 )
 from research_system.market_data.repository import MarketDataRepository
+from research_system.runtime.event_store import record_runtime_failure
 
 VERSION = "native-quant-aux-v1"
 REPLAY_POLICY = "native-optional-auxiliary-v2"
@@ -129,9 +130,10 @@ class NativeQuantSource:
                         if result is None:
                             event["error_type"] = "empty_response_unverified"
                         return result
-                    except Exception as exc:
-                        event.update(status="failed", error_type=type(exc).__name__)
-                        raise
+                    finally:
+                        # Preserve provider failure metadata without intercepting the exception.
+                        if "status" not in event:
+                            event.update(status="failed", error_type=type(sys.exception()).__name__)
 
                 return invoke
 
@@ -437,6 +439,7 @@ def collect_quant_auxiliary_inputs(
                     )
                 canonical_json(body)
             except Exception as exc:  # noqa: BLE001 - retain a typed failure of one explicit source request
+                record_runtime_failure("quant.auxiliary_source", exc)
                 body = {
                     "request": request,
                     "status": "source_error",
