@@ -24,6 +24,7 @@ from research_system.contracts.collection_jobs import (
     ProviderProgress,
 )
 from research_system.market_data import (
+    collection_controls,
     collection_leases,
     collection_queries,
     collection_resume,
@@ -837,131 +838,12 @@ class MarketDataCollectionCoordinator:
         dimensions: list[str] | None = None,
     ) -> dict[str, Any]:
         with self._lock:
-            return self._retry_failed_locked(
-                job_id,
-                tenant_id=tenant_id,
-                user_id=user_id,
-                actor_id=actor_id,
-                symbols=symbols,
-                dimensions=dimensions,
-            )
-
-    def _retry_failed_locked(
-        self,
-        job_id: str,
-        *,
-        tenant_id: str,
-        user_id: str,
-        actor_id: str,
-        symbols: list[str] | None = None,
-        dimensions: list[str] | None = None,
-    ) -> dict[str, Any]:
-        requested_symbols = {
-            str(symbol or "").strip().upper()
-            for symbol in (symbols or [])
-            if str(symbol or "").strip()
-        }
-        requested_dimensions = {
-            str(dimension or "").strip()
-            for dimension in (dimensions or [])
-            if str(dimension or "").strip()
-        }
-        unknown_dimensions = requested_dimensions.difference(
-            self.registry.dimension_ids
-        )
-        if unknown_dimensions:
-            raise CollectionJobError(
-                "collection_retry_scope_invalid",
-                "重试范围包含未知维度：" + "、".join(sorted(unknown_dimensions)),
-                status_code=422,
-            )
-        with self.database.session() as session:
-            job = collection_store.owned_job(
-                session, job_id, tenant_id=tenant_id, user_id=user_id, lock=True
-            )
-            checkpoint = dict(job.checkpoint_json or {})
-            if dict(checkpoint.get("publication") or {}).get("status") == "published":
-                raise CollectionJobError(
-                    "collection_retry_bundle_frozen",
-                    "Bundle 已冻结；补采需要创建新的采集任务与 Bundle 修订版",
-                    status_code=409,
-                )
-            if dict(checkpoint.get("agent_recovery") or {}).get("status") in {
-                "queued",
-                "running",
-                "cancelling",
-            }:
-                raise CollectionJobError(
-                    "collection_retry_recovery_running",
-                    "Agent 补采尚未结束，不能同时重试采集槽",
-                    status_code=409,
-                )
-            failed_query = select(MarketDataCollectionTask).where(
-                MarketDataCollectionTask.job_id == job.id,
-                MarketDataCollectionTask.status.in_(
-                    (CollectionStatus.FAILED.value, CollectionStatus.PARTIAL.value)
-                ),
-            )
-            if requested_symbols:
-                failed_query = failed_query.where(
-                    MarketDataCollectionTask.symbol.in_(requested_symbols)
-                )
-            if requested_dimensions:
-                failed_query = failed_query.where(
-                    MarketDataCollectionTask.dimension.in_(requested_dimensions)
-                )
-            failed = list(session.scalars(failed_query))
-            retryable = [
-                task
-                for task in failed
-                if task.retryable and task.attempt_count < task.max_attempts
-            ]
-            if not retryable:
-                raise CollectionJobError(
-                    "collection_retry_unavailable",
-                    "没有可重试的 UZI 原生失败维度；扩展审计提示不需要重采",
-                    status_code=409,
-                )
-            now = datetime.now(timezone.utc)
-            checkpoint.pop("publication_candidate", None)
-            previous_recovery = dict(checkpoint.get("agent_recovery") or {})
-            if previous_recovery:
-                checkpoint["agent_recovery"] = {
-                    **previous_recovery,
-                    "status": "superseded_by_retry",
-                    "message": "新一轮 provider 重试已启动，旧 Agent 补采结论不再作为冻结依据",
-                }
-            checkpoint["publication"] = {
-                "status": "blocked",
-                "error_code": "collection_retry_pending",
-                "error_message": "重试完成并重新计算候选前不能冻结",
-                "updated_at": iso(now),
-            }
-            job.checkpoint_json = checkpoint
-            for task in retryable:
-                task.status = CollectionStatus.QUEUED.value
-                task.next_retry_at = None
-                task.lease_owner = None
-                task.lease_until = None
-                task.completed_at = None
-                task.checkpoint_json = {}
-                task.updated_at = now
-            job.status = CollectionStatus.QUEUED.value
-            job.cancel_requested = False
-            job.error_summary = None
-            job.completed_at = None
-            job.requested_by = actor_id
-            job.updated_at = now
-            tasks = list(
-                session.scalars(
-                    select(MarketDataCollectionTask).where(
-                        MarketDataCollectionTask.job_id == job.id
-                    )
-                )
-            )
-            collection_store.set_job_progress(job, tasks)
-        self.submit(job_id)
-        return self.get_job(job_id, tenant_id=tenant_id, user_id=user_id)
+            scope = collection_controls.parse_retry_scope(symbols, dimensions, self.registry)
+            with self.database.session() as session:
+                job = collection_store.owned_job(session, job_id, tenant_id=tenant_id, user_id=user_id, lock=True)
+                collection_controls.requeue_failed_tasks(session, job, actor_id, *scope)
+            self.submit(job_id)
+            return self.get_job(job_id, tenant_id=tenant_id, user_id=user_id)
 
     def cancel(
         self,
@@ -972,59 +854,12 @@ class MarketDataCollectionCoordinator:
         actor_id: str,
     ) -> dict[str, Any]:
         with self._lock:
-            return self._cancel_locked(
-                job_id,
-                tenant_id=tenant_id,
-                user_id=user_id,
-                actor_id=actor_id,
-            )
-
-    def _cancel_locked(
-        self,
-        job_id: str,
-        *,
-        tenant_id: str,
-        user_id: str,
-        actor_id: str,
-    ) -> dict[str, Any]:
-        del actor_id
-        cancelling_recovery = False
-        with self.database.session() as session:
-            job = collection_store.owned_job(
-                session, job_id, tenant_id=tenant_id, user_id=user_id, lock=True
-            )
-            checkpoint = dict(job.checkpoint_json or {})
-            recovery = dict(checkpoint.get("agent_recovery") or {})
-            if recovery.get("status") in {"queued", "running"}:
-                now = datetime.now(timezone.utc)
-                recovery.update(
-                    {
-                        "status": "cancelling",
-                        "cancel_requested_at": iso(now),
-                        "message": "正在取消 Agent 缺口补采",
-                    }
-                )
-                checkpoint["agent_recovery"] = recovery
-                job.checkpoint_json = checkpoint
-                job.updated_at = now
-                cancelling_recovery = True
-            if (
-                job.status
-                in {
-                    CollectionStatus.SUCCEEDED.value,
-                    CollectionStatus.FAILED.value,
-                    CollectionStatus.PARTIAL.value,
-                    CollectionStatus.CANCELLED.value,
-                }
-                and not cancelling_recovery
-            ):
-                return collection_job_payload(session, job, include_tasks=True)
-            if not cancelling_recovery:
-                now = datetime.now(timezone.utc)
-                job.cancel_requested = True
-                collection_resume.finalize_cancelled_job(session, job, now=now)
-        self._cancellations.setdefault(job_id, Event()).set()
-        return self.get_job(job_id, tenant_id=tenant_id, user_id=user_id)
+            with self.database.session() as session:
+                job = collection_store.owned_job(session, job_id, tenant_id=tenant_id, user_id=user_id, lock=True)
+                if not collection_controls.request_cancellation(session, job):
+                    return collection_job_payload(session, job, include_tasks=True)
+            self._cancellations.setdefault(job_id, Event()).set()
+            return self.get_job(job_id, tenant_id=tenant_id, user_id=user_id)
 
     def get_job(self, job_id: str, *, tenant_id: str, user_id: str) -> dict[str, Any]:
         with self.database.session() as session:
@@ -1066,78 +901,11 @@ class MarketDataCollectionCoordinator:
         """Queue the explicit UZI Agent recovery stage for a mutable draft."""
 
         with self._lock:
-            return self._start_agent_recovery_locked(
-                job_id,
-                tenant_id=tenant_id,
-                user_id=user_id,
-                actor_id=actor_id,
-            )
-
-    def _start_agent_recovery_locked(
-        self,
-        job_id: str,
-        *,
-        tenant_id: str,
-        user_id: str,
-        actor_id: str,
-    ) -> dict[str, Any]:
-        with self.database.session() as session:
-            job = collection_store.owned_job(
-                session,
-                job_id,
-                tenant_id=tenant_id,
-                user_id=user_id,
-                lock=True,
-            )
-            if job.status not in {
-                CollectionStatus.SUCCEEDED.value,
-                CollectionStatus.PARTIAL.value,
-                CollectionStatus.FAILED.value,
-            }:
-                raise CollectionJobError(
-                    "agent_recovery_not_ready",
-                    "采集任务尚未结束，不能启动 Agent 补采",
-                    status_code=409,
-                )
-            if (
-                set(job.dimensions_json or []) != set(self.registry.dimension_ids)
-                and job.parent_job_id is None
-            ):
-                raise CollectionJobError(
-                    "agent_recovery_requires_full_uzi_job",
-                    "独立 Agent 完整性补采只适用于 22 维完整任务；单维任务请使用失败重试",
-                    status_code=409,
-                )
-            checkpoint = dict(job.checkpoint_json or {})
-            if dict(checkpoint.get("publication") or {}).get("status") == "published":
-                raise CollectionJobError(
-                    "agent_recovery_bundle_frozen",
-                    "Bundle 已冻结；如需补采请创建新的采集任务与 Bundle 修订版",
-                    status_code=409,
-                )
-            recovery = dict(checkpoint.get("agent_recovery") or {})
-            if recovery.get("status") not in {"queued", "running", "cancelling"}:
-                now = datetime.now(timezone.utc)
-                checkpoint.pop("publication_candidate", None)
-                checkpoint["publication"] = {
-                    "status": "blocked",
-                    "error_code": "agent_recovery_pending",
-                    "error_message": "Agent 补采完成并重新核查前不能冻结",
-                    "updated_at": iso(now),
-                }
-                checkpoint["agent_recovery"] = {
-                    "status": "queued",
-                    "requested_at": iso(now),
-                    "requested_by": actor_id,
-                    "attempted": 0,
-                    "succeeded": 0,
-                    "failed": 0,
-                    "message": "等待执行 UZI Agent 缺口补采",
-                }
-                job.checkpoint_json = checkpoint
-                job.updated_at = now
-        self._submit_agent_recovery(job_id)
-        return self.get_job(job_id, tenant_id=tenant_id, user_id=user_id)
+            with self.database.session() as session:
+                job = collection_store.owned_job(session, job_id, tenant_id=tenant_id, user_id=user_id, lock=True)
+                collection_controls.queue_agent_recovery(job, actor_id, self.registry)
+            self._submit_agent_recovery(job_id)
+            return self.get_job(job_id, tenant_id=tenant_id, user_id=user_id)
 
     def run_agent_recovery_now(self, job_id: str) -> None:
         """Synchronous Agent recovery entry used by workers and tests."""
