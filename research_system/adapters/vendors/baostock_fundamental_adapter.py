@@ -7,6 +7,7 @@ from research_system.adapters.vendors.akshare_utils import normalize_value
 from research_system.adapters.vendors.baostock_socket_safety import (
     baostock_session,
 )
+from research_system.common.symbols import parse_baostock_fundamental_code
 
 
 class BaoStockFundamentalAdapter:
@@ -17,7 +18,7 @@ class BaoStockFundamentalAdapter:
     def get_fundamental_snapshot(
         self, *, symbol: str, as_of_date: date | None = None
     ) -> dict[str, Any]:
-        code = self._code(symbol)
+        code = parse_baostock_fundamental_code(symbol)
         with baostock_session() as bs:
             sections = {
                 "profit": self._quarterly(
@@ -97,15 +98,3 @@ class BaoStockFundamentalAdapter:
             return date.fromisoformat(str(value or "")[:10])
         except ValueError:
             return None
-
-    @staticmethod
-    def _code(symbol: str) -> str:
-        raw = "".join(char for char in str(symbol) if char.isdigit())[-6:]
-        prefix = (
-            "sh"
-            if raw.startswith(("5", "6", "9"))
-            else "bj"
-            if raw.startswith(("4", "8"))
-            else "sz"
-        )
-        return f"{prefix}.{raw}"

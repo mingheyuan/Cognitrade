@@ -12,6 +12,7 @@ from research_system.adapters.vendors.akshare_utils import (
     coerce_numeric,
     normalize_value,
 )
+from research_system.common.symbols import parse_six_digit_code
 
 _REPORT_TITLE = re.compile(r"(?P<year>20\d{2})\s*年\s*(?P<half>半)?年度报告")
 _HTML_TAG = re.compile(r"<[^>]+>")
@@ -235,9 +236,9 @@ class AkSharePitContextAdapter:
         A missing CSRC record is a failed primary attempt, allowing the caller
         to use the pinned SW-to-CSRC mapping as an explicitly marked fallback.
         """
-        code = self._code(symbol)
+        code = parse_six_digit_code(symbol)
         history, trace = self._classification_history(symbol=symbol, as_of_date=as_of_date)
-        history = [row for row in history if self._code(str(row.get("symbol") or "")) == code]
+        history = [row for row in history if parse_six_digit_code(str(row.get("symbol") or "")) == code]
         selected = self._latest_by_standard(history, as_of_date=as_of_date)
         csrc = [row for row in selected if "证监会" in str(row.get("classification_standard") or "")]
         if not csrc:
@@ -310,7 +311,7 @@ class AkSharePitContextAdapter:
         as_of_date: date,
         industry_context: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        code = self._code(symbol)
+        code = parse_six_digit_code(symbol)
         prefixed = self._eastmoney_symbol(code)
         trace: list[dict[str, Any]] = []
         try:
@@ -419,7 +420,7 @@ class AkSharePitContextAdapter:
         symbol: str,
         as_of_date: date,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        code = self._code(symbol)
+        code = parse_six_digit_code(symbol)
         try:
             frame = call_with_retry(
                 lambda: ak.stock_industry_change_cninfo(
@@ -845,11 +846,6 @@ class AkSharePitContextAdapter:
             except ValueError:
                 return None
         return None
-
-    @staticmethod
-    def _code(symbol: str) -> str:
-        digits = "".join(character for character in str(symbol) if character.isdigit())
-        return digits[-6:].zfill(6)
 
     @staticmethod
     def _eastmoney_symbol(code: str) -> str:

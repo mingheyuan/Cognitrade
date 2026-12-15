@@ -7,7 +7,6 @@ an attempted query, never a successful empty corporate-action history.
 from __future__ import annotations
 
 import math
-import re
 from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
 from time import monotonic
@@ -15,6 +14,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from research_system.adapters.vendors.baostock_socket_safety import baostock_session
+from research_system.common.symbols import parse_price_evidence_code
 from research_system.market_data.ingestion import _query_proof_errors
 
 FIELDS = ("corporate_actions", "adjustment_factors")
@@ -66,7 +66,7 @@ class BaoStockPriceEvidenceCollector:
         dividend_sources: list[dict[str, Any]] = []
         factor_source: dict[str, Any] | None = None
         try:
-            code = _code(symbol)
+            code = parse_price_evidence_code(symbol)
             if (
                 end_date < start_date
                 or end_date
@@ -246,16 +246,6 @@ def _failure(source, parameters, exc):
 class _QueryFailure(RuntimeError):
     def __init__(self, code):
         self.code = code
-
-
-def _code(symbol):
-    raw = str(symbol).upper()
-    match = re.fullmatch(r"(\d{6})(?:\.(SH|SZ))?", raw)
-    if not match or not match[1].startswith(("0", "3", "6")):
-        raise ValueError(
-            "BaoStock price evidence supports Shanghai/Shenzhen A shares only"
-        )
-    return f"{'sh' if match[1].startswith('6') else 'sz'}.{match[1]}"
 
 
 def _day(value):

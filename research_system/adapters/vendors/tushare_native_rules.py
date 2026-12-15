@@ -5,7 +5,7 @@ import ast
 from datetime import datetime, time
 from functools import lru_cache
 from pathlib import Path
-from types import SimpleNamespace
+from types import CodeType, SimpleNamespace
 from urllib.parse import urlsplit
 
 
@@ -71,7 +71,9 @@ def macro_evidence_status(result, *, check_material=True):
 
 
 @lru_cache(maxsize=None)
-def _code(filename, functions, constants=()):
+def compile_native_functions(
+    filename: str, functions: tuple[str, ...], constants: tuple[str, ...] = ()
+) -> CodeType:
     path = NATIVE / filename
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     selected = []
@@ -114,7 +116,7 @@ def native_event_signals(disclosures):
 @lru_cache(maxsize=1)
 def _trusted_domains():
     namespace = {}
-    exec(_code("lib/web_search.py", (), ("TRUSTED_DOMAINS_BY_DIM",)), namespace)
+    exec(compile_native_functions("lib/web_search.py", (), ("TRUSTED_DOMAINS_BY_DIM",)), namespace)
     return namespace["TRUSTED_DOMAINS_BY_DIM"]
 
 
@@ -136,7 +138,7 @@ def native_policy_signals(snippets, industry, target):
         return usable.get(key, [])[:4]
     namespace = {"datetime": SimpleNamespace(now=lambda: datetime.combine(target, time.min)),
                  "search_trusted": search, "_fetch_cfachina_titles": lambda **_: []}
-    exec(_code("fetch_policy.py", ("main",)), namespace)
+    exec(compile_native_functions("fetch_policy.py", ("main",)), namespace)
     raw = namespace["main"](industry)["data"]
     # An unavailable category must stay absent; native's placeholders are not
     # observations and must not suppress lower-priority provider evidence.
@@ -194,7 +196,7 @@ def native_macro_signals(snippets, industry, target):
         key = "rate_cycle" if "中国 利率 货币政策" in query else "us_rate" if "美联储" in query else "fx_trend" if "人民币 汇率" in query else "geo_risk" if "中美关系 贸易 制裁" in query else "commodity" if "大宗商品 周期 CRB" in query else "industry_macro"
         return usable.get(key, [])[:4]
     namespace = {"datetime": SimpleNamespace(now=lambda: datetime.combine(target, time.min)), "search_trusted": search, "search": search}
-    exec(_code("fetch_macro.py", ("main",)), namespace)
+    exec(compile_native_functions("fetch_macro.py", ("main",)), namespace)
     raw = namespace["main"](industry)["data"]
     output = {key: raw[key] for key in ("rate_cycle", "fx_trend", "geo_risk", "commodity") if usable.get(key)}
     if usable.get("industry_macro"):
@@ -212,7 +214,7 @@ def native_similar_stocks(code, fetch_basic, *, top_n=4):
         full = tushare_code(ticker)
         return SimpleNamespace(full=full, code=full.split(".")[0], market="A")
     namespace = {"parse_ticker": parse, "ds": SimpleNamespace(fetch_basic=fetch_basic)}
-    exec(_code("fetch_similar_stocks.py", ("_fetch_peer_basics", "main"), ("INDUSTRY_PEERS", "INDUSTRY_ALIASES")), namespace)
+    exec(compile_native_functions("fetch_similar_stocks.py", ("_fetch_peer_basics", "main"), ("INDUSTRY_PEERS", "INDUSTRY_ALIASES")), namespace)
     return namespace["main"](code, top_n=top_n)["data"]
 
 

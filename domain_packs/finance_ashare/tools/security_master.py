@@ -10,9 +10,9 @@ from typing import Any
 import akshare as ak
 
 from research_system.adapters.vendors.akshare_utils import call_with_retry, coerce_numeric, normalize_value
+from research_system.common.symbols import SIX_DIGIT_CODE, parse_security_symbol
 
 
-_CODE_PATTERN = re.compile(r"(?<!\d)(\d{6})(?!\d)")
 _HK_PATTERN = re.compile(
     r"(?<![A-Za-z0-9])(?:HK(?P<prefix>\d{1,5})|(?P<suffix>\d{1,5})\.HK)(?![A-Za-z0-9])",
     re.I,
@@ -65,7 +65,7 @@ class AShareSecurityMaster:
     ) -> None:
         self.universe_loader = universe_loader
         self.aliases = {
-            self._normalize_name(alias): self._normalize_symbol(symbol)
+            self._normalize_name(alias): parse_security_symbol(symbol)
             for alias, symbol in {**_DEFAULT_ALIASES, **dict(aliases or {})}.items()
         }
 
@@ -79,11 +79,11 @@ class AShareSecurityMaster:
         symbols: list[str] = []
         matches: list[dict[str, Any]] = []
         for value in supplied_symbols:
-            symbol = self._normalize_symbol(value)
+            symbol = parse_security_symbol(value)
             if symbol:
                 self._append_symbol(symbols, symbol)
                 matches.append({"symbol": symbol, "matched_text": str(value), "source": "structured_input"})
-        for symbol in _CODE_PATTERN.findall(query):
+        for symbol in SIX_DIGIT_CODE.findall(query):
             self._append_symbol(symbols, symbol)
             matches.append({"symbol": symbol, "matched_text": symbol, "source": "query_code"})
         for match in _HK_PATTERN.finditer(query):
@@ -132,7 +132,7 @@ class AShareSecurityMaster:
         supplied_symbols: Iterable[object] = (),
     ) -> list[dict[str, Any]]:
         normalized_limit = max(int(limit), 1)
-        supplied = [self._normalize_symbol(value) for value in supplied_symbols]
+        supplied = [parse_security_symbol(value) for value in supplied_symbols]
         supplied = [symbol for symbol in supplied if symbol]
         rows = self.rows()
         if not supplied and not any(row.get("amount") is not None for row in rows):
@@ -204,7 +204,7 @@ class AShareSecurityMaster:
         return []
 
     def _normalize_row(self, row: dict[str, Any]) -> dict[str, Any]:
-        symbol = self._normalize_symbol(self._first(row, _CODE_KEYS))
+        symbol = parse_security_symbol(self._first(row, _CODE_KEYS))
         name = str(self._first(row, _NAME_KEYS) or symbol).strip()
         return {
             "symbol": symbol,
@@ -326,18 +326,6 @@ class AShareSecurityMaster:
     @staticmethod
     def _normalize_name(value: object) -> str:
         return re.sub(r"[\s·•\-_/（）()]+", "", str(value or "").casefold())
-
-    @staticmethod
-    def _normalize_symbol(value: object) -> str:
-        text = str(value or "").strip().upper()
-        hk_match = re.fullmatch(r"(?:HK(?P<prefix>\d{1,5})|(?P<suffix>\d{1,5})\.HK)", text)
-        if hk_match:
-            return f"{(hk_match.group('prefix') or hk_match.group('suffix') or '').zfill(5)}.HK"
-        if re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,9}", text):
-            return text
-        text = text.lower()
-        match = _CODE_PATTERN.search(text)
-        return match.group(1) if match else ""
 
     @staticmethod
     def _first(row: dict[str, Any], keys: tuple[str, ...]) -> Any:

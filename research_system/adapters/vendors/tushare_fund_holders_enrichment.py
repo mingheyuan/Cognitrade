@@ -19,6 +19,7 @@ from types import SimpleNamespace
 import pandas as pd
 
 from research_system.common.numbers import to_float
+from research_system.common.symbols import normalize_code
 
 _CHINA = timezone(timedelta(hours=8))
 _STATS = ("return_5y", "annualized_5y", "max_drawdown", "sharpe", "nav_history")
@@ -87,10 +88,6 @@ def _rows(q, api, **params):
         return []
 
 
-def _code(value):
-    return str(value or "").strip().upper()
-
-
 def _provenance(origin, method, *fields):
     return {"origin": origin, "method": method, "source_fields": list(fields)}
 
@@ -105,7 +102,7 @@ def _basic_lookup(q, codes):
             rows = _rows(q, "fund_basic", market=market, limit=15000, offset=offset,
                          fields="ts_code,name,fund_type,invest_type,type,found_date,issue_date,market")
             for row in rows:
-                code = _code(row.get("ts_code"))
+                code = normalize_code(row.get("ts_code"))
                 if code in codes:
                     result[code] = dict(row)
             if len(rows) < 15000 or codes.issubset(result):
@@ -116,14 +113,14 @@ def _basic_lookup(q, codes):
 
 
 def _manager_rows(q, selected):
-    codes = {_code(row["ts_code"]) for row in selected}
+    codes = {normalize_code(row["ts_code"]) for row in selected}
     if not codes:
         return {}
     rows = _rows(q, "fund_manager", ts_code=",".join(sorted(codes)), paginate=True,
                  fields="ts_code,ann_date,name,begin_date,end_date")
     groups = {}
     for row in rows:
-        code = _code(row.get("ts_code"))
+        code = normalize_code(row.get("ts_code"))
         begin, end = _day(row.get("begin_date")), _day(row.get("end_date"))
         if (code not in codes or not row.get("name") or not _visible(q, row.get("ann_date"))
                 or begin is None or begin > q.target or end is not None and end <= q.target):
@@ -146,7 +143,7 @@ def _nav_stats(q, code):
                  paginate=True, fields="ts_code,ann_date,nav_date,accum_nav")
     retained = {}
     for row in rows:
-        if (_code(row.get("ts_code")) != code or not _visible(q, row.get("ann_date"))
+        if (normalize_code(row.get("ts_code")) != code or not _visible(q, row.get("ann_date"))
                 or not _visible(q, row.get("nav_date"))):
             continue
         value = to_float(row.get("accum_nav"))
@@ -185,15 +182,15 @@ def _portfolio_details(q, ticker, code, period):
     retained = {}
     for row in rows:
         day = _day(row.get("end_date"))
-        symbol = _code(row.get("symbol"))
-        if (_code(row.get("ts_code")) != code or not symbol or day not in periods
+        symbol = normalize_code(row.get("symbol"))
+        if (normalize_code(row.get("ts_code")) != code or not symbol or day not in periods
                 or not _visible(q, row.get("ann_date"))):
             continue
         key = (day, symbol)
         prior = retained.get(key)
         if prior is None or _day(row["ann_date"]) > _day(prior["ann_date"]):
             retained[key] = dict(row)
-    current = retained.get((end, _code(ticker)))
+    current = retained.get((end, normalize_code(ticker)))
     if current is None:
         return {}, list(retained.values())
     details = {}
@@ -206,13 +203,13 @@ def _portfolio_details(q, ticker, code, period):
         details["rank_in_fund_basis"] = "rank by reported stock market value among this period's disclosed stock positions; ties share rank"
     count = 0
     for day in periods:
-        if (day, _code(ticker)) not in retained:
+        if (day, normalize_code(ticker)) not in retained:
             break
         count += 1
     if count:
         details["holding_quarters"] = count
         details["holding_quarters_basis"] = "observed consecutive disclosed quarters (lower bound, maximum 8); missing disclosure is not proof of no holding"
-    previous = retained.get((periods[1], _code(ticker)))
+    previous = retained.get((periods[1], normalize_code(ticker)))
     current_ratio = to_float(current.get("stk_float_ratio"))
     previous_ratio = to_float(previous.get("stk_float_ratio")) if previous else None
     if current_ratio is not None and previous_ratio is not None:
@@ -233,15 +230,15 @@ def enrich_fund_holders(q, ticker, data, historical=False):
     funds = [dict(row) for row in data.get("funds") or [] if row.get("fund_code")]
     if not funds:
         return result
-    codes = {_code(row["fund_code"]) for row in funds}
+    codes = {normalize_code(row["fund_code"]) for row in funds}
     lookup = _basic_lookup(q, codes)
     rules, avatars = _rules(q.target)
-    raw = {_code(row.get("ts_code")): row for row in data.get("fund_portfolio_raw") or []
-           if _code(row.get("symbol")) == _code(ticker)}
+    raw = {normalize_code(row.get("ts_code")): row for row in data.get("fund_portfolio_raw") or []
+           if normalize_code(row.get("symbol")) == normalize_code(ticker)}
     known, candidates, unknown, passive = [], [], [], []
     current_names, dated_names = [], []
     for fund in funds:
-        code = _code(fund["fund_code"])
+        code = normalize_code(fund["fund_code"])
         original = raw.get(code, {})
         metadata = lookup.get(code, {})
         proved_name = (original.get("fund_name") or original.get("基金名称")) if _visible(q, original.get("ann_date")) else None
@@ -387,7 +384,7 @@ def finalize_fund_holders(data):
     result = deepcopy(data)
     rows = []
     for original in result["fund_managers"]:
-        code = _code(original.get("ts_code") or original.get("fund_code"))
+        code = normalize_code(original.get("ts_code") or original.get("fund_code"))
         detail = details.get(code)
         if detail is None and "." not in code:
             matches = [value for key, value in details.items() if key.split(".")[0] == code]

@@ -11,6 +11,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from research_system.common.symbols import normalize_code
 from research_system.common.timeutil import as_aware_utc, parse_date, to_iso, utc_now_iso
 from research_system.strategies.trading_calendar import trading_dates
 
@@ -203,7 +204,7 @@ class MarketDataCenterService:
         as_of_date: date,
         cutoff_at: datetime | None = None,
     ) -> dict[str, Any]:
-        symbol = _symbol(symbol)
+        symbol = parse_market_symbol(symbol)
         resolved_market, exchange_timezone = _market_and_timezone(symbol, market)
         registry = self._registry_for_market(resolved_market)
         with self.database.session() as session:
@@ -266,7 +267,7 @@ class MarketDataCenterService:
         with self.database.session() as session:
             filters = []
             if symbol:
-                filters.append(MarketDataSnapshot.symbol == _symbol(symbol))
+                filters.append(MarketDataSnapshot.symbol == parse_market_symbol(symbol))
             if dimension_id:
                 filters.append(MarketDataSnapshot.dimension == dimension_id)
             if as_of_date:
@@ -316,7 +317,7 @@ class MarketDataCenterService:
         cannot request a refresh; acquisition belongs to collection jobs.
         """
 
-        symbol = _symbol(symbol)
+        symbol = parse_market_symbol(symbol)
         resolved_market, exchange_timezone = _market_and_timezone(symbol, market)
         target_date = as_of_date or datetime.now(ZoneInfo(exchange_timezone)).date()
         with self.database.session() as session:
@@ -1056,7 +1057,7 @@ class MarketDataCenterService:
     ) -> dict[str, Any]:
         del tenant_id, user_id
         now = datetime.now(timezone.utc)
-        symbol = _symbol(request.get("symbol"))
+        symbol = parse_market_symbol(request.get("symbol"))
         market, exchange_timezone = _market_and_timezone(symbol, str(request.get("market") or ""))
         registry = self._registry_for_market(market)
         cutoff = _datetime(request.get("cutoff_at"), "cutoff_at")
@@ -1353,7 +1354,7 @@ class MarketDataCenterService:
         with self.database.session() as session:
             filters = []
             if symbol:
-                filters.append(MarketDataBundle.symbol == _symbol(symbol))
+                filters.append(MarketDataBundle.symbol == parse_market_symbol(symbol))
             if as_of_date:
                 filters.append(MarketDataBundle.as_of_date == as_of_date)
             total = int(
@@ -1398,7 +1399,7 @@ class MarketDataCenterService:
             return payload
 
     def publish_bundle(self, *, actor_id: str, request: Mapping[str, Any]) -> dict[str, Any]:
-        symbol = _symbol(request.get("symbol"))
+        symbol = parse_market_symbol(request.get("symbol"))
         market, exchange_timezone = _market_and_timezone(symbol, str(request.get("market") or ""))
         registry = self._registry_for_market(market)
         try:
@@ -1513,7 +1514,7 @@ class MarketDataCenterService:
         actor_id: str,
         request: Mapping[str, Any],
     ) -> dict[str, Any]:
-        symbols = [_symbol(item) for item in request.get("symbols") or []]
+        symbols = [parse_market_symbol(item) for item in request.get("symbols") or []]
         requested_report_kind = str(
             request.get("report_kind") or "single_stock"
         ).strip()
@@ -1603,7 +1604,7 @@ class MarketDataCenterService:
             if (
                 bundle.market != FUND_MARKET
                 or bundle.as_of_date != as_of_date
-                or _symbol(bundle.symbol) != _symbol(fund_symbols[0]).split(".", 1)[0]
+                or parse_market_symbol(bundle.symbol) != parse_market_symbol(fund_symbols[0]).split(".", 1)[0]
             ):
                 raise MarketDataServiceError(
                     "fund_holding_bundle_scope_mismatch",
@@ -1964,8 +1965,8 @@ class MarketDataCenterService:
         }
 
 
-def _symbol(value: Any) -> str:
-    symbol = str(value or "").strip().upper()
+def parse_market_symbol(value: object) -> str:
+    symbol = normalize_code(value)
     if not symbol:
         raise MarketDataServiceError("market_data_symbol_missing", "缺少证券代码")
     return symbol

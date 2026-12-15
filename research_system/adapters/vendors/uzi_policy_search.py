@@ -7,7 +7,7 @@ from threading import Event
 from time import monotonic
 from types import SimpleNamespace
 
-from research_system.adapters.vendors.tushare_native_rules import _code, trusted_snippet
+from research_system.adapters.vendors.tushare_native_rules import compile_native_functions, trusted_snippet
 from research_system.adapters.vendors.uzi_request_timeout import remaining_request_budget
 
 VERSION = "native-policy-topics-pit-v1"
@@ -186,7 +186,7 @@ def collect_policy_search(*, industry, as_of_date, cutoff_at=None, workspace_roo
     namespace = {"datetime": SimpleNamespace(now=lambda: datetime.combine(target, time.min)),
                  "search_trusted": bounded_search, "_fetch_cfachina_titles": lambda **_: []}
     try:
-        exec(_code("fetch_policy.py", ("main",)), namespace)
+        exec(compile_native_functions("fetch_policy.py", ("main",)), namespace)
         result = namespace["main"](industry)
     finally:
         if owned_http:

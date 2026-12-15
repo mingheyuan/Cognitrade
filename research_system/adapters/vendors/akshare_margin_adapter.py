@@ -14,6 +14,7 @@ from .tushare_utils import tushare_code, frame_records
 from .uzi_request_timeout import remaining_request_budget, uzi_request_timeout_scope
 
 from research_system.common.numbers import to_nonnegative_float
+from research_system.common.symbols import parse_margin_code
 
 DOCUMENT = "https://akshare.akfamily.xyz/data/stock/stock.html"
 FIELDS = {"融资余额": "rzye", "融资买入额": "rzmre", "融资偿还额": "rzche",
@@ -28,13 +29,6 @@ def _calendar(refresh_day: date):
     return tuple(sorted({_day(row.get("trade_date")) for row in rows} - {None}))
 
 
-def _code(value):
-    raw = str(value or "").strip()
-    if raw.endswith(".0"):
-        raw = raw[:-2]
-    return raw.zfill(6) if raw.isdigit() and len(raw) <= 6 else raw
-
-
 def _daily(api, day, ticker):
     """At most one retry for transport errors; TLS verification stays enabled."""
     for attempt in range(2):
@@ -46,7 +40,7 @@ def _daily(api, day, ticker):
                 raise
     matches, rejected = [], 0
     for row in records:
-        if _code(row.get("证券代码", row.get("标的证券代码"))) != ticker[:6]:
+        if parse_margin_code(row.get("证券代码", row.get("标的证券代码"))) != ticker[:6]:
             continue
         # SSE supplies its own observation date; SZSE's daily XLSX uses the
         # requested date. Retain that distinction instead of inventing a date column.

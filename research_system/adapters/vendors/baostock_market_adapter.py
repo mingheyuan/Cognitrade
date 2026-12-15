@@ -10,6 +10,7 @@ from research_system.adapters.vendors.akshare_utils import (
 from research_system.adapters.vendors.baostock_socket_safety import (
     baostock_session,
 )
+from research_system.common.symbols import parse_baostock_market_code
 from research_system.common.timeutil import parse_compact_iso_date
 
 
@@ -26,7 +27,7 @@ class BaoStockMarketAdapter:
         end_date: str,
         adjust: str = "",
     ) -> dict[str, Any]:
-        code = self._code(symbol)
+        code = parse_baostock_market_code(symbol)
         with baostock_session() as bs:
             result = bs.query_history_k_data_plus(
                 code,
@@ -71,7 +72,7 @@ class BaoStockMarketAdapter:
             pct_change = (close - previous) / previous * 100
         return {
             "symbol": symbol,
-            "normalized_symbol": self._code(symbol),
+            "normalized_symbol": parse_baostock_market_code(symbol),
             "latest_price": close,
             "pct_change": pct_change,
             "amount": coerce_numeric(bar.get("amount")),
@@ -80,15 +81,3 @@ class BaoStockMarketAdapter:
             "spot_found": bool(bar),
             "valuation_found": False,
         }
-
-    @staticmethod
-    def _code(symbol: str) -> str:
-        raw = (
-            str(symbol)
-            .lower()
-            .replace("sh", "")
-            .replace("sz", "")
-            .replace(".", "")[-6:]
-        )
-        exchange = "sh" if raw.startswith(("5", "6", "9")) else "sz"
-        return f"{exchange}.{raw}"
