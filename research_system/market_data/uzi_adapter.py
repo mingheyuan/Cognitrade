@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
-from datetime import date, datetime, timedelta, timezone
-from typing import Any
+from datetime import date, datetime, timezone
+from typing import Any, cast
 from zoneinfo import ZoneInfo
 
 from research_system.common.numbers import first_yi_float
@@ -19,16 +19,17 @@ from research_system.market_data.dimension_contracts import (
     DEFAULT_DIMENSION_REGISTRY,
     DimensionRegistry,
 )
-from research_system.market_data.historical import (
-    capability_for_dimension,
-    historical_provider_revision,
-)
 from research_system.market_data.native_field_contracts import (
     native_empty_value,
     native_field_quality,
 )
 from research_system.market_data.native_projection import EMPTY_INPUT_VERSION
 from research_system.market_data.uzi_snapshot_evidence import SnapshotEvidence
+from research_system.market_data.uzi_snapshot_history import (
+    historical_query_manifest,
+    live_query_manifest,
+    parse_source_trace,
+)
 
 _NATIVE_UNAVAILABLE_STATUSES = frozenset(
     {
@@ -45,6 +46,8 @@ _NATIVE_UNAVAILABLE_STATUSES = frozenset(
         "timeout",
     }
 )
+
+
 def _native_envelope_error(snapshot: Mapping[str, Any]) -> bool:
     facts = snapshot.get("facts")
     envelope = facts.get("_uzi_raw_result") if isinstance(facts, Mapping) else None
@@ -165,13 +168,15 @@ class UziSnapshotAdapter:
             .strip()
             .lower()
         )
-        native_contract = self.registry.get(dimension).field_contract_basis == "native_uzi"
+        contract = self.registry.get(dimension)
+        native_contract = contract.field_contract_basis == "native_uzi"
         field_quality = native_field_quality(dimension, {"raw": raw}) if native_contract else None
-        if native_contract:
+        envelope_error = native_contract and _native_envelope_error(snapshot)
+        if field_quality is not None:
             envelope = facts.get("_uzi_raw_result")
             pipeline = envelope.get("_pipeline") if isinstance(envelope, Mapping) else None
             pipeline_quality = str(pipeline.get("quality") or "").lower() if isinstance(pipeline, Mapping) else ""
-            if _native_envelope_error(snapshot):
+            if envelope_error:
                 declared_status = "error"
             elif declared_status not in {"error", "failed", "provider_unavailable", "rate_limited", "parse_failed", "timeout", "assumption_only"} and (
                 native_data_present or pipeline_quality in {"full", "partial", "missing"}
@@ -179,7 +184,7 @@ class UziSnapshotAdapter:
             ):
                 # A cached host data_gap label may have come from the removed
                 # positive-price/cardinality/normalized-field requirements.
-                declared_status = field_quality["quality"]
+                declared_status = cast(str, field_quality["quality"])
         # UZI's ``degraded``/``partial`` describe acquisition quality, not the
         # strict PIT contract.  Preserve raw results as availability candidates
         # and let normalized fields, evidence, and ingestion validation decide;
@@ -202,8 +207,9 @@ class UziSnapshotAdapter:
             raw, cutoff_at=cutoff_at, reconstruction=reconstruction if reconstruction_safe else None,
         )
         semantic_errors.extend(evidence_errors)
+        source_trace = parse_source_trace(snapshot)
         if not raw:
-            semantic_errors.extend(self._provider_failure_errors(snapshot))
+            semantic_errors.extend(self._provider_failure_errors(source_trace))
         semantic_errors = list(dict.fromkeys(semantic_errors))
         status = (
             SnapshotStatus.AVAILABLE if native_available else SnapshotStatus.DATA_GAP
@@ -213,7 +219,7 @@ class UziSnapshotAdapter:
         pit_mode = (
             "historical_reconstruction" if reconstruction_safe else "live_observation"
         )
-        query_manifest = {
+        query_manifest: dict[str, object] = {
             "requested_as_of_date": as_of_date.isoformat(),
             "observed_local_date": local_observed_date.isoformat(),
             "pit_safe": pit_safe,
@@ -224,11 +230,7 @@ class UziSnapshotAdapter:
             "degrade_reasons": list(snapshot.get("degrade_reasons") or []),
             "missing_fields": list(snapshot.get("missing_fields") or []),
             "field_coverage": dict(snapshot.get("field_coverage") or {}),
-            "source_trace": [
-                dict(item)
-                for item in list(snapshot.get("source_trace") or [])
-                if isinstance(item, Mapping)
-            ],
+            "source_trace": source_trace,
         }
         if field_quality is not None:
             query_manifest["native_field_contract"] = field_quality
@@ -242,189 +244,18 @@ class UziSnapshotAdapter:
             if adjustment:
                 query_manifest["coverage"] = {"ohlcv_adjustment": adjustment}
         if reconstruction_safe:
-            query_manifest["historical_reconstruction"] = reconstruction
-            if revision := historical_provider_revision(dimension):
-                query_manifest["historical_provider_revision"] = revision
-            capability = capability_for_dimension(dimension)
-            if capability.implementation_status == "inputs_only":
-                query_manifest["historical_capability"] = {
-                    "strategy": capability.strategy,
-                    "implementation_status": capability.implementation_status,
-                }
-            query_manifest.update(
-                self._historical_query_manifest(
-                    dimension=dimension,
-                    provider=provider_id,
-                    as_of_date=as_of_date,
-                    reconstruction=reconstruction,
-                    payload=payload,
-                    snapshot=dict(snapshot),
-                )
+            historical, status = historical_query_manifest(
+                dimension=dimension, provider=provider_id, as_of_date=as_of_date,
+                reconstruction=reconstruction, payload=payload, raw=raw, facts=facts,
+                source_trace=source_trace, declared_status=declared_status,
+                field_quality=field_quality, envelope_error=envelope_error,
             )
-            field_coverage = self._historical_field_coverage(
-                dimension=dimension,
-                payload=payload,
-                raw=raw,
-                reconstruction=reconstruction,
-                native_contract=native_contract,
-            )
-            query_manifest["field_coverage"] = field_coverage
-            outcome = self._historical_outcome(
-                dimension=dimension,
-                snapshot={**dict(snapshot), "quality_status": declared_status},
-                raw=raw,
-                field_coverage=field_coverage,
-            )
-            query_manifest["collection_outcome"] = outcome
-            if outcome == "partial":
-                missing = list(field_coverage.get("missing_fields") or [])
-                present = list(field_coverage.get("present_fields") or [])
-                partial_retryable = self._has_retryable_provider_failure(
-                    query_manifest["source_trace"]
-                )
-                query_manifest["partial_disclosure"] = {
-                    "excluded_from_scoring": False,
-                    "reason_code": "historical_fields_partial",
-                    "missing_fields": missing,
-                    "retryable": partial_retryable,
-                    "message": (
-                        f"已恢复 {len(present)} 个历史字段；仍缺少：{', '.join(missing)}"
-                        if missing
-                        else "历史来源仅完成部分验证"
-                    ),
-                }
-            elif outcome == "verified_empty":
-                query_manifest["verified_empty_disclosure"] = {
-                    "reason_code": "historical_bounded_zero",
-                    "message": "规定的历史来源已完成有界查询，结果为零条",
-                }
-                query_manifest["native_empty_observation"] = {
-                    "observation_status": "verified_empty",
-                    "query_status": {"status": "success", "result_count": 0},
-                }
-            elif outcome == "retryable_failure":
-                failed_sources = [
-                    dict(row)
-                    for row in query_manifest["source_trace"]
-                    if str(row.get("status") or "").strip().lower()
-                    in {
-                        "provider_unavailable",
-                        "rate_limited",
-                        "timeout",
-                        "parse_failed",
-                    }
-                ]
-                descriptions = []
-                for row in failed_sources:
-                    provider_name = str(
-                        row.get("provider_id")
-                        or row.get("source_id")
-                        or "unknown_provider"
-                    )
-                    provider_status = str(row.get("status") or "provider_unavailable")
-                    error_type = str(row.get("error_type") or "").strip()
-                    descriptions.append(
-                        f"{provider_name}: {provider_status}"
-                        + (f" ({error_type})" if error_type else "")
-                    )
-                query_manifest["provider_failure"] = {
-                    "reason_code": "historical_provider_failure",
-                    "message": "；".join(descriptions)
-                    or "历史数据源本次未返回可用结果",
-                    "retryable": True,
-                }
-            elif outcome == "unavailable":
-                query_manifest["degradation"] = {
-                    "safe_for_report": True,
-                    "excluded_from_scoring": True,
-                    "reason_code": "historical_reconstruction_incomplete",
-                    "message": "历史来源已自动查询，但结果不足以满足严格维度合同",
-                    "attempted_reconstruction": True,
-                }
-                if dimension == "6_fund_holders" and "fund_holders_publication_dates_missing" in (facts.get("data_gap") or []):
-                    query_manifest["degradation"].update(
-                        reason_code="fund_holders_publication_dates_missing", retryable=False,
-                        message="当前基金持股表只有持仓截止日期，没有公开披露日期或历史版本证明；不能把报告期当作当时可见日期，也不能认定历史无持仓。需补充可信历史披露归档。",
-                    )
-                if dimension == "13_policy" and (snapshot.get("facts") or {}).get("policy_query_status") == "empty":
-                    query_manifest["degradation"].update(
-                        reason_code="bounded_archive_gap", retryable=False,
-                        message="历史公告查询成功，但在实际查询范围内没有匹配政策记录；这不代表没有历史政策。需补充官方政策归档，而非重复同一公告查询。",
-                    )
-                if dimension in {"8_materials", "9_futures"}:
-                    gap_codes = set(raw.get("data_gap") or []) | set(facts.get("data_gap") or [])
-                    if "industry_material_mapping_missing" in gap_codes:
-                        query_manifest["degradation"].update(
-                            reason_code="industry_material_mapping_missing",
-                            retryable=False,
-                            attempted_reconstruction=False,
-                            message="截止日行业尚未匹配到原料/期货合约，未执行价格查询；这不代表历史价格为空。需补齐历史行业依据或合约映射。",
-                        )
-                    else:
-                        query_manifest["degradation"].update(
-                            reason_code="historical_price_query_unproven",
-                            retryable=False,
-                            message="没有可核验的历史合约价格查询记录，不能将通用 no_data 或依赖查询成功视为已核实为空。",
-                        )
-                if capability.implementation_status == "inputs_only":
-                    statuses = {
-                        str(row.get("status") or "").lower()
-                        for row in query_manifest["source_trace"]
-                    }
-                    archive_gap = "no_data" in statuses and not statuses.intersection(
-                        {"available", "success", "succeeded"}
-                    )
-                    missing = ", ".join(field_coverage["missing_fields"])
-                    query_manifest["degradation"].update(
-                        reason_code=(
-                            "bounded_archive_gap"
-                            if archive_gap
-                            else "normalization_or_derivation_missing"
-                        ),
-                        message=(
-                            "当前限量候选中未获得截止日前可用记录，不代表历史没有记录；"
-                            if archive_gap
-                            else "历史可比公司集合及比较数据重建尚未接通；"
-                            if dimension == "4_peers"
-                            else "当前历史路径仅支持素材采集，尚未完成目标字段的规范化或派生；"
-                        )
-                        + f"缺少 {missing}。需完善历史派生/归档适配，原样重试不能保证补齐。",
-                        retryable=False,
-                        implementation_status="inputs_only",
-                        missing_fields=field_coverage["missing_fields"],
-                    )
-                if dimension == "3_macro" and self._historical_macro_benchmark_only(
-                    snapshot=dict(snapshot), raw=raw, field_coverage=field_coverage,
-                ):
-                    query_manifest["historical_capability"] = {
-                        "strategy": capability.strategy,
-                        "implementation_status": "inputs_only",
-                        "input_collection": "historical_benchmark",
-                        "native_derivation": "not_implemented",
-                    }
-                    query_manifest["degradation"].update(
-                        reason_code="normalization_or_derivation_missing",
-                        retryable=False, implementation_status="inputs_only",
-                        missing_fields=field_coverage["missing_fields"],
-                        message="历史指数接口已返回，但当前路径未接通原生宏观六组证据与派生；指数行情不能替代宏观研究，原样重试不能补齐 observations。",
-                    )
-            if outcome == "verified_empty":
-                status = SnapshotStatus.VERIFIED_EMPTY
-            elif outcome in {"retryable_failure", "unavailable"}:
-                status = SnapshotStatus.DATA_GAP
-            else:
-                status = SnapshotStatus.AVAILABLE
+            query_manifest.update(historical)
         elif pit_safe:
-            query_manifest.update(
-                self._live_query_manifest(
-                    dimension=dimension,
-                    provider=provider_id,
-                    as_of_date=as_of_date,
-                    payload=payload,
-                    raw=raw,
-                    snapshot=dict(snapshot),
-                )
-            )
+            query_manifest.update(live_query_manifest(
+                contract=contract, provider=provider_id, as_of_date=as_of_date,
+                payload=payload, raw=raw, field_sources=snapshot.get("field_sources"),
+            ))
         if dimension == "2_kline" and isinstance(price_evidence, Mapping):
             query_manifest["price_evidence"] = {
                 key: deepcopy(price_evidence.get(key))
@@ -726,13 +557,11 @@ class UziSnapshotAdapter:
         return raw
 
     @staticmethod
-    def _provider_failure_errors(snapshot: Mapping[str, Any]) -> list[str]:
+    def _provider_failure_errors(trace: Sequence[Mapping[str, object]]) -> list[str]:
         """Project sanitized source-attempt failures into task diagnostics."""
 
         errors: list[str] = []
-        for row in list(snapshot.get("source_trace") or []):
-            if not isinstance(row, Mapping):
-                continue
+        for row in trace:
             status = str(row.get("status") or "").strip().lower()
             if status in {"available", "success", "succeeded", "skipped"}:
                 continue
@@ -1198,503 +1027,6 @@ class UziSnapshotAdapter:
         ):
             semantic_errors.append("one or more trap signals lack evidence")
         return payload, list(dict.fromkeys(semantic_errors))
-
-    @staticmethod
-    def _historical_macro_benchmark_only(*, snapshot, raw, field_coverage) -> bool:
-        """Only a proven-success benchmark path is a local derivation gap."""
-        trace = [row for row in snapshot.get("source_trace") or [] if isinstance(row, Mapping)]
-        requested = [row for row in trace if row.get("request_executed") is not False
-                     and str(row.get("status") or "").lower() not in {"not_queried", "disabled"}]
-        return bool(
-            raw.get("benchmark") and not field_coverage.get("present_fields")
-            and any(row.get("interface") == "akshare.index_zh_a_hist"
-                    and row.get("request_executed") is True for row in requested)
-            and all(str(row.get("status") or "").lower() in {"available", "success", "succeeded"}
-                    for row in requested)
-        )
-
-    @staticmethod
-    def _historical_outcome(
-        *,
-        dimension: str,
-        snapshot: dict[str, Any],
-        raw: dict[str, Any],
-        field_coverage: dict[str, Any],
-    ) -> str:
-        facts = (
-            dict(snapshot.get("facts") or {})
-            if isinstance(snapshot.get("facts"), Mapping)
-            else {}
-        )
-        observation_status = str(
-            raw.get("observation_status") or facts.get("observation_status") or ""
-        ).lower()
-        contract = DEFAULT_DIMENSION_REGISTRY.get(dimension)
-        price_dimension = dimension in {"8_materials", "9_futures"}
-        if field_coverage.get("field_contract_basis") == "native_uzi" and _native_envelope_error(snapshot):
-            return "retryable_failure"
-        if (
-            observation_status == "verified_empty"
-            and contract.permits_verified_empty
-            and not price_dimension
-        ):
-            return "verified_empty"
-        if field_coverage.get("field_contract_basis") == "native_uzi":
-            declared = str(snapshot.get("quality_status") or snapshot.get("status") or "").lower()
-            executed_statuses = {
-                str(row.get("status") or "").lower()
-                for row in snapshot.get("source_trace") or [] if isinstance(row, Mapping)
-                and row.get("request_executed") is not False
-                and str(row.get("status") or "").lower() not in {"not_queried", "not_configured", "not_supported", "skipped", "disabled"}
-            }
-            if not raw and executed_statuses.intersection({"provider_unavailable", "rate_limited", "timeout", "parse_failed", "failed"}):
-                return "retryable_failure"
-            # Bounded successful zero observations remain execution receipts,
-            # separate from native PARTIAL quality and the retained source bytes.
-            if not raw and not price_dimension and contract.permits_verified_empty and executed_statuses and executed_statuses.issubset({"available", "success", "succeeded", "verified_empty", "no_data"}):
-                return "verified_empty"
-            if declared in {"error", "provider_unavailable", "timeout", "rate_limited", "parse_failed", "failed"}:
-                return "retryable_failure"
-            if declared in {"data_gap", "no_data", "missing_result", "assumption_only"}:
-                return "unavailable"
-            # No row-count, history-span or normalized alias requirement is a
-            # business completeness rule in the native registry.
-            quality = field_coverage.get("native_quality")
-            return "available" if quality == "full" else "partial" if quality == "partial" else "unavailable"
-        statuses = {
-            str(row.get("status") or "").strip().lower()
-            for row in list(snapshot.get("source_trace") or [])
-            if isinstance(row, Mapping)
-        }
-        if observation_status == "partially_verified_empty":
-            return "partial"
-        if statuses.intersection(
-            {"provider_unavailable", "rate_limited", "timeout", "parse_failed"}
-        ) and not field_coverage.get("present_fields"):
-            return "retryable_failure"
-        if dimension == "13_policy" and facts.get("policy_query_status") == "empty":
-            # A successful zero-match archive query is neither an outage nor
-            # verified-empty research. Preserve a gap and native empty gate.
-            return "unavailable"
-        if dimension == "3_macro" and UziSnapshotAdapter._historical_macro_benchmark_only(
-            snapshot=snapshot, raw=raw, field_coverage=field_coverage,
-        ):
-            return "unavailable"
-        present = set(field_coverage.get("present_fields") or [])
-        recoverable = set(field_coverage.get("recoverable_fields") or [])
-        current_only = set(field_coverage.get("current_only_fields") or [])
-        if price_dimension:
-            price_queries = [
-                row
-                for row in snapshot.get("source_trace") or []
-                if isinstance(row, Mapping)
-                and row.get("query_scope") == "futures_prices"
-            ]
-            failures = statuses.intersection(
-                {"provider_unavailable", "rate_limited", "timeout", "parse_failed"}
-            )
-            if present and failures:
-                return "partial"
-            if not present:
-                # Only completed queries for actual requested contracts prove
-                # zero prices. Industry lookups and unexecuted mapping gaps do
-                # not. Keep legacy generic no_data as a disclosed gap.
-                if (
-                    price_queries
-                    and all(
-                        row.get("request_executed") is True
-                        and row.get("bounded_query_completed") is True
-                        and row.get("status") == "no_data"
-                        and row.get("in_window_count") == 0
-                        for row in price_queries
-                    )
-                    and contract.permits_verified_empty
-                ):
-                    return "verified_empty"
-                return "unavailable"
-        if present:
-            return (
-                "available"
-                if recoverable.issubset(present) and not current_only
-                else "partial"
-            )
-        successful = statuses.intersection(
-            {"available", "success", "succeeded", "verified_empty", "no_data"}
-        )
-        if successful and contract.permits_verified_empty:
-            return "verified_empty"
-        if successful:
-            if (
-                capability_for_dimension(dimension).implementation_status
-                == "inputs_only"
-            ):
-                # A successful fetch of inputs (or an empty recent-news page)
-                # is not a provider outage.  These paths have no completed PIT
-                # derivation, so another identical request cannot supply the
-                # absent final fields.  Real source failures are handled above.
-                return "unavailable"
-            return "retryable_failure"
-        return "unavailable"
-
-    @staticmethod
-    def _has_retryable_provider_failure(trace: Iterable[Mapping[str, Any]]) -> bool:
-        return any(
-            str(row.get("status") or "").strip().lower()
-            in {"provider_unavailable", "rate_limited", "timeout", "parse_failed"}
-            for row in trace
-        )
-
-    @classmethod
-    def _historical_field_coverage(
-        cls,
-        *,
-        dimension: str,
-        payload: dict[str, Any],
-        raw: dict[str, Any],
-        reconstruction: dict[str, Any],
-        native_contract: bool = False,
-    ) -> dict[str, Any]:
-        """Measure native declared fields; retain legacy normalization for frozen rules."""
-
-        if native_contract:
-            quality = native_field_quality(dimension, {"raw": raw})
-            return {
-                **quality,
-                "native_quality": quality["quality"],
-                "recoverable_fields": quality["required_fields"] + quality["optional_fields"],
-                "current_only_fields": [],
-                "missing_fields": quality["data_gaps"],
-            }
-        capability = capability_for_dimension(dimension)
-        recoverable = list(
-            reconstruction.get("recoverable_fields") or capability.recoverable_fields
-        )
-        current_only = list(
-            reconstruction.get("current_only_fields") or capability.current_only_fields
-        )
-        aliases: dict[str, tuple[str, ...]] = {
-            "market_cap": ("market_cap", "market_cap_raw"),
-            "percentiles": ("percentiles", "pe_quantile", "pb_quantile"),
-            "records": ("records", "lhb_records", "lhb_statistics"),
-            "items": (
-                "items",
-                "news_samples",
-                "platform_snippets",
-                "news_multi_source",
-            ),
-            "classification": ("classification", "industry"),
-            "research_and_development": (
-                "research_and_development",
-                "rd_summary",
-            ),
-        }
-
-        def value_for(field: str) -> Any:
-            for key in aliases.get(field, (field,)):
-                if key in payload and cls._meaningful_historical_value(
-                    payload.get(key)
-                ):
-                    return payload.get(key)
-                if key in raw and cls._meaningful_historical_value(raw.get(key)):
-                    return raw.get(key)
-            return None
-
-        present = [field for field in recoverable if value_for(field) is not None]
-        return {
-            "recoverable_fields": recoverable,
-            "current_only_fields": current_only,
-            "present_fields": present,
-            "missing_fields": [field for field in recoverable if field not in present],
-        }
-
-    @classmethod
-    def _meaningful_historical_value(cls, value: Any) -> bool:
-        if value is None or value == "" or value == "—":
-            return False
-        if isinstance(value, Mapping):
-            return any(
-                cls._meaningful_historical_value(item) for item in value.values()
-            )
-        if isinstance(value, (list, tuple, set)):
-            if not value:
-                return False
-            if all(
-                isinstance(item, Mapping)
-                and str(item.get("status") or "").strip().lower() == "insufficient"
-                for item in value
-            ):
-                return False
-            return any(cls._meaningful_historical_value(item) for item in value)
-        return True
-
-    @staticmethod
-    def _historical_query_manifest(
-        *,
-        dimension: str,
-        provider: str,
-        as_of_date: date,
-        reconstruction: dict[str, Any],
-        payload: dict[str, Any],
-        snapshot: dict[str, Any],
-    ) -> dict[str, Any]:
-        start = str(reconstruction.get("window_start") or as_of_date.isoformat())
-        end = as_of_date.isoformat()
-        paths: tuple[str, ...] = {
-            "0_basic": ("price", "market_cap"),
-            "1_financials": ("periods",),
-            "2_kline": ("ohlcv", "corporate_actions", "adjustment_factors"),
-            "3_macro": ("observations",),
-            "4_peers": ("peers",),
-            "5_chain": ("segments",),
-            "6_research": ("reports",),
-            "7_industry": ("industry",),
-            "8_materials": ("prices",),
-            "9_futures": ("prices",),
-            "10_valuation": ("history",),
-            "11_governance": ("pledges", "ownership_changes"),
-            "12_capital_flow": (
-                "money_flow",
-                "northbound",
-                "margin",
-                "events",
-            ),
-            "13_policy": ("policies",),
-            "15_events": ("events",),
-            "16_lhb": ("records",),
-            "17_sentiment": ("items",),
-            "18_trap": ("signals",),
-            "6_fund_holders": ("funds",),
-            "similar_stocks": ("stocks",),
-        }.get(dimension, ())
-        trace = [
-            dict(row)
-            for row in list(snapshot.get("source_trace") or [])
-            if isinstance(row, Mapping)
-        ]
-        if dimension in {"8_materials", "9_futures"}:
-            # An industry classification query is not a price query. Retain
-            # all traces in source_trace, but scope price proof to contracts.
-            trace = [row for row in trace if row.get("query_scope") == "futures_prices"]
-        successful_statuses = {
-            "available",
-            "success",
-            "succeeded",
-            "verified_empty",
-            "no_data",
-        }
-        source_results: list[dict[str, Any]] = []
-        for row in trace:
-            source_id = str(row.get("provider_id") or row.get("source_id") or provider)
-            row_status = str(row.get("status") or "").strip().lower()
-            source_results.append(
-                {
-                    "source": source_id,
-                    "status": (
-                        "success"
-                        if row_status in successful_statuses
-                        else row_status or "unknown"
-                    ),
-                    "result_count": int(
-                        row.get("in_window_count", row.get("count")) or 0
-                    ),
-                    **{
-                        key: row[key]
-                        for key in (
-                            "symbol",
-                            "query_window",
-                            "request_executed",
-                            "bounded_query_completed",
-                            "date_filter",
-                        )
-                        if key in row
-                    },
-                    **(
-                        {"reason_code": row.get("reason_code")}
-                        if row.get("reason_code")
-                        else {}
-                    ),
-                }
-            )
-        required_source_results = [
-            row
-            for row in source_results
-            if str(row.get("status") or "").lower()
-            not in {"not_queried", "not_configured", "not_supported", "skipped"}
-        ]
-        if dimension == "16_lhb":
-            from research_system.market_data.native_field_contracts import (
-                native_allowed_empty_fields,
-            )
-
-            if native_allowed_empty_fields(dimension, payload).get("lhb_records"):
-                # The provider chain is a fallback chain, not a list of sources
-                # that must all succeed. A completed authoritative zero-event
-                # observation proves this window; earlier failures stay in the
-                # original source_trace as diagnostics.
-                required_source_results = [row for row in required_source_results
-                                           if row["source"] == provider and row["status"] == "success"]
-        if not source_results:
-            source_results = [
-                {"source": provider, "status": "unknown", "result_count": 0}
-            ]
-        field_queries: dict[str, Any] = {}
-        for path in paths:
-            if dimension == "2_kline" and path in {
-                "corporate_actions",
-                "adjustment_factors",
-            }:
-                proof = UziSnapshotAdapter._kline_price_field_query(
-                    dict(payload.get("raw") or {}), path
-                )
-                if proof is not None:
-                    field_queries[path] = proof
-                # K-line success is not a query of dividends/splits or factors.
-                # In particular, adapter-generated [] must not acquire proof.
-                continue
-            value = payload.get(path)
-            count = len(value) if isinstance(value, (list, tuple, dict)) else 0
-            field_queries[path] = {
-                "query_window": {"start": start, "end": end},
-                "required_sources": list(
-                    dict.fromkeys(row["source"] for row in required_source_results)
-                ),
-                "sources": required_source_results,
-                "result_count": count,
-            }
-        result_count = sum(
-            len(payload.get(path) or [])
-            if isinstance(payload.get(path), (list, tuple, dict))
-            else int(payload.get(path) is not None)
-            for path in paths
-        )
-        query_proof = {
-            "query_window": {"start": start, "end": end},
-            "required_sources": list(
-                dict.fromkeys(row["source"] for row in required_source_results)
-            ),
-            "sources": required_source_results,
-            "result_count": result_count,
-        }
-        if field_queries:
-            query_proof["field_queries"] = field_queries
-        return query_proof
-
-    def _live_query_manifest(
-        self,
-        *,
-        dimension: str,
-        provider: str,
-        as_of_date: date,
-        payload: dict[str, Any],
-        raw: dict[str, Any],
-        snapshot: dict[str, Any],
-    ) -> dict[str, Any]:
-        """Describe bounded queries actually represented by a live payload.
-
-        A non-empty normalized collection proves that the pinned collector ran
-        and returned rows.  Empty collections are only proven when the native
-        collector explicitly recorded a successful/verified-empty query.  This
-        distinction prevents an empty Python default from masquerading as a
-        successful zero-result source query.
-        """
-
-        contract = self.registry.get(dimension)
-        if contract.field_contract_basis == "native_uzi":
-            queries = raw.get("field_queries")
-            return {"field_queries": deepcopy(dict(queries))} if isinstance(queries, Mapping) else {}
-        if not contract.field_query_requirements:
-            return {}
-        field_sources = (
-            dict(snapshot.get("field_sources") or {})
-            if isinstance(snapshot.get("field_sources"), Mapping)
-            else {}
-        )
-        query_status = raw.get("query_status")
-        query_status = query_status if isinstance(query_status, Mapping) else {}
-        observation_status = str(raw.get("observation_status") or "").lower()
-        source_coverage = raw.get("source_coverage")
-        source_coverage = (
-            source_coverage if isinstance(source_coverage, Mapping) else {}
-        )
-        default_windows = {
-            "2_kline": 550,
-            "6_research": 365,
-            "11_governance": 365,
-            "12_capital_flow": 365,
-            "15_events": 180,
-            "16_lhb": 30,
-            "17_sentiment": 30,
-            "19_contests": 30,
-        }
-        field_queries: dict[str, Any] = {}
-        for requirement in contract.field_query_requirements:
-            if dimension == "2_kline" and requirement.path in {"corporate_actions", "adjustment_factors"}:
-                proof = self._kline_price_field_query(raw, requirement.path)
-                if proof is not None:
-                    field_queries[requirement.path] = proof
-                continue
-            value = payload.get(requirement.path)
-            count = len(value) if isinstance(value, (list, tuple, dict)) else 0
-            status = str(query_status.get("status") or "").strip().lower()
-            coverage_key = {
-                "pledges": "pledge",
-                "ownership_changes": "insider_trades_1y",
-            }.get(requirement.path, requirement.path)
-            coverage_status = (
-                str(source_coverage.get(coverage_key) or "").strip().lower()
-            )
-            explicitly_verified_empty = (
-                dimension == "16_lhb"
-                and requirement.path == "records"
-                and observation_status in {"verified_empty", "verified_non_empty"}
-            )
-            query_succeeded = (
-                bool(count)
-                or status
-                in {
-                    "success",
-                    "succeeded",
-                    "available",
-                }
-                or coverage_status == "available"
-                or explicitly_verified_empty
-            )
-            if not query_succeeded:
-                continue
-            source_id = str(
-                field_sources.get(requirement.path)
-                or field_sources.get("$")
-                or provider
-            ).strip()
-            window_days = max(
-                int(requirement.minimum_window_days or 0),
-                default_windows.get(dimension, 1),
-            )
-            field_queries[requirement.path] = {
-                "query_window": {
-                    "start": (as_of_date - timedelta(days=window_days)).isoformat(),
-                    "end": as_of_date.isoformat(),
-                },
-                "required_sources": [source_id],
-                "sources": [
-                    {
-                        "source": source_id,
-                        "status": "success",
-                        "result_count": count,
-                    }
-                ],
-                "result_count": count,
-            }
-        return {"field_queries": field_queries} if field_queries else {}
-
-    @staticmethod
-    def _kline_price_field_query(raw: dict[str, Any], field: str) -> dict[str, Any] | None:
-        """Forward only an actual field-scoped source query, including failures."""
-        queries = raw.get("field_queries")
-        proof = queries.get(field) if isinstance(queries, Mapping) else None
-        if field not in raw or not isinstance(raw[field], list) or not isinstance(proof, Mapping):
-            return None
-        return {**deepcopy(dict(proof)), "query_scope": "field", "field": field}
 
     @classmethod
     def _items(cls, *values: Any) -> list[Any]:
