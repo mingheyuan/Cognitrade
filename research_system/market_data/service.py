@@ -7,16 +7,14 @@ through an explicit collection job or an explicitly enabled subscription tick.
 """
 
 from collections.abc import Mapping
-from datetime import UTC, date, datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy.exc import OperationalError
 
-from research_system.common.timeutil import to_iso
 from research_system.market_data import service_collection, service_inputs
 from research_system.market_data.bundles import (
     BundleIntegrityError,
-    BundleMaterializer,
     BundlePublisher,
     CompanyProfileDependencyError,
     IncompleteBundleError,
@@ -37,7 +35,6 @@ from research_system.market_data.fund_holding_collection import (
 )
 from research_system.market_data.fund_holdings_contracts import (
     FUND_TOP_HOLDINGS_REGISTRY,
-    validate_fund_top_holdings_payload,
 )
 from research_system.market_data.ingestion import (
     SnapshotIngestionError,
@@ -69,6 +66,7 @@ from research_system.market_data.service_interfaces import (
     collection_concurrency,
 )
 from research_system.market_data.service_queries import MarketDataQueries
+from research_system.market_data.service_reports import ReportManifestInput
 from research_system.market_data.subscriptions import (
     MarketDataSubscriptionScheduler,
     MarketDataSubscriptionService,
@@ -549,149 +547,22 @@ class MarketDataCenterService(MarketDataQueries):
         actor_id: str,
         request: Mapping[str, Any],
     ) -> dict[str, Any]:
-        symbols = [parse_market_symbol(item) for item in request.get("symbols") or []]
-        requested_report_kind = str(
-            request.get("report_kind") or "single_stock"
-        ).strip()
-        context = {
-            "report_kind": requested_report_kind,
-            "markets": dict(request.get("market_by_symbol") or {}),
-            "weights": dict(request.get("weights") or {}),
-            "requested_by": actor_id,
-            "requested_evaluation_at": (
-                to_iso(parse_market_timestamp(request.get("evaluation_at"), "evaluation_at"))
-                if request.get("evaluation_at")
-                else None
-            ),
-        }
-        asset_family = str(request.get("asset_family") or "equity").strip().lower()
-        if asset_family == "fund":
-            if requested_report_kind != "fund_top_holdings":
-                raise MarketDataServiceError(
-                    "fund_report_kind_mismatch",
-                    "基金持仓入口必须使用 fund_top_holdings 报告类型",
-                    status_code=422,
-                )
-            symbols, fund_context = self._fund_report_inputs(
-                fund_symbols=symbols,
-                fund_bundle_id=str(request.get("fund_bundle_id") or "").strip(),
-                as_of_date=parse_market_date(request.get("as_of_date")),
-            )
-            context.update(fund_context)
-        elif asset_family != "equity":
-            raise MarketDataServiceError(
-                "report_asset_family_invalid",
-                "报告 asset_family 必须是 equity 或 fund",
-                status_code=422,
-            )
-        elif requested_report_kind == "fund_top_holdings":
-            raise MarketDataServiceError(
-                "fund_report_dependency_required",
-                "fund_top_holdings 必须通过基金入口并钉住父基金 Bundle",
-                status_code=422,
-            )
+        inputs = ReportManifestInput.from_request(
+            request, actor_id, self.database, self.fund_registry
+        )
         try:
             return dict(
                 self.report_gateway.freeze_report_manifest(
-                    symbols=symbols,
-                    as_of_date=parse_market_date(request.get("as_of_date")),
+                    symbols=inputs.symbols,
+                    as_of_date=inputs.as_of_date,
                     tenant_id=tenant_id,
                     user_id=user_id,
-                    workflow_pins=dict(request.get("workflow_pins") or {}),
-                    context=context,
+                    workflow_pins=inputs.workflow_pins,
+                    context=inputs.context,
                 )
             )
         except ReportInputError as exc:
             raise MarketDataServiceError(exc.code, str(exc), status_code=409) from exc
-
-    def _fund_report_inputs(
-        self,
-        *,
-        fund_symbols: list[str],
-        fund_bundle_id: str,
-        as_of_date: date,
-    ) -> tuple[list[str], dict[str, Any]]:
-        if len(fund_symbols) != 1:
-            raise MarketDataServiceError(
-                "fund_report_single_parent_required",
-                "基金十大持仓报告必须指定一只父基金",
-                status_code=422,
-            )
-        if not fund_bundle_id:
-            raise MarketDataServiceError(
-                "fund_holding_bundle_required",
-                "基金报告必须钉住已发布的基金持仓 Bundle",
-                status_code=409,
-            )
-        with self.database.session() as session:
-            repository = MarketDataRepository(session)
-            bundle = repository.get_bundle(fund_bundle_id)
-            if (
-                bundle is None
-                or bundle.status != "published"
-                or bundle.invalidated_at is not None
-            ):
-                raise MarketDataServiceError(
-                    "fund_holding_bundle_missing",
-                    "基金持仓 Bundle 不存在或已经失效",
-                    status_code=409,
-                )
-            if (
-                bundle.market != FUND_MARKET
-                or bundle.as_of_date != as_of_date
-                or parse_market_symbol(bundle.symbol) != parse_market_symbol(fund_symbols[0]).split(".", 1)[0]
-            ):
-                raise MarketDataServiceError(
-                    "fund_holding_bundle_scope_mismatch",
-                    "基金持仓 Bundle 与基金代码或报告日期不一致",
-                    status_code=409,
-                )
-            try:
-                materialized = BundleMaterializer(
-                    repository,
-                    registry=self.fund_registry,
-                ).materialize(bundle.id)
-                payload = validate_fund_top_holdings_payload(
-                    dict(materialized.snapshots[0].get("facts") or {})
-                )
-            except (BundleIntegrityError, ValueError, IndexError) as exc:
-                raise MarketDataServiceError(
-                    "fund_holding_bundle_invalid",
-                    "基金持仓 Bundle 未通过 PIT 与十大持仓完整性校验",
-                    status_code=409,
-                ) from exc
-            items = repository.list_bundle_items(bundle.id)
-            if len(items) != 1:
-                raise MarketDataServiceError(
-                    "fund_holding_bundle_invalid",
-                    "基金持仓 Bundle 槽位数不正确",
-                    status_code=409,
-                )
-            dependency = {
-                "dependency_kind": "fund_top_holdings",
-                "bundle_id": bundle.id,
-                "bundle_manifest_hash": bundle.manifest_hash,
-                "snapshot_id": items[0].snapshot_id,
-                "snapshot_content_hash": items[0].snapshot_content_hash,
-            }
-        holding_rows = [item.model_dump(mode="json") for item in payload.holdings]
-        stock_symbols = [str(item["symbol"]) for item in holding_rows]
-        return stock_symbols, {
-            "report_kind": "fund_top_holdings",
-            "markets": {symbol: "CN_EQUITY" for symbol in stock_symbols},
-            "weights": {
-                str(item["symbol"]): float(item["fund_weight_pct"])
-                for item in holding_rows
-            },
-            "item_context": {
-                str(item["symbol"]): {
-                    "fund_code": payload.fund_code,
-                    "fund_name": payload.fund_name,
-                }
-                for item in holding_rows
-            },
-            "bundle_dependencies": [dependency],
-        }
 
     def start(self) -> None:
         # Resumes only previously persisted explicit work; it never creates a
