@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import pytest
 
-from research_system.adapters.vendors.tushare_fx_adapter import (
+from research_system.adapters.tushare.fx import (
     FxRates,
     collect_preferred_fx_rates,
     select_year_observation,
@@ -63,7 +63,7 @@ def test_proxy_wins_every_year_and_each_query_is_bounded_to_one_year():
             return []
         assert params["ts_code"] == "EURUSD.FXCM"
         return all_years(params["ts_code"])
-    with patch("research_system.adapters.vendors.tushare_fx_adapter.create_tushare_client", side_effect=factory(calls, handler)):
+    with patch("research_system.adapters.tushare.fx.create_tushare_client", side_effect=factory(calls, handler)):
         rates = collect_preferred_fx_rates("EUR", "USD", 2, settings=settings(), as_of_date=TARGET)
     assert rates == {"2024": 3, "2025": 3, "2026": 3}
     assert {source for source, _, _ in calls} == {"tushare_proxy"}
@@ -97,7 +97,7 @@ def test_official_fills_only_years_missing_after_both_proxy_directions():
                 return [quote(pair, "20250630", 4)]
             return []
         return [quote(pair, "20260923", 6)]
-    with patch("research_system.adapters.vendors.tushare_fx_adapter.create_tushare_client", side_effect=factory(calls, handler)):
+    with patch("research_system.adapters.tushare.fx.create_tushare_client", side_effect=factory(calls, handler)):
         rates = collect_preferred_fx_rates("EUR", "USD", 2, settings=settings(), as_of_date=TARGET)
     assert rates == {"2024": 2, "2025": 0.25, "2026": 6}
     official_daily = [p for source, api, p in calls if source == "tushare" and api == "fx_daily"]
@@ -119,7 +119,7 @@ def test_page_failure_invalidates_that_year_and_falls_through():
                 return TimeoutError()
             return []
         return all_years(pair, 2, 2)
-    with patch("research_system.adapters.vendors.tushare_fx_adapter.create_tushare_client", side_effect=factory(calls, handler)):
+    with patch("research_system.adapters.tushare.fx.create_tushare_client", side_effect=factory(calls, handler)):
         rates = collect_preferred_fx_rates("EUR", "USD", 2, settings=settings(), as_of_date=TARGET)
     assert rates["2026"] == 2
     assert rates.metadata["2026"]["provider"] == "tushare"
@@ -135,7 +135,7 @@ def test_paginated_year_reads_all_pages_and_deduplicates_daily_observations():
         if params["start_date"].startswith("2025"):
             return [quote(pair, "20250601", 2)] * 1000 if params["offset"] == 0 else [quote(pair, "20250602", 4)]
         return all_years(pair, 2, 2)
-    with patch("research_system.adapters.vendors.tushare_fx_adapter.create_tushare_client", side_effect=factory(calls, handler)):
+    with patch("research_system.adapters.tushare.fx.create_tushare_client", side_effect=factory(calls, handler)):
         rates = collect_preferred_fx_rates("EUR", "USD", 2, settings=settings(), as_of_date=TARGET)
     assert rates["2025"] == 3
     assert rates.metadata["2025"]["observation_count"] == 2
@@ -178,7 +178,7 @@ def test_cny_does_not_alias_cnh_and_uses_yahoo_after_both_preferred_sources():
         assert api == "fx_obasic"  # Catalogue explicitly offers CNH, not CNY.
         return [{"ts_code": "USDCNH.FXCM", "classify": "FX", "exchange": "FXCM"}]
     yahoo = Session(lambda url: [("2026-09-23", 0.14)] if "CNYUSD=X" in url else [])
-    with patch("research_system.adapters.vendors.tushare_fx_adapter.create_tushare_client", side_effect=factory(calls, handler)):
+    with patch("research_system.adapters.tushare.fx.create_tushare_client", side_effect=factory(calls, handler)):
         provider = YahooFxProvider(session=yahoo, settings=settings(), as_of_date=TARGET)
         rates = provider.rates("CNY", "USD", 2)
     assert rates["2026"] == 0.14
@@ -192,7 +192,7 @@ def test_yahoo_cannot_overwrite_proxy_year_and_can_fill_remaining_year():
     def handler(source, api, params):
         return [quote(params["ts_code"], "20250630", 2)] if api == "fx_daily" and params["start_date"].startswith("2025") else []
     yahoo = Session(lambda url: [("2025-06-30", 99), ("2026-09-23", 3)] if "EURUSD=X" in url else [])
-    with patch("research_system.adapters.vendors.tushare_fx_adapter.create_tushare_client", side_effect=factory(calls, handler)):
+    with patch("research_system.adapters.tushare.fx.create_tushare_client", side_effect=factory(calls, handler)):
         rates = YahooFxProvider(session=yahoo, settings=settings(official=""), as_of_date=TARGET).rates("EUR", "USD", 2)
     assert rates["2025"] == 2 and rates["2026"] == 3
     assert rates.metadata["2025"]["provider"] == "tushare_proxy"
@@ -217,7 +217,7 @@ def test_yahoo_direct_failure_still_attempts_inverse():
 
 def test_identity_never_queries_any_external_source():
     yahoo = Session(lambda _: AssertionError("should not fetch"))
-    with patch("research_system.adapters.vendors.tushare_fx_adapter.create_tushare_client") as create:
+    with patch("research_system.adapters.tushare.fx.create_tushare_client") as create:
         rates = YahooFxProvider(session=yahoo, settings=settings(), as_of_date=TARGET).rates("USD", "USD", 2)
     assert rates == {"2024": 1, "2025": 1, "2026": 1}
     create.assert_not_called()
@@ -241,7 +241,7 @@ def test_invalid_currency_fails_before_network_and_expired_deadline_keeps_gap():
     with pytest.raises(ValueError):
         collect_preferred_fx_rates("CNY;", settings=settings(), as_of_date=TARGET)
     calls = []
-    with patch("research_system.adapters.vendors.tushare_fx_adapter.create_tushare_client", side_effect=factory(calls, lambda *_: [])):
+    with patch("research_system.adapters.tushare.fx.create_tushare_client", side_effect=factory(calls, lambda *_: [])):
         rates = collect_preferred_fx_rates("EUR", settings=settings(), as_of_date=TARGET, deadline=0)
     assert rates == {} and not calls
     assert all(t["status"] == "provider_unavailable" for t in rates.trace)

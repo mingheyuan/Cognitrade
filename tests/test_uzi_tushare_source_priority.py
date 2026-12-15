@@ -313,7 +313,7 @@ def test_native_enrichment_timeout_retains_acquired_data(router, monkeypatch):
 
 def test_native_fx_uses_request_policy_and_keeps_derivation_metadata(runtime):
     from datetime import date
-    from research_system.adapters.vendors.tushare_fx_adapter import FxRates
+    from research_system.adapters.tushare.fx import FxRates
     from research_system.adapters.vendors.uzi_global_peer_adapter import YahooFxProvider
     source_priority.install_native_provider_priority()
     native = import_module("lib.global_peers")

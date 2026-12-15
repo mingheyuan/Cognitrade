@@ -409,7 +409,7 @@ class YahooFxProvider:
         self.last_rates = None
 
     def _chart(self, symbol: str, years: int) -> dict[str, float]:
-        from .tushare_fx_adapter import FxRates, fx_window
+        from ..tushare.fx import FxRates, fx_window
 
         if not re.fullmatch(r"[A-Z]{6}=X", symbol):
             raise ValueError("unsupported FX chart symbol")
@@ -471,7 +471,7 @@ class YahooFxProvider:
         return FxRates(values, metadata=metadata)
 
     def rates(self, source_currency: str, base_currency: str = "USD", years: int = 6) -> dict[str, float]:
-        from .tushare_fx_adapter import (
+        from ..tushare.fx import (
             FxRates,
             collect_preferred_fx_rates,
             currencies,
