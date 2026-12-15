@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Any
 
-from research_system.adapters.vendors.akshare_fundamental_adapter import (
+from research_system.adapters.akshare.fundamental import (
     AkShareFundamentalAdapter,
 )
 from research_system.adapters.vendors.baostock_fundamental_adapter import (

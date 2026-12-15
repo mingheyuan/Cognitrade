@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, ClassVar, Protocol, TypedDict, cast
 import akshare
 
 from research_system.adapters.akshare.mapping import (
-    coerce_numeric,
+    first_numeric,
     normalize_ashare_symbol,
     normalize_value,
 )
@@ -127,14 +127,14 @@ class AkShareMarketAdapter:
     ) -> dict[str, object]:
         if not latest_bar:
             return {}
-        latest_price = self._first_numeric(latest_bar.get("close"))
+        latest_price = first_numeric(latest_bar.get("close"))
         pct_change = self._pct_change_from_latest_bar(latest_bar)
-        amount = self._first_numeric(latest_bar.get("amount"))
-        open_price = self._first_numeric(latest_bar.get("open"))
-        high_price = self._first_numeric(latest_bar.get("high"))
-        low_price = self._first_numeric(latest_bar.get("low"))
+        amount = first_numeric(latest_bar.get("amount"))
+        open_price = first_numeric(latest_bar.get("open"))
+        high_price = first_numeric(latest_bar.get("high"))
+        low_price = first_numeric(latest_bar.get("low"))
         previous_close = self._previous_close_from_latest_bar(latest_bar)
-        volume = self._first_numeric(latest_bar.get("volume"))
+        volume = first_numeric(latest_bar.get("volume"))
         snapshot = {
             "代码": normalized_symbol,
             "最新价": latest_price,
@@ -234,16 +234,16 @@ class AkShareMarketAdapter:
         spot: dict[str, object],
         valuation: dict[str, object],
     ) -> dict[str, object]:
-        latest_price = self._first_numeric(
+        latest_price = first_numeric(
             spot.get("最新价"),
             spot.get("close"),
             valuation.get("当日收盘价"),
         )
-        pct_change = self._first_numeric(
+        pct_change = first_numeric(
             spot.get("涨跌幅"),
             valuation.get("当日涨跌幅"),
         )
-        amount = self._first_numeric(spot.get("成交额"))
+        amount = first_numeric(spot.get("成交额"))
         return {
             "symbol": symbol,
             "normalized_symbol": normalized_symbol,
@@ -252,16 +252,16 @@ class AkShareMarketAdapter:
             "latest_price": latest_price,
             "pct_change": pct_change,
             "amount": amount,
-            "pb": self._first_numeric(valuation.get("市净率")),
-            "pe_ttm": self._first_numeric(valuation.get("PE(TTM)")),
-            "pe_static": self._first_numeric(valuation.get("PE(静)")),
-            "peg": self._first_numeric(valuation.get("PEG值")),
-            "pcf": self._first_numeric(valuation.get("市现率")),
-            "ps": self._first_numeric(valuation.get("市销率")),
-            "market_cap": self._first_numeric(valuation.get("总市值")),
-            "float_market_cap": self._first_numeric(valuation.get("流通市值")),
-            "total_shares": self._first_numeric(valuation.get("总股本")),
-            "float_shares": self._first_numeric(valuation.get("流通股本")),
+            "pb": first_numeric(valuation.get("市净率")),
+            "pe_ttm": first_numeric(valuation.get("PE(TTM)")),
+            "pe_static": first_numeric(valuation.get("PE(静)")),
+            "peg": first_numeric(valuation.get("PEG值")),
+            "pcf": first_numeric(valuation.get("市现率")),
+            "ps": first_numeric(valuation.get("市销率")),
+            "market_cap": first_numeric(valuation.get("总市值")),
+            "float_market_cap": first_numeric(valuation.get("流通市值")),
+            "total_shares": first_numeric(valuation.get("总股本")),
+            "float_shares": first_numeric(valuation.get("流通股本")),
             "valuation_date": normalize_value(valuation.get("数据日期")),
             "spot": spot,
             "valuation": valuation,
@@ -332,7 +332,7 @@ class AkShareMarketAdapter:
         return dict(result)
 
     def _pct_change_from_latest_bar(self, latest_bar: dict[str, object]) -> float | None:
-        close_price = self._first_numeric(latest_bar.get("close"))
+        close_price = first_numeric(latest_bar.get("close"))
         previous_close = self._previous_close_from_latest_bar(latest_bar)
         if close_price is None or previous_close in (None, 0):
             return None
@@ -341,22 +341,15 @@ class AkShareMarketAdapter:
     def _previous_close_from_latest_bar(
         self, latest_bar: dict[str, object]
     ) -> float | None:
-        previous_close = self._first_numeric(
+        previous_close = first_numeric(
             latest_bar.get("pre_close"), latest_bar.get("昨收")
         )
         if previous_close is not None:
             return previous_close
-        close_price = self._first_numeric(latest_bar.get("close"))
-        pct_change = self._first_numeric(
+        close_price = first_numeric(latest_bar.get("close"))
+        pct_change = first_numeric(
             latest_bar.get("pct_change"), latest_bar.get("涨跌幅")
         )
         if close_price is not None and pct_change not in (None, -100):
             return close_price / (1.0 + pct_change / 100.0)
-        return self._first_numeric(latest_bar.get("open"))
-
-    def _first_numeric(self, *values: object) -> float | None:
-        for value in values:
-            parsed = coerce_numeric(value)
-            if parsed is not None:
-                return parsed
-        return None
+        return first_numeric(latest_bar.get("open"))

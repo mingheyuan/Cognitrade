@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import pandas as pd
 
-from research_system.adapters.vendors.akshare_fundamental_adapter import AkShareFundamentalAdapter
+from research_system.adapters.akshare.fundamental import AkShareFundamentalAdapter
 
 
 class AkshareFundamentalAdapterTests(unittest.TestCase):
@@ -28,7 +28,7 @@ class AkshareFundamentalAdapterTests(unittest.TestCase):
             },
         ])
         with patch.object(
-            __import__("research_system.adapters.vendors.akshare_fundamental_adapter", fromlist=["ak"]).ak,
+            __import__("research_system.adapters.akshare.fundamental", fromlist=["ak"]).ak,
             "stock_balance_sheet_by_report_em",
             return_value=frame,
         ) as fetch:
@@ -45,7 +45,7 @@ class AkshareFundamentalAdapterTests(unittest.TestCase):
     def test_individual_info_failure_is_a_gap_not_a_fake_info_payload(self) -> None:
         adapter = AkShareFundamentalAdapter()
         with patch(
-            "research_system.adapters.vendors.akshare_fundamental_adapter.call_with_retry",
+            "research_system.adapters.akshare.fundamental.call_with_retry",
             side_effect=ConnectionError("private upstream detail"),
         ):
             info, gap = adapter._try_get_individual_info("600519")
@@ -196,7 +196,7 @@ class AkshareFundamentalAdapterTests(unittest.TestCase):
 
         from unittest.mock import patch
 
-        with patch("research_system.adapters.vendors.akshare_fundamental_adapter.requests.get", return_value=_Response()):
+        with patch("research_system.adapters.akshare.fundamental.requests.get", return_value=_Response()):
             frame = adapter._fetch_bank_peer_valuation_comparison("600036")
 
         self.assertEqual(list(frame["代码"]), ["行业平均", "600036"])
@@ -231,7 +231,7 @@ class AkshareFundamentalAdapterTests(unittest.TestCase):
 
         from unittest.mock import patch
 
-        with patch("research_system.adapters.vendors.akshare_fundamental_adapter.requests.get", return_value=_Response()):
+        with patch("research_system.adapters.akshare.fundamental.requests.get", return_value=_Response()):
             metrics = adapter._fetch_bank_special_indicators("600036")
 
         self.assertAlmostEqual(metrics["loan_to_deposit_ratio"] or 0.0, 0.715239692517)

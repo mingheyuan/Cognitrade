@@ -6,11 +6,11 @@ from unittest.mock import patch
 import pandas as pd
 
 from domain_packs.finance_ashare.tools.snapshots.pit import parse_historical_facts
-from research_system.adapters.akshare.lhb import AkShareLHBAdapter
-from research_system.adapters.akshare.market import AkShareMarketAdapter
-from research_system.adapters.vendors.akshare_fundamental_adapter import (
+from research_system.adapters.akshare.fundamental import (
     AkShareFundamentalAdapter,
 )
+from research_system.adapters.akshare.lhb import AkShareLHBAdapter
+from research_system.adapters.akshare.market import AkShareMarketAdapter
 from research_system.adapters.vendors.efinance_capital_flow_adapter import (
     EFinanceCapitalFlowAdapter,
 )

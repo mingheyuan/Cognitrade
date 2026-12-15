@@ -311,7 +311,6 @@ max-statements = 60
 "tests/test_agent_os_background_idempotency.py" = ["F401", "F841", "I001"]
 "tests/test_agent_os_core_loop.py" = ["I001"]
 "tests/test_agent_os_protocol_contracts.py" = ["I001"]
-"tests/test_akshare_fundamental_adapter.py" = ["I001"]
 "tests/test_akshare_lhb_symbol_boundary.py" = ["RUF043"]
 "tests/test_akshare_margin_fallback.py" = ["F401", "I001"]
 "tests/test_api_identity_scope.py" = ["I001"]

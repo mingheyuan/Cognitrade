@@ -91,3 +91,11 @@ def _parse_display_amount(text: str) -> float | None:
     if negative:
         parsed = -parsed
     return parsed
+
+
+def first_numeric(*values: object) -> float | None:
+    for value in values:
+        parsed = coerce_numeric(value)
+        if parsed is not None:
+            return parsed
+    return None
