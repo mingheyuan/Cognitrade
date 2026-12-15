@@ -15,12 +15,12 @@ from research_system.adapters.tushare.fundamental import (
     TuShareFundamentalAdapter,
 )
 from research_system.adapters.tushare.mapping import frame_records
+from research_system.adapters.tushare.numeric import enrich_basic
 from research_system.adapters.tushare.queries import (
     QUERY_ERRORS,
     Rows,
     record_query_failure,
 )
-from research_system.adapters.vendors.tushare_numeric_enrichment import enrich_basic
 from research_system.common.timeutil import (
     parse_market_date_text,
     parse_numeric_date_key,

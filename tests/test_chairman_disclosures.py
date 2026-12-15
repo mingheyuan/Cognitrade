@@ -84,7 +84,7 @@ def test_empty_successful_catalog_cannot_prove_no_turnover():
 
 
 def test_conflicting_tushare_terms_must_continue_fallback_instead_of_picking_a_name():
-    from research_system.adapters.vendors.tushare_numeric_enrichment import enrich_governance
+    from research_system.adapters.tushare.research import enrich_governance
     rows=[{"ts_code":TICKER,"name":name,"title":"董事长","begin_date":day,"ann_date":day}
           for name,day in [("张三","20220101"),("李四","20260101"),("王五","20260101")]]
     q=SimpleNamespace(target=TARGET,rows=lambda *a,**kw:rows)

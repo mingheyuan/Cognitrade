@@ -9,11 +9,18 @@ import pytest
 
 from research_system.adapters.tushare.fundamental import TuShareFundamentalAdapter
 from research_system.adapters.tushare.market import TuShareMarketAdapter
-from research_system.adapters.vendors.tushare_numeric_enrichment import (
-    enrich_basic, enrich_chain, enrich_governance, enrich_peers, enrich_research, enrich_valuation,
-    financial_extra_projection, visible_dividends,
+from research_system.adapters.tushare.numeric import (
+    enrich_basic,
+    financial_extra_projection,
+    visible_dividends,
 )
-
+from research_system.adapters.tushare.research import (
+    enrich_chain,
+    enrich_governance,
+    enrich_peers,
+    enrich_research,
+)
+from research_system.adapters.tushare.valuation import enrich_valuation
 
 CODE = "002371.SZ"
 CUTOFF = date(2026, 9, 24)

@@ -223,7 +223,7 @@ def collect_industry(q: DimensionQueries, ticker: str) -> dict:
 
 
 def _basic(q: DimensionQueries, ticker: str, historical: bool) -> dict:
-    from .tushare_numeric_enrichment import enrich_basic
+    from ..tushare.numeric import enrich_basic
     rows = q.rows("daily_basic", ts_code=ticker,
                   start_date=(q.target - timedelta(days=15)).strftime("%Y%m%d"),
                   end_date=q.target.strftime("%Y%m%d"), optional=True)
@@ -269,7 +269,7 @@ def _basic(q: DimensionQueries, ticker: str, historical: bool) -> dict:
 
 
 def _valuation(q: DimensionQueries, ticker: str) -> dict:
-    from .tushare_numeric_enrichment import enrich_valuation
+    from ..tushare.valuation import enrich_valuation
     start = q.target - timedelta(days=1826)
     rows = select_visible_rows(q.rows("daily_basic", ts_code=ticker, start_date=start.strftime("%Y%m%d"),
                            end_date=q.target.strftime("%Y%m%d"), paginate=True, optional=True), q.target, "trade_date")
@@ -301,7 +301,7 @@ def _research(q: DimensionQueries, ticker: str) -> dict:
                            end_date=q.target.strftime("%Y%m%d"), paginate=True, optional=True), q.target, "report_date")
     rows = [row for row in rows if compact_date(row.get("report_date")) >= start.strftime("%Y%m%d")]
     if not rows:
-        from .tushare_numeric_enrichment import enrich_research
+        from ..tushare.research import enrich_research
         return enrich_research(q, ticker, {})
     key = lambda r: tuple(str(r.get(k) or "") for k in ("report_date", "org_name", "report_title", "author_name"))
     unique = {key(row): row for row in sorted(rows, key=lambda r: str(r.get("quarter", "")))}
@@ -330,7 +330,7 @@ def _research(q: DimensionQueries, ticker: str) -> dict:
         data["target_price_avg"] = round(eps * pe, 2)
         data["target_price_basis"] = f"{forecast_year}Q4 consensus EPS × PE; calculated estimate, not broker target quote"
     data["_tushare_report_rows"] = rows
-    from .tushare_numeric_enrichment import enrich_research
+    from ..tushare.research import enrich_research
     return enrich_research(q, ticker, data)
 
 
@@ -390,7 +390,7 @@ def collect_governance(q: DimensionQueries, ticker: str, historical: bool) -> di
             "net_direction": net_direction,
         },
     )
-    from .tushare_numeric_enrichment import enrich_governance
+    from ..tushare.research import enrich_governance
     return enrich_governance(q, ticker, historical, data)
 
 

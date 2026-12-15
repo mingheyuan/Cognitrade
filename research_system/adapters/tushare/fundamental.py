@@ -10,14 +10,14 @@ from typing import TYPE_CHECKING, cast
 from research_system.adapters.akshare.mapping import coerce_numeric
 from research_system.adapters.tushare.client import create_tushare_client
 from research_system.adapters.tushare.mapping import frame_records, tushare_code
+from research_system.adapters.tushare.numeric import (
+    financial_extra_projection,
+    visible_dividends,
+)
 from research_system.adapters.tushare.queries import (
     QUERY_ERRORS,
     Rows,
     record_query_failure,
-)
-from research_system.adapters.vendors.tushare_numeric_enrichment import (
-    financial_extra_projection,
-    visible_dividends,
 )
 from research_system.common.timeutil import parse_numeric_date_key
 

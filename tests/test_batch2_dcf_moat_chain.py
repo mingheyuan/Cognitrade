@@ -12,7 +12,7 @@ from research_system.adapters.vendors.moat_annual_report_policy import (
     build_moat_from_annual_report,
     sanitize_moat_scores,
 )
-from research_system.adapters.vendors.tushare_numeric_enrichment import enrich_valuation
+from research_system.adapters.tushare.valuation import enrich_valuation
 from domain_packs.finance_ashare.native_sources import (
     complete_chain_client_concentration,
 )

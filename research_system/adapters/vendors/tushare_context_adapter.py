@@ -257,7 +257,7 @@ def _peers(dimension, q, code, historical):
                                     "sample_size": len(values), "financial_period": iso(period) if field == "roe" and period else None})
         data["peer_comparison"] = comparisons
         data["rank"] = f"行业市值第 {next((i + 1 for i, row in enumerate(ranked) if row['symbol'] == code), 1)} / {len(ranked)}（有同日行情的成分）"
-    from .tushare_numeric_enrichment import enrich_peers
+    from ..tushare.research import enrich_peers
     data.update(_tushare_peer_rows=sorted(same_day.values(), key=lambda r: -(number(r.get("total_mv")) or 0))[:20],
                 _tushare_peer_financials=financial_rows, _tushare_peer_members=members)
     return enrich_peers(q, code, data)
@@ -336,7 +336,7 @@ def collect_context_dimension(dimension: str, q, code: str, dependencies: dict |
     if dimension == "4_peers":
         return _peers(dimension, q, code, historical)
     if dimension == "5_chain":
-        from .tushare_numeric_enrichment import enrich_chain
+        from ..tushare.research import enrich_chain
         return enrich_chain(q, code, historical, _chain(q, code, historical))
     if dimension == "14_moat":
         return _moat(q, code)
