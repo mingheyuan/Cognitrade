@@ -9,6 +9,7 @@ import re
 from copy import deepcopy
 from datetime import date
 
+from research_system.adapters.tushare.queries import QUERY_ERRORS, record_query_failure
 from research_system.common.numbers import to_float
 from research_system.common.timeutil import parse_date_prefix_iso
 
@@ -131,7 +132,8 @@ def collect_preferred_global_financials(symbol, years=6, *, settings=None, as_of
             merged = merge_annual_facts(merged, data, provider=provider)
             attempts.append({"source_id": provider, "dimension": "4_peers.global_peer_comparison.financials", "symbol": symbol,
                              "status": "available" if data["periods"] else "data_gap", "interfaces": q.interfaces, "interface_errors": q.errors})
-        except Exception as exc:
+        except QUERY_ERRORS as exc:
+            record_query_failure(exc)
             attempts.append({"source_id": provider, "dimension": "4_peers.global_peer_comparison.financials", "symbol": symbol,
                              "status": "provider_unavailable", "error_type": type(exc).__name__})
     return merged

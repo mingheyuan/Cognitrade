@@ -6,14 +6,17 @@ caller enriches them from the remaining providers without replacing prior data.
 """
 from __future__ import annotations
 
+import logging
 import math
 import re
 from collections import Counter
 from datetime import date, datetime, timedelta
+from itertools import count
 from time import monotonic
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from research_system.adapters.tushare.queries import QUERY_ERRORS, record_query_failure
 from research_system.adapters.vendors.provider_execution import safe_provider_error_type
 from research_system.adapters.vendors.tushare_client import create_tushare_client
 from research_system.adapters.vendors.tushare_utils import frame_records, tushare_code
@@ -22,6 +25,9 @@ from research_system.runtime.platform.settings import Settings
 from research_system.common.numbers import scaled_float, to_float
 
 from research_system.common.timeutil import parse_date_prefix_iso
+
+_LOGGER = logging.getLogger(__name__)
+_FAILURES = count(1)
 
 # Every collection dimension passes through the same source policy. A source
 # may contribute only some fields; the existing lower sources fill the rest.
@@ -146,7 +152,7 @@ class _Queries:
                     attempt["status"] = "success"
                     return result
             raise ValueError("pagination limit reached")
-        except Exception as exc:
+        except QUERY_ERRORS as exc:
             # A network timeout while there is still local budget is an
             # interface failure. A timeout capped by this deadline is budget
             # exhaustion, including an interrupted pagination request.
@@ -157,6 +163,7 @@ class _Queries:
             attempt["status"] = "budget_exhausted" if isinstance(exc, QueryBudgetExceeded) else "interface_failed"
             self.errors.append({"api": api, "error_type": safe_provider_error_type(exc)})
             if optional:
+                record_query_failure(exc)
                 return []
             raise exc
 
@@ -589,8 +596,8 @@ def collect_preferred_dimension(
                 wd = _SOURCE_DEADLINE.get()
                 if wd is not None:
                     meta["wave_deadline_remaining_s"] = round(float(wd) - monotonic(), 2)
-            except Exception:
-                pass
+            except (ImportError, LookupError, ValueError, TypeError, OverflowError) as exc:
+                _LOGGER.warning("tushare.timing deadline unavailable type=%s", type(exc).__name__)
             return meta
 
         try:
@@ -612,8 +619,8 @@ def collect_preferred_dimension(
                     worker_deadline = _SOURCE_DEADLINE.get()
                     if worker_deadline is not None:
                         budget = min(budget, 28.0 if source == "tushare_proxy" else 20.0, max(0.0, worker_deadline - monotonic() - 55.0))
-                except Exception:
-                    pass
+                except (ImportError, LookupError, ValueError, TypeError, OverflowError) as exc:
+                    _LOGGER.warning("tushare.governance deadline unavailable type=%s", type(exc).__name__)
                 query.deadline = monotonic() + budget
             if managed_valuation:
                 # Leave a usable budget for the final CNInfo source within the
@@ -775,7 +782,8 @@ def collect_preferred_dimension(
                 break
             if dimension == "8_materials" and locals().get("materials_all_covered") and all(has_data(merged.get(field)) for field in ("core_material", "price_trend")):
                 break
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - isolate each dimension source so the next one can supply missing facts
+            _LOGGER.error("tushare.dimension failed type=%s count=%d", type(exc).__name__, next(_FAILURES))
             attempts.append({"source_id": source, "provider_id": provider_id, "status": "provider_unavailable",
                              "error_type": safe_provider_error_type(exc), **_timing_meta()})
     if managed_valuation:

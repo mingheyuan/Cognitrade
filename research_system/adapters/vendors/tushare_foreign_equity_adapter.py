@@ -16,6 +16,7 @@ from .market_router import MarketRouter
 from .provider_execution import safe_provider_error_type
 from .uzi_kline_projection import native_kline_data
 
+from research_system.adapters.tushare.queries import QUERY_ERRORS, RowSource, Rows, record_query_failure
 from research_system.common.numbers import to_float
 
 _ZONES = {"HK": ZoneInfo("Asia/Hong_Kong"), "US": ZoneInfo("America/New_York")}
@@ -57,16 +58,17 @@ def _record_error(q, api, kind):
             q.errors.append(detail)
 
 
-def _rows(q, api, **params):
+def _rows(q: RowSource, api: str, **params: object) -> Rows:
     if getattr(q, "deadline", math.inf) <= monotonic():
         _record_error(q, api, "TimeoutError")
         return []
     try:
         rows = q.rows(api, optional=True, **params)
-        return [dict(r) for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
-    except Exception as exc:
+    except QUERY_ERRORS as exc:
+        record_query_failure(exc)
         _record_error(q, api, safe_provider_error_type(exc))
         return []
+    return [dict(row) for row in rows]
 
 
 def _put(data, key, value, api, fields, method=None):

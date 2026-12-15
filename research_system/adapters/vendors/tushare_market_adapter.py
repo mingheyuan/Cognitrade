@@ -6,6 +6,7 @@ from math import isfinite
 from time import monotonic
 from typing import Any
 
+from research_system.adapters.tushare.queries import QUERY_ERRORS, record_query_failure
 from research_system.adapters.vendors.tushare_client import create_tushare_client
 from research_system.adapters.vendors.tushare_fundamental_adapter import TuShareFundamentalAdapter
 from research_system.adapters.vendors.tushare_numeric_enrichment import enrich_basic
@@ -112,7 +113,8 @@ class TuShareMarketAdapter:
             for name, future in pending.items():
                 try:
                     rows[name] = frame_records(future.result())
-                except Exception:
+                except QUERY_ERRORS as exc:
+                    record_query_failure(exc)
                     rows[name] = []
                     unavailable.append(name)
         visible = TuShareFundamentalAdapter._visible_rows(rows["valuation"], target, daily=True)

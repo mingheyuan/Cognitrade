@@ -39,16 +39,27 @@ def query_rows(source: RowSource, api: str, **params: Any) -> Rows:
     try:
         records = source.rows(api, **params)
     except _ROW_ERRORS as exc:
-        reason = classify_provider_exception(exc)
-        retryable = (
-            reason in {"provider_unavailable", "rate_limited"}
-            and safe_provider_error_type(exc) != "PermissionDenied"
-        )
-        failure = SourceFailure(reason, retryable, type(exc).__name__)
+        failure = _row_failure(exc)
     else:
         return records
     raise failure
 
 
-def record_query_failure(error: ProviderError) -> None:
-    _LOGGER.warning("tushare.query failed reason=%s retryable=%s", error.reason_code, error.retryable)
+def _row_failure(exc: Exception) -> SourceFailure:
+    reason = classify_provider_exception(exc)
+    retryable = (
+        reason in {"provider_unavailable", "rate_limited"}
+        and safe_provider_error_type(exc) != "PermissionDenied"
+    )
+    return SourceFailure(reason, retryable, type(exc).__name__)
+
+
+def record_query_failure(error: Exception) -> None:
+    # Project a failed optional query without replacing its caller's diagnostic type.
+    if not isinstance(error, ProviderError):
+        error = _row_failure(error)
+    _LOGGER.warning(
+        "tushare.query failed reason=%s retryable=%s",
+        error.reason_code,
+        error.retryable,
+    )

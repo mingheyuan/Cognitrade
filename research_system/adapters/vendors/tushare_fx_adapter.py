@@ -13,6 +13,7 @@ from typing import Any
 
 from .tushare_client import create_tushare_client
 
+from research_system.adapters.tushare.queries import QUERY_ERRORS, record_query_failure
 from research_system.common.numbers import to_positive_float
 
 _CURRENCY = re.compile(r"^[A-Z]{3}$")
@@ -122,7 +123,8 @@ def collect_preferred_fx_rates(source_currency, base_currency="USD", years=6, *,
             query = _Queries(client, end)
             if deadline is not None:
                 query.deadline = min(query.deadline, float(deadline))
-        except Exception as exc:
+        except QUERY_ERRORS as exc:
+            record_query_failure(exc)
             attempts.append({"source_id": provider, "source_interface": "fx_daily", "status": "provider_unavailable",
                              "error_type": type(exc).__name__})
             continue
@@ -135,10 +137,10 @@ def collect_preferred_fx_rates(source_currency, base_currency="USD", years=6, *,
                      and re.fullmatch(r"[A-Z]{6}\.FXCM", str(row.get("ts_code") or "").upper())}
             if codes:
                 known_pairs = codes
-        except Exception:
+        except QUERY_ERRORS as exc:
             # A restricted catalogue must not block an independently available
             # documented daily interface. Try exact pairs; never use aliases.
-            pass
+            record_query_failure(exc)
         for inverse in (False, True):
             pair = f"{base}{source}.FXCM" if inverse else f"{source}{base}.FXCM"
             if known_pairs is not None and pair not in known_pairs:
@@ -156,7 +158,8 @@ def collect_preferred_fx_rates(source_currency, base_currency="USD", years=6, *,
                         start_date=window_start.strftime("%Y%m%d"), end_date=window_end.strftime("%Y%m%d"),
                         paginate=True)
                     observation = _year_observation(rows, pair, window_start, window_end, inverse)
-                except Exception as exc:
+                except QUERY_ERRORS as exc:
+                    record_query_failure(exc)
                     attempt.update(status="provider_unavailable", error_type=type(exc).__name__)
                     attempts.append(attempt)
                     continue

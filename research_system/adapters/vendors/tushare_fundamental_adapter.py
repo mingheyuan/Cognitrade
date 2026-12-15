@@ -5,6 +5,7 @@ from datetime import date
 from time import monotonic
 from typing import Any
 
+from research_system.adapters.tushare.queries import QUERY_ERRORS, record_query_failure
 from research_system.adapters.vendors.akshare_utils import coerce_numeric
 from research_system.adapters.vendors.tushare_client import create_tushare_client
 from research_system.adapters.vendors.tushare_numeric_enrichment import financial_extra_projection, visible_dividends
@@ -51,7 +52,8 @@ class TuShareFundamentalAdapter:
                         rows[name] = self._basic_rows(raw, as_of_date)
                     else:
                         rows[name] = self._visible_rows(raw, target, daily=name == "daily_basic")
-                except Exception:
+                except QUERY_ERRORS as exc:
+                    record_query_failure(exc)
                     rows[name] = []
                     unavailable.append(name)
         financial_keys = {
