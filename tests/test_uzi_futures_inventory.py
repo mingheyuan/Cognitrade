@@ -138,6 +138,7 @@ def test_futures_requires_two_observed_days_and_preserves_real_zero(historical, 
 
 def test_router_stock_priority_does_not_query_official_after_complete_proxy(monkeypatch):
     import research_system.adapters.vendors.tushare_dimension_router as router
+    from research_system.adapters.tushare import session
     from research_system.runtime.platform.settings import Settings
     calls = []
     class Client:
@@ -150,7 +151,7 @@ def test_router_stock_priority_does_not_query_official_after_complete_proxy(monk
                 "warehouse": "总计", "cur_total": 200, "cur_futures": 100, "unit": "吨"}]
             return []
     monkeypatch.setattr(router, "create_tushare_client", lambda *_a, source_id, **_k: Client(source_id))
-    monkeypatch.setattr(router, "frame_records", lambda value: value)
+    monkeypatch.setattr(session, "frame_records", lambda value: value)
     settings = Settings.from_env().model_copy(update={"tushare_proxy_token": "proxy-test", "tushare_token": "official-test"})
     deps = {"0_basic": {"data": {"industry": "半导体"}, "_pit_context": {"safe": True, "requested_as_of_date": TARGET.isoformat()}}}
     output = router.collect_preferred_dimension("9_futures", "002371.SZ", settings=settings, dependencies=deps, as_of_date=TARGET)
@@ -160,6 +161,7 @@ def test_router_stock_priority_does_not_query_official_after_complete_proxy(monk
 
 def test_official_inventory_replaces_failed_proxy_observation_atomically(monkeypatch):
     import research_system.adapters.vendors.tushare_dimension_router as router
+    from research_system.adapters.tushare import session
     from research_system.runtime.platform.settings import Settings
     calls = []
     class Client:
@@ -174,7 +176,7 @@ def test_official_inventory_replaces_failed_proxy_observation_atomically(monkeyp
                     "warehouse": "总计", "cur_total": 200, "cur_futures": None if proxy else 120, "unit": "吨"}]
             return []
     monkeypatch.setattr(router, "create_tushare_client", lambda *_a, source_id, **_k: Client(source_id))
-    monkeypatch.setattr(router, "frame_records", lambda value: value)
+    monkeypatch.setattr(session, "frame_records", lambda value: value)
     settings = Settings.from_env().model_copy(update={"tushare_proxy_token": "proxy-test", "tushare_token": "official-test"})
     deps = {"0_basic": {"data": {"industry": "半导体"}, "_pit_context": {"safe": True, "requested_as_of_date": TARGET.isoformat()}}}
     output = router.collect_preferred_dimension("9_futures", "002371.SZ", settings=settings, dependencies=deps, as_of_date=TARGET)

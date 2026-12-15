@@ -28,7 +28,7 @@ from research_system.adapters.tushare.sentiment import (
     Snippet,
     project_sentiment,
 )
-from research_system.adapters.vendors.tushare_dimension_router import DimensionQueries
+from research_system.adapters.tushare.session import DimensionQueries
 
 
 class TextQueries(RowSource, Protocol):

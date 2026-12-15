@@ -102,9 +102,7 @@ class TuShareFundamentalAdapter:
         # Optional enrichment uses only the time remaining in this source's
         # budget. It must not add a third full timeout batch to the six core
         # financial requests or discard statements already acquired.
-        from research_system.adapters.vendors.tushare_dimension_router import (
-            DimensionQueries,
-        )
+        from research_system.adapters.tushare.session import DimensionQueries
 
         q = DimensionQueries(pro, target)
         q.deadline = min(q.deadline, enrichment_deadline)

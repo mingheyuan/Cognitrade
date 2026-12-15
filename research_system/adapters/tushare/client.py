@@ -158,6 +158,9 @@ class _TushareClient:
         return import_module("pandas").DataFrame(rows, columns=columns)
 
 
+TushareClient = _TushareClient
+
+
 def parse_proxy_table(
     source_id: str, payload: object
 ) -> tuple[list[str], list[list[object] | tuple[object, ...]]]:

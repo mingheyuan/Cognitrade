@@ -24,9 +24,7 @@ from research_system.common.timeutil import parse_date_prefix_iso
 
 if TYPE_CHECKING:
     from research_system.adapters.tushare.config import EndpointSettings
-    from research_system.adapters.vendors.tushare_dimension_router import (
-        DimensionQueries,
-    )
+    from research_system.adapters.tushare.session import DimensionQueries
 
 
 class AnnualFacts(TypedDict, total=False):
@@ -263,9 +261,7 @@ def collect_preferred_global_financials(
     from research_system.adapters.tushare.foreign_equity import (
         classify_foreign_ticker,
     )
-    from research_system.adapters.vendors.tushare_dimension_router import (
-        DimensionQueries,
-    )
+    from research_system.adapters.tushare.session import DimensionQueries
     from research_system.configuration import Settings
 
     normalized = str(symbol).upper().replace(".SS", ".SH")

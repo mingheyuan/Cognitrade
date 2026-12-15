@@ -5,6 +5,7 @@ import pytest
 import requests
 
 from research_system.adapters.vendors import institutional_query_budget as budget
+from research_system.adapters.tushare import session
 from research_system.adapters.vendors import tushare_dimension_router as router
 from research_system.adapters.vendors import uzi_request_timeout as outer
 from research_system.adapters.vendors.provider_execution import execute_provider_chain
@@ -34,7 +35,7 @@ class Client:
 @pytest.fixture
 def clock(monkeypatch):
     now = [100.0]
-    for module in (router, budget, outer):
+    for module in (session, budget, outer):
         monkeypatch.setattr(module, "monotonic", lambda: now[0])
     return now
 

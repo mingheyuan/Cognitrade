@@ -125,7 +125,7 @@ def test_failures_do_not_replace_existing_data_or_create_zero_coverage():
 def test_historical_adapter_delegates_to_shared_capital_routing():
     q = Queries({"hsgt_top10": [{"ts_code": CODE, "trade_date": "20260924", "rank": 1}]})
     with patch("research_system.adapters.tushare.capital_flow.create_tushare_client") as create, \
-         patch("research_system.adapters.vendors.tushare_dimension_router.DimensionQueries", return_value=q):
+         patch("research_system.adapters.tushare.session.DimensionQueries", return_value=q):
         data = TuShareCapitalFlowAdapter("test-token", source_id="tushare_proxy").get_capital_flow_snapshot(symbol=CODE, as_of_date=q.target)
     assert data["northbound_top10"]["records"][0]["rank"] == 1
     assert any(api == "hsgt_top10" for api, _ in q.calls)

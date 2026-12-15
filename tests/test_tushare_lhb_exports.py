@@ -48,7 +48,7 @@ def test_adapter_queries_market_once_and_preserves_deadline(tmp_path: Path) -> N
         patch.object(lhb, "_lhb_disk_cache_dir", return_value=tmp_path),
         patch.object(lhb, "create_tushare_client"),
         patch(
-            "research_system.adapters.vendors.tushare_dimension_router.DimensionQueries",
+            "research_system.adapters.tushare.session.DimensionQueries",
             return_value=source,
         ),
         patch("research_system.adapters.tushare.lhb.time.monotonic", return_value=100.0),

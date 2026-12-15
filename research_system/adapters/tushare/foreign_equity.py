@@ -21,9 +21,9 @@ from research_system.adapters.tushare.queries import (
     RowSource,
     record_query_failure,
 )
+from research_system.adapters.tushare.session import DimensionQueries
 from research_system.adapters.vendors.market_router import MarketRouter
 from research_system.adapters.vendors.provider_execution import safe_provider_error_type
-from research_system.adapters.vendors.tushare_dimension_router import DimensionQueries
 from research_system.adapters.vendors.uzi_kline_projection import native_kline_data
 from research_system.common.numbers import (
     to_float,

@@ -41,8 +41,8 @@ class TuShareCapitalFlowAdapter:
             source_id=self.source_id,
         )
         target = as_of_date or datetime.now(ZoneInfo("Asia/Shanghai")).date()
+        from research_system.adapters.tushare.session import DimensionQueries
         from research_system.adapters.vendors.tushare_dimension_router import (
-            DimensionQueries,
             collect_capital_flow,
         )
 

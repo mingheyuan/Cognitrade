@@ -20,9 +20,7 @@ from research_system.common.timeutil import parse_date_prefix
 
 if TYPE_CHECKING:
     from research_system.adapters.tushare.config import EndpointSettings
-    from research_system.adapters.vendors.tushare_dimension_router import (
-        DimensionQueries,
-    )
+    from research_system.adapters.tushare.session import DimensionQueries
 
 _CURRENCY = re.compile(r"^[A-Z]{3}$")
 _FX_PAIR = re.compile(r"[A-Z]{6}\.FXCM")
@@ -228,9 +226,7 @@ def collect_preferred_fx_rates(
     alias (especially CNH→CNY) is used. A failed page invalidates that year and
     lets the next direction/provider try it; successful other years survive.
     """
-    from research_system.adapters.vendors.tushare_dimension_router import (
-        DimensionQueries,
-    )
+    from research_system.adapters.tushare.session import DimensionQueries
     from research_system.configuration import Settings
 
     source, base = currencies(source_currency, base_currency)

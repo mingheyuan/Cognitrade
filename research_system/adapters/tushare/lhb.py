@@ -8,7 +8,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from pathlib import Path
-from typing import Protocol, cast
+from typing import Protocol, TypedDict, Unpack, cast
 
 from research_system.adapters.tushare.client import create_tushare_client
 from research_system.adapters.tushare.mapping import tushare_code
@@ -22,12 +22,20 @@ from research_system.common.timeutil import parse_date_prefix_iso
 _LOGGER = logging.getLogger(__name__)
 
 
+class _ListingParams(TypedDict, total=False):
+    exchange: str
+    start_date: str
+    end_date: str
+    ts_code: str
+    trade_date: str
+
+
 class LhbQuery(Protocol):
-    def rows(self, api: str, **params: str) -> MarketRows: ...
+    def rows(self, api: str, **params: Unpack[_ListingParams]) -> MarketRows: ...
 
 
 def fetch_lhb_rows(
-    q: LhbQuery, api: str, *, retries: int = 0, **params: str
+    q: LhbQuery, api: str, *, retries: int = 0, **params: Unpack[_ListingParams]
 ) -> tuple[MarketRows, bool]:
     """A failed query cannot establish an empty window."""
     for attempt in range(retries + 1):
@@ -48,7 +56,7 @@ def fetch_cached_lhb_rows(
     cache_name: str,
     ttl_seconds: float,
     api: str,
-    **params: str,
+    **params: Unpack[_ListingParams],
 ) -> tuple[MarketRows, bool]:
     def query() -> tuple[MarketRows, bool]:
         return fetch_lhb_rows(q, api, retries=1, **params)
@@ -421,9 +429,7 @@ class TuShareLHBAdapter:
     def get_lhb_snapshot(
         self, *, symbol: str, as_of_date: date | None = None
     ) -> dict[str, object]:
-        from research_system.adapters.vendors.tushare_dimension_router import (
-            DimensionQueries,
-        )
+        from research_system.adapters.tushare.session import DimensionQueries
 
         pro = create_tushare_client(
             self.token,

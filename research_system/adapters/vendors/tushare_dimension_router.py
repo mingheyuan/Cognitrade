@@ -22,10 +22,10 @@ from research_system.adapters.tushare.observations import (
     observation_paths,
     select_visible_rows,
 )
-from research_system.adapters.tushare.queries import QUERY_ERRORS, record_query_failure
+from research_system.adapters.tushare.session import DimensionQueries
 from research_system.adapters.vendors.provider_execution import safe_provider_error_type
 from research_system.adapters.vendors.tushare_client import create_tushare_client
-from research_system.adapters.vendors.tushare_utils import frame_records, tushare_code
+from research_system.adapters.vendors.tushare_utils import tushare_code
 from research_system.configuration import Settings
 
 from research_system.common.numbers import scaled_float, to_float
@@ -49,77 +49,6 @@ SUPPORTED_DIMENSIONS = {
     "14_moat": "moat", "15_events": "events", "17_sentiment": "sentiment",
     "18_trap": "trap", "19_contests": "contests", "similar_stocks": "similar_stocks",
 }
-
-
-class DimensionQueries:
-    cutoff_at: datetime | str | None = None
-    institutional_budget_seconds: float
-    institutional_coverage: dict[str, object]
-
-    def __init__(self, client, target: date):
-        self.client = client
-        self.target = target
-        self.deadline = monotonic() + 22
-        self._foreign_quote_cache: dict[tuple[str, str, str], tuple[date, list[dict[str, object]]]] = {}
-        self.request_timeout = getattr(client, "timeout", 15.0)
-        self.query_attempts: list[dict[str, Any]] = []
-        self.errors: list[dict[str, str]] = []
-        self.interfaces: list[str] = []
-        self.queries: list[dict[str, Any]] = []
-
-    def rows(self, api: str, *, optional=False, paginate=False, **params) -> list[dict]:
-        from .institutional_query_budget import QueryBudgetExceeded
-        result = []
-        previous = None
-        attempt = {"api": api, "status": "started", "requests_sent": 0,
-                   "pages_received": 0, "raw_count": 0}
-        self.query_attempts.append(attempt)
-        try:
-            for offset in range(0, 10000, 1000) if paginate else (0,):
-                remaining = self.deadline - monotonic()
-                if remaining <= 0:
-                    raise QueryBudgetExceeded("source budget exceeded")
-                if hasattr(type(self.client), "set_timeout"):
-                    self.client.set_timeout(min(self.request_timeout, remaining))
-                args = {**params, "limit": 1000, "offset": offset} if paginate else params
-                self.interfaces.append(api)
-                attempt["requests_sent"] += 1
-                page = frame_records(self.client.query(api, **args))
-                attempt["pages_received"] += 1
-                attempt["raw_count"] += len(page)
-                self.queries.append({
-                    "api": api, "result_count": len(page),
-                    "offset": offset if paginate else None,
-                    "query_window": {
-                        "start": parse_date_prefix_iso(params.get("start_date")),
-                        "end": parse_date_prefix_iso(params.get("end_date")),
-                    } if params.get("start_date") and params.get("end_date") else None,
-                    "period": parse_date_prefix_iso(params.get("period")) if params.get("period") else None,
-                    "publication_cutoff": self.target.isoformat(),
-                })
-                fingerprint = repr(page)
-                if page and fingerprint == previous:
-                    raise ValueError("pagination repeated page")
-                previous = fingerprint
-                result.extend(page)
-                if not paginate or len(page) < 1000:
-                    attempt["status"] = "success"
-                    return result
-            raise ValueError("pagination limit reached")
-        except QUERY_ERRORS as exc:
-            # A network timeout while there is still local budget is an
-            # interface failure. A timeout capped by this deadline is budget
-            # exhaustion, including an interrupted pagination request.
-            import requests
-            if isinstance(exc, (TimeoutError, requests.Timeout)) and monotonic() >= self.deadline:
-                attempt["cause_type"] = safe_provider_error_type(exc)
-                exc = QueryBudgetExceeded("source budget exceeded")
-            attempt["status"] = "budget_exhausted" if isinstance(exc, QueryBudgetExceeded) else "interface_failed"
-            self.errors.append({"api": api, "error_type": safe_provider_error_type(exc)})
-            if optional:
-                record_query_failure(exc)
-                return []
-            raise exc
 
 
 def collect_industry(q: DimensionQueries, ticker: str) -> dict:

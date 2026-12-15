@@ -156,10 +156,7 @@ class TuShareMarketAdapter:
         tables = self._read_tables(pro, ts_code, target, as_of_date)
         seed = self._overview_seed(symbol, ts_code, tables, latest_bar, target)
 
-        # The router imports this adapter during dimension selection.
-        from research_system.adapters.vendors.tushare_dimension_router import (
-            DimensionQueries,
-        )
+        from research_system.adapters.tushare.session import DimensionQueries
 
         q = DimensionQueries(pro, target)
         q.deadline = min(q.deadline, enrichment_deadline)

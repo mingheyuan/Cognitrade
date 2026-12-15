@@ -29,8 +29,8 @@ from research_system.adapters.tushare.queries import (
     query_rows,
     record_query_failure,
 )
+from research_system.adapters.tushare.session import DimensionQueries
 from research_system.adapters.vendors.provider_execution import SourceFailure
-from research_system.adapters.vendors.tushare_dimension_router import DimensionQueries
 from research_system.common.numbers import (
     to_float,
     to_nonnegative_float,

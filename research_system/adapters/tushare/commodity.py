@@ -238,18 +238,14 @@ def clear_commodity_price_cache() -> None:
 
 
 def _query_client(q: CommodityQuery) -> object:
-    from research_system.adapters.vendors.tushare_dimension_router import (
-        DimensionQueries,
-    )
+    from research_system.adapters.tushare.session import DimensionQueries
 
     # Public row-only providers need not expose a client.
     return q.client if isinstance(q, DimensionQueries) else getattr(q, "client", None)
 
 
 def _query_trace(q: CommodityQuery) -> _Trace:
-    from research_system.adapters.vendors.tushare_dimension_router import (
-        DimensionQueries,
-    )
+    from research_system.adapters.tushare.session import DimensionQueries
 
     if isinstance(q, DimensionQueries):
         trace = _Trace(q.interfaces, q.queries, q.errors)
@@ -262,9 +258,7 @@ def _query_trace(q: CommodityQuery) -> _Trace:
 
 
 def _replay_table(q: CommodityQuery, cached: _CachedTable) -> Rows:
-    from research_system.adapters.vendors.tushare_dimension_router import (
-        DimensionQueries,
-    )
+    from research_system.adapters.tushare.session import DimensionQueries
 
     if isinstance(q, DimensionQueries):
         q.interfaces.extend(cached.interfaces)
