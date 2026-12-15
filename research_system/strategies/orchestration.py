@@ -9,13 +9,11 @@ from threading import Event, RLock, Thread
 from typing import Any, Iterable, Literal
 
 from pydantic import ValidationError
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
 from domain_packs.finance_ashare.holding_reports import freeze_fund_holdings
 from research_system.common import hashing
-from research_system.common.numbers import first_float
-from research_system.common.timeutil import parse_optional_date
 from research_system.contracts.report_jobs import (
     ManifestReference,
     ReportDayOutcome,
@@ -23,31 +21,23 @@ from research_system.contracts.report_jobs import (
     ReportJobProgress,
     ReportJobRequest,
 )
-from research_system.contracts.report_sources import HoldingReportSource
 from research_system.market_data.report_inputs import bundle_hashes_for_symbols
-from research_system.runtime.core.artifact_board import ArtifactBoard
 from research_system.runtime.core.id_utils import generate_ulid
 from research_system.runtime.event_store import record_runtime_failure
-from research_system.schemas.artifacts import ArtifactProducer, ArtifactRecord
 from research_system.strategies.contracts import (
     JobStatus,
-    ReportSetStatus,
     StrategyDocumentV1,
     is_report_conditions,
     parse_strategy_document,
 )
 from research_system.strategies.database import StrategyDatabase
 from research_system.strategies.errors import StrategyConflict, StrategyDomainError
-from research_system.strategies.factors import (
-    extract_uzi_score,
-)
 from research_system.strategies.jobs.recovery import ChildBatch, ReportJobRecovery
 from research_system.strategies.jobs.scheduler import ReportScheduler
 from research_system.strategies.jobs.store import ReportJobStore
 from research_system.strategies.models import (
     DailyReportNode,
     DailyReportSet,
-    EvidenceObservation,
     JobAttempt,
     OrchestrationJob,
     StrategyAssignment,
@@ -71,16 +61,9 @@ from research_system.strategies.reports.canonical import (
     CanonicalAnalysisStore,
     UziSource,
     canonical_completed,
-    canonical_node,
     canonical_uzi_key,
     read_uzi_source,
     uzi_pin_hash,
-)
-from research_system.strategies.reports.canonical import (
-    can_slim_holding_uzi_source as _can_slim_holding_uzi_source,
-)
-from research_system.strategies.reports.canonical import (
-    slim_holding_uzi_source as _slim_holding_uzi_source,
 )
 from research_system.strategies.reports.effective_date import (
     report_effective_date,
@@ -88,6 +71,11 @@ from research_system.strategies.reports.effective_date import (
 )
 from research_system.strategies.reports.price_evidence import (
     frozen_reference_price_evidence,
+)
+from research_system.strategies.reports.report_sets import (
+    ReportSetStore,
+    report_failed_symbols,
+    report_pin_hash,
 )
 from research_system.strategies.repository import StrategyRepository
 from research_system.strategies.service import OwnerScope
@@ -168,6 +156,8 @@ class ReportOrchestrationService:
         self._record_batch_execution_progress = self.batches.record_batch_execution_progress
         self._lock = RLock()
         self.canonical = CanonicalAnalysisStore(self.jobs, self._uzi_source, time)
+        self.report_sets = ReportSetStore(database, self.repository, self.workspace_root, self._uzi_source)
+        self._finalize_report_set = self.report_sets.finalize_report_set
         self._heartbeat_canonical = self.canonical.heartbeat
         self._publish_canonical_results = self.canonical.publish
         self._executor = ThreadPoolExecutor(
@@ -365,7 +355,7 @@ class ReportOrchestrationService:
                 manual=manual,
                 top_n=document.report_inputs.top_n,
                 research_profile=document.report_inputs.research_profile,
-                pin_set_hash=self._pin_hash(document),
+                pin_set_hash=report_pin_hash(document),
             )
             progress = ReportJobProgress(
                 total=len(dates),
@@ -571,7 +561,7 @@ class ReportOrchestrationService:
                 fund_code=fund_code,
                 as_of_date=as_of_date,
             )
-            return {"report_sets": [self._report_payload(session, row) for row in rows]}
+            return {"report_sets": [self.report_sets.report_payload(session, row) for row in rows]}
 
     def get_report_set(self, scope: OwnerScope, report_set_id: str) -> dict[str, Any]:
         with self.database.session() as session:
@@ -583,7 +573,7 @@ class ReportOrchestrationService:
             )
             if row is None:
                 raise StrategyDomainError("daily_report_set_not_found", "未找到日报版本", status_code=404)
-            return self._report_payload(session, row, detail=True)
+            return self.report_sets.report_payload(session, row, detail=True)
 
     def run_due_schedules(self, *, now: datetime | None = None) -> list[str]:
         return self.scheduler.run_due_schedules(now, self.create_job)
@@ -790,13 +780,13 @@ class ReportOrchestrationService:
             assignment, version, document = self._assignment_contract(
                 session, scope, request.assignment_id, strategy_version_id=version_id,
             )
-            pin_hash = self._pin_hash(document)
+            pin_hash = report_pin_hash(document)
             uzi_hash = uzi_pin_hash(document)
             existing, building = find_day_reports(session, scope, assignment.fund_code, as_of, pin_hash)
             if existing is not None and not request.retry and not has_bundle_boundary and not previous_batch_id:
                 self._recompute_signal(scope, assignment.id, existing.id, strategy_version_id=version.id)
                 return DayResult(
-                    existing.id, None, self._report_failed_symbols(session, existing.id),
+                    existing.id, None, report_failed_symbols(session, existing.id),
                     existing.status, existing.coverage,
                 )
             if has_bundle_boundary and building is not None:
@@ -817,15 +807,15 @@ class ReportOrchestrationService:
         else:
             fund = fund_from_run(day, bundle_id, self.run_service, self._run_artifacts, freeze_fund_holdings)
         if fund is None:
-            blocked_id = self._create_blocked_report(
+            blocked_id = self.report_sets.create_blocked_report(
                 scope, assignment=assignment, version=version, as_of=as_of,
                 reason="point_in_time_fund_report_unavailable", pin_hash=pin_hash,
                 effective_date_policy=request.effective_date_policy,
             )
             return self._blocked_day(day, blocked_id)
-        report_id = self.batches.open_day(day, fund, self._begin_report_set)
+        report_id = self.batches.open_day(day, fund, self.report_sets.begin_report_set)
         if not fund.verified:
-            self._finalize_blocked_existing(report_id, reason="point_in_time_unverified")
+            self.report_sets.mark_blocked(report_id, reason="point_in_time_unverified")
             return self._blocked_day(day, report_id)
         self.batches.record_inflight_batch(job_id, as_of, report_id, None)
         symbols = [row["symbol"] for row in fund.frozen["holdings"] if row["supported"]]
@@ -907,373 +897,6 @@ class ReportOrchestrationService:
         self._recompute_signal(day.scope, day.assignment.id, prepared.report_set_id, strategy_version_id=day.version.id)
         return failed_symbols
 
-    def _begin_report_set(
-        self,
-        scope: OwnerScope,
-        *,
-        assignment: StrategyAssignment,
-        version: StrategyVersion,
-        as_of: date,
-        pin_hash: str,
-        source_run_id: str | None,
-        source_artifact_id: str | None,
-        fund_payload: dict[str, Any],
-        top_n: int,
-        initial_gaps: list[str],
-        effective_date_policy: str,
-    ) -> str:
-        with self.database.session() as session:
-            latest_revision = int(
-                session.scalar(
-                    select(func.max(DailyReportSet.revision)).where(
-                        DailyReportSet.tenant_id == scope.tenant_id,
-                        DailyReportSet.user_id == scope.user_id,
-                        DailyReportSet.fund_code == assignment.fund_code,
-                        DailyReportSet.as_of_date == as_of,
-                        DailyReportSet.pin_set_hash == pin_hash,
-                    )
-                )
-                or 0
-            )
-            revision = latest_revision + 1
-            report_set = DailyReportSet(
-                tenant_id=scope.tenant_id,
-                user_id=scope.user_id,
-                assignment_id=assignment.id,
-                fund_code=assignment.fund_code,
-                fund_name=assignment.fund_name or str(fund_payload.get("fund_name") or "") or None,
-                as_of_date=as_of,
-                effective_date=self._report_effective_date(
-                    assignment=assignment,
-                    version=version,
-                    as_of=as_of,
-                    revision=revision,
-                    effective_date_policy=effective_date_policy,
-                ),
-                pin_set_hash=pin_hash,
-                revision=revision,
-                status=ReportSetStatus.BUILDING.value,
-                max_top_n=top_n,
-                source_run_id=source_run_id,
-                source_artifact_id=source_artifact_id,
-                data_gaps_json=list(initial_gaps),
-            )
-            session.add(report_set)
-            session.flush()
-            session.add(
-                DailyReportNode(
-                    tenant_id=scope.tenant_id,
-                    user_id=scope.user_id,
-                    report_set_id=report_set.id,
-                    node_type="fund_report",
-                    subject_code=assignment.fund_code,
-                    subject_name=report_set.fund_name,
-                    canonical_key=f"fund:{assignment.fund_code}:{as_of.isoformat()}:{pin_hash}",
-                    status="completed" if not initial_gaps else "blocked",
-                    run_id=source_run_id,
-                    artifact_id=source_artifact_id,
-                    input_hash=hashing.content_hash({
-                        "source_artifact_id": source_artifact_id, "as_of": as_of.isoformat(),
-                        "fund_bundle_hash": fund_payload.get("fund_bundle_manifest_hash"),
-                    }),
-                    content_hash=hashing.content_hash(fund_payload),
-                    confidence=1.0 if not initial_gaps else 0.0,
-                    data_gaps_json=list(initial_gaps),
-                    source_json=HoldingReportSource.model_validate(fund_payload).to_db(),
-                )
-            )
-            self._record_evidence(session, assignment.fund_code, source_artifact_id, fund_payload)
-            return report_set.id
-
-    def _create_blocked_report(
-        self,
-        scope: OwnerScope,
-        *,
-        assignment: StrategyAssignment,
-        version: StrategyVersion,
-        as_of: date,
-        reason: str,
-        pin_hash: str,
-        effective_date_policy: str,
-    ) -> str:
-        report_set_id = self._begin_report_set(
-            scope,
-            assignment=assignment,
-            version=version,
-            as_of=as_of,
-            pin_hash=pin_hash,
-            source_run_id="unavailable",
-            source_artifact_id=None,
-            fund_payload={
-                "fund_code": assignment.fund_code,
-                "fund_name": assignment.fund_name,
-                "report_allowed": False,
-                "critical_count": 1,
-                "point_in_time_verified": False,
-            },
-            top_n=int(parse_strategy_document(version.document_json).report_inputs.top_n),
-            initial_gaps=[reason, "point_in_time_unverified"],
-            effective_date_policy=effective_date_policy,
-        )
-        self._finalize_blocked_existing(report_set_id, reason=reason)
-        return report_set_id
-
-    def _finalize_blocked_existing(self, report_set_id: str, *, reason: str) -> None:
-        with self.database.session() as session:
-            report_set = session.get(DailyReportSet, report_set_id)
-            if report_set is None:
-                return
-            report_set.status = ReportSetStatus.BLOCKED.value
-            report_set.coverage = 0.0
-            report_set.count_coverage = 0.0
-            report_set.weight_coverage = 0.0
-            report_set.data_gaps_json = list(
-                dict.fromkeys([*(report_set.data_gaps_json or []), reason])
-            )
-            report_set.source_hash = hashing.content_hash(
-                {"report_set_id": report_set.id, "reason": reason, "revision": report_set.revision}
-            )
-            report_set.finalized_at = datetime.now(UTC)
-
-    def _finalize_report_set(
-        self,
-        scope: OwnerScope,
-        *,
-        report_set_id: str,
-        batch: Mapping[str, Any],
-        frozen: dict[str, Any],
-        pin_hash: str,
-        as_of: date,
-        manifest_hashes: dict[str, str] | None = None,
-        report_manifest: dict[str, Any] | None = None,
-    ) -> list[str]:
-        failed_symbols: list[str] = []
-        with self.database.session() as session:
-            report_set = session.scalar(
-                select(DailyReportSet)
-                .where(DailyReportSet.id == report_set_id)
-                .with_for_update()
-            )
-            if report_set is None:
-                raise StrategyDomainError("daily_report_set_not_found", "日报构建记录丢失", status_code=500)
-            if report_set.status != ReportSetStatus.BUILDING.value:
-                return self._report_failed_symbols(session, report_set.id)
-            previous_by_key: dict[str, DailyReportNode] = {}
-            for item in batch.get("holdings") or []:
-                symbol = str(item.get("symbol") or "")
-                canonical = self._canonical_uzi_key(
-                    symbol,
-                    as_of,
-                    pin_hash,
-                    (manifest_hashes or {}).get(symbol, "legacy-unverified"),
-                )
-                previous = canonical_node(session, scope, canonical)
-                if previous is not None:
-                    previous_by_key[canonical] = previous
-                source, artifact_id, content_hash, confidence, gaps = self._uzi_source(
-                    scope,
-                    item,
-                    previous=previous,
-                    report_manifest=report_manifest,
-                )
-                context_link = self._create_holding_context_link(
-                    scope,
-                    report_set=report_set,
-                    item=item,
-                    canonical_key=canonical,
-                    canonical_artifact_id=artifact_id,
-                    canonical_content_hash=content_hash,
-                    source=source,
-                    confidence=confidence,
-                    gaps=gaps,
-                )
-                status = "completed" if item.get("report_available") and extract_uzi_score(source) is not None else str(item.get("status") or "failed")
-                if status != "completed" and bool(item.get("supported")):
-                    failed_symbols.append(symbol)
-                persisted_source = (
-                    _slim_holding_uzi_source(source)
-                    if _can_slim_holding_uzi_source(status, source)
-                    else source
-                )
-                session.add(
-                    DailyReportNode(
-                        tenant_id=scope.tenant_id,
-                        user_id=scope.user_id,
-                        report_set_id=report_set.id,
-                        node_type="holding_uzi",
-                        subject_code=symbol,
-                        subject_name=str(item.get("name") or symbol),
-                        rank=_integer(item.get("rank")),
-                        disclosed_weight_pct=first_float(item.get("fund_weight_pct")),
-                        effective_weight_pct=first_float(
-                            item.get("fund_weight_pct"),
-                            item.get("target_security_weight_pct"),
-                        ),
-                        canonical_key=canonical,
-                        status=status,
-                        run_id=str(item.get("child_run_id") or "") or None,
-                        artifact_id=context_link.artifact_id,
-                        input_hash=hashing.content_hash(
-                            {
-                                "symbol": symbol,
-                                "as_of": as_of.isoformat(),
-                                "uzi_pin_set_hash": pin_hash,
-                            }
-                        ),
-                        content_hash=content_hash,
-                        confidence=confidence,
-                        data_gaps_json=gaps,
-                        source_json=HoldingReportSource.model_validate({
-                            **persisted_source,
-                            "supported": bool(item.get("supported")),
-                            "canonical_reused": bool(item.get("canonical_reused")),
-                            "canonical_artifact_id": artifact_id,
-                            "canonical_content_hash": content_hash,
-                            "context_link_artifact_id": context_link.artifact_id,
-                        }).to_db(),
-                    )
-                )
-            session.flush()
-            nodes = self.repository.list_report_nodes(session, report_set.id)
-            holdings = [node for node in nodes if node.node_type == "holding_uzi"]
-            completed = [node for node in holdings if node.status == "completed"]
-            count_coverage = len(completed) / max(1, report_set.max_top_n)
-            known_weights = [node.effective_weight_pct for node in holdings]
-            if known_weights and all(value is not None and value >= 0 for value in known_weights):
-                total_weight = sum(float(value or 0.0) for value in known_weights)
-                completed_weight = sum(
-                    float(node.effective_weight_pct or 0.0) for node in completed
-                )
-                weight_coverage = completed_weight / total_weight if total_weight > 0 else None
-            else:
-                weight_coverage = None
-            coverage = min(count_coverage, weight_coverage) if weight_coverage is not None else count_coverage
-            gaps = list(dict.fromkeys([*(report_set.data_gaps_json or []), *(batch.get("data_gap") or [])]))
-            if failed_symbols:
-                gaps.append("holding_uzi_incomplete")
-            report_set.count_coverage = min(1.0, count_coverage)
-            report_set.weight_coverage = min(1.0, weight_coverage) if weight_coverage is not None else None
-            report_set.coverage = min(1.0, coverage)
-            report_set.data_gaps_json = list(dict.fromkeys(gaps))
-            report_set.status = (
-                ReportSetStatus.FINAL.value
-                if not failed_symbols and not gaps
-                else ReportSetStatus.FINAL_PARTIAL.value
-            )
-            report_set.source_hash = hashing.content_hash(
-                {
-                    "fund_artifact": report_set.source_artifact_id,
-                    "batch_id": batch.get("batch_id"),
-                    "nodes": [
-                        {"id": node.id, "content_hash": node.content_hash, "status": node.status}
-                        for node in nodes
-                    ],
-                    "revision": report_set.revision,
-                }
-            )
-            report_set.finalized_at = datetime.now(UTC)
-        return sorted(set(failed_symbols))
-
-    def _create_holding_context_link(
-        self,
-        scope: OwnerScope,
-        *,
-        report_set: DailyReportSet,
-        item: dict[str, Any],
-        canonical_key: str,
-        canonical_artifact_id: str | None,
-        canonical_content_hash: str | None,
-        source: dict[str, Any],
-        confidence: float,
-        gaps: list[str],
-    ) -> ArtifactRecord:
-        symbol = str(item.get("symbol") or "")
-        board = ArtifactBoard(
-            self.workspace_root
-            / "strategy_reports"
-            / report_set.id
-            / "artifact_board.jsonl"
-        )
-        source_refs: list[dict[str, Any]] = []
-        if canonical_artifact_id:
-            source_refs.append(
-                {
-                    "type": "artifact",
-                    "id": canonical_artifact_id,
-                    "content_hash": canonical_content_hash,
-                }
-            )
-        canonical_run_id = str(item.get("child_run_id") or source.get("canonical_run_id") or "")
-        if canonical_run_id:
-            source_refs.append({"type": "run", "locator": canonical_run_id})
-        if report_set.source_artifact_id:
-            source_refs.append(
-                {
-                    "type": "artifact",
-                    "id": report_set.source_artifact_id,
-                    "locator": str(report_set.source_run_id or ""),
-                }
-            )
-        return board.add(
-            ArtifactRecord(
-                artifact_type="fund_holding_stock_report_link",
-                schema_version="1",
-                run_id=report_set.id,
-                thread_id=f"daily-report:{report_set.id}",
-                request_id=report_set.id,
-                user_id=scope.user_id,
-                tenant_id=scope.tenant_id,
-                producer=ArtifactProducer(
-                    executor="strategy_report_orchestrator",
-                    capability="finance.strategy.daily_report.link_holding_uzi",
-                    node_id=f"holding-link-{symbol}",
-                    domain_id="finance_ashare",
-                ),
-                content={
-                    "report_set_id": report_set.id,
-                    "report_revision": report_set.revision,
-                    "fund_code": report_set.fund_code,
-                    "fund_name": report_set.fund_name,
-                    "as_of_date": report_set.as_of_date.isoformat(),
-                    "symbol": symbol,
-                    "name": item.get("name"),
-                    "rank": item.get("rank"),
-                    "disclosed_weight_pct": item.get("fund_weight_pct"),
-                    "effective_weight_pct": item.get(
-                        "fund_weight_pct",
-                        item.get("target_security_weight_pct"),
-                    ),
-                    "canonical_key": canonical_key,
-                    "canonical_run_id": canonical_run_id or None,
-                    "canonical_artifact_id": canonical_artifact_id,
-                    "canonical_content_hash": canonical_content_hash,
-                },
-                source_refs=source_refs,
-                confidence=max(0.0, min(1.0, float(confidence))),
-                risk_flags=list(gaps),
-                metadata={"immutable": True, "canonical_reused": bool(item.get("canonical_reused"))},
-            )
-        )
-
-    @staticmethod
-    def _report_failed_symbols(session, report_set_id: str) -> list[str]:
-        nodes = list(
-            session.scalars(
-                select(DailyReportNode).where(
-                    DailyReportNode.report_set_id == report_set_id,
-                    DailyReportNode.node_type == "holding_uzi",
-                    DailyReportNode.status != "completed",
-                )
-            )
-        )
-        return sorted(
-            {
-                node.subject_code
-                for node in nodes
-                if HoldingReportSource.from_db(node.source_json).supported
-            }
-        )
-
     def _uzi_source(
         self, scope: OwnerScope, item: Mapping[str, Any], *, previous: DailyReportNode | None,
         report_manifest: dict[str, Any] | None = None,
@@ -1311,41 +934,6 @@ class ReportOrchestrationService:
             **runtime_scope(scope),
         )
         return [dict(row) for row in payload.get("artifacts") or [] if isinstance(row, dict)]
-
-    @staticmethod
-    def _record_evidence(
-        session,
-        fund_code: str,
-        artifact_id: str | None,
-        fund_payload: dict[str, Any],
-    ) -> None:
-        availability = dict(fund_payload.get("availability") or {})
-        first_seen = _datetime(availability.get("first_seen_at")) or datetime.now(UTC)
-        retrieved = _datetime(availability.get("retrieved_at")) or first_seen
-        published = _datetime(availability.get("published_at"))
-        content_hash = hashing.content_hash(fund_payload)
-        source = f"fund_snapshot:{artifact_id or content_hash}"
-        existing = session.scalar(
-            select(EvidenceObservation).where(
-                EvidenceObservation.source == source,
-                EvidenceObservation.content_hash == content_hash,
-            )
-        )
-        if existing is None:
-            session.add(
-                EvidenceObservation(
-                    subject_type="fund",
-                    subject_code=fund_code,
-                    source=source,
-                    event_date=parse_optional_date(fund_payload.get("as_of")),
-                    published_at=published,
-                    first_seen_at=first_seen,
-                    retrieved_at=retrieved,
-                    content_hash=content_hash,
-                    artifact_id=artifact_id,
-                    metadata_json={"point_in_time_verified": fund_payload.get("point_in_time_verified")},
-                )
-            )
 
     def _recompute_signal(
         self,
@@ -1419,86 +1007,12 @@ class ReportOrchestrationService:
             )
         return assignment, version, parse_strategy_document(version.document_json)
 
-    def _report_payload(self, session, row: DailyReportSet, *, detail: bool = False) -> dict[str, Any]:
-        payload = {
-            "id": row.id,
-            "assignment_id": row.assignment_id,
-            "fund_code": row.fund_code,
-            "fund_name": row.fund_name,
-            "as_of_date": row.as_of_date,
-            "effective_date": row.effective_date,
-            "pin_set_hash": row.pin_set_hash,
-            "revision": row.revision,
-            "status": row.status,
-            "max_top_n": row.max_top_n,
-            "count_coverage": row.count_coverage,
-            "weight_coverage": row.weight_coverage,
-            "coverage": row.coverage,
-            "source_hash": row.source_hash,
-            "source_run_id": row.source_run_id,
-            "source_artifact_id": row.source_artifact_id,
-            "data_gaps": row.data_gaps_json,
-            "finalized_at": row.finalized_at,
-            "created_at": row.created_at,
-        }
-        if detail:
-            payload["nodes"] = [
-                self._node_payload(node)
-                for node in self.repository.list_report_nodes(session, row.id)
-            ]
-        return payload
-
-    @staticmethod
-    def _node_payload(row: DailyReportNode) -> dict[str, Any]:
-        return {
-            "id": row.id,
-            "node_type": row.node_type,
-            "subject_code": row.subject_code,
-            "subject_name": row.subject_name,
-            "rank": row.rank,
-            "disclosed_weight_pct": row.disclosed_weight_pct,
-            "effective_weight_pct": row.effective_weight_pct,
-            "canonical_key": row.canonical_key,
-            "status": row.status,
-            "run_id": row.run_id,
-            "artifact_id": row.artifact_id,
-            "content_hash": row.content_hash,
-            "confidence": row.confidence,
-            "data_gaps": row.data_gaps_json,
-            "source": HoldingReportSource.from_db(row.source_json).public_payload(),
-        }
-
     def _recover_stale_leases(self, *, startup: bool = False) -> None:
         for job_id, attempt_id in self.recovery.requeue_interrupted_jobs(startup=startup):
             self._submit(job_id, attempt_id)
 
     def _schedule_loop(self) -> None:
         self.scheduler.run_loop(self._recover_stale_leases, self.run_due_schedules)
-
-    @staticmethod
-    def _pin_hash(document: StrategyDocumentV1) -> str:
-        return hashing.content_hash(
-            {
-                "pins": document.pins.model_dump(mode="json"),
-                "research_profile": document.report_inputs.research_profile,
-                "top_n": document.report_inputs.top_n,
-            }
-        )
-
-
-def _integer(value: Any) -> int | None:
-    number = first_float(value)
-    return int(number) if number is not None else None
-
-
-def _datetime(value: Any) -> datetime | None:
-    if not value:
-        return None
-    try:
-        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
 
 
 __all__ = ["ReportOrchestrationService"]
