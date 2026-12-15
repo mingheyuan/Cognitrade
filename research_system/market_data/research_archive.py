@@ -10,21 +10,21 @@ import hashlib
 import json
 import os
 import re
-from collections.abc import Callable, Iterator
-from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta, timezone
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from dataclasses import dataclass, field, replace
+from datetime import UTC, date, datetime, timedelta
 from io import BytesIO
 from itertools import zip_longest
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Lock
 from time import monotonic
-from typing import Any
+from typing import Any, Protocol, cast
 from urllib.parse import urljoin, urlparse
 from zoneinfo import ZoneInfo
 
 import requests
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Tag
 from pypdf import PdfReader
 from pypdf.errors import PyPdfError
 
@@ -100,8 +100,9 @@ class ArchiveEvidenceError(ValueError):
 class _ArchiveBodyUnusable(ArchiveEvidenceError):
     """Only bounded statistics and fixed reasons; never retain the response/body."""
 
-    def __init__(self, *, response, content, text, extraction, reasons):
+    def __init__(self, *, response: object, content: bytes, text: str, extraction: Mapping[str, Any], reasons: list[str]) -> None:
         super().__init__("archive_body_unusable", "未取得可引用原文正文")
+        # External HTTP clients can omit response headers or a numeric status.
         declared = str((getattr(response, "headers", None) or {}).get("Content-Type") or "")
         declared = declared.split(";", 1)[0].strip().lower()
         content_type = {
@@ -176,11 +177,11 @@ def research_publication_projection(evidence) -> dict[str, Any]:
         return {}
     observed = evidence.observed_at
     if observed.tzinfo is None:
-        observed = observed.replace(tzinfo=timezone.utc)
+        observed = observed.replace(tzinfo=UTC)
     return {
         "published_at": None,
         "publisher_published_at": None,
-        "visible_by": observed.astimezone(timezone.utc).isoformat(),
+        "visible_by": observed.astimezone(UTC).isoformat(),
         "publication_time_basis": "observed_upper_bound",
         "publication_time_note": "首次发布日期未知；visible_by 仅表示本系统实际观察到正文的时间，不得当作发布日或更早可见证明。",
     }
@@ -248,7 +249,7 @@ class ResearchDocumentStore:
         os.replace(temporary_path, path)
 
 
-def _html_document_body(soup: BeautifulSoup, url: str):
+def _html_document_body(soup: BeautifulSoup, url: str) -> tuple[Tag | None, str]:
     """Select one document, shared by text and attachment extraction.
 
     Publisher-specific markup is scoped to its verified host, not a general
@@ -344,6 +345,192 @@ class _DocumentSearch:
 
 
 
+@dataclass(frozen=True)
+class _CachedAttachment:
+    published: datetime
+    modified_at: str | None
+    digest: str
+    content_ref: Path
+    text_binding: dict[str, object]
+    full_text: str
+
+    @classmethod
+    def parse_index(cls, cached: Mapping[str, object], cutoff_at: datetime) -> _CachedAttachment | None:
+        pub_raw = str(cached.get("publisher_published_at") or "").strip()
+        if not pub_raw:
+            return None
+        try:
+            published = datetime.fromisoformat(pub_raw)
+            if published.tzinfo is None:
+                published = published.replace(tzinfo=UTC)
+            if published > cutoff_at:
+                return None
+            mod_raw = str(cached.get("publisher_modified_at") or "").strip()
+            if mod_raw:
+                modified = datetime.fromisoformat(mod_raw)
+                if modified.tzinfo is None:
+                    modified = modified.replace(tzinfo=UTC)
+                if modified > cutoff_at:
+                    return None
+        except ValueError as exc:
+            # A malformed index timestamp cannot establish historical availability.
+            record_runtime_failure("archive.cached_time", exc)
+            return None
+        digest = str(cached.get("content_hash") or "").strip()
+        content_ref = Path(str(cached.get("content_ref") or ""))
+        if _verified_cache_bytes(content_ref, digest) is None:
+            return None
+        text_binding = cached.get("text_extraction")
+        if not isinstance(text_binding, dict):
+            return None
+        text_ref = Path(str(text_binding.get("text_content_ref") or ""))
+        text_hash = str(text_binding.get("text_content_hash") or "")
+        body = _verified_cache_bytes(text_ref, text_hash)
+        if body is None:
+            return None
+        try:
+            full_text = body.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            # Reuse requires a readable extraction, even when its digest matches.
+            record_runtime_failure("archive.cached_text", exc)
+            return None
+        return cls(published, mod_raw or None, digest, content_ref, text_binding, full_text)
+
+
+def _verified_cache_bytes(path: Path, digest: str) -> bytes | None:
+    if not digest or not path.is_file():
+        return None
+    try:
+        body = path.read_bytes()
+    except OSError as exc:
+        # A file can disappear after its index was read; normal acquisition still applies.
+        record_runtime_failure("archive.cached_file", exc)
+        return None
+    return body if hashlib.sha256(body).hexdigest() == digest else None
+
+
+
+class _DocumentResponse(Protocol):
+    status_code: int
+    def raise_for_status(self) -> None: ...
+    def iter_content(self, chunk_size: int) -> Iterable[bytes]: ...
+    def close(self) -> None: ...
+
+
+def _read_response(response: _DocumentResponse, cancellation: Cancellation | None, deadline: float) -> bytes:
+    chunks: list[bytes] = []
+    size = 0
+    try:
+        response.raise_for_status()
+        if 300 <= response.status_code < 400:
+            raise ArchiveEvidenceError("archive_redirect_unverified", "原文重定向目标尚未核验")
+        for chunk in response.iter_content(chunk_size=65536):
+            if (cancellation is not None and cancellation.is_set()) or monotonic() >= deadline:
+                raise ArchiveEvidenceError("archive_cancelled_or_deadline", "原文采集已取消或达到时限")
+            size += len(chunk)
+            if size > _MAX_BYTES:
+                raise ArchiveEvidenceError("archive_document_too_large", "原文超过归档大小限制")
+            chunks.append(chunk)
+    finally:
+        response.close()
+    return b"".join(chunks)
+
+
+@dataclass(frozen=True)
+class _DocumentBody:
+    candidate: ArchiveCandidate
+    text: str
+    extraction: dict[str, object]
+    suffix: str
+    mime: str
+    published: datetime | None
+    modified: datetime | None
+    document_id: str | None
+    version_proven: bool
+    proof_basis: str
+
+    @classmethod
+    def from_pdf(
+        cls, content: bytes, candidate: ArchiveCandidate, cancellation: Cancellation | None, deadline: float
+    ) -> _DocumentBody:
+        try:
+            reader = PdfReader(BytesIO(content), strict=False)
+            text, extraction = extract_pdf_text(reader, cancellation=cancellation, deadline=deadline)
+        except ResearchTextError as exc:
+            raise ArchiveEvidenceError(exc.code, exc.code) from None
+        except (PyPdfError, OSError, ValueError, KeyError, IndexError, RecursionError):
+            raise ArchiveEvidenceError("archive_text_extraction_failed", "archive_text_extraction_failed") from None
+        version_proven = bool(
+            candidate.immutable_attachment and candidate.publisher_document_id
+            and candidate.listing_url and candidate.listing_hash and candidate.published_at is not None
+        )
+        return cls(
+            candidate, text, extraction, "pdf", "application/pdf", candidate.published_at, None,
+            candidate.publisher_document_id, version_proven,
+            candidate.attachment_proof_basis or "publisher_document_id_and_dated_attachment",
+        )
+
+    @classmethod
+    def from_html(cls, content: bytes, candidate: ArchiveCandidate, cutoff_at: datetime) -> _DocumentBody:
+        soup = BeautifulSoup(content, "html.parser")
+        main, selector = _html_document_body(soup, candidate.url)
+        if main is not None and main.name != "article":
+            links = main.find_all("a", href=True)
+            if len(links) > 8:
+                body_length = len(main.get_text(" ", strip=True))
+                linked_length = sum(len(a.get_text(" ", strip=True)) for a in links)
+                if linked_length > max(1, body_length) * 0.55:
+                    raise ArchiveEvidenceError("archive_listing_not_document", "列表/导航页不能充当报告原文")
+        meta = {
+            str(row.get("name") or row.get("property") or "").lower(): str(row.get("content") or "")
+            for row in soup.find_all("meta")
+        }
+        published = _metadata_time(meta, (
+            "article:published_time", "pubdate", "publishdate", "publication_date", "firstpublishedtime",
+        )) or candidate.published_at
+        modified = _metadata_time(meta, (
+            "article:modified_time", "lastmodifiedtime", "last-modified", "modified_date",
+        ))
+        document_id = meta.get("articleid") or meta.get("contentid") or meta.get("documentid") or candidate.publisher_document_id
+        text = main.get_text(" ", strip=True) if main else ""
+        extraction: dict[str, object] = {"extractor": "beautifulsoup", "page_count": None, "pages_processed": None,
+                      "pages_without_text": [], "html_body_selector": selector}
+        title = soup.title.get_text(strip=True) if soup.title else ""
+        if not candidate.title and title:
+            candidate = replace(candidate, title=title)
+        # A date on a current URL alone does not identify the historical version.
+        version_proven = bool(document_id and published and modified and modified <= cutoff_at)
+        return cls(candidate, text, extraction, "html", "text/html", published, modified,
+                   document_id, version_proven, "publisher_document_id_and_declared_version_time")
+
+    def require_usable_body(self, response: _DocumentResponse, content: bytes) -> None:
+        reasons = ["text_too_short"] if len(self.text.strip()) < 80 else []
+        prefix = self.text[:500].lower()
+        reasons.extend(
+            reason for marker, reason in (
+                ("access denied", "access_denied"), ("captcha", "captcha"),
+                ("just a moment", "challenge"),
+            ) if marker in prefix
+        )
+        if reasons:
+            raise _ArchiveBodyUnusable(response=response, content=content, text=self.text,
+                                       extraction=self.extraction, reasons=reasons)
+
+    def publication(self, observed: datetime, cutoff_at: datetime) -> tuple[datetime, dict[str, object]]:
+        if self.published is not None:
+            return self.published, {}
+        if observed > cutoff_at:
+            raise ArchiveEvidenceError("archive_publication_unknown", "无法核验原文首次发布时间")
+        # The non-null storage column records the upper bound while projections
+        # disclose that the actual publisher release is unknown.
+        return observed, {
+            "publication_time_basis": "observed_upper_bound",
+            "publisher_published_at": None,
+            "visible_by": observed.isoformat(),
+        }
+
+
+
 class ResearchArchiveCollector:
     """Bounded public-source collector; transport/search are injectable in tests."""
 
@@ -359,7 +546,7 @@ class ResearchArchiveCollector:
         self.store = store
         self.http = http or requests.Session()
         self.search = search
-        self.clock = clock or (lambda: datetime.now(timezone.utc))
+        self.clock = clock or (lambda: datetime.now(UTC))
         self._cninfo_org_ids: dict[str, str] | None = None
         self.browser_adapter = browser_adapter
         self._official_search_lock = Lock()
@@ -537,67 +724,20 @@ class ResearchArchiveCollector:
         subject_terms: tuple[str, ...],
     ) -> EvidenceInput | None:
         cached = self.store.lookup_immutable_url(candidate.url)
-        if not isinstance(cached, dict):
-            return None
         if (
-            candidate.immutable_attachment is not True
+            cached is None
+            or candidate.immutable_attachment is not True
             or cached.get("immutable_attachment") is not True
             or cached.get("mime_type") != "application/pdf"
-            or cached.get("publication_time_basis") == "observed_upper_bound"
             or cached.get("version_proven") is not True
         ):
             return None
-        pub_raw = str(cached.get("publisher_published_at") or "").strip()
-        if not pub_raw:
+        entry = _CachedAttachment.parse_index(cached, cutoff_at)
+        if entry is None:
             return None
-        try:
-            published = datetime.fromisoformat(pub_raw)
-        except ValueError:
-            return None
-        if published.tzinfo is None:
-            published = published.replace(tzinfo=timezone.utc)
-        if published > cutoff_at:
-            return None
-        mod_raw = str(cached.get("publisher_modified_at") or "").strip()
-        if mod_raw:
-            try:
-                modified = datetime.fromisoformat(mod_raw)
-            except ValueError:
-                return None
-            if modified.tzinfo is None:
-                modified = modified.replace(tzinfo=timezone.utc)
-            if modified > cutoff_at:
-                return None
-        digest = str(cached.get("content_hash") or "").strip()
-        content_ref = Path(str(cached.get("content_ref") or ""))
-        if not digest or not content_ref.is_file():
-            return None
-        try:
-            if hashlib.sha256(content_ref.read_bytes()).hexdigest() != digest:
-                return None
-        except OSError:
-            return None
-        text_binding = cached.get("text_extraction")
-        if not isinstance(text_binding, dict):
-            return None
-        text_ref = Path(str(text_binding.get("text_content_ref") or ""))
-        expected_text_hash = str(text_binding.get("text_content_hash") or "")
-        if not expected_text_hash or not text_ref.is_file():
-            return None
-        try:
-            text_bytes = text_ref.read_bytes()
-            if hashlib.sha256(text_bytes).hexdigest() != expected_text_hash:
-                return None
-            full_text = text_bytes.decode("utf-8")
-        except (OSError, UnicodeDecodeError):
-            return None
-        reuse_candidate = (
-            candidate
-            if candidate.title
-            else ArchiveCandidate(**{**candidate.__dict__, "title": str(cached.get("title") or "")})
-        )
+        reuse_candidate = candidate if candidate.title else replace(candidate, title=str(cached.get("title") or ""))
         relevance = research_relevance_basis(
-            full_text,
+            entry.full_text,
             reuse_candidate,
             dimension=dimension,
             symbol=symbol,
@@ -612,17 +752,17 @@ class ResearchArchiveCollector:
             source_url=candidate.url,
             source_kind="research_document",
             title=reuse_candidate.title[:512] or document_id,
-            mime_type=str(cached.get("mime_type") or "application/pdf"),
-            content_hash=digest,
-            content_ref=str(content_ref),
+            mime_type="application/pdf",
+            content_hash=entry.digest,
+            content_ref=str(entry.content_ref),
             inline_content=str(cached.get("inline_content") or ""),
-            published_at=published,
+            published_at=entry.published,
             observed_at=observed,
             grade=EvidenceGrade.B if reconstruction else EvidenceGrade.A,
             immutable_proof=True,
             metadata={
                 "archive_version": ARCHIVE_VERSION,
-                "text_extraction": dict(text_binding),
+                "text_extraction": dict(entry.text_binding),
                 "dimension": dimension,
                 "evidence_mode": "public_archive_reconstruction"
                 if reconstruction
@@ -631,8 +771,8 @@ class ResearchArchiveCollector:
                 "publisher_document_id": document_id,
                 "listing_url": cached.get("listing_url") or candidate.listing_url,
                 "listing_hash": cached.get("listing_hash") or candidate.listing_hash,
-                "publisher_modified_at": mod_raw or None,
-                "publisher_published_at": published.isoformat(),
+                "publisher_modified_at": entry.modified_at,
+                "publisher_published_at": entry.published.isoformat(),
                 "pre_download_reused": True,
                 "field_paths": ["$research"],
                 "purpose": "research_context",
@@ -650,10 +790,10 @@ class ResearchArchiveCollector:
         symbol: str = "",
         subject: str = "",
         subject_terms: tuple[str, ...] = (),
-        cancellation=None,
+        cancellation: Cancellation | None = None,
         deadline: float | None = None,
     ) -> EvidenceInput:
-        observed = self.clock().astimezone(timezone.utc)
+        observed = self.clock().astimezone(UTC)
         check_research_url(candidate.url, dimension)
         _check_document_url(candidate.url)
         reused = self._try_reuse_immutable_url(
@@ -671,194 +811,68 @@ class ResearchArchiveCollector:
         response = self.http.get(
             candidate.url, timeout=(10, 25), stream=True, allow_redirects=False
         )
-        chunks, size = [], 0
-        try:
-            response.raise_for_status()
-            if 300 <= response.status_code < 400:
-                raise ArchiveEvidenceError(
-                    "archive_redirect_unverified", "原文重定向目标尚未核验"
-                )
-            for chunk in response.iter_content(chunk_size=65536):
-                if (
-                    cancellation is not None and cancellation.is_set()
-                ) or monotonic() >= deadline:
-                    raise ArchiveEvidenceError(
-                        "archive_cancelled_or_deadline", "原文采集已取消或达到时限"
-                    )
-                size += len(chunk)
-                if size > _MAX_BYTES:
-                    raise ArchiveEvidenceError(
-                        "archive_document_too_large", "原文超过归档大小限制"
-                    )
-                chunks.append(chunk)
-        finally:
-            response.close()
-        content = b"".join(chunks)
-        # Visibility is proven only once the complete response was observed,
-        # not when a request that might cross the cutoff was started.
-        observed = self.clock().astimezone(timezone.utc)
-        published = candidate.published_at
-        document_id = candidate.publisher_document_id
-        modified = None
-        if content.startswith(b"%PDF"):
-            try:
-                reader = PdfReader(BytesIO(content), strict=False)
-                text, extraction = extract_pdf_text(reader, cancellation=cancellation, deadline=deadline)
-            except ResearchTextError as exc:
-                raise ArchiveEvidenceError(exc.code, exc.code) from None
-            except (PyPdfError, OSError, ValueError, KeyError, IndexError, RecursionError):
-                raise ArchiveEvidenceError("archive_text_extraction_failed", "archive_text_extraction_failed") from None
-            suffix, mime = "pdf", "application/pdf"
-            version_proven = bool(
-                candidate.immutable_attachment
-                and document_id
-                and candidate.listing_url
-                and candidate.listing_hash
-                and published is not None
-            )
-            proof_basis = candidate.attachment_proof_basis or "publisher_document_id_and_dated_attachment"
-        else:
-            soup = BeautifulSoup(content, "html.parser")
-            main, body_selector = _html_document_body(soup, candidate.url)
-            if main is not None and main.name != "article" and len(main.find_all("a", href=True)) > 8:
-                body_length = len(main.get_text(" ", strip=True))
-                linked_length = sum(
-                    len(a.get_text(" ", strip=True))
-                    for a in main.find_all("a", href=True)
-                )
-                if linked_length > max(1, body_length) * 0.55:
-                    raise ArchiveEvidenceError(
-                        "archive_listing_not_document", "列表/导航页不能充当报告原文"
-                    )
-            meta = {
-                str(row.get("name") or row.get("property") or "").lower(): str(
-                    row.get("content") or ""
-                )
-                for row in soup.find_all("meta")
-            }
-            published = (
-                _metadata_time(
-                    meta,
-                    (
-                        "article:published_time",
-                        "pubdate",
-                        "publishdate",
-                        "publication_date",
-                        "firstpublishedtime",
-                    ),
-                )
-                or published
-            )
-            modified = _metadata_time(
-                meta,
-                (
-                    "article:modified_time",
-                    "lastmodifiedtime",
-                    "last-modified",
-                    "modified_date",
-                ),
-            )
-            document_id = (
-                meta.get("articleid")
-                or meta.get("contentid")
-                or meta.get("documentid")
-                or document_id
-            )
-            text = main.get_text(" ", strip=True) if main else ""
-            extraction = {"extractor": "beautifulsoup", "page_count": None, "pages_processed": None,
-                          "pages_without_text": [], "html_body_selector": body_selector}
-            title = soup.title.get_text(strip=True) if soup.title else ""
-            if not candidate.title and title:
-                candidate = ArchiveCandidate(**{**candidate.__dict__, "title": title})
-            suffix, mime = "html", "text/html"
-            # An old date on a current URL is insufficient. For HTML archives
-            # require an explicit publisher document identity AND version time.
-            version_proven = bool(
-                document_id and published and modified and modified <= cutoff_at
-            )
-            proof_basis = "publisher_document_id_and_declared_version_time"
-        # Keep the existing 80-character and first-500-character checks exact.
-        # Report every matching cause, without retaining any source text.
-        body_reasons = ["text_too_short"] if len(text.strip()) < 80 else []
-        body_reasons.extend(
-            reason for marker, reason in (
-                ("access denied", "access_denied"), ("captcha", "captcha"),
-                ("just a moment", "challenge"),
-            ) if marker in text[:500].lower()
+        content = _read_response(response, cancellation, deadline)
+        # Visibility requires the complete response, which can arrive after the cutoff.
+        observed = self.clock().astimezone(UTC)
+        body = (
+            _DocumentBody.from_pdf(content, candidate, cancellation, deadline)
+            if content.startswith(b"%PDF") else _DocumentBody.from_html(content, candidate, cutoff_at)
         )
-        if body_reasons:
-            raise _ArchiveBodyUnusable(
-                response=response, content=content, text=text,
-                extraction=extraction, reasons=body_reasons,
-            )
-        publication_metadata = {}
-        if published is None:
-            if observed > cutoff_at:
-                # A download today cannot establish when this undated version
-                # first became public before a historical cutoff.
-                raise ArchiveEvidenceError(
-                    "archive_publication_unknown", "无法核验原文首次发布时间"
-                )
-            # The legacy non-null published_at storage column remains a
-            # conservative PIT availability bound. It is NOT a publisher
-            # release date; all research-facing projections must carry this
-            # distinction and expose the unknown release date as null.
-            published = observed
-            publication_metadata = {
-                "publication_time_basis": "observed_upper_bound",
-                "publisher_published_at": None,
-                "visible_by": observed.isoformat(),
-            }
+        body.require_usable_body(response, content)
+        published, publication_metadata = body.publication(observed, cutoff_at)
         relevance = research_relevance_basis(
-            text, candidate, dimension=dimension, symbol=symbol, subject=subject,
+            body.text, body.candidate, dimension=dimension, symbol=symbol, subject=subject,
             subject_terms=subject_terms,
         )
         if (
             published > cutoff_at
             or published > observed
-            or (modified is not None and modified > cutoff_at)
+            or (body.modified is not None and body.modified > cutoff_at)
         ):
-            raise ArchiveEvidenceError(
-                "archive_after_cutoff", "原文或修订版本晚于目标截止时间"
-            )
+            raise ArchiveEvidenceError("archive_after_cutoff", "原文或修订版本晚于目标截止时间")
         reconstruction = observed > cutoff_at
-        if reconstruction and not version_proven:
+        if reconstruction and not body.version_proven:
             raise ArchiveEvidenceError(
                 "historical_version_unproven", "仅有历史 URL/日期，无法证明当时正文版本"
             )
-        digest, ref = self.store.put(content, suffix=suffix)
-        # The database excerpt stays bounded. A new snapshot must explicitly
-        # bind this separate immutable full-text file before it is materialized.
+        return self._store_document(
+            body, content, observed, published, publication_metadata, dimension, relevance, reconstruction
+        )
+
+    def _store_document(
+        self, body: _DocumentBody, content: bytes, observed: datetime, published: datetime,
+        publication_metadata: dict[str, object], dimension: str, relevance: dict[str, object],
+        reconstruction: bool,
+    ) -> EvidenceInput:
+        candidate = body.candidate
+        digest, ref = self.store.put(content, suffix=body.suffix)
+        # A snapshot explicitly binds the immutable full text separately from the database excerpt.
         try:
-            excerpt, text_binding = archive_text(self.store, text, source_hash=digest, extraction=extraction)
+            excerpt, text_binding = archive_text(
+                self.store, body.text, source_hash=digest, extraction=body.extraction
+            )
         except ResearchTextError as exc:
             raise ArchiveEvidenceError(exc.code, exc.code) from None
-        if (
-            suffix == "pdf"
-            and candidate.immutable_attachment is True
-            and bool(candidate.listing_hash)
-            and publication_metadata.get("publication_time_basis") != "observed_upper_bound"
-            and version_proven
-        ):
-            published_utc = published if published.tzinfo else published.replace(tzinfo=timezone.utc)
+        if body.suffix == "pdf" and candidate.immutable_attachment is True and body.version_proven:
+            published_utc = published if published.tzinfo else published.replace(tzinfo=UTC)
             self.store.index_immutable_url(
                 url=candidate.url,
                 record={
                     "url": candidate.url,
-                    "title": candidate.title[:512] or document_id,
-                    "mime_type": mime,
+                    "title": candidate.title[:512] or body.document_id,
+                    "mime_type": body.mime,
                     "immutable_attachment": True,
                     "content_hash": digest,
                     "content_ref": ref,
                     "inline_content": excerpt,
                     "text_extraction": text_binding,
-                    "publisher_document_id": document_id,
+                    "publisher_document_id": body.document_id,
                     "listing_url": candidate.listing_url,
                     "listing_hash": candidate.listing_hash,
                     "publisher_published_at": published_utc.isoformat(),
-                    "publisher_modified_at": modified.isoformat() if modified else None,
+                    "publisher_modified_at": body.modified.isoformat() if body.modified else None,
                     "publication_time_basis": "publisher_published_at",
-                    "proof_basis": proof_basis,
+                    "proof_basis": body.proof_basis,
                     "version_proven": True,
                 },
             )
@@ -866,8 +880,8 @@ class ResearchArchiveCollector:
             provider=urlparse(candidate.url).hostname or "official_archive",
             source_url=candidate.url,
             source_kind="research_document",
-            title=candidate.title[:512] or document_id,
-            mime_type=mime,
+            title=candidate.title[:512] or body.document_id,
+            mime_type=body.mime,
             content_hash=digest,
             content_ref=ref,
             inline_content=excerpt,
@@ -882,13 +896,13 @@ class ResearchArchiveCollector:
                 "evidence_mode": "public_archive_reconstruction"
                 if reconstruction
                 else "contemporaneous_archive",
-                "proof_basis": proof_basis
+                "proof_basis": body.proof_basis
                 if reconstruction
                 else "captured_before_cutoff",
-                "publisher_document_id": document_id,
+                "publisher_document_id": body.document_id,
                 "listing_url": candidate.listing_url,
                 "listing_hash": candidate.listing_hash,
-                "publisher_modified_at": modified.isoformat() if modified else None,
+                "publisher_modified_at": body.modified.isoformat() if body.modified else None,
                 "field_paths": ["$research"],
                 "purpose": "research_context",
                 "research_completion": "not_assessed",
@@ -914,16 +928,18 @@ class ResearchArchiveCollector:
             or not metadata.get("publisher_modified_at")
         ):
             return []
-        content = Path(document.content_ref).read_bytes()
+        # Both the verified cache and fresh archive bind the source URL and file path.
+        source_url = cast(str, document.source_url)
+        content = Path(cast(str, document.content_ref)).read_bytes()
         if hashlib.sha256(content).hexdigest() != document.content_hash:
             raise ArchiveEvidenceError("archive_content_corrupt", "已归档发布页 hash 不匹配")
         soup = BeautifulSoup(content, "html.parser")
-        main, _body_selector = _html_document_body(soup, document.source_url)
+        main, _body_selector = _html_document_body(soup, source_url)
         rows = []
         for anchor in main.find_all("a", href=True) if main else []:
-            url = urljoin(document.source_url, anchor["href"])
+            url = urljoin(source_url, cast(str, anchor["href"]))
             parsed = urlparse(url)
-            if parsed.hostname != urlparse(document.source_url).hostname:
+            if parsed.hostname != urlparse(source_url).hostname:
                 continue
             # Timestamp/ID-named attachments on versioned publisher pages are
             # distinct objects; latest.pdf/report.pdf cannot carry that proof.
@@ -934,12 +950,14 @@ class ResearchArchiveCollector:
                 continue
             try:
                 check_research_url(url, dimension)
-            except ArchiveEvidenceError:
+            except ArchiveEvidenceError as exc:
+                # Only attachments on the publisher allowlist can establish version proof.
+                record_runtime_failure("archive.attachment_url", exc)
                 continue
             rows.append(
                 ArchiveCandidate(
                     url=url,
-                    title=anchor.get_text(" ", strip=True) or document.title,
+                    title=anchor.get_text(" ", strip=True) or cast(str, document.title),
                     published_at=document.published_at,
                     publisher_document_id=identity.group(1),
                     listing_url=document.source_url,
@@ -1031,7 +1049,7 @@ class ResearchArchiveCollector:
             doc_id = str(item.get("announcementId") or "")
             if not stamp or not path.lower().endswith(".pdf") or not doc_id:
                 continue
-            published = datetime.fromtimestamp(float(stamp) / 1000, tz=timezone.utc)
+            published = datetime.fromtimestamp(float(stamp) / 1000, tz=UTC)
             title = str(item.get("announcementTitle") or "")
             if dimension in {"7_industry", "8_materials", "9_futures"} and not any(
                 label in title
@@ -1153,7 +1171,9 @@ class ResearchArchiveCollector:
             url = str(row.get("url") or row.get("href") or "")
             try:
                 check_research_url(url, dimension)
-            except ArchiveEvidenceError:
+            except ArchiveEvidenceError as exc:
+                # Search engines can return unrelated hosts even with a domain filter.
+                record_runtime_failure("archive.search_url", exc)
                 continue
             candidates.append(
                 ArchiveCandidate(url=url, title=str(row.get("title") or ""))
@@ -1186,7 +1206,9 @@ class ResearchArchiveCollector:
                 try:
                     check_research_url(url, dimension)
                     _check_document_url(url)
-                except ArchiveEvidenceError:
+                except ArchiveEvidenceError as exc:
+                    # Browser results can contain listing pages and links outside the requested scope.
+                    record_runtime_failure("archive.browser_url", exc)
                     continue
                 candidates.append(
                     ArchiveCandidate(url=url, title=str(link.get("text") or ""))
