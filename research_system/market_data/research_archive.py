@@ -33,6 +33,7 @@ from research_system.adapters.vendors.uzi_web_search_adapter import (
 )
 from research_system.common import timeutil
 from research_system.market_data.contracts import EvidenceGrade, EvidenceInput
+from research_system.market_data.models import MarketDataEvidence
 from research_system.market_data.research_archive_text import (
     ResearchTextError,
     archive_text,
@@ -100,9 +101,9 @@ class ArchiveEvidenceError(ValueError):
 class _ArchiveBodyUnusable(ArchiveEvidenceError):
     """Only bounded statistics and fixed reasons; never retain the response/body."""
 
-    def __init__(self, *, response: object, content: bytes, text: str, extraction: Mapping[str, Any], reasons: list[str]) -> None:
+    def __init__(self, *, response: _DocumentResponse, content: bytes, text: str, extraction: Mapping[str, Any], reasons: list[str]) -> None:
         super().__init__("archive_body_unusable", "未取得可引用原文正文")
-        # External HTTP clients can omit response headers or a numeric status.
+        # External transports can serve a local document without HTTP headers.
         declared = str((getattr(response, "headers", None) or {}).get("Content-Type") or "")
         declared = declared.split(";", 1)[0].strip().lower()
         content_type = {
@@ -110,7 +111,7 @@ class _ArchiveBodyUnusable(ArchiveEvidenceError):
             "application/xhtml+xml": "html", "text/plain": "plain_text",
             "application/json": "json", "application/octet-stream": "binary",
         }.get(declared, "other")
-        status = getattr(response, "status_code", None)
+        status = response.status_code
         is_pdf = content.startswith(b"%PDF")
         self.body_diagnostics = {
             "version": "archive-body-diagnostics-v1",
@@ -159,21 +160,43 @@ def fair_research_candidates(groups: list[list[ArchiveCandidate]]) -> list[Archi
     return selected
 
 
-def research_publication_projection(evidence) -> dict[str, Any]:
+class _ObservedEvidence(Protocol):
+    @property
+    def observed_at(self) -> datetime: ...
+
+
+def _observed_publication(evidence: _ObservedEvidence) -> bool:
+    kind: object
+    metadata: object
+    if isinstance(evidence, EvidenceInput):
+        kind = evidence.source_kind
+        metadata = evidence.metadata
+    elif isinstance(evidence, MarketDataEvidence):
+        kind = evidence.source_kind
+        metadata = evidence.metadata_json
+    else:
+        # External projections can expose either raw input fields or the ORM column names.
+        external = getattr(evidence, "metadata_json", None)
+        if external is None:
+            external = getattr(evidence, "metadata", None)
+        kind = getattr(evidence, "source_kind", None)
+        metadata = external
+    # The JSON column also contains evidence saved before publication bounds were introduced.
+    return (
+        kind == "research_document"
+        and isinstance(metadata, dict)
+        and metadata.get("publication_time_basis") == "observed_upper_bound"
+    )
+
+
+def research_publication_projection(evidence: _ObservedEvidence) -> dict[str, str | None]:
     """Disclose new observed-only records without relabelling old evidence.
 
     Storage keeps its non-null conservative PIT bound for compatibility.
     Reports and evidence details instead expose an unknown publisher release
     date plus the actual observation bound. Existing inputs stay byte-identical.
     """
-    metadata = getattr(evidence, "metadata_json", None)
-    if metadata is None:
-        metadata = getattr(evidence, "metadata", {})
-    if (
-        getattr(evidence, "source_kind", None) != "research_document"
-        or not isinstance(metadata, dict)
-        or metadata.get("publication_time_basis") != "observed_upper_bound"
-    ):
+    if not _observed_publication(evidence):
         return {}
     observed = evidence.observed_at
     if observed.tzinfo is None:
@@ -530,6 +553,32 @@ class _DocumentBody:
         }
 
 
+class _DocumentTransport(Protocol):
+    def get(self, url: str, **kwargs: Any) -> _DocumentResponse: ...
+
+
+class _ListingResponse(Protocol):
+    def raise_for_status(self) -> None: ...
+    def json(self) -> Mapping[str, Any]: ...
+    def close(self) -> None: ...
+
+
+class _ListingTransport(Protocol):
+    def get(self, url: str, **kwargs: Any) -> _ListingResponse: ...
+    def post(self, url: str, **kwargs: Any) -> _ListingResponse: ...
+
+
+class _OfficialSearch(Protocol):
+    def __call__(
+        self, *, query: str, dimension: str, max_results: int, trusted: bool
+    ) -> Mapping[str, Any]: ...
+
+
+class _BrowserDiscovery(Protocol):
+    def collect_many(
+        self, *, source_ids: tuple[str, ...], symbol: str, query: str
+    ) -> Mapping[str, Any]: ...
+
 
 class ResearchArchiveCollector:
     """Bounded public-source collector; transport/search are injectable in tests."""
@@ -538,11 +587,11 @@ class ResearchArchiveCollector:
         self,
         *,
         store: ResearchDocumentStore,
-        http=None,
-        search=None,
-        clock=None,
-        browser_adapter=None,
-    ):
+        http: _DocumentTransport | None = None,
+        search: _OfficialSearch | None = None,
+        clock: Callable[[], datetime] | None = None,
+        browser_adapter: _BrowserDiscovery | None = None,
+    ) -> None:
         self.store = store
         self.http = http or requests.Session()
         self.search = search
@@ -673,7 +722,7 @@ class ResearchArchiveCollector:
         if self.browser_adapter is None or search.requested_urls or search.evidence or search.stopped():
             return
         try:
-            rows, trace = self._browser_candidates(search.dimension, search.symbol, search.subject)
+            rows, trace = self._browser_candidates(search.dimension, search.symbol, search.subject, self.browser_adapter)
             search.attempts.extend(trace)
             yield from search.with_attachments(rows)
         except Exception as exc:  # noqa: BLE001 - The optional browser is an isolated discovery source.
@@ -976,7 +1025,8 @@ class ResearchArchiveCollector:
         code = "".join(c for c in symbol if c.isdigit())[-6:]
         end = cutoff_at.astimezone(ZoneInfo("Asia/Shanghai")).date()
         if self._cninfo_org_ids is None:
-            identity_response = self.http.get(
+            # Local re-extraction calls archive() only. Discovery requires the listing API.
+            identity_response = cast(_ListingTransport, self.http).get(
                 "http://www.cninfo.com.cn/new/data/szse_stock.json", timeout=(10, 20)
             )
             identity_response.raise_for_status()
@@ -1014,7 +1064,7 @@ class ResearchArchiveCollector:
         dimension: str, keyword: str,
     ) -> list[ArchiveCandidate]:
         """Keep the publisher's actual target-stock listing as attachment proof."""
-        response = self.http.post(
+        response = cast(_ListingTransport, self.http).post(
             "http://www.cninfo.com.cn/new/hisAnnouncement/query",
             data={
                 "pageNum": 1,
@@ -1083,7 +1133,7 @@ class ResearchArchiveCollector:
         code = "".join(c for c in symbol if c.isdigit())[-6:]
         end = cutoff_at.astimezone(ZoneInfo("Asia/Shanghai")).date()
         listing_url = "https://reportapi.eastmoney.com/report/list"
-        response = self.http.get(
+        response = cast(_ListingTransport, self.http).get(
             listing_url,
             params={
                 "industryCode": "*",
@@ -1180,7 +1230,9 @@ class ResearchArchiveCollector:
             )
         return candidates
 
-    def _browser_candidates(self, dimension: str, symbol: str, subject: str) -> tuple[list[ArchiveCandidate], list[dict[str, object]]]:
+    def _browser_candidates(
+        self, dimension: str, symbol: str, subject: str, browser: _BrowserDiscovery,
+    ) -> tuple[list[ArchiveCandidate], list[dict[str, object]]]:
         """Reuse existing opt-in browser permissions for link discovery only.
 
         Its short page excerpts lack document-version proof. They never become
@@ -1196,7 +1248,7 @@ class ResearchArchiveCollector:
         }.get(dimension, ())
         if not strategies:
             return [], []
-        output = self.browser_adapter.collect_many(
+        output = browser.collect_many(
             source_ids=strategies, symbol=symbol, query=subject
         )
         candidates = []
@@ -1319,11 +1371,16 @@ def archive_error_details(exc: Exception) -> dict[str, Any]:
         r"\1\2[redacted]",
         message,
     )
-    response = getattr(exc, "response", None)
+    if type(exc) is ArchiveEvidenceError or type(exc) is _ArchiveBodyUnusable:
+        reason, status = exc.code, None
+    else:
+        # Third-party search and transport failures can supply a code or an HTTP response.
+        reason = getattr(exc, "code", type(exc).__name__)
+        status = getattr(getattr(exc, "response", None), "status_code", None)
     return {
-        "reason": getattr(exc, "code", type(exc).__name__),
+        "reason": reason,
         "message": message[:320],
-        "http_status": getattr(response, "status_code", None),
+        "http_status": status,
     }
 
 
