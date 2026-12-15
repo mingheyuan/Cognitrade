@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import pandas as pd
 
-from research_system.adapters.vendors.akshare_market_adapter import AkShareMarketAdapter
+from research_system.adapters.akshare.market import AkShareMarketAdapter
 
 
 class AkShareMarketAdapterTests(unittest.TestCase):
@@ -15,7 +15,7 @@ class AkShareMarketAdapterTests(unittest.TestCase):
         AkShareMarketAdapter._spot_cache_df = None
         AkShareMarketAdapter._spot_cache_at = None
 
-    @patch("research_system.adapters.vendors.akshare_market_adapter.ak.stock_zh_a_daily")
+    @patch("research_system.adapters.akshare.market.ak.stock_zh_a_daily")
     def test_get_market_snapshot_keeps_complete_bar_series(self, mock_daily) -> None:
         mock_daily.return_value = pd.DataFrame(
             [
@@ -36,8 +36,8 @@ class AkShareMarketAdapterTests(unittest.TestCase):
         self.assertEqual(payload["bars"][0]["date"], "2026-07-10")
         self.assertEqual(payload["latest_bar"], payload["bars"][-1])
 
-    @patch("research_system.adapters.vendors.akshare_market_adapter.ak.stock_value_em")
-    @patch("research_system.adapters.vendors.akshare_market_adapter.ak.stock_zh_a_spot")
+    @patch("research_system.adapters.akshare.market.ak.stock_value_em")
+    @patch("research_system.adapters.akshare.market.ak.stock_zh_a_spot")
     def test_get_market_overview_prefers_latest_bar_and_merges_valuation(self, mock_spot, mock_value) -> None:
         mock_spot.side_effect = AssertionError("spot endpoint should not be called when latest_bar is available")
         mock_value.return_value = pd.DataFrame(
@@ -82,8 +82,8 @@ class AkShareMarketAdapterTests(unittest.TestCase):
         self.assertIn("valuation", payload)
         self.assertEqual(mock_spot.call_count, 0)
 
-    @patch("research_system.adapters.vendors.akshare_market_adapter.ak.stock_value_em")
-    @patch("research_system.adapters.vendors.akshare_market_adapter.ak.stock_zh_a_spot")
+    @patch("research_system.adapters.akshare.market.ak.stock_value_em")
+    @patch("research_system.adapters.akshare.market.ak.stock_zh_a_spot")
     def test_get_market_overview_keeps_spot_when_valuation_degrades(self, mock_spot, mock_value) -> None:
         mock_spot.return_value = pd.DataFrame(
             [
@@ -107,7 +107,7 @@ class AkShareMarketAdapterTests(unittest.TestCase):
         self.assertEqual(payload["valuation"]["availability"], "provider_unavailable")
         self.assertIn("暂时不可用", payload["valuation"]["message"])
 
-    @patch("research_system.adapters.vendors.akshare_market_adapter.ak.stock_zh_a_spot")
+    @patch("research_system.adapters.akshare.market.ak.stock_zh_a_spot")
     def test_spot_dataframe_uses_short_ttl_cache(self, mock_spot) -> None:
         mock_spot.return_value = pd.DataFrame(
             [

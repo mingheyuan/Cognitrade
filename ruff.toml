@@ -64,7 +64,6 @@ max-statements = 60
 "research_system/adapters/vendors/akshare_events_adapter.py" = ["C901", "I001"]
 "research_system/adapters/vendors/akshare_lhb_adapter.py" = ["C901", "PLR0912"]
 "research_system/adapters/vendors/akshare_margin_adapter.py" = ["I001", "RUF007"]
-"research_system/adapters/vendors/akshare_market_adapter.py" = [ "RUF012"]
 "research_system/adapters/vendors/akshare_policy_adapter.py" = ["SIM105"]
 "research_system/adapters/vendors/akshare_sector_adapter.py" = ["RUF046"]
 "research_system/adapters/vendors/baostock_fundamental_adapter.py" = ["UP035"]

@@ -6,11 +6,11 @@ from unittest.mock import patch
 import pandas as pd
 
 from domain_packs.finance_ashare.tools.snapshots.pit import parse_historical_facts
+from research_system.adapters.akshare.market import AkShareMarketAdapter
 from research_system.adapters.vendors.akshare_fundamental_adapter import (
     AkShareFundamentalAdapter,
 )
 from research_system.adapters.vendors.akshare_lhb_adapter import AkShareLHBAdapter
-from research_system.adapters.vendors.akshare_market_adapter import AkShareMarketAdapter
 from research_system.adapters.vendors.efinance_capital_flow_adapter import (
     EFinanceCapitalFlowAdapter,
 )
@@ -25,7 +25,7 @@ def test_market_valuation_uses_last_row_on_or_before_cutoff() -> None:
         ]
     )
     with patch(
-        "research_system.adapters.vendors.akshare_market_adapter.call_with_retry",
+        "research_system.adapters.akshare.market.call_with_retry",
         return_value=frame,
     ):
         latest, history = AkShareMarketAdapter()._get_valuation_data(

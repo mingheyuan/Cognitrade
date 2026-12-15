@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta
 from typing import Any
 
-from research_system.adapters.vendors.akshare_market_adapter import AkShareMarketAdapter
+from research_system.adapters.akshare.market import AkShareMarketAdapter
 from research_system.adapters.vendors.baostock_market_adapter import (
     BaoStockMarketAdapter,
 )
