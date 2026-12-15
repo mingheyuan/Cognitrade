@@ -12,7 +12,7 @@ from datetime import date, datetime
 from pathlib import Path
 from threading import Event, Lock
 from time import monotonic, sleep
-from typing import Any, Unpack
+from typing import Any, TypedDict, Unpack
 from zoneinfo import ZoneInfo
 
 import requests
@@ -103,6 +103,11 @@ from domain_packs.finance_ashare.tools.snapshots.router import (
     RootRoute,
     is_cancelled as _cancelled,
     CollectionScope,
+    parse_constituents,
+    parse_constituent_symbols,
+    parse_unique_symbols,
+    select_candidates,
+    select_symbol_types,
     ScopedRequest,
     collect_scoped_symbols,
 )
@@ -193,7 +198,6 @@ _point_in_time_financial_projection = parse_financial_facts
 _point_in_time_uzi_projection = parse_historical_facts
 _dimension_observations = parse_dimension_observations
 _uzi_pipeline_quality_floor = parse_pipeline_quality
-_SCREEN_BASE_TYPES = ("market", "fundamental", "notice")
 _SCREEN_ENRICHMENT_TYPES = ("capital_flow", "sentiment", "events", "lhb")
 _UZI_MINI_RACER_FETCHERS = frozenset({"7_industry", "10_valuation", "12_capital_flow"})
 _UZI_MINI_RACER_LOCK = Lock()
@@ -397,7 +401,7 @@ def collect_snapshots(
     requested = tuple(
         dict.fromkeys(str(item).strip() for item in snapshot_types if str(item).strip())
     )
-    resolved_symbols = _unique_symbols(symbols)
+    resolved_symbols = parse_unique_symbols(symbols)
     fixed_basic = _parse_fixed_basic(
         fixed_basic_by_symbol, symbols=resolved_symbols, requested=requested,
         sector=sector, uzi_root_route=uzi_root_route, as_of_date=as_of_date,
@@ -486,28 +490,26 @@ def _collect_sector(
     )
 
 
-def _collect_root_sector(
-    *, requested: list[str], sector: str | None, query: str, symbols: list[str],
+def _collect_sector_context(
+    *, sector_requested: bool, policy_requested: bool, sector: str | None, query: str,
     providers: VendorProviderRegistry, cache_root: Path | None, profile: str | None,
     cancellation: Cancellation | None,
-) -> list[dict[str, object]]:
+) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
     snapshots: list[dict[str, object]] = []
-    sector_snapshot = None
-    if "sector" in requested and sector and not _cancelled(cancellation):
+    constituents: list[dict[str, object]] = []
+    if sector and sector_requested and not _cancelled(cancellation):
         sector_snapshot = _collect_sector(sector, providers, cache_root, profile)
         snapshots.append(sector_snapshot)
-        for symbol in _constituent_symbols(sector_snapshot):
-            if symbol not in symbols:
-                symbols.append(symbol)
-    if "policy" in requested and sector and not _cancelled(cancellation):
-        # A sector policy uses the host skill, distinct from per-stock 13_policy.
+        constituents = parse_constituents(sector_snapshot)
+    if sector and policy_requested and not _cancelled(cancellation):
+        # A policy skill may update the input rows. Keep the universe's own copies.
         snapshots.append(_collect_cached_snapshot(
             snapshot_type="policy", target=sector, cache_root=cache_root, profile=profile,
             load=lambda: _instantiate_skill(PolicySnapshotSkill, providers).run(
-                query=query, sector=sector, constituents=_constituents(sector_snapshot),
+                query=query, sector=sector, constituents=[dict(row) for row in constituents],
             ),
         ))
-    return snapshots
+    return snapshots, constituents
 
 
 def _collect_snapshots_with_uzi_root_router(
@@ -531,11 +533,15 @@ def _collect_snapshots_with_uzi_root_router(
         dict.fromkeys(str(item).strip() for item in snapshot_types if str(item).strip())
     )
     providers = provider_registry or _default_provider_registry()
-    resolved_symbols = _unique_symbols(symbols)
-    snapshots = _collect_root_sector(
-        requested=requested, sector=sector, query=query, symbols=resolved_symbols, providers=providers,
-        cache_root=cache_root, profile=research_profile, cancellation=cancellation,
+    resolved_symbols = parse_unique_symbols(symbols)
+    snapshots, constituents = _collect_sector_context(
+        sector_requested="sector" in requested, policy_requested="policy" in requested,
+        sector=sector, query=query, providers=providers, cache_root=cache_root,
+        profile=research_profile, cancellation=cancellation,
     )
+    for symbol in parse_constituent_symbols(constituents):
+        if symbol not in resolved_symbols:
+            resolved_symbols.append(symbol)
     symbol_types = [
         item
         for item in requested
@@ -597,14 +603,14 @@ def _collect_snapshots(
         dict.fromkeys(str(item).strip() for item in snapshot_types if str(item).strip())
     )
     providers = provider_registry or _default_provider_registry()
-    resolved_symbols = _unique_symbols(symbols)
+    resolved_symbols = parse_unique_symbols(symbols)
     snapshots: list[dict[str, Any]] = []
     sector_snapshot: dict[str, Any] | None = None
 
     if "sector" in requested and sector and not _cancelled(cancellation):
         sector_snapshot = _collect_sector(sector, providers, cache_root, research_profile)
         snapshots.append(sector_snapshot)
-        for symbol in _constituent_symbols(sector_snapshot):
+        for symbol in parse_constituent_symbols(parse_constituents(sector_snapshot)):
             if symbol not in resolved_symbols:
                 resolved_symbols.append(symbol)
 
@@ -1931,6 +1937,16 @@ def _missing_scope_snapshot(*, query: str, snapshot_type: str) -> dict[str, Any]
     }
 
 
+class _BundleScope(TypedDict):
+    query: str
+    sector: str | None
+    cancellation: Cancellation | None
+    cache_root: Path | None
+    research_profile: str | None
+    provider_registry: VendorProviderRegistry
+    progress_callback: ProgressCallback | None
+
+
 def collect_snapshot_bundle(
     *,
     query: str,
@@ -1942,237 +1958,54 @@ def collect_snapshot_bundle(
     enrichment_top_n: int = 2,
     skip_enrichment: bool = False,
     no_resume: bool = False,
-    cancellation=None,
+    cancellation: Cancellation | None = None,
     security_master: AShareSecurityMaster | None = None,
     cache_root: Path | None = None,
     research_profile: str | None = None,
     provider_registry: VendorProviderRegistry | None = None,
-    progress_callback=None,
+    progress_callback: ProgressCallback | None = None,
 ) -> dict[str, Any]:
     """Build a traceable candidate universe and its staged snapshot collection."""
     requested = list(
         dict.fromkeys(str(item).strip() for item in snapshot_types if str(item).strip())
     )
     providers = provider_registry or _default_provider_registry()
-    resolved_symbols = _unique_symbols(symbols)
-    universe_rows: list[dict[str, Any]] = []
-    snapshots: list[dict[str, Any]] = []
-    universe_source = "structured_symbols" if resolved_symbols else ""
-
-    sector_requested = "sector" in requested or intent in {
-        "stock_screen",
-        "sector_research",
-    }
-    policy_requested = "policy" in requested
-    sector_snapshot: dict[str, Any] | None = None
-    if sector and sector_requested and not _cancelled(cancellation):
-        sector_snapshot = _load_snapshot_cache(
-            cache_root=cache_root,
-            snapshot_type="sector",
-            target=sector,
-            profile=research_profile,
-        )
-        if sector_snapshot is None:
-            sector_snapshot = _instantiate_skill(SectorSnapshotSkill, providers).run(
-                query=sector
-            )
-            _save_snapshot_cache(
-                cache_root=cache_root,
-                snapshot_type="sector",
-                target=sector,
-                profile=research_profile,
-                snapshot=sector_snapshot,
-            )
-        snapshots.append(sector_snapshot)
-        universe_rows = _normalize_constituents(_constituents(sector_snapshot))
-        if universe_rows:
-            universe_source = "sector_constituents"
-
-    if sector and policy_requested and not _cancelled(cancellation):
-        policy_snapshot = _load_snapshot_cache(
-            cache_root=cache_root,
-            snapshot_type="policy",
-            target=sector,
-            profile=research_profile,
-        )
-        if policy_snapshot is None:
-            policy_snapshot = _instantiate_skill(PolicySnapshotSkill, providers).run(
-                query=query,
-                sector=sector,
-                constituents=_constituents(sector_snapshot),
-            )
-            _save_snapshot_cache(
-                cache_root=cache_root,
-                snapshot_type="policy",
-                target=sector,
-                profile=research_profile,
-                snapshot=policy_snapshot,
-            )
-        snapshots.append(policy_snapshot)
-
-    if intent == "sector_research":
-        return _bundle_result(
-            snapshots=snapshots,
-            symbols=[
-                str(row.get("symbol") or "")
-                for row in universe_rows
-                if row.get("symbol")
-            ],
-            requested=requested,
-            universe_rows=universe_rows,
-            universe_source=universe_source or "sector_unavailable",
-            enrichment_targets=[],
-            query=query,
-            intent=intent,
-            research_profile=research_profile,
-            settings=providers.settings,
-            cancellation=cancellation,
-            parallelism="per_snapshot_dimension",
-        )
-
-    pool_size = max(int(candidate_pool_size), 1)
-    if intent == "stock_screen":
-        if universe_rows:
-            universe_rows = universe_rows[:pool_size]
-        else:
-            master = security_master or AShareSecurityMaster()
-            universe_rows = master.candidate_universe(
-                limit=pool_size, supplied_symbols=resolved_symbols
-            )
-            if universe_rows:
-                universe_source = (
-                    "structured_symbols"
-                    if resolved_symbols
-                    else "ashare_liquidity_ranked"
-                )
-        if universe_rows:
-            resolved_symbols = _unique_symbols(
-                [row.get("symbol") for row in universe_rows if row.get("symbol")]
-            )
-        else:
-            resolved_symbols = resolved_symbols[:pool_size]
-
-    symbol_types = [item for item in requested if item in _SYMBOL_SKILLS]
-    if intent == "stock_screen":
-        symbol_types = [
-            item
-            for item in _SCREEN_BASE_TYPES
-            if item in symbol_types or not symbol_types
-        ]
-        if not symbol_types:
-            symbol_types = list(_SCREEN_BASE_TYPES)
-    if symbol_types:
-        snapshots.extend(
-            collect_snapshots(
-                query=query,
-                symbols=resolved_symbols,
-                snapshot_types=symbol_types,
-                sector=None,
-                cancellation=cancellation,
-                cache_root=cache_root,
-                research_profile=research_profile,
-                provider_registry=providers,
-                progress_callback=progress_callback,
-                uzi_root_route=intent in _UZI_ROOT_ROUTE_INTENTS,
-                uzi_root_route_mode=(
-                    "multi" if intent in _UZI_MULTI_ROOT_INTENTS else "single"
-                ),
-                no_resume=no_resume,
-            )
-        )
-
-    enrichment_targets: list[str] = []
-    if (
-        intent == "stock_screen"
-        and not skip_enrichment
-        and not _cancelled(cancellation)
-    ):
-        enrichment_targets = resolved_symbols[: max(int(enrichment_top_n), 0)]
-        if enrichment_targets:
-            snapshots.extend(
-                collect_snapshots(
-                    query=query,
-                    symbols=enrichment_targets,
-                    snapshot_types=_SCREEN_ENRICHMENT_TYPES,
-                    sector=None,
-                    cancellation=cancellation,
-                    cache_root=cache_root,
-                    research_profile=research_profile,
-                    provider_registry=providers,
-                    progress_callback=progress_callback,
-                    uzi_root_route=False,
-                )
-            )
-
+    resolved = parse_unique_symbols(symbols)
+    snapshots, constituents = _collect_sector_context(
+        sector_requested="sector" in requested or intent in {"stock_screen", "sector_research"},
+        policy_requested="policy" in requested,
+        sector=sector, query=query, providers=providers, cache_root=cache_root,
+        profile=research_profile, cancellation=cancellation,
+    )
+    universe = select_candidates(
+        intent=intent, symbols=resolved, constituents=constituents,
+        candidate_pool_size=candidate_pool_size, security_master=security_master,
+    )
+    base_types = select_symbol_types(intent, requested, _SYMBOL_SKILLS)
+    scope = _BundleScope(
+        query=query, sector=None, cancellation=cancellation, cache_root=cache_root,
+        research_profile=research_profile, provider_registry=providers, progress_callback=progress_callback,
+    )
+    if base_types:
+        snapshots.extend(collect_snapshots(
+            **scope, symbols=universe.symbols, snapshot_types=base_types,
+            uzi_root_route=intent in _UZI_ROOT_ROUTE_INTENTS,
+            uzi_root_route_mode="multi" if intent in _UZI_MULTI_ROOT_INTENTS else "single",
+            no_resume=no_resume,
+        ))
+    targets: list[str] = []
+    if intent == "stock_screen" and not skip_enrichment and not _cancelled(cancellation):
+        targets = universe.symbols[:max(int(enrichment_top_n), 0)]
+        if targets:
+            snapshots.extend(collect_snapshots(
+                **scope, symbols=targets, snapshot_types=_SCREEN_ENRICHMENT_TYPES, uzi_root_route=False,
+            ))
     return _bundle_result(
-        snapshots=snapshots,
-        symbols=resolved_symbols,
-        requested=requested,
-        universe_rows=universe_rows,
-        universe_source=universe_source
-        or ("structured_symbols" if resolved_symbols else "unavailable"),
-        enrichment_targets=enrichment_targets,
-        query=query,
-        intent=intent,
-        research_profile=research_profile,
-        settings=providers.settings,
-        cancellation=cancellation,
-        parallelism=(
-            "per_symbol_uzi_pipeline"
-            if intent in _UZI_ROOT_ROUTE_INTENTS
-            else "per_snapshot_dimension"
-        ),
+        snapshots=snapshots, symbols=universe.symbols, requested=requested, universe_rows=universe.rows,
+        universe_source=universe.source, enrichment_targets=targets, query=query, intent=intent,
+        research_profile=research_profile, settings=providers.settings, cancellation=cancellation,
+        parallelism="per_symbol_uzi_pipeline" if intent in _UZI_ROOT_ROUTE_INTENTS else "per_snapshot_dimension",
     )
-
-
-def _unique_symbols(values: Iterable[str]) -> list[str]:
-    result: list[str] = []
-    for value in values:
-        symbol = str(value or "").strip()
-        if symbol and symbol not in result:
-            result.append(symbol)
-    return result
-
-
-def _constituents(snapshot: dict[str, Any] | None) -> list[dict[str, Any]]:
-    if not isinstance(snapshot, dict):
-        return []
-    facts = snapshot.get("facts") if isinstance(snapshot.get("facts"), dict) else {}
-    rows = (
-        facts.get("top_constituents") or facts.get("constituent_breadth_source") or []
-    )
-    return [dict(row) for row in rows if isinstance(row, dict)]
-
-
-def _constituent_symbols(snapshot: dict[str, Any] | None) -> list[str]:
-    result: list[str] = []
-    for row in _constituents(snapshot):
-        symbol = str(row.get("code") or row.get("symbol") or "").strip()
-        if symbol and symbol not in result:
-            result.append(symbol)
-    return result
-
-
-def _normalize_constituents(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    result: list[dict[str, Any]] = []
-    for row in rows:
-        symbol = str(row.get("code") or row.get("symbol") or "").strip()
-        if not symbol:
-            continue
-        result.append(
-            {
-                "symbol": symbol,
-                "name": str(row.get("name") or symbol),
-                "amount": row.get("amount") or row.get("成交额"),
-                "market_cap": row.get("market_cap") or row.get("总市值"),
-                "latest_price": row.get("latest_price")
-                or row.get("price")
-                or row.get("最新价"),
-                "pct_change": row.get("pct_change") or row.get("涨跌幅"),
-                "source": "sector_snapshot",
-            }
-        )
-    return result
 
 
 def _recover_bundle(
@@ -2256,7 +2089,7 @@ def _bundle_result(
     quality = summarize_collection_quality(normalized)
     return {
         "snapshots": normalized,
-        "symbols": _unique_symbols(symbols),
+        "symbols": parse_unique_symbols(symbols),
         "candidate_universe": universe_rows,
         "collection": {
             "universe_source": universe_source,

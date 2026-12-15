@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import (
     FIRST_COMPLETED,
     Future,
@@ -23,6 +23,7 @@ from research_system.adapters.vendors.uzi_request_timeout import (
 )
 from research_system.runtime.event_store import record_runtime_failure
 
+from ..security_master import AShareSecurityMaster
 from .fetch import build_fetcher_failure, project_uzi_symbol_snapshot
 from .quality import normalize_json_value
 
@@ -313,3 +314,108 @@ def collect_scoped_symbols(
         # A blocked provider thread cannot extend an already expired historical deadline.
         pool.shutdown(wait=request["as_of_date"] is None, cancel_futures=True)
     return [row for index in sorted(results) for row in results[index]]
+
+
+_SCREEN_BASE_TYPES = ("market", "fundamental", "notice")
+
+
+def parse_unique_symbols(values: Iterable[object]) -> list[str]:
+    result: dict[str, None] = {}
+    for value in values:
+        symbol = str(value or "").strip()
+        if symbol:
+            result[symbol] = None
+    return list(result)
+
+
+def parse_constituents(
+    snapshot: Mapping[str, object] | None,
+) -> list[dict[str, object]]:
+    if snapshot is None:
+        return []
+    source = snapshot.get("facts")
+    facts = source if isinstance(source, dict) else {}
+    rows = (
+        facts.get("top_constituents") or facts.get("constituent_breadth_source") or []
+    )
+    return [dict(row) for row in rows if isinstance(row, dict)]
+
+
+def parse_constituent_symbols(rows: Sequence[Mapping[str, object]]) -> list[str]:
+    return parse_unique_symbols(row.get("code") or row.get("symbol") for row in rows)
+
+
+def _parse_candidates(rows: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:
+    result: list[dict[str, object]] = []
+    for row in rows:
+        symbol = str(row.get("code") or row.get("symbol") or "").strip()
+        if not symbol:
+            continue
+        result.append(
+            {
+                "symbol": symbol,
+                "name": str(row.get("name") or symbol),
+                "amount": row.get("amount") or row.get("成交额"),
+                "market_cap": row.get("market_cap") or row.get("总市值"),
+                "latest_price": row.get("latest_price")
+                or row.get("price")
+                or row.get("最新价"),
+                "pct_change": row.get("pct_change") or row.get("涨跌幅"),
+                "source": "sector_snapshot",
+            }
+        )
+    return result
+
+
+@dataclass(frozen=True)
+class CandidateUniverse:
+    symbols: list[str]
+    rows: list[dict[str, object]]
+    source: str
+
+
+def select_candidates(
+    *,
+    intent: str,
+    symbols: list[str],
+    constituents: Sequence[Mapping[str, object]],
+    candidate_pool_size: int,
+    security_master: AShareSecurityMaster | None,
+) -> CandidateUniverse:
+    rows = _parse_candidates(constituents)
+    source = (
+        "sector_constituents" if rows else ("structured_symbols" if symbols else None)
+    )
+    if intent == "sector_research":
+        return CandidateUniverse(
+            [str(row["symbol"]) for row in rows], rows, source or "sector_unavailable"
+        )
+    size = max(int(candidate_pool_size), 1)
+    if intent == "stock_screen":
+        if rows:
+            rows = rows[:size]
+        else:
+            master = security_master or AShareSecurityMaster()
+            rows = master.candidate_universe(limit=size, supplied_symbols=symbols)
+            if rows:
+                source = "structured_symbols" if symbols else "ashare_liquidity_ranked"
+        symbols = (
+            parse_unique_symbols(row.get("symbol") for row in rows)
+            if rows
+            else symbols[:size]
+        )
+    source = source or ("structured_symbols" if symbols else "unavailable")
+    return CandidateUniverse(symbols, rows, source)
+
+
+def select_symbol_types(
+    intent: str, requested: Sequence[str], skills: Mapping[str, object]
+) -> list[str]:
+    kinds = [kind for kind in requested if kind in skills]
+    if intent == "sector_research":
+        return []
+    if intent != "stock_screen":
+        return kinds
+    return [kind for kind in _SCREEN_BASE_TYPES if kind in kinds] or list(
+        _SCREEN_BASE_TYPES
+    )
