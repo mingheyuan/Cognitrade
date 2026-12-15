@@ -2,13 +2,11 @@ from __future__ import annotations
 
 import time
 from collections.abc import Mapping
-from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import UTC, date, datetime
 from pathlib import Path
 from threading import Event, RLock, Thread
 from typing import Any, Iterable, Literal
 
-from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -16,8 +14,6 @@ from domain_packs.finance_ashare.holding_reports import freeze_fund_holdings
 from research_system.common import hashing
 from research_system.contracts.report_jobs import (
     ManifestReference,
-    ReportDayOutcome,
-    ReportJobError,
     ReportJobProgress,
     ReportJobRequest,
 )
@@ -35,6 +31,11 @@ from research_system.strategies.errors import StrategyConflict, StrategyDomainEr
 from research_system.strategies.jobs.recovery import ChildBatch, ReportJobRecovery
 from research_system.strategies.jobs.scheduler import ReportScheduler
 from research_system.strategies.jobs.store import ReportJobStore
+from research_system.strategies.jobs.worker import (
+    ReportJobWorker,
+    carry_or_recompute,
+    recompute_signal,
+)
 from research_system.strategies.models import (
     DailyReportNode,
     DailyReportSet,
@@ -53,9 +54,6 @@ from research_system.strategies.reports.batch_runner import (
     fund_from_run,
     pinned_fund_bundle,
     runtime_scope,
-)
-from research_system.strategies.reports.batch_runner import (
-    JobControlRequested as _JobControlRequested,
 )
 from research_system.strategies.reports.canonical import (
     CanonicalAnalysisStore,
@@ -79,17 +77,6 @@ from research_system.strategies.reports.report_sets import (
 )
 from research_system.strategies.repository import StrategyRepository
 from research_system.strategies.service import OwnerScope
-
-
-def _job_error(exc: Exception, as_of_date: str | None) -> ReportJobError:
-    return ReportJobError(
-        as_of_date=as_of_date,
-        type=type(exc).__name__,
-        message=str(exc),
-        failure_reason_code=(
-            "timeout" if isinstance(exc, TimeoutError) else getattr(exc, "code", None) or type(exc).__name__
-        ),
-    )
 
 
 def frozen_analysis_input_hashes(manifest: dict | None, symbols: Iterable[str]) -> dict[str, str]:
@@ -160,14 +147,17 @@ class ReportOrchestrationService:
         self._finalize_report_set = self.report_sets.finalize_report_set
         self._heartbeat_canonical = self.canonical.heartbeat
         self._publish_canonical_results = self.canonical.publish
-        self._executor = ThreadPoolExecutor(
-            max_workers=max(1, min(int(max_workers), 4)),
-            thread_name_prefix="cognitrade-report-job",
-        )
-        self._futures: dict[str, Future] = {}
-        self._active_jobs: set[str] = set()
-        self.recovery = ReportJobRecovery(self.jobs, self._lock, self._active_jobs)
         self._closed = False
+        self.worker = ReportJobWorker(
+            self.jobs, self._lock, max_workers, closed=lambda: self._closed,
+            heartbeat=self._heartbeat,
+            run_date=lambda job_id, request, as_of, previous: self._process_date(
+                job_id=job_id, request=request, as_of=as_of, previous_batch_id=previous,
+            ),
+        )
+        self._submit = self.worker.submit
+        self._execute_job = self.worker.execute_job
+        self.recovery = ReportJobRecovery(self.jobs, self._lock, self.worker.active_jobs)
         self._scheduler_stop = Event()
         self.scheduler = ReportScheduler(database, self._scheduler_stop)
         self._scheduler_thread: Thread | None = None
@@ -185,7 +175,7 @@ class ReportOrchestrationService:
         self._scheduler_stop.set()
         if self._scheduler_thread is not None:
             self._scheduler_thread.join(timeout=2.0)
-        self._executor.shutdown(wait=False, cancel_futures=False)
+        self.worker.close()
 
     def estimate(
         self,
@@ -578,182 +568,6 @@ class ReportOrchestrationService:
     def run_due_schedules(self, *, now: datetime | None = None) -> list[str]:
         return self.scheduler.run_due_schedules(now, self.create_job)
 
-    def _submit(self, job_id: str, attempt_id: str) -> None:
-        if self._closed:
-            return
-        with self._lock:
-            active = self._futures.get(job_id)
-            if active is not None and not active.done():
-                active.add_done_callback(
-                    lambda _future, current_job=job_id, current_attempt=attempt_id: self._submit(
-                        current_job,
-                        current_attempt,
-                    )
-                )
-                return
-            future = self._executor.submit(self._execute_job, job_id, attempt_id)
-            self._futures[job_id] = future
-            future.add_done_callback(
-                lambda current, key=job_id: self._forget(key, current)
-            )
-
-    def _forget(self, job_id: str, future: Future) -> None:
-        with self._lock:
-            if self._futures.get(job_id) is future:
-                self._futures.pop(job_id, None)
-
-    def _execute_job(self, job_id: str, attempt_id: str) -> None:
-        with self._lock:
-            self._active_jobs.add(job_id)
-        try:
-            claimed = self.jobs.claim_job(job_id, attempt_id)
-            if claimed is None:
-                return
-            request, progress = claimed
-            dates = [date.fromisoformat(value) for value in request.dates]
-            failed = 0
-            report_ids = progress.report_set_ids
-            batches = progress.batches
-            report_outcomes = progress.report_outcomes
-            attempted_dates = {value.isoformat() for value in dates}
-            # A prior day with a persisted final outcome already has its signal.
-            settled_dates = {
-                day for day, outcome in progress.report_outcomes.items()
-                if day in attempted_dates and not request.retry and outcome.status == "final"
-            }
-            completed = len(settled_dates)
-            # Errors belong to a date attempt, not to the lifetime of the job.
-            # A successful retry/resume must not keep an old timeout visible or
-            # use it as the new attempt's error_summary.
-            errors = [
-                row for row in progress.errors
-                if row.as_of_date and row.as_of_date not in attempted_dates
-            ]
-            failed_symbols: set[str] = set()
-            retry_symbols = set(request.retry_symbols) if request.retry_symbols is not None else set()
-            if request.retry and not request.full_rerun:
-                failed_symbols.update(progress.failed_symbols)
-            with self.database.session() as session:
-                job = session.get(OrchestrationJob, job_id)
-                if job is None:
-                    return
-                current_progress = ReportJobProgress.from_db(job.progress_json)
-                current_progress.total = len(dates)
-                current_progress.completed = completed
-                current_progress.failed = 0
-                current_progress.errors = errors
-                current_progress.failed_symbols = sorted(failed_symbols)
-                job.progress_json = current_progress.to_db()
-            for as_of in dates:
-                if as_of.isoformat() in settled_dates:
-                    continue
-                control = self._heartbeat(job_id)
-                if control != JobStatus.RUNNING.value:
-                    raise _JobControlRequested(control)
-                with self.database.session() as session:
-                    job = session.get(OrchestrationJob, job_id)
-                    if job is None:
-                        return
-                    current_progress = ReportJobProgress.from_db(job.progress_json)
-                    current_progress.current_date = as_of.isoformat()
-                    job.progress_json = current_progress.to_db()
-                try:
-                    result = self._process_date(
-                        job_id=job_id,
-                        request=request,
-                        as_of=as_of,
-                        previous_batch_id=batches.get(as_of.isoformat()),
-                    )
-                    report_id = result.report_set_id
-                    if report_id not in report_ids:
-                        report_ids.append(report_id)
-                    if result.batch_id:
-                        batches[as_of.isoformat()] = result.batch_id
-                    report_outcomes[as_of.isoformat()] = ReportDayOutcome(
-                        report_set_id=report_id,
-                        status=result.report_status,
-                        coverage=float(result.report_coverage),
-                    )
-                    if request.retry:
-                        failed_symbols.difference_update(retry_symbols)
-                    failed_symbols.update(result.failed_symbols)
-                    completed += 1
-                except _JobControlRequested:
-                    raise
-                except Exception as exc:  # noqa: BLE001 - Each trading date has a separate outcome in a recoverable job.
-                    record_runtime_failure("reports.daily_task", exc)
-                    failed += 1
-                    errors.append(_job_error(exc, as_of.isoformat()))
-                with self.database.session() as session:
-                    job = session.get(OrchestrationJob, job_id)
-                    if job is not None:
-                        current = ReportJobProgress.from_db(job.progress_json)
-                        batches.update(current.batches)
-                        report_ids = list(dict.fromkeys([*current.report_set_ids, *report_ids]))
-                        current.total = len(dates)
-                        current.completed = completed
-                        current.failed = failed
-                        current.current_date = as_of.isoformat()
-                        current.report_set_ids = report_ids
-                        current.batches = batches
-                        current.report_outcomes = report_outcomes
-                        current.complete_report_days = sum(row.status == "final" for row in report_outcomes.values())
-                        current.partial_report_days = sum(row.status == "final_partial" for row in report_outcomes.values())
-                        current.blocked_report_days = sum(row.status == "blocked" for row in report_outcomes.values())
-                        current.errors = errors
-                        current.failed_symbols = sorted(failed_symbols)
-                        job.progress_json = current.to_db()
-            with self.database.session() as session:
-                job = session.get(OrchestrationJob, job_id)
-                attempt = session.get(JobAttempt, attempt_id)
-                if job is None or attempt is None:
-                    return
-                if failed == 0 and not failed_symbols:
-                    job.status = JobStatus.COMPLETED.value
-                elif completed or failed_symbols:
-                    job.status = JobStatus.COMPLETED_PARTIAL.value
-                else:
-                    job.status = JobStatus.FAILED.value
-                job.completed_at = datetime.now(UTC)
-                job.error_summary = errors[-1].message if errors else None
-                attempt.status = job.status
-                attempt.error_summary = job.error_summary
-                attempt.artifact_refs_json = [
-                    {"type": "daily_report_set", "id": report_id}
-                    for report_id in report_ids
-                ]
-                attempt.completed_at = datetime.now(UTC)
-                job.lease_owner = None
-                job.lease_until = None
-        except _JobControlRequested as control:
-            self.jobs.settle_control_request(job_id, attempt_id, control.status)
-        except Exception as exc:  # noqa: BLE001 - The worker must persist the failure and release the job lease.
-            record_runtime_failure("reports.job", exc)
-            with self.database.session() as session:
-                job = session.get(OrchestrationJob, job_id)
-                attempt = session.get(JobAttempt, attempt_id)
-                if job is not None:
-                    job.status = JobStatus.FAILED.value
-                    job.error_summary = str(exc)
-                    try:
-                        progress = ReportJobProgress.from_db(job.progress_json)
-                    except ValidationError as invalid:
-                        # Keep the malformed document intact while releasing the failed worker's lease.
-                        record_runtime_failure("reports.invalid_progress", invalid)
-                    else:
-                        progress.errors = [*progress.errors, _job_error(exc, progress.current_date)]
-                        job.progress_json = progress.to_db()
-                    job.completed_at = datetime.now(UTC)
-                    job.lease_owner = None
-                    job.lease_until = None
-                if attempt is not None:
-                    attempt.status = JobStatus.FAILED.value
-                    attempt.error_summary = str(exc)
-                    attempt.completed_at = datetime.now(UTC)
-        finally:
-            with self._lock:
-                self._active_jobs.discard(job_id)
-
     def _process_date(
         self,
         *,
@@ -784,7 +598,7 @@ class ReportOrchestrationService:
             uzi_hash = uzi_pin_hash(document)
             existing, building = find_day_reports(session, scope, assignment.fund_code, as_of, pin_hash)
             if existing is not None and not request.retry and not has_bundle_boundary and not previous_batch_id:
-                self._recompute_signal(scope, assignment.id, existing.id, strategy_version_id=version.id)
+                recompute_signal(self.signal_engine, scope, assignment.id, existing.id, strategy_version_id=version.id)
                 return DayResult(
                     existing.id, None, report_failed_symbols(session, existing.id),
                     existing.status, existing.coverage,
@@ -823,8 +637,8 @@ class ReportOrchestrationService:
         return PreparedDay(day, fund, report_id, manifest, frozen_analysis_input_hashes(manifest, symbols))
 
     def _blocked_day(self, day: ReportDay, report_id: str) -> DayResult:
-        self._recompute_or_carry(
-            day.scope, assignment_id=day.assignment.id, report_set_id=report_id,
+        carry_or_recompute(
+            self.signal_engine, day.scope, assignment_id=day.assignment.id, report_set_id=report_id,
             as_of=day.as_of, strategy_version_id=day.version.id,
         )
         return self.batches.day_result(report_id, None, [])
@@ -894,7 +708,7 @@ class ReportOrchestrationService:
             frozen=prepared.fund.frozen, pin_hash=day.uzi_pin_hash, as_of=day.as_of,
             manifest_hashes=prepared.hashes, report_manifest=prepared.manifest,
         )
-        self._recompute_signal(day.scope, day.assignment.id, prepared.report_set_id, strategy_version_id=day.version.id)
+        recompute_signal(self.signal_engine, day.scope, day.assignment.id, prepared.report_set_id, strategy_version_id=day.version.id)
         return failed_symbols
 
     def _uzi_source(
@@ -934,49 +748,6 @@ class ReportOrchestrationService:
             **runtime_scope(scope),
         )
         return [dict(row) for row in payload.get("artifacts") or [] if isinstance(row, dict)]
-
-    def _recompute_signal(
-        self,
-        scope: OwnerScope,
-        assignment_id: str,
-        report_set_id: str,
-        *,
-        strategy_version_id: str | None = None,
-    ) -> None:
-        if self.signal_engine is None:
-            return
-        self.signal_engine.recompute(
-            scope,
-            assignment_id=assignment_id,
-            report_set_id=report_set_id,
-            strategy_version_id=strategy_version_id,
-        )
-
-    def _recompute_or_carry(
-        self,
-        scope: OwnerScope,
-        *,
-        assignment_id: str,
-        report_set_id: str,
-        as_of: date,
-        strategy_version_id: str | None = None,
-    ) -> None:
-        if self.signal_engine is None:
-            return
-        try:
-            self.signal_engine.carry_forward(
-                scope,
-                assignment_id=assignment_id,
-                as_of_date=as_of,
-                strategy_version_id=strategy_version_id,
-            )
-        except StrategyConflict:
-            self._recompute_signal(
-                scope,
-                assignment_id,
-                report_set_id,
-                strategy_version_id=strategy_version_id,
-            )
 
     def _assignment_contract(
         self,
