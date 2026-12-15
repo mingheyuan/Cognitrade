@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from enum import Enum
 from typing import Any, Literal
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from research_system.common.timeutil import cutoff_at_for_date
 
 CONTRACT_VERSION = "uzi-3.9.4-b3665e8-native-v2"
 LEGACY_UZI_CONTRACT_VERSIONS = frozenset({"uzi-3.9.4-1b5cdcb-v1", "uzi-3.9.4-b3665e8-v1"})
@@ -78,15 +79,6 @@ def require_aware_utc(value: datetime, *, field_name: str = "datetime") -> datet
     if value.tzinfo is None or value.utcoffset() is None:
         raise ValueError(f"{field_name} must be timezone-aware")
     return value.astimezone(timezone.utc)
-
-
-def cutoff_at_for_date(as_of_date: date, exchange_timezone: str) -> datetime:
-    try:
-        zone = ZoneInfo(exchange_timezone)
-    except ZoneInfoNotFoundError as exc:
-        raise ValueError(f"unknown exchange timezone: {exchange_timezone}") from exc
-    local_cutoff = datetime.combine(as_of_date, time.max, tzinfo=zone)
-    return local_cutoff.astimezone(timezone.utc)
 
 
 def _canonical_value(value: Any) -> Any:

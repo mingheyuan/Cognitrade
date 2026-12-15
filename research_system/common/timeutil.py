@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
-from datetime import UTC, date, datetime
+import logging
+from datetime import UTC, date, datetime, time
 from typing import overload
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def utc_now() -> datetime:
@@ -131,3 +135,36 @@ def parse_market_date_text(value: object) -> str:
 
 def parse_date_prefix_iso(value: object) -> str:
     return parse_market_date_text(parse_date_prefix(value))
+
+
+def cutoff_at_for_date(as_of_date: date, exchange_timezone: str) -> datetime:
+    try:
+        zone = ZoneInfo(exchange_timezone)
+    except ZoneInfoNotFoundError as exc:
+        raise ValueError(f"unknown exchange timezone: {exchange_timezone}") from exc
+    local_cutoff = datetime.combine(as_of_date, time.max, tzinfo=zone)
+    return local_cutoff.astimezone(UTC)
+
+
+def parse_publication_time(value: object) -> datetime | None:
+    if not value:
+        return None
+    text = str(value).strip().replace("/", "-")
+    try:
+        if len(text) == 10:
+            # Date-only publication proves EOD visibility, not an intraday time.
+            return datetime.combine(
+                date.fromisoformat(text), time.max, ZoneInfo("Asia/Shanghai")
+            ).astimezone(UTC)
+        # Preserve the provider format, which uses Z only as a UTC suffix.
+        normalized = text.replace("Z", "+00:00")
+        parsed = datetime.fromisoformat(normalized)
+        return (
+            parsed.replace(tzinfo=ZoneInfo("Asia/Shanghai"))
+            if parsed.tzinfo is None
+            else parsed
+        ).astimezone(UTC)
+    except ValueError as exc:
+        # An invalid provider stamp proves no publication time. Other tags may.
+        _LOGGER.warning("publication time invalid type=%s", type(exc).__name__)
+    return None

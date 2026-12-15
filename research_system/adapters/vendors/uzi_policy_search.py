@@ -16,6 +16,12 @@ from time import monotonic
 from types import SimpleNamespace
 from typing import Any, NotRequired, Protocol, TypedDict, cast
 
+from research_system.adapters.publication_dates import (
+    Cancellation,
+    PublicationClient,
+    PublicationProof,
+    verify_search_publication,
+)
 from research_system.adapters.vendors.tushare_native_rules import (
     compile_native_functions,
     trusted_snippet,
@@ -24,11 +30,7 @@ from research_system.adapters.vendors.unified_web_search import SEARCH_ERRORS
 from research_system.adapters.vendors.uzi_request_timeout import (
     remaining_request_budget,
 )
-from research_system.market_data.publication_dates import (
-    Cancellation,
-    PublicationClient,
-    PublicationProof,
-)
+from research_system.common.timeutil import cutoff_at_for_date
 
 _LOGGER = logging.getLogger(__name__)
 VERSION = "native-policy-topics-pit-v1"
@@ -53,8 +55,6 @@ def collect_policy_search(
     """
     import requests
 
-    from research_system.market_data.contracts import cutoff_at_for_date
-    from research_system.market_data.native_macro import verify_search_publication
     from research_system.runtime.domain_packs.finance import finance
 
     bounded_enrichment = finance.native_sources.bounded_enrichment

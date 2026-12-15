@@ -11,7 +11,7 @@ import json
 import os
 import re
 from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from io import BytesIO
 from itertools import zip_longest
 from pathlib import Path
@@ -30,6 +30,7 @@ from pypdf.errors import PyPdfError
 from research_system.adapters.vendors.uzi_web_search_adapter import (
     TRUSTED_DOMAINS_BY_DIM,
 )
+from research_system.common import timeutil
 from research_system.market_data.contracts import EvidenceGrade, EvidenceInput
 from research_system.market_data.research_archive_text import (
     ResearchTextError,
@@ -37,6 +38,8 @@ from research_system.market_data.research_archive_text import (
     extract_pdf_text,
 )
 from research_system.runtime.event_store import record_runtime_failure
+
+parse_publication_time = timeutil.parse_publication_time
 
 ARCHIVE_VERSION = "research-archive-v4-document-body"
 RESEARCH_SOURCES = {
@@ -1344,23 +1347,3 @@ def _metadata_time(metadata: dict[str, str], keys: tuple[str, ...]) -> datetime 
     return next(
         (parsed for key in keys if (parsed := parse_publication_time(metadata.get(key)))), None
     )
-
-
-def parse_publication_time(value: Any) -> datetime | None:
-    if not value:
-        return None
-    text = str(value).strip().replace("/", "-")
-    try:
-        if len(text) == 10:
-            # Date-only publication proves EOD visibility, not an intraday time.
-            return datetime.combine(
-                date.fromisoformat(text), time.max, ZoneInfo("Asia/Shanghai")
-            ).astimezone(timezone.utc)
-        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
-        return (
-            parsed.replace(tzinfo=ZoneInfo("Asia/Shanghai"))
-            if parsed.tzinfo is None
-            else parsed
-        ).astimezone(timezone.utc)
-    except ValueError:
-        return None

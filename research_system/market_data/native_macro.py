@@ -21,8 +21,14 @@ from hashlib import sha256
 from pathlib import Path
 from time import monotonic
 from typing import Any, Protocol
-from urllib.parse import urlsplit
 
+from research_system.adapters import publication_dates
+from research_system.adapters.publication_dates import (
+    Cancellation,
+    PublicationClient,
+    PublicationProof,
+    valid_source_url,
+)
 from research_system.adapters.vendors.tushare_native_rules import (
     MACRO_GROWTH_QUERY,
     MACRO_GROWTH_TERMS,
@@ -33,13 +39,11 @@ from research_system.adapters.vendors.tushare_native_rules import (
     macro_growth_snippets,
 )
 from research_system.market_data.contracts import canonical_hash
-from research_system.market_data.publication_dates import (
-    Cancellation,
-    PublicationClient,
-    PublicationProof,
-    parse_publication_proof,
-)
 from research_system.runtime.event_store import record_runtime_failure
+
+TRUSTED_DOMAINS = publication_dates.TRUSTED_DOMAINS
+parse_publication_proof = publication_dates.parse_publication_proof
+verify_search_publication = publication_dates.verify_search_publication
 
 VERSION = "uzi-pit-macro-archive-v2"
 NATIVE_SOURCE_SHA256 = "213ed66a2141d7040c2e5157ab8d763f39d034124b877d3fd65e11eb2e82f55b"
@@ -58,8 +62,6 @@ QUERIES = {
     "growth_momentum": MACRO_GROWTH_QUERY,
 }
 TRUSTED_KEYS = frozenset(("rate_cycle", "us_rate", "fx_trend", "growth_momentum"))
-TRUSTED_DOMAINS = ("stats.gov.cn", "pbc.gov.cn", "safe.gov.cn", "gov.cn",
-                   "chinamoney.com.cn", "chinabond.com.cn")
 ARCHIVE_TERMS = {
     "rate_cycle": ("货币政策", "存款准备金", "贷款市场报价利率", "LPR"),
     "us_rate": ("美联储", "美国联邦储备", "联邦基金利率"),
@@ -96,49 +98,6 @@ def _native_topic_search(
         combined, max_results=max_results, cache_key_prefix=prefix
     )
     return rows
-
-
-def verify_search_publication(
-    http: PublicationClient,
-    url: str,
-    *,
-    cutoff: datetime,
-    lower: datetime,
-    deadline_at: float,
-    cancellation: Cancellation,
-) -> PublicationProof:
-    """Check publisher dates, without substituting article text for DDGS text.
-
-    A search retrieved today is not a historical search-index replay. Keep its
-    capture time and version uncertainty explicit even for an older article.
-    """
-    if not _url_ok(url):
-        raise ValueError("invalid_source_url")
-    remaining = deadline_at - monotonic()
-    if remaining <= 0 or cancellation.is_set():
-        raise TimeoutError("collection_stopped")
-    response = http.get(
-        url,
-        timeout=(min(5, remaining), min(8, remaining)),
-        stream=True,
-        allow_redirects=False,
-    )
-    try:
-        response.raise_for_status()
-        if 300 <= response.status_code < 400:
-            raise ValueError("source_redirect_unverified")
-        chunks, size = [], 0
-        for chunk in response.iter_content(chunk_size=65536):
-            if monotonic() >= deadline_at or cancellation.is_set():
-                raise TimeoutError("collection_stopped")
-            size += len(chunk)
-            if size > 2 * 1024 * 1024:
-                raise ValueError("source_metadata_too_large")
-            chunks.append(chunk)
-        content = b"".join(chunks)
-    finally:
-        response.close()
-    return parse_publication_proof(content, cutoff=cutoff, lower=lower)
 
 
 def acquire_search_macro(
@@ -344,7 +303,7 @@ class _MacroTopics:
         if not body.strip():
             return None
         try:
-            if not _url_ok(url, trusted=trusted):
+            if not valid_source_url(url, trusted=trusted):
                 raise ValueError("source_outside_native_scope")
         except ValueError as exc:
             rejections.append({"url": url, "reason": str(exc)})
@@ -437,24 +396,6 @@ def _assemble_search_result(
     }
 
 
-def _url_ok(url: str, *, trusted: bool = False) -> bool:
-    parsed = urlsplit(str(url))
-    host = (parsed.hostname or "").lower()
-    return bool(
-        parsed.scheme in {"https", "http"}
-        and host
-        and not parsed.username
-        and not parsed.password
-        and (
-            not trusted
-            or any(
-                host == domain or host.endswith("." + domain)
-                for domain in TRUSTED_DOMAINS
-            )
-        )
-    )
-
-
 def archive_recording(*, symbol, basic, documents, as_of_date):
     """Freeze exact contiguous excerpts, with no selection by sentiment words.
 
@@ -474,7 +415,7 @@ def archive_recording(*, symbol, basic, documents, as_of_date):
             raise ValueError("macro_archive_text_hash_mismatch")
         if not document.get("document_hash") or document.get("evidence_id") in seen_ids:
             raise ValueError("macro_archive_document_binding_invalid")
-        if not document.get("evidence_id") or not _url_ok(document.get("url")):
+        if not document.get("evidence_id") or not valid_source_url(document.get("url")):
             raise ValueError("macro_archive_document_binding_invalid")
         seen_ids.add(document["evidence_id"])
     queries = []
@@ -482,7 +423,7 @@ def archive_recording(*, symbol, basic, documents, as_of_date):
         rows, seen = [], set()
         for document in sorted(documents, key=lambda row: (row["document_hash"], row["evidence_id"])):
             text = document["inline_content"]
-            if not _url_ok(document["url"], trusted=key in TRUSTED_KEYS):
+            if not valid_source_url(document["url"], trusted=key in TRUSTED_KEYS):
                 continue
             if key == "industry_macro" and (not resolved_industry or industry not in text):
                 continue
@@ -552,7 +493,7 @@ def _validate_recording(recording):
             doc = corpus.get(row["evidence_id"])
             if not doc or any(row[field] != doc[field] for field in ("document_hash", "text_hash")):
                 raise ValueError("macro_leaf_corpus_mismatch")
-            if not _url_ok(row["url"], trusted=key in TRUSTED_KEYS) or not isinstance(row["title"], str):
+            if not valid_source_url(row["url"], trusted=key in TRUSTED_KEYS) or not isinstance(row["title"], str):
                 raise ValueError("macro_leaf_source_invalid")
             if (row["end"] - row["start"] != len(row["body"]) or row["start"] < 0
                     or not 0 < len(row["body"]) <= 200
