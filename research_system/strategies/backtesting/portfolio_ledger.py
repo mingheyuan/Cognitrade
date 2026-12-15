@@ -2,99 +2,151 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import date
 from statistics import fmean, pstdev
 from typing import Any
 
 from research_system.strategies.backtesting.adapters import (
     ExchangeExecutionAdapter,
+    FeeBreakdown,
     OTCExecutionAdapter,
 )
 from research_system.strategies.backtesting.instruments import TradableInstrument
 from research_system.strategies.errors import StrategyDomainError
 
 
+def _index_events(events: Iterable[Mapping[str, object]]) -> dict[str, list[dict[str, object]]]:
+    by_date: dict[str, list[dict[str, object]]] = defaultdict(list)
+    for event in events:
+        by_date[str(event["date"])].append(dict(event))
+    return by_date
+
+
+@dataclass
+class _TradeBook:
+    cash: float
+    total_fees: float = field(init=False, default=0.0)
+    turnover: float = field(init=False, default=0.0)
+    trades: list[dict[str, object]] = field(init=False, default_factory=list)
+    curve: list[dict[str, object]] = field(init=False, default_factory=list)
+
+    def record_trade(
+        self,
+        *,
+        instrument: TradableInstrument,
+        day: date,
+        side: str,
+        price: float,
+        quantity: float,
+        gross: float,
+        fees: FeeBreakdown,
+        event: dict[str, object],
+        order_date: str | None,
+    ) -> None:
+        self.total_fees += fees.total
+        self.turnover += gross
+        self.trades.append(
+            trade_payload(
+                instrument=instrument,
+                day=day,
+                side=side,
+                price=price,
+                quantity=quantity,
+                gross=gross,
+                fees=fees.payload(),
+                cash_after=self.cash,
+                event=event,
+                order_date=order_date,
+            )
+        )
+
+
+@dataclass
+class _ExchangeLedger(_TradeBook):
+    instrument: TradableInstrument
+    adapter: ExchangeExecutionAdapter
+    quantity: int = field(init=False, default=0)
+    last_buy_date: date | None = field(init=False, default=None)
+
+    def execute_at_open(self, day: date, price: float, event: dict[str, object]) -> None:
+        side = str(event["side"])
+        if side == "buy" and self.quantity == 0:
+            quantity = self.adapter.affordable_quantity(self.cash, price)
+            if quantity <= 0:
+                return
+            gross = quantity * price
+            fees = self.adapter.fees("buy", gross)
+            self.cash -= gross + fees.total
+            self.quantity += quantity
+            self.last_buy_date = day
+        elif (
+            side == "sell"
+            and self.quantity > 0
+            and self.adapter.can_sell(
+                last_buy_date=self.last_buy_date,
+                trading_date=day,
+            )
+        ):
+            quantity = self.quantity
+            gross = quantity * price
+            fees = self.adapter.fees("sell", gross)
+            self.cash += gross - fees.total
+            self.quantity = 0
+        else:
+            return
+        self.record_trade(
+            instrument=self.instrument,
+            day=day,
+            side=side,
+            price=price,
+            quantity=float(quantity),
+            gross=gross,
+            fees=fees,
+            event=event,
+            order_date=None,
+        )
+
+
 def run_exchange_single_asset(
     *,
     instrument: TradableInstrument,
-    bars: list[dict[str, Any]],
-    events: list[dict[str, Any]],
+    bars: Sequence[Mapping[str, str | float]],
+    events: Sequence[Mapping[str, object]],
     adapter: ExchangeExecutionAdapter,
     initial_cash: float,
     start_date: date,
     end_date: date,
-) -> dict[str, Any]:
-    by_event: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for event in events:
-        by_event[str(event["date"])].append(dict(event))
-    cash = float(initial_cash)
-    quantity = 0
-    last_buy_date: date | None = None
-    pending: list[dict[str, Any]] = []
-    trades: list[dict[str, Any]] = []
-    curve: list[dict[str, Any]] = []
-    total_fees = 0.0
-    turnover = 0.0
+) -> dict[str, object]:
+    by_event = _index_events(events)
+    ledger = _ExchangeLedger(float(initial_cash), instrument, adapter)
+    pending: Sequence[dict[str, object]] = ()
     for bar in bars:
         day = date.fromisoformat(str(bar["date"]))
         if day < start_date or day > end_date:
             continue
         price = float(bar["open"])
         for event in pending:
-            side = str(event["side"])
-            if side == "buy" and quantity == 0:
-                bought = adapter.affordable_quantity(cash, price)
-                if bought <= 0:
-                    continue
-                gross = bought * price
-                fees = adapter.fees("buy", gross)
-                cash -= gross + fees.total
-                quantity += bought
-                last_buy_date = day
-            elif side == "sell" and quantity > 0 and adapter.can_sell(
-                last_buy_date=last_buy_date,
-                trading_date=day,
-            ):
-                bought = quantity
-                gross = bought * price
-                fees = adapter.fees("sell", gross)
-                cash += gross - fees.total
-                quantity = 0
-            else:
-                continue
-            total_fees += fees.total
-            turnover += gross
-            trades.append(
-                trade_payload(
-                    instrument=instrument,
-                    day=day,
-                    side=side,
-                    price=price,
-                    quantity=float(bought),
-                    gross=gross,
-                    fees=fees.payload(),
-                    cash_after=cash,
-                    event=event,
-                )
-            )
-        pending = [dict(event) for event in by_event.get(day.isoformat(), [])]
-        equity = cash + quantity * float(bar["close"])
-        curve.append(
+            ledger.execute_at_open(day, price, event)
+        # Signals from this bar can only execute at a later open.
+        pending = by_event.get(day.isoformat(), ())
+        market_value = ledger.quantity * float(bar["close"])
+        ledger.curve.append(
             {
                 "date": day.isoformat(),
-                "equity": round(equity, 6),
-                "cash": round(cash, 6),
-                "market_value": round(quantity * float(bar["close"]), 6),
+                "equity": round(ledger.cash + market_value, 6),
+                "cash": round(ledger.cash, 6),
+                "market_value": round(market_value, 6),
             }
         )
     return summarize_ledger(
         initial_cash=initial_cash,
-        curve=curve,
-        trades=trades,
-        total_fees=total_fees,
-        turnover=turnover,
-        positions={instrument.code: quantity},
+        curve=ledger.curve,
+        trades=ledger.trades,
+        total_fees=ledger.total_fees,
+        turnover=ledger.turnover,
+        positions={instrument.code: ledger.quantity},
         adapter={"model_id": adapter.model_id, "board_lot": adapter.board_lot},
     )
 
