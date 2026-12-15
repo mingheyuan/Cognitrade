@@ -3,9 +3,9 @@ from threading import Event
 
 from domain_packs.finance_ashare.subagents import uzi_392_analysis as host
 from tests.test_uzi_392_analysis import (
-    _lite_snapshots,
-    _LiteAgentProvider,
-    _RepairingBuyZoneProvider,
+    LiteAgentProvider,
+    RepairingBuyZoneProvider,
+    make_lite_snapshots,
 )
 
 
@@ -25,7 +25,7 @@ def test_real_analysis_reverse_zone_completion_is_monotonic():
     ready[order[0]].set()
     progress = []
 
-    class Provider(_LiteAgentProvider):
+    class Provider(LiteAgentProvider):
         def parse(self, **kwargs):
             if kwargs["schema"] is host.AgentBuyZonePayload:
                 name = next(name for name in order if f" {name} 买入区间" in kwargs["user_prompt"])
@@ -44,7 +44,7 @@ def test_real_analysis_reverse_zone_completion_is_monotonic():
 
     provider = Provider()
     provider.settings.uzi_llm_max_concurrency = 4
-    result = host.execute_native_analysis(_lite_snapshots(), ["600000"], profile="lite",
+    result = host.execute_native_analysis(make_lite_snapshots(), ["600000"], profile="lite",
                                           llm_provider=provider, progress_callback=observe)
     assert result["report_allowed"]
     completed = _check_counts(progress)
@@ -52,22 +52,22 @@ def test_real_analysis_reverse_zone_completion_is_monotonic():
 
 
 def test_repair_attempts_do_not_count_as_extra_completed_stages():
-    provider = _RepairingBuyZoneProvider()
+    provider = RepairingBuyZoneProvider()
     progress = []
-    result = host.execute_native_analysis(_lite_snapshots(), ["600000"], profile="lite",
+    result = host.execute_native_analysis(make_lite_snapshots(), ["600000"], profile="lite",
                                           llm_provider=provider, progress_callback=progress.append)
     assert result["report_allowed"] and provider.youzi_calls == 2
     _check_counts(progress)
 
 
 def test_revalidated_cache_counts_once_in_each_new_analysis(tmp_path):
-    first = _LiteAgentProvider()
+    first = LiteAgentProvider()
     first.settings.workspace_root = tmp_path
-    host.execute_native_analysis(_lite_snapshots(), ["600000"], profile="lite", llm_provider=first)
-    second = _LiteAgentProvider()
+    host.execute_native_analysis(make_lite_snapshots(), ["600000"], profile="lite", llm_provider=first)
+    second = LiteAgentProvider()
     second.settings.workspace_root = tmp_path
     progress = []
-    result = host.execute_native_analysis(_lite_snapshots(), ["600000"], profile="lite",
+    result = host.execute_native_analysis(make_lite_snapshots(), ["600000"], profile="lite",
                                           llm_provider=second, progress_callback=progress.append)
     assert result["report_allowed"] and second.calls == 0
     completed = _check_counts(progress)

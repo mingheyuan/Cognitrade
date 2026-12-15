@@ -6,7 +6,7 @@ from copy import deepcopy
 import pytest
 
 from domain_packs.finance_ashare.subagents import uzi_392_analysis as host
-from tests.test_uzi_392_analysis import _lite_snapshots
+from tests.test_uzi_392_analysis import make_lite_snapshots
 from tests.test_uzi_full_skill_closure import DebateProvider
 
 
@@ -34,7 +34,7 @@ def test_methodology_prose_and_rules_survive_with_original_identity(pass_key, fa
 
 def prepared_input():
     host._initialize_native_imports()
-    prepared = host._prepare_native_computation(host.build_uzi_raw(_lite_snapshots(), "600000"),
+    prepared = host._prepare_native_computation(host.build_uzi_raw(make_lite_snapshots(), "600000"),
                                                profile="medium", school=None)
     baseline = prepared["panel"]
     original = baseline["investors"][0]

@@ -8,14 +8,14 @@ from pydantic import BaseModel, ValidationError, field_validator
 from domain_packs.finance_ashare.subagents import uzi_agent_roleplay as roleplay
 from domain_packs.finance_ashare.subagents.uzi_llm_support import model_failure_record
 from research_system.runtime.providers.errors import StructuredOutputError
-from tests.test_uzi_deep_roleplay import _panel, _RoleplayProvider
+from tests.test_uzi_deep_roleplay import RoleplayProvider, make_roleplay_panel
 from tests.test_uzi_roleplay_assignment import AssignedProvider
 from tests.test_uzi_validation_diagnostic_contract import VALIDATOR
 
 
 def invalid_batch(kind):
-    label, votes = roleplay._nonempty_batches(_panel("deep")["votes"])[0]
-    valid = _RoleplayProvider().parse(
+    label, votes = roleplay._nonempty_batches(make_roleplay_panel("deep")["votes"])[0]
+    valid = RoleplayProvider().parse(
         system_prompt="", user_prompt=roleplay._batch_user_prompt(label, votes),
         schema=roleplay.AgentRoleplayBatch,
     ).model_dump(mode="json")
@@ -63,7 +63,7 @@ def test_only_failed_group_receives_specific_repair_without_changing_votes(tmp_p
             return super().parse(**kwargs)
 
     provider = Provider(tmp_path)
-    panel = _panel("deep")
+    panel = make_roleplay_panel("deep")
     kwargs = {"features": {"price": 10.0}, "required": True, "llm_provider": provider}
     failed = roleplay.apply_deep_agent_roleplay(panel, **kwargs)
     assert failed["roleplay"]["status"] == "incomplete"

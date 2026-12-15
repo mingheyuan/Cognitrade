@@ -12,8 +12,8 @@ from domain_packs.finance_ashare.subagents.uzi_llm_support import (
     UziRequestCancelled,
     UziRequestDeadline,
 )
-from tests.test_uzi_392_analysis import _lite_snapshots
-from tests.test_uzi_native_review_layers import _review
+from tests.test_uzi_392_analysis import make_lite_snapshots
+from tests.test_uzi_native_review_layers import make_native_review
 from tests.test_uzi_synthesis_qualitative_context import CaptureProvider, research
 
 WARNING = {
@@ -53,7 +53,7 @@ class DebateProvider(CaptureProvider):
 @pytest.mark.parametrize("profile", ["lite", "medium", "deep"])
 def test_full_skill_accepts_and_requires_agent_debate_in_every_profile(tmp_path, profile):
     host._initialize_native_imports()
-    prepared = host._prepare_native_computation(host.build_uzi_raw(_lite_snapshots(), "600000"),
+    prepared = host._prepare_native_computation(host.build_uzi_raw(make_lite_snapshots(), "600000"),
                                                 profile=profile, school=None)
     provider = DebateProvider(tmp_path)
     result = host._generate_agent_analysis(
@@ -69,7 +69,7 @@ def test_full_skill_accepts_and_requires_agent_debate_in_every_profile(tmp_path,
 
 def test_missing_agent_debate_is_not_native_python_failure():
     with patch.object(host, "run_native_python_review", return_value={**NATIVE, "issues": [], "warning_count": 0}):
-        result = _review()
+        result = make_native_review()
     assert result["native_python_review"]["critical_count"] == 0
     assert result["native_skill_completion"]["passed"] is False
     assert any(row["dim"] == "great_divide_override" for row in result["native_skill_completion"]["issues"])
@@ -78,7 +78,7 @@ def test_missing_agent_debate_is_not_native_python_failure():
 def test_unhandled_warning_cannot_claim_complete_skill_but_native_severity_is_preserved():
     agent = {"agent_reviewed": True, "great_divide_override": DEBATE}
     with patch.object(host, "run_native_python_review", return_value=deepcopy(NATIVE)):
-        result = _review(agent_analysis=agent)
+        result = make_native_review(agent_analysis=agent)
     assert result["native_python_review"] == NATIVE
     assert result["native_skill_completion"]["passed"] is False
     assert "review_acknowledged" not in agent, "No fabricated acknowledgement on read"
@@ -89,7 +89,7 @@ def test_unhandled_warning_cannot_claim_complete_skill_but_native_severity_is_pr
                                  {"warning_12_capital_flow": "No recorded full-market scan; not a timeout."}])
 def test_real_explicit_reason_satisfies_workflow_without_erasing_warning(ack):
     with patch.object(host, "run_native_python_review", return_value=deepcopy(NATIVE)):
-        result = _review(agent_analysis={"agent_reviewed": True, "great_divide_override": DEBATE,
+        result = make_native_review(agent_analysis={"agent_reviewed": True, "great_divide_override": DEBATE,
                                         "review_acknowledged": ack})
     assert result["native_python_review"] == NATIVE
     assert result["native_skill_completion"]["passed"] is True
@@ -100,14 +100,14 @@ def test_real_explicit_reason_satisfies_workflow_without_erasing_warning(ack):
                                  {"all": "All handled"}, {"12": "Handled"}])
 def test_generic_or_empty_ack_cannot_complete_full_workflow(ack):
     with patch.object(host, "run_native_python_review", return_value=deepcopy(NATIVE)):
-        result = _review(agent_analysis={"agent_reviewed": True, "great_divide_override": DEBATE,
+        result = make_native_review(agent_analysis={"agent_reviewed": True, "great_divide_override": DEBATE,
                                         "review_acknowledged": ack})
     assert result["native_skill_completion"]["passed"] is False
 
 
 def test_profile_mode_warning_keeps_native_quick_semantics():
     with patch.object(host, "run_native_python_review", return_value=deepcopy(NATIVE)):
-        result = _review(full_agent_workflow=False)
+        result = make_native_review(full_agent_workflow=False)
     assert result["report_allowed"] is True
     assert result["native_python_review"] == NATIVE
 
@@ -198,7 +198,7 @@ def test_warning_step_honors_existing_cancellation_before_request(tmp_path):
 def test_execute_symbol_handles_warning_then_rechecks_without_research_rerun(tmp_path, warning_fails, source_gap):
     agent = {"agent_reviewed": True, "great_divide_override": DEBATE,
              "dim_commentary": {}, "narrative_override": {}, "data_gap_acknowledged": {}}
-    snapshots = _lite_snapshots()
+    snapshots = make_lite_snapshots()
     original = deepcopy(snapshots)
     provider = WarningProvider(tmp_path, [{"acknowledgements": []}] * 3 if warning_fails else None)
     native = deepcopy(NATIVE)
@@ -242,7 +242,7 @@ def test_expired_parent_deadline_cannot_start_warning_request(tmp_path):
 
 def test_missing_debate_fails_only_narrative_and_does_not_cache_it(tmp_path):
     host._initialize_native_imports()
-    prepared = host._prepare_native_computation(host.build_uzi_raw(_lite_snapshots(), "600000"),
+    prepared = host._prepare_native_computation(host.build_uzi_raw(make_lite_snapshots(), "600000"),
                                                 profile="medium", school=None)
     class MissingDebateProvider(CaptureProvider):
         def parse(self, **kwargs):

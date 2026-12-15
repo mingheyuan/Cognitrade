@@ -21,7 +21,7 @@ from research_system.market_data.quant_auxiliary import (
 from research_system.market_data.repository import MarketDataRepository
 from research_system.strategies.database import StrategyDatabase
 from tests.market_data.test_quant_auxiliary_inputs import DAY, NOW, Source
-from tests.test_uzi_392_analysis import _lite_snapshots, _LiteAgentProvider
+from tests.test_uzi_392_analysis import LiteAgentProvider, make_lite_snapshots
 
 
 @pytest.fixture()
@@ -47,7 +47,7 @@ def frozen_auxiliary(database, raw, *, source):
 def quant_snapshots():
     # A dedicated fixture reaches native style's quant branch instead of its
     # earlier distressed return. No actual report facts or verdicts change.
-    rows = _lite_snapshots()
+    rows = make_lite_snapshots()
     for row in rows:
         if row["snapshot_type"] in {"market", "valuation"}:
             row["facts"]["_uzi_raw_result"]["data"]["pb"] = 1.2
@@ -79,7 +79,7 @@ def test_frozen_response_production_synthesis_matches_unmodified_native(database
 def test_missing_optional_auxiliary_reaches_model_and_discloses_unknown(database):
     raw = build_uzi_raw(quant_snapshots(), "600000")
     frozen = frozen_auxiliary(database, raw, source=Source(fail=True))
-    provider = _LiteAgentProvider()
+    provider = LiteAgentProvider()
     result = analysis.execute_native_analysis(
         quant_snapshots(), ["600000"], profile="lite", llm_provider=provider,
         auxiliary_inputs={"600000.SH": frozen},
@@ -101,7 +101,7 @@ def test_missing_optional_auxiliary_reaches_model_and_discloses_unknown(database
 def test_completed_recording_stays_out_of_model_raw_and_result(database):
     raw = build_uzi_raw(quant_snapshots(), "600000")
     frozen = frozen_auxiliary(database, raw, source=Source())
-    provider = _LiteAgentProvider()
+    provider = LiteAgentProvider()
     result = analysis.execute_native_analysis(
         quant_snapshots(), ["600000"], profile="lite", llm_provider=provider,
         auxiliary_inputs={"600000": frozen},
@@ -117,12 +117,12 @@ def test_completed_recording_stays_out_of_model_raw_and_result(database):
 
 
 def test_tampered_or_wrong_symbol_binding_does_not_start_model(database):
-    raw = build_uzi_raw(_lite_snapshots(), "600000")
+    raw = build_uzi_raw(make_lite_snapshots(), "600000")
     frozen = frozen_auxiliary(database, raw, source=Source())
     frozen["binding"]["input_hash"] = quant_input_hash({"ticker": "688041.SH"})
-    provider = _LiteAgentProvider()
+    provider = LiteAgentProvider()
     result = analysis.execute_native_analysis(
-        _lite_snapshots(), ["600000"], profile="lite", llm_provider=provider,
+        make_lite_snapshots(), ["600000"], profile="lite", llm_provider=provider,
         auxiliary_inputs={"600000": frozen},
     )
     assert provider.calls == 0
@@ -132,11 +132,11 @@ def test_tampered_or_wrong_symbol_binding_does_not_start_model(database):
 
 def test_native_branch_without_quant_does_not_require_an_unused_response(database):
     # This fixture takes native distressed style before the quant fallback.
-    raw = build_uzi_raw(_lite_snapshots(), "600000")
+    raw = build_uzi_raw(make_lite_snapshots(), "600000")
     frozen = frozen_auxiliary(database, raw, source=Source(fail=True))
-    provider = _LiteAgentProvider()
+    provider = LiteAgentProvider()
     result = analysis.execute_native_analysis(
-        _lite_snapshots(), ["600000"], profile="lite", llm_provider=provider,
+        make_lite_snapshots(), ["600000"], profile="lite", llm_provider=provider,
         auxiliary_inputs={"600000": frozen},
     )
     assert provider.calls > 0

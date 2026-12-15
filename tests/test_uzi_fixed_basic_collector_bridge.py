@@ -14,7 +14,7 @@ from domain_packs.finance_ashare.tools import snapshot_collector as collector
 from domain_packs.finance_ashare.vendor.uzi_3_9_2 import Uzi392FetcherRuntime
 
 
-def _fixed(symbol="688041.SH", industry="集成电路"):
+def make_fixed_snapshot(symbol="688041.SH", industry="集成电路"):
     return {symbol: {"ticker": symbol, "data": {"code": symbol.split(".")[0], "name": "固定公司",
                      "industry": industry, "nested": []}, "source": "fixture:revision", "fallback": False}}
 
@@ -53,7 +53,7 @@ def offline(tmp_path, monkeypatch):
 
 def test_fixed_basic_reaches_real_serial_and_parallel_skill_calls_without_market(offline):
     kwargs, calls = offline
-    fixed = _fixed()
+    fixed = make_fixed_snapshot()
     rows = collector.collect_snapshots(**kwargs, fixed_basic_by_symbol=fixed)
     assert [row["snapshot_type"] for row in rows] == ["industry", "peers"]
     assert {call["snapshot_type"] for call in calls} == {"industry", "peers"}
@@ -72,7 +72,7 @@ def test_old_numbered_snapshot_cache_never_replaces_fixed_identity_or_gets_overw
     old = collector.collect_snapshots(**kwargs)
     assert calls == []
     assert all(row["facts"]["_uzi_raw_result"]["data"]["industry"] == "旧行业" for row in old)
-    rebuilt = collector.collect_snapshots(**kwargs, fixed_basic_by_symbol=_fixed())
+    rebuilt = collector.collect_snapshots(**kwargs, fixed_basic_by_symbol=make_fixed_snapshot())
     assert len(calls) == 2 and all(call["snapshot_type"] != "market" for call in calls)
     assert all(row["facts"]["_uzi_raw_result"]["data"]["industry"] == "集成电路" for row in rebuilt)
     assert {str(path): path.read_bytes() for path in kwargs["cache_root"].rglob("*.json")} == before
@@ -82,14 +82,14 @@ def test_fixed_requests_skip_both_host_cache_read_and_write(offline, monkeypatch
     kwargs, calls = offline
     monkeypatch.setattr(collector, "_load_snapshot_cache", lambda **kw: pytest.fail("fixed identity read old host cache"))
     monkeypatch.setattr(collector, "_save_snapshot_cache", lambda **kw: pytest.fail("fixed identity overwrote unbound host cache"))
-    collector.collect_snapshots(**kwargs, fixed_basic_by_symbol=_fixed())
+    collector.collect_snapshots(**kwargs, fixed_basic_by_symbol=make_fixed_snapshot())
     assert len(calls) == 2
 
 
 def test_each_fixed_dimension_and_symbol_receives_its_own_copy(offline, monkeypatch):
     kwargs, _ = offline
     kwargs["symbols"] = ["688041.SH", "600519.SH"]
-    fixed = {**_fixed(), **_fixed("600519.SH", "白酒")}
+    fixed = {**make_fixed_snapshot(), **make_fixed_snapshot("600519.SH", "白酒")}
     before = _hash(fixed)
     seen = []
 
@@ -120,9 +120,9 @@ def test_actual_skill_dispatch_passes_new_industry_and_dependency_to_runtime(off
                 "source": "fixture:native", "fallback": False}
 
     monkeypatch.setattr(Uzi392FetcherRuntime, "collect", native)
-    collector.collect_snapshots(**kwargs, fixed_basic_by_symbol=_fixed())
+    collector.collect_snapshots(**kwargs, fixed_basic_by_symbol=make_fixed_snapshot())
     assert {key for key, options in calls} == {"7_industry", "4_peers"}
-    assert all(options["industry"] == "集成电路" and options["dependencies"] == {"0_basic": _fixed()["688041.SH"]}
+    assert all(options["industry"] == "集成电路" and options["dependencies"] == {"0_basic": make_fixed_snapshot()["688041.SH"]}
                for key, options in calls)
 
 
@@ -149,10 +149,10 @@ def test_collector_to_real_native_peers_never_reloads_target_basic(offline, monk
     monkeypatch.setattr(peers.ak, "stock_board_industry_cons_em", board)
     monkeypatch.setattr(peers.ak, "stock_financial_analysis_indicator_em", lambda **kw: pd.DataFrame())
     monkeypatch.setenv("UZI_DISABLE_GLOBAL_PEERS", "1")
-    result = collector.collect_snapshots(**kwargs, fixed_basic_by_symbol=_fixed())
+    result = collector.collect_snapshots(**kwargs, fixed_basic_by_symbol=make_fixed_snapshot())
     assert seen == [("industry", "集成电路"), ("peers", "集成电路")]
     peer = next(row for row in result if row["snapshot_type"] == "peers")
-    assert peer["facts"]["_uzi_raw_result"]["data"]["self"] == _fixed()["688041.SH"]["data"]
+    assert peer["facts"]["_uzi_raw_result"]["data"]["self"] == make_fixed_snapshot()["688041.SH"]["data"]
 
 
 _ORIGINAL_SKILL_RUN = collector._run_snapshot_skill
@@ -169,15 +169,15 @@ def test_route_conflicts_fail_before_profile_or_provider_actions(offline, monkey
     kwargs, calls = offline
     monkeypatch.setattr(collector, "_uzi_profile_environment", lambda *a: pytest.fail("invalid request entered profile/provider setup"))
     with pytest.raises(ValueError, match=f"^{reason}$"):
-        collector.collect_snapshots(**{**kwargs, **override}, fixed_basic_by_symbol=_fixed())
+        collector.collect_snapshots(**{**kwargs, **override}, fixed_basic_by_symbol=make_fixed_snapshot())
     assert calls == []
 
 
 @pytest.mark.parametrize("fixed,reason", [
     ([], "fixed_basic_mapping_invalid"),
     ({}, "fixed_basic_symbol_scope_mismatch"),
-    (_fixed("600519.SH"), "fixed_basic_symbol_scope_mismatch"),
-    ({**_fixed(), **_fixed("600519.SH")}, "fixed_basic_symbol_scope_mismatch"),
+    (make_fixed_snapshot("600519.SH"), "fixed_basic_symbol_scope_mismatch"),
+    ({**make_fixed_snapshot(), **make_fixed_snapshot("600519.SH")}, "fixed_basic_symbol_scope_mismatch"),
     ({"688041.SH": None}, "fixed_basic_dimresult_invalid"),
     ({"688041.SH": {}}, "fixed_basic_dimresult_invalid"),
     ({"688041.SH": {"data": []}}, "fixed_basic_dimresult_invalid"),
@@ -206,7 +206,7 @@ def _materials():
 def test_fixed_materials_reaches_single_futures_without_recollecting_8(offline):
     kwargs, calls = offline
     kwargs["snapshot_types"] = ["futures"]
-    collector.collect_snapshots(**kwargs, fixed_basic_by_symbol=_fixed(), fixed_materials_by_symbol=_materials())
+    collector.collect_snapshots(**kwargs, fixed_basic_by_symbol=make_fixed_snapshot(), fixed_materials_by_symbol=_materials())
     assert len(calls) == 1 and calls[0]["snapshot_type"] == "futures"
     assert calls[0]["dependencies"]["8_materials"] == _materials()["688041.SH"]
 
@@ -220,7 +220,7 @@ def test_fixed_materials_reaches_single_futures_without_recollecting_8(offline):
 ])
 def test_fixed_materials_scope_validation(offline, changes, reason):
     kwargs, calls = offline
-    args = {**kwargs, "snapshot_types": ["futures"], "fixed_basic_by_symbol": _fixed(),
+    args = {**kwargs, "snapshot_types": ["futures"], "fixed_basic_by_symbol": make_fixed_snapshot(),
             "fixed_materials_by_symbol": _materials(), **changes}
     with pytest.raises(ValueError, match=f"^{reason}$"):
         collector.collect_snapshots(**args)
@@ -230,13 +230,13 @@ def test_fixed_materials_scope_validation(offline, changes, reason):
 def test_fixed_futures_without_same_revision_materials_is_rejected(offline):
     kwargs, calls = offline
     with pytest.raises(ValueError, match="^fixed_materials_dependency_required$"):
-        collector.collect_snapshots(**{**kwargs, "snapshot_types": ["futures"]}, fixed_basic_by_symbol=_fixed())
+        collector.collect_snapshots(**{**kwargs, "snapshot_types": ["futures"]}, fixed_basic_by_symbol=make_fixed_snapshot())
     assert calls == []
 
 
 def test_same_wave_executed_materials_without_detail_keeps_native_futures_fallback(offline):
     kwargs, calls = offline
-    rows = collector.collect_snapshots(**{**kwargs, "snapshot_types": ["materials", "futures"]}, fixed_basic_by_symbol=_fixed())
+    rows = collector.collect_snapshots(**{**kwargs, "snapshot_types": ["materials", "futures"]}, fixed_basic_by_symbol=make_fixed_snapshot())
     assert [call["snapshot_type"] for call in calls] == ["materials", "futures"]
     assert calls[1]["dependencies"]["8_materials"]["data"]["industry"] == "集成电路"
     assert not any(row.get("dependency_execution") for row in rows)
@@ -253,6 +253,6 @@ def test_fixed_8_matches_actual_native_9_none_empty_and_detail_semantics(offline
     expected = native.main("钢铁", detail or None)
     materials = {"688041.SH": {"data": {"materials_detail": detail}, "error": "earlier partial source",
                                 "source": "fixed:8", "fallback": True}}
-    rows = collector.collect_snapshots(**kwargs, fixed_basic_by_symbol=_fixed(industry="钢铁"),
+    rows = collector.collect_snapshots(**kwargs, fixed_basic_by_symbol=make_fixed_snapshot(industry="钢铁"),
                                        fixed_materials_by_symbol=materials)
     assert rows[0]["facts"]["_uzi_raw_result"] == expected

@@ -8,7 +8,7 @@ from unittest.mock import patch
 import pytest
 
 from domain_packs.finance_ashare.subagents import uzi_392_analysis as host
-from tests.test_uzi_392_analysis import _LiteAgentProvider, _lite_snapshots
+from tests.test_uzi_392_analysis import LiteAgentProvider, make_lite_snapshots
 
 
 MARKER = "EXECUTED_QUALITATIVE_RESEARCH_CONTEXT="
@@ -42,7 +42,7 @@ def research(*, status="completed", revision="original"):
     }
 
 
-class CaptureProvider(_LiteAgentProvider):
+class CaptureProvider(LiteAgentProvider):
     def __init__(self, workspace):
         super().__init__()
         self.settings.workspace_root = workspace
@@ -63,7 +63,7 @@ def execute(provider, outputs, *, reviews=None):
         raw_checks.append((before, deepcopy(args[0])))
         return result
 
-    snapshots = _lite_snapshots()
+    snapshots = make_lite_snapshots()
     original = deepcopy(snapshots)
     with (
         # Native signature copy uses random.choice. Cache tests require the

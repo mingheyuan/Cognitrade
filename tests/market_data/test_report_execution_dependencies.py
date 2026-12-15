@@ -7,7 +7,7 @@ import pytest
 from research_system.market_data.research_readiness import report_input_readiness
 from research_system.strategies.database import StrategyDatabase
 from tests.market_data.test_quant_auxiliary_inputs import Source
-from tests.test_uzi_392_analysis import _lite_snapshots
+from tests.test_uzi_392_analysis import make_lite_snapshots
 from tests.test_uzi_frozen_auxiliary_execution import (
     build_uzi_raw,
     frozen_auxiliary,
@@ -59,7 +59,7 @@ def test_preflight_probes_actual_native_auxiliary_requests_without_changing_gate
 
 
 def test_unused_auxiliary_is_not_reported_as_a_required_missing_dependency(database):
-    rows = _lite_snapshots()  # Native distressed style returns before quant.
+    rows = make_lite_snapshots()  # Native distressed style returns before quant.
     frozen = frozen_auxiliary(database, build_uzi_raw(rows, "600000"), source=Source(fail=True))
     result = report_input_readiness([item(rows, frozen)], {"research_profile": "lite"})
     diagnostics = result["stocks"][0]["execution_dependencies"]
@@ -69,7 +69,7 @@ def test_unused_auxiliary_is_not_reported_as_a_required_missing_dependency(datab
 
 
 def test_legacy_input_is_not_looked_up_or_claimed_complete():
-    result = report_input_readiness([{"symbol": "600000", "snapshots": _lite_snapshots()}], {})
+    result = report_input_readiness([{"symbol": "600000", "snapshots": make_lite_snapshots()}], {})
     diagnostics = result["stocks"][0]["execution_dependencies"]
     assert diagnostics["status"] == "legacy_not_fixed"
     assert diagnostics["can_execute_native_analysis"] is None

@@ -115,10 +115,16 @@ def test_parallel_failure_records_do_not_leak_between_stocks():
 
 
 def test_actual_parallel_stock_groups_repair_output_without_repeating_timeout(tmp_path):
-    from test_uzi_qualitative_deep_dive import _Provider, _rows
-    from domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive import apply_qualitative_deep_dive
+    from test_uzi_qualitative_deep_dive import (
+        QualitativeProvider,
+        make_qualitative_rows,
+    )
 
-    class MixedProvider(_Provider):
+    from domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive import (
+        apply_qualitative_deep_dive,
+    )
+
+    class MixedProvider(QualitativeProvider):
         def __init__(self, name, fail):
             super().__init__()
             self.fail = fail
@@ -141,14 +147,14 @@ def test_actual_parallel_stock_groups_repair_output_without_repeating_timeout(tm
 
     providers = [MixedProvider("stock-A", True), MixedProvider("stock-B", False)]
     def run(provider):
-        return apply_qualitative_deep_dive({}, snapshot_rows=_rows(), llm_provider=provider)
+        return apply_qualitative_deep_dive({}, snapshot_rows=make_qualitative_rows(), llm_provider=provider)
     with ThreadPoolExecutor(max_workers=2) as pool:
         first, other = list(pool.map(run, providers))
     assert other["qualitative_agent_execution"]["status"] == "completed"
     failures = first["qualitative_agent_execution"]["failure_records"]
     assert {row["kind"] for row in failures} == {"agent_content_invalid", "llm_transport_timeout"}
     second = apply_qualitative_deep_dive(
-        {}, snapshot_rows=_rows(), llm_provider=providers[0], previous_failures=failures,
+        {}, snapshot_rows=make_qualitative_rows(), llm_provider=providers[0], previous_failures=failures,
         repair_feedback=first["qualitative_agent_execution"]["errors"],
     )
     assert {k[0]: v for k, v in providers[0].calls.items()} == {"A": 2, "B": 1, "C": 1}
@@ -159,10 +165,13 @@ def test_actual_parallel_stock_groups_repair_output_without_repeating_timeout(tm
 
 
 def test_roleplay_repairs_only_invalid_group_and_retains_exhausted_group(tmp_path):
-    from test_uzi_deep_roleplay import _RoleplayProvider, _panel
-    from domain_packs.finance_ashare.subagents.uzi_agent_roleplay import apply_deep_agent_roleplay
+    from test_uzi_deep_roleplay import RoleplayProvider, make_roleplay_panel
 
-    class MixedProvider(_RoleplayProvider):
+    from domain_packs.finance_ashare.subagents.uzi_agent_roleplay import (
+        apply_deep_agent_roleplay,
+    )
+
+    class MixedProvider(RoleplayProvider):
         def __init__(self):
             super().__init__()
             self.calls = {}
@@ -182,8 +191,8 @@ def test_roleplay_repairs_only_invalid_group_and_retains_exhausted_group(tmp_pat
                                     if k in {"schema", "system_prompt", "user_prompt", "temperature"}})
 
     provider = MixedProvider()
-    first = apply_deep_agent_roleplay(_panel("medium"), features={}, llm_provider=provider, required=True)
-    second = apply_deep_agent_roleplay(_panel("medium"), features={}, llm_provider=provider, required=True,
+    first = apply_deep_agent_roleplay(make_roleplay_panel("medium"), features={}, llm_provider=provider, required=True)
+    second = apply_deep_agent_roleplay(make_roleplay_panel("medium"), features={}, llm_provider=provider, required=True,
                                      previous_failures=first["roleplay"]["failure_records"])
     assert next(v for k, v in provider.calls.items() if k.startswith("A")) == 2
     assert all(v == 1 for k, v in provider.calls.items() if not k.startswith("A"))
@@ -211,7 +220,7 @@ def _native_missing_aggregate_issue():
         return importlib.import_module("lib.self_review").check_agent_analysis_exists({"ag": None})[0].to_dict()
 
 
-def _scoped_failure_review(**kwargs):
+def make_scoped_failure_review(**kwargs):
     """Keep the real native missing-aggregate issue; isolate unrelated data checks."""
     issues = [_native_missing_aggregate_issue()] if kwargs["agent_analysis"] is None else []
     for issue in kwargs["agent_validation_issues"]:
@@ -253,11 +262,15 @@ def test_native_missing_aggregate_is_not_broadcast_over_scoped_failure(stage_arg
 
 @pytest.mark.parametrize("profile,expected_kind", [("lite", "pipeline_failure"), ("medium", "source_gap")])
 def test_qualitative_input_budget_failure_does_not_start_downstream_analysis(profile, expected_kind):
-    from tests.test_uzi_392_analysis import _LiteAgentProvider, _lite_snapshots
-    from domain_packs.finance_ashare.subagents.uzi_392_analysis import execute_native_analysis
-    from domain_packs.finance_ashare.subagents.uzi_input_views import UziInputBudgetExceeded
+    from domain_packs.finance_ashare.subagents.uzi_392_analysis import (
+        execute_native_analysis,
+    )
+    from domain_packs.finance_ashare.subagents.uzi_input_views import (
+        UziInputBudgetExceeded,
+    )
+    from tests.test_uzi_392_analysis import LiteAgentProvider, make_lite_snapshots
 
-    provider = _LiteAgentProvider()
+    provider = LiteAgentProvider()
     module = "domain_packs.finance_ashare.subagents.uzi_392_analysis"
     with (
         patch(module + ".build_native_panel_overrides", return_value={
@@ -268,7 +281,7 @@ def test_qualitative_input_budget_failure_does_not_start_downstream_analysis(pro
     ):
         # This fixture covers lite inputs. Medium deliberately retains real
         # missing dimensions, independently of the deterministic prompt error.
-        result = execute_native_analysis(_lite_snapshots(), ["600000"], profile=profile,
+        result = execute_native_analysis(make_lite_snapshots(), ["600000"], profile=profile,
                                          llm_provider=provider, full_agent_workflow=True)
     assert provider.calls == 0
     assert result["report_allowed"] is False
@@ -282,12 +295,12 @@ def test_qualitative_input_budget_failure_does_not_start_downstream_analysis(pro
 def test_value_deadline_recovery_reuses_successful_same_input_stage_caches(tmp_path):
     from collections import Counter
     from threading import Lock
-    from tests.test_uzi_392_analysis import _LiteAgentProvider, _lite_snapshots
+    from tests.test_uzi_392_analysis import LiteAgentProvider, make_lite_snapshots
     from domain_packs.finance_ashare.subagents.uzi_392_analysis import (
         AgentBuyZonePayload, AgentDimensionPayload, AgentNarrativeCorePayload, execute_native_analysis,
     )
 
-    class Provider(_LiteAgentProvider):
+    class Provider(LiteAgentProvider):
         def __init__(self):
             super().__init__()
             self.settings.workspace_root = tmp_path
@@ -319,9 +332,9 @@ def test_value_deadline_recovery_reuses_successful_same_input_stage_caches(tmp_p
             "roleplay": {"required": True, "status": "completed", "agent_reviewed": True},
         }),
         patch(module + ".apply_qualitative_deep_dive", side_effect=[incomplete, complete]),
-        patch(module + ".run_native_self_review", side_effect=_scoped_failure_review),
+        patch(module + ".run_native_self_review", side_effect=make_scoped_failure_review),
     ):
-        result = execute_native_analysis(_lite_snapshots(), ["600000"], profile="medium",
+        result = execute_native_analysis(make_lite_snapshots(), ["600000"], profile="medium",
                                          llm_provider=provider, full_agent_workflow=True)
     assert provider.counts[AgentDimensionPayload.__name__] == 4
     assert provider.counts[AgentNarrativeCorePayload.__name__] == 1
@@ -334,9 +347,9 @@ def test_value_deadline_recovery_reuses_successful_same_input_stage_caches(tmp_p
 
 
 def test_exhausted_value_stops_more_waves_and_stays_run_local():
-    from tests.test_uzi_392_analysis import _LiteAgentProvider, _lite_snapshots
     from domain_packs.finance_ashare.subagents.uzi_392_analysis import _raise_exhausted_stage, execute_native_analysis
-    provider = _LiteAgentProvider()
+    from tests.test_uzi_392_analysis import LiteAgentProvider, make_lite_snapshots
+    provider = LiteAgentProvider()
     value_failure = model_failure_record(LLMDeadlineError("deadline"), stage="buy_zone_value")
     calls = []
 
@@ -357,17 +370,17 @@ def test_exhausted_value_stops_more_waves_and_stays_run_local():
         }),
         patch(module + ".apply_qualitative_deep_dive", side_effect=[incomplete, complete, complete]),
         patch(module + "._generate_agent_analysis", side_effect=stages),
-        patch(module + ".run_native_self_review", side_effect=_scoped_failure_review),
+        patch(module + ".run_native_self_review", side_effect=make_scoped_failure_review),
         patch(module + "._validate_agent_analysis", return_value=[]),
     ):
-        result = execute_native_analysis(_lite_snapshots(), ["600000"], profile="medium",
+        result = execute_native_analysis(make_lite_snapshots(), ["600000"], profile="medium",
                                          llm_provider=provider, full_agent_workflow=True)
         assert len(calls) == 1  # Research repaired first; no post-deadline wave.
         assert value_failure in result["recovery"]["failure_records"]
         assert result["report_allowed"] is False
         # A new execution (even with the same provider) gets no other run's
         # exhausted-stage ledger and can use its own valid evidence normally.
-        other = execute_native_analysis(_lite_snapshots(), ["600000"], profile="medium",
+        other = execute_native_analysis(make_lite_snapshots(), ["600000"], profile="medium",
                                         llm_provider=provider, full_agent_workflow=True)
         assert calls[1] == []
         assert other["report_allowed"] is True
@@ -378,13 +391,13 @@ def test_parallel_wave_keeps_both_executed_deadlines_for_next_cycle(tmp_path, wa
     import re
     from collections import Counter
     from threading import Barrier, Lock
-    from tests.test_uzi_392_analysis import _LiteAgentProvider, _lite_snapshots
+    from tests.test_uzi_392_analysis import LiteAgentProvider, make_lite_snapshots
     from domain_packs.finance_ashare.subagents.uzi_392_analysis import (
         AgentBuyZonePayload, AgentDimensionPayload, execute_native_analysis,
     )
     targets = {"0_basic", "5_chain"} if wave == "dimensions" else {"value", "growth"}
 
-    class Provider(_LiteAgentProvider):
+    class Provider(LiteAgentProvider):
         def __init__(self):
             super().__init__()
             self.settings.workspace_root = tmp_path
@@ -411,7 +424,7 @@ def test_parallel_wave_keeps_both_executed_deadlines_for_next_cycle(tmp_path, wa
     reviews = []
 
     def review(**kwargs):
-        result = _scoped_failure_review(**kwargs)
+        result = make_scoped_failure_review(**kwargs)
         reviews.append(result)
         return result
 
@@ -426,7 +439,7 @@ def test_parallel_wave_keeps_both_executed_deadlines_for_next_cycle(tmp_path, wa
         patch(module + ".apply_qualitative_deep_dive", side_effect=[incomplete, complete]),
         patch(module + ".run_native_self_review", side_effect=review),
     ):
-        result = execute_native_analysis(_lite_snapshots(), ["600000"], profile="medium",
+        result = execute_native_analysis(make_lite_snapshots(), ["600000"], profile="medium",
                                          llm_provider=provider, full_agent_workflow=True)
     failures = [failure for row in reviews[-1]["issues"] for failure in row.get("failure_records", [])
                 if failure["kind"] == "llm_stage_deadline"]
@@ -438,12 +451,17 @@ def test_parallel_wave_keeps_both_executed_deadlines_for_next_cycle(tmp_path, wa
 
 @pytest.mark.parametrize("control", ["cancel", "deadline"])
 def test_buy_zone_aggregation_does_not_delay_global_control(tmp_path, control):
-    from tests.test_uzi_392_analysis import _LiteAgentProvider, _lite_snapshots
-    from domain_packs.finance_ashare.subagents.uzi_392_analysis import AgentBuyZonePayload, execute_native_analysis
-    from domain_packs.finance_ashare.subagents.uzi_llm_support import UziRequestCancelled
+    from domain_packs.finance_ashare.subagents.uzi_392_analysis import (
+        AgentBuyZonePayload,
+        execute_native_analysis,
+    )
+    from domain_packs.finance_ashare.subagents.uzi_llm_support import (
+        UziRequestCancelled,
+    )
+    from tests.test_uzi_392_analysis import LiteAgentProvider, make_lite_snapshots
     clock, cancellation = [0.0], Event()
 
-    class Provider(_LiteAgentProvider):
+    class Provider(LiteAgentProvider):
         def parse(self, **kwargs):
             if kwargs["schema"] is AgentBuyZonePayload:
                 if control == "cancel":
@@ -470,12 +488,12 @@ def test_buy_zone_aggregation_does_not_delay_global_control(tmp_path, control):
     ):
         if control == "cancel":
             with pytest.raises(UziRequestCancelled):
-                execute_native_analysis(_lite_snapshots(), ["600000"], profile="medium", llm_provider=provider,
+                execute_native_analysis(make_lite_snapshots(), ["600000"], profile="medium", llm_provider=provider,
                                         full_agent_workflow=True, cancellation=cancellation)
         else:
             # The public multi-stock adapter records a per-symbol global
             # deadline result; no further self-review/repair cycle may run.
-            result = execute_native_analysis(_lite_snapshots(), ["600000"], profile="medium", llm_provider=provider,
+            result = execute_native_analysis(make_lite_snapshots(), ["600000"], profile="medium", llm_provider=provider,
                                              full_agent_workflow=True, cancellation=cancellation, deadline_at=10.0)
             assert result["results"][0]["computation_error"].startswith("UziRequestDeadline:")
             assert result["report_allowed"] is False
@@ -484,7 +502,7 @@ def test_buy_zone_aggregation_does_not_delay_global_control(tmp_path, control):
 
 def test_cancelled_unstarted_buy_zone_future_does_not_become_a_fake_failure(tmp_path):
     from concurrent.futures import Future, ThreadPoolExecutor
-    from tests.test_uzi_392_analysis import _LiteAgentProvider, _lite_snapshots
+    from tests.test_uzi_392_analysis import LiteAgentProvider, make_lite_snapshots
     from domain_packs.finance_ashare.subagents.uzi_392_analysis import execute_native_analysis
     future_states = []
 
@@ -508,7 +526,7 @@ def test_cancelled_unstarted_buy_zone_future_does_not_become_a_fake_failure(tmp_
             future_states.append((zone, future))
             return future
 
-    provider = _LiteAgentProvider()
+    provider = LiteAgentProvider()
     provider.settings.workspace_root = tmp_path
     provider.settings.uzi_llm_max_concurrency = 4
     module = "domain_packs.finance_ashare.subagents.uzi_392_analysis"
@@ -521,9 +539,9 @@ def test_cancelled_unstarted_buy_zone_future_does_not_become_a_fake_failure(tmp_
         patch(module + ".apply_qualitative_deep_dive", return_value={
             "qualitative_agent_execution": {"required": True, "status": "completed", "agent_reviewed": True},
         }),
-        patch(module + ".run_native_self_review", side_effect=_scoped_failure_review),
+        patch(module + ".run_native_self_review", side_effect=make_scoped_failure_review),
     ):
-        result = execute_native_analysis(_lite_snapshots(), ["600000"], profile="medium",
+        result = execute_native_analysis(make_lite_snapshots(), ["600000"], profile="medium",
                                          llm_provider=provider, full_agent_workflow=True)
     records = [failure for row in result["results"][0]["self_review"]["issues"]
                for failure in row.get("failure_records", [])]
@@ -536,14 +554,14 @@ def test_changed_roleplay_refreshes_narrative_but_reuses_independent_dimensions(
     from collections import Counter
     from threading import Lock
 
-    from tests.test_uzi_392_analysis import _LiteAgentProvider, _lite_snapshots
+    from tests.test_uzi_392_analysis import LiteAgentProvider, make_lite_snapshots
     from domain_packs.finance_ashare.subagents.uzi_392_analysis import (
         AgentDimensionPayload,
         AgentNarrativeCorePayload,
         execute_native_analysis,
     )
 
-    class Provider(_LiteAgentProvider):
+    class Provider(LiteAgentProvider):
         def __init__(self):
             super().__init__()
             self.settings.workspace_root = tmp_path
@@ -598,7 +616,7 @@ def test_changed_roleplay_refreshes_narrative_but_reuses_independent_dimensions(
         patch(module + ".run_native_self_review", side_effect=reviews),
         patch(module + "._validate_agent_analysis", return_value=[]),
     ):
-        result = execute_native_analysis(_lite_snapshots(), ["600000"], profile="medium",
+        result = execute_native_analysis(make_lite_snapshots(), ["600000"], profile="medium",
                                          llm_provider=provider, full_agent_workflow=True)
 
     stock = result["results"][0]
@@ -651,12 +669,12 @@ def test_real_source_gap_vector_keeps_first_full_analysis_without_futile_recompu
     import importlib
     from collections import Counter
     from copy import deepcopy
-    from tests.test_uzi_392_analysis import _LiteAgentProvider, _lite_snapshots
+    from tests.test_uzi_392_analysis import LiteAgentProvider, make_lite_snapshots
     from domain_packs.finance_ashare.subagents.uzi_392_analysis import (
         AgentDimensionPayload, AgentNarrativeCorePayload, execute_native_analysis,
     )
 
-    class Provider(_LiteAgentProvider):
+    class Provider(LiteAgentProvider):
         def __init__(self):
             super().__init__()
             self.settings.workspace_root = tmp_path
@@ -669,7 +687,7 @@ def test_real_source_gap_vector_keeps_first_full_analysis_without_futile_recompu
     raw19 = {"data": {}, "source": "cognitrade-historical-disclosure-v1",
              "_degradation": {"safe_for_report": True, "excluded_from_scoring": True,
                               "reason_code": "historical_source_current_only"}}
-    snapshots = _lite_snapshots() + [{"snapshot_type": "contests", "symbol": "600000",
+    snapshots = make_lite_snapshots() + [{"snapshot_type": "contests", "symbol": "600000",
                                     "facts": {"_uzi_raw_result": deepcopy(raw19)}}]
     before = deepcopy(snapshots)
     execution = {"required": True, "status": "incomplete", "agent_reviewed": False,
@@ -732,10 +750,17 @@ def test_real_source_gap_vector_keeps_first_full_analysis_without_futile_recompu
 
 def test_input_blocked_qualitative_group_preserves_error_but_other_group_repairs(tmp_path):
     from copy import deepcopy
-    from test_uzi_qualitative_deep_dive import _Provider, _rows
-    from domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive import apply_qualitative_deep_dive
 
-    class Provider(_Provider):
+    from test_uzi_qualitative_deep_dive import (
+        QualitativeProvider,
+        make_qualitative_rows,
+    )
+
+    from domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive import (
+        apply_qualitative_deep_dive,
+    )
+
+    class Provider(QualitativeProvider):
         def __init__(self):
             super().__init__()
             self.calls = {}
@@ -751,7 +776,7 @@ def test_input_blocked_qualitative_group_preserves_error_but_other_group_repairs
             return super().parse(**{k: v for k, v in kwargs.items()
                                     if k in {"schema", "system_prompt", "user_prompt", "temperature"}})
 
-    rows = _rows()
+    rows = make_qualitative_rows()
     for row in rows:
         if row["snapshot_type"] in {"materials", "futures"}:
             row["facts"]["sources"] = []

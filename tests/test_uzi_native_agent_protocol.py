@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from domain_packs.finance_ashare.subagents import uzi_392_analysis as host
-from tests.test_uzi_392_analysis import _lite_snapshots
+from tests.test_uzi_392_analysis import make_lite_snapshots
 from tests.test_uzi_synthesis_qualitative_context import (
     CaptureProvider,
     execute,
@@ -91,7 +91,7 @@ def test_full_agent_request_coverage_and_fixed_input_preservation(tmp_path, prof
     provider = FullProvider(tmp_path)
     host._initialize_native_imports()
     prepared = host._prepare_native_computation(
-        host.build_uzi_raw(_lite_snapshots(), "600000"), profile=profile, school=None,
+        host.build_uzi_raw(make_lite_snapshots(), "600000"), profile=profile, school=None,
     )
     original = deepcopy(prepared)
     # Native computation and actual request assembly; only the model is a fixture.

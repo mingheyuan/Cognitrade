@@ -140,9 +140,13 @@ def test_archive_without_observation_never_invents_retrieval_date():
 
 
 def test_native_report_citations_exclude_internal_ids_and_keep_binding_audit(monkeypatch, tmp_path):
-    from tests.test_uzi_qualitative_deep_dive import _deep_base, _Provider, _rows
+    from tests.test_uzi_qualitative_deep_dive import (
+        QualitativeProvider,
+        build_deep_base,
+        make_qualitative_rows,
+    )
 
-    class BoundProvider(_Provider):
+    class BoundProvider(QualitativeProvider):
         def parse(self, **kwargs):
             result = super().parse(**kwargs)
             for dim in result.dimensions:
@@ -166,7 +170,7 @@ def test_native_report_citations_exclude_internal_ids_and_keep_binding_audit(mon
         return restored
 
     monkeypatch.setattr(q, "_evaluate_group", evaluate)
-    result = q.apply_qualitative_deep_dive(_deep_base(), snapshot_rows=_rows(), llm_provider=provider)
+    result = q.apply_qualitative_deep_dive(build_deep_base(), snapshot_rows=make_qualitative_rows(), llm_provider=provider)
     assert result["qualitative_agent_execution"]["status"] == "completed"
     for dimension in result["qualitative_deep_dive"].values():
         for evidence in dimension["evidence"]:

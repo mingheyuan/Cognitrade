@@ -9,13 +9,13 @@ from domain_packs.finance_ashare.subagents.uzi_392_native_methods import build_u
 from domain_packs.finance_ashare.subagents.uzi_input_views import (
     without_native_demo_holdings,
 )
-from tests.test_uzi_392_analysis import _lite_snapshots, _LiteAgentProvider
+from tests.test_uzi_392_analysis import LiteAgentProvider, make_lite_snapshots
 
 
 def test_recorded_overrides_do_not_recompute_native_aggregates():
     analysis._initialize_native_imports()
     score_fns = importlib.import_module("lib.pipeline.score_fns")
-    raw = build_uzi_raw(_lite_snapshots(), "600000")
+    raw = build_uzi_raw(make_lite_snapshots(), "600000")
     with analysis._uzi_native_environment(profile="lite", school=None):
         dims = score_fns.score_dimensions(raw)
         panel = score_fns.generate_panel(dims, raw)
@@ -40,15 +40,15 @@ def test_recorded_overrides_do_not_recompute_native_aggregates():
 def test_live_analysis_does_not_apply_the_legacy_host_projection():
     with patch.object(analysis, "_profile_native_panel", side_effect=AssertionError("host re-score")):
         result = analysis.execute_native_analysis(
-            snapshot_rows=_lite_snapshots(), symbols=["600000"], profile="lite",
-            llm_provider=_LiteAgentProvider(),
+            snapshot_rows=make_lite_snapshots(), symbols=["600000"], profile="lite",
+            llm_provider=LiteAgentProvider(),
         )["results"][0]
     assert result["synthesis"]
     assert not result.get("computation_error")
 
 
 def test_replay_does_not_mutate_raw_or_agent_output():
-    raw = build_uzi_raw(_lite_snapshots(), "600000")
+    raw = build_uzi_raw(make_lite_snapshots(), "600000")
     agent = {"agent_reviewed": True}
     original_raw, original_agent = deepcopy(raw), deepcopy(agent)
     result = analysis.replay_native_alignment(raw, profile="medium", agent_analysis=agent)
@@ -58,7 +58,7 @@ def test_replay_does_not_mutate_raw_or_agent_output():
 
 
 def test_native_demo_holding_is_preserved_only_in_canonical_computation():
-    raw = build_uzi_raw(_lite_snapshots(), "600000")
+    raw = build_uzi_raw(make_lite_snapshots(), "600000")
     result = analysis.replay_native_alignment(raw, profile="medium")
     canonical = result["raw_after_derivation"]
     original = deepcopy(canonical)

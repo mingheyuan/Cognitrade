@@ -6,7 +6,7 @@ import pytest
 
 from domain_packs.finance_ashare.subagents import uzi_392_analysis as host
 from research_system.api.fund_holding_report_service import FundHoldingReportService
-from tests.test_uzi_392_analysis import _lite_snapshots, _LiteAgentProvider
+from tests.test_uzi_392_analysis import LiteAgentProvider, make_lite_snapshots
 from tests.test_uzi_synthesis_qualitative_context import PASS_REVIEW
 
 
@@ -41,9 +41,9 @@ def execute(monkeypatch, revisions, *, pass_on=None, metadata_only=False):
 
     monkeypatch.setattr(host, "_generate_agent_analysis", generate)
     monkeypatch.setattr(host, "run_native_self_review", review)
-    rows = _lite_snapshots()
+    rows = make_lite_snapshots()
     before = deepcopy(rows)
-    result = host.execute_native_analysis(rows, ["600000"], profile="lite", llm_provider=_LiteAgentProvider())
+    result = host.execute_native_analysis(rows, ["600000"], profile="lite", llm_provider=LiteAgentProvider())
     assert rows == before
     return result["results"][0], generated
 

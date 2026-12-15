@@ -611,9 +611,11 @@ def test_sdk_strict_schema_has_typed_required_scalars(source):
 
 
 def test_actual_native_prepare_recomputes_offline_and_leaves_input_immutable():
-    from tests.test_uzi_392_analysis import _lite_snapshots
-    from domain_packs.finance_ashare.subagents.uzi_392_native_methods import build_uzi_raw
-    raw = build_uzi_raw(_lite_snapshots(), "600000")
+    from domain_packs.finance_ashare.subagents.uzi_392_native_methods import (
+        build_uzi_raw,
+    )
+    from tests.test_uzi_392_analysis import make_lite_snapshots
+    raw = build_uzi_raw(make_lite_snapshots(), "600000")
     before = deepcopy(raw)
     result = enrichment.recompute_native_facts(raw, profile="medium", deadline_at=monotonic() + 30)
     assert result["status"] == "completed"

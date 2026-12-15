@@ -39,7 +39,7 @@ from domain_packs.finance_ashare.subagents.uzi_392_analysis import (
     run_native_self_review,
 )
 from domain_packs.finance_ashare.vendor.uzi_3_9_2.runtime import Uzi392FetcherRuntime
-from tests.test_uzi_392_native_methods import _snapshots
+from tests.test_uzi_392_native_methods import make_native_snapshots
 
 _LITE_DIMENSIONS = {
     "0_basic",
@@ -52,8 +52,8 @@ _LITE_DIMENSIONS = {
 }
 
 
-def _lite_snapshots() -> list[dict]:
-    rows = _snapshots()
+def make_lite_snapshots() -> list[dict]:
+    rows = make_native_snapshots()
     rows.extend(
         [
             {
@@ -81,7 +81,7 @@ def _lite_snapshots() -> list[dict]:
     return rows
 
 
-class _LiteAgentProvider:
+class LiteAgentProvider:
     available = True
 
     def __init__(self, *, timeout: bool = False) -> None:
@@ -192,7 +192,7 @@ class _LiteAgentProvider:
         return payload
 
 
-class _RepairingEvidenceProvider(_LiteAgentProvider):
+class _RepairingEvidenceProvider(LiteAgentProvider):
     def __init__(self) -> None:
         super().__init__()
         self.dimension_calls = 0
@@ -208,7 +208,7 @@ class _RepairingEvidenceProvider(_LiteAgentProvider):
         return result
 
 
-class _RepairingBuyZoneProvider(_LiteAgentProvider):
+class RepairingBuyZoneProvider(LiteAgentProvider):
     def __init__(self) -> None:
         super().__init__()
         self.youzi_calls = 0
@@ -227,7 +227,7 @@ class _RepairingBuyZoneProvider(_LiteAgentProvider):
         return result
 
 
-class _RepairingNarrativeProvider(_LiteAgentProvider):
+class _RepairingNarrativeProvider(LiteAgentProvider):
     def __init__(self) -> None:
         super().__init__()
         self.narrative_calls = 0
@@ -243,7 +243,7 @@ class _RepairingNarrativeProvider(_LiteAgentProvider):
         return result
 
 
-class _ConcurrencyProvider(_LiteAgentProvider):
+class _ConcurrencyProvider(LiteAgentProvider):
     def __init__(self) -> None:
         super().__init__()
         self._active_lock = Lock()
@@ -442,7 +442,7 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
         self.assertGreater(scored["dimensions"]["12_capital_flow"]["weight"], 0)
 
     def test_terminal_historical_gap_degrades_but_does_not_block_report(self) -> None:
-        rows = [row for row in _lite_snapshots() if row["snapshot_type"] != "lhb"]
+        rows = [row for row in make_lite_snapshots() if row["snapshot_type"] != "lhb"]
         rows.append(
             {
                 "snapshot_type": "lhb",
@@ -464,7 +464,7 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
             rows,
             ["600000"],
             profile="lite",
-            llm_provider=_LiteAgentProvider(),
+            llm_provider=LiteAgentProvider(),
         )
 
         self.assertTrue(result["report_allowed"])
@@ -486,7 +486,7 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
         provider = _ConcurrencyProvider()
 
         result = execute_native_analysis(
-            _lite_snapshots(),
+            make_lite_snapshots(),
             ["600000"],
             profile="lite",
             llm_provider=provider,
@@ -499,7 +499,7 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
         self.assertEqual(len(_workflow_dimension_keys("lite", full_agent_workflow=True)), 20)
 
         result = execute_native_analysis(
-            _lite_snapshots(),
+            make_lite_snapshots(),
             ["600000"],
             profile="lite",
             llm_provider=None,
@@ -561,7 +561,7 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
         self.assertNotIn("已排除评分", issues[0]["issue"])
 
     def test_lite_analysis_accepts_nullable_optional_moat_scores(self) -> None:
-        rows = _lite_snapshots()
+        rows = make_lite_snapshots()
         rows.append(
             {
                 "snapshot_type": "moat",
@@ -579,7 +579,7 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
             rows,
             ["600000"],
             profile="lite",
-            llm_provider=_LiteAgentProvider(),
+            llm_provider=LiteAgentProvider(),
         )
 
         analysis = result["results"][0]
@@ -784,7 +784,7 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
         provider = _RepairingEvidenceProvider()
 
         result = execute_native_analysis(
-            _lite_snapshots(),
+            make_lite_snapshots(),
             ["600000"],
             profile="lite",
             llm_provider=provider,
@@ -800,11 +800,11 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
         )
 
     def test_unknown_buy_zone_evidence_retries_only_the_failed_stage(self) -> None:
-        provider = _RepairingBuyZoneProvider()
+        provider = RepairingBuyZoneProvider()
         progress: list[dict] = []
 
         result = execute_native_analysis(
-            _lite_snapshots(),
+            make_lite_snapshots(),
             ["600000"],
             profile="lite",
             llm_provider=provider,
@@ -827,7 +827,7 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
         progress: list[dict] = []
 
         result = execute_native_analysis(
-            _lite_snapshots(),
+            make_lite_snapshots(),
             ["600000"],
             profile="lite",
             llm_provider=provider,
@@ -852,11 +852,11 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
         )
 
     def test_validated_agent_stages_resume_from_persistent_cache(self) -> None:
-        snapshots = _lite_snapshots()
+        snapshots = make_lite_snapshots()
         # The complete prompt now includes native random signature copy.
         # Fix that input for an identical-input cache regression.
         with TemporaryDirectory() as temporary, patch("random.choice", side_effect=lambda choices: choices[0]):
-            first_provider = _LiteAgentProvider()
+            first_provider = LiteAgentProvider()
             first_provider.settings.workspace_root = Path(temporary)
             first = execute_native_analysis(
                 snapshots,
@@ -864,7 +864,7 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
                 profile="lite",
                 llm_provider=first_provider,
             )
-            second_provider = _LiteAgentProvider()
+            second_provider = LiteAgentProvider()
             second_provider.settings.workspace_root = Path(temporary)
             second = execute_native_analysis(
                 snapshots,
@@ -879,12 +879,12 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
         self.assertEqual(second_provider.calls, 0)
 
     def test_lite_profile_drives_native_panel_agent_schema_and_self_review(self) -> None:
-        provider = _LiteAgentProvider()
+        provider = LiteAgentProvider()
         progress: list[dict] = []
 
         with patch.dict(os.environ, {"UZI_DEPTH": "medium", "UZI_LITE": "0"}):
             result = execute_native_analysis(
-                _lite_snapshots(),
+                make_lite_snapshots(),
                 ["600000"],
                 profile="lite",
                 llm_provider=provider,
@@ -955,10 +955,10 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
         self.assertTrue(all(0 <= int(row.get("progress_percent") or 0) <= 100 for row in progress))
 
     def test_school_lock_applies_to_native_panel_synthesis_and_agent_prompt(self) -> None:
-        provider = _LiteAgentProvider()
+        provider = LiteAgentProvider()
 
         result = execute_native_analysis(
-            _lite_snapshots(),
+            make_lite_snapshots(),
             ["600000"],
             profile="lite",
             school="A",
@@ -979,7 +979,7 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
         for profile, expected in (("lite", 66), ("medium", 66), ("deep", 66)):
             with self.subTest(profile=profile):
                 result = execute_native_analysis(
-                    _lite_snapshots(),
+                    make_lite_snapshots(),
                     ["600000"],
                     profile=profile,
                     llm_provider=None,
@@ -998,10 +998,10 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
                 )
 
     def test_lite_transport_timeout_is_a_native_warning_without_content_retry(self) -> None:
-        provider = _LiteAgentProvider(timeout=True)
+        provider = LiteAgentProvider(timeout=True)
 
         result = execute_native_analysis(
-            _lite_snapshots(),
+            make_lite_snapshots(),
             ["600000"],
             profile="lite",
             llm_provider=provider,
@@ -1025,10 +1025,10 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
         self.assertEqual(timeout_issues[0]["severity"], "warning")
 
     def test_medium_prerequisite_timeout_stops_new_model_waves_and_recovery(self) -> None:
-        provider = _LiteAgentProvider(timeout=True)
+        provider = LiteAgentProvider(timeout=True)
 
         result = execute_native_analysis(
-            _lite_snapshots(),
+            make_lite_snapshots(),
             ["600000"],
             profile="medium",
             llm_provider=provider,
@@ -1048,7 +1048,7 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
         )
 
     def test_qualitative_repair_precedes_first_agent_analysis(self) -> None:
-        provider = _LiteAgentProvider()
+        provider = LiteAgentProvider()
         qualitative_gap = {
             "qualitative_agent_execution": {
                 "required": True,
@@ -1106,7 +1106,7 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
             ),
         ):
             result = execute_native_analysis(
-                _lite_snapshots(),
+                make_lite_snapshots(),
                 ["600000"],
                 profile="medium",
                 llm_provider=provider,
@@ -1150,10 +1150,10 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
             ),
         ):
             result = execute_native_analysis(
-                _lite_snapshots(),
+                make_lite_snapshots(),
                 ["600000"],
                 profile="lite",
-                llm_provider=_LiteAgentProvider(),
+                llm_provider=LiteAgentProvider(),
             )
 
         self.assertEqual(generate_mock.call_count, 3)
@@ -1161,7 +1161,7 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
         self.assertTrue(result["report_allowed"])
 
     def test_enabled_empty_dimension_remains_a_non_bypassable_critical(self) -> None:
-        rows = _lite_snapshots()
+        rows = make_lite_snapshots()
         governance = next(
             row for row in rows if row.get("snapshot_type") == "governance"
         )
@@ -1172,7 +1172,7 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
                 rows,
                 ["600000"],
                 profile="lite",
-                llm_provider=_LiteAgentProvider(),
+                llm_provider=LiteAgentProvider(),
             )
 
         issues = result["results"][0]["self_review"]["issues"]
@@ -1186,7 +1186,7 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
         self.assertFalse(result["report_allowed"])
 
     def test_recovery_stops_when_only_critical_evidence_text_changes(self) -> None:
-        provider = _LiteAgentProvider()
+        provider = LiteAgentProvider()
 
         def critical(evidence: str) -> dict:
             return {
@@ -1213,7 +1213,7 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
             ),
         ):
             result = execute_native_analysis(
-                _lite_snapshots(),
+                make_lite_snapshots(),
                 ["600000"],
                 profile="lite",
                 llm_provider=provider,
@@ -1233,7 +1233,7 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
 
     def test_missing_agent_stage_stops_at_critical_gate_without_report_permission(self) -> None:
         result = execute_native_analysis(
-            _snapshots(),
+            make_native_snapshots(),
             ["600000"],
             profile="lite",
             llm_provider=None,
@@ -1250,7 +1250,7 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
     def test_environment_cannot_bypass_native_self_review(self) -> None:
         with patch.dict(os.environ, {"UZI_SKIP_REVIEW": "1"}):
             result = execute_native_analysis(
-                _snapshots(),
+                make_native_snapshots(),
                 ["600000"],
                 profile="lite",
                 llm_provider=None,
@@ -1267,14 +1267,14 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "research_profile is required"),
             ):
                 execute_native_analysis(
-                    _snapshots(),
+                    make_native_snapshots(),
                     ["600000"],
                     profile=profile,
                     llm_provider=None,
                 )
 
     def test_plain_and_exchange_suffixed_symbols_are_analyzed_once(self) -> None:
-        rows = _snapshots()
+        rows = make_native_snapshots()
         rows[0]["symbol"] = "600000.SH"
 
         result = execute_native_analysis(
@@ -1332,7 +1332,7 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
 
     def test_real_container_evidence_paths_expand_to_frozen_leaf_paths(self) -> None:
         payload = AgentAnalysisPayload.model_validate(
-            _LiteAgentProvider().parse()
+            LiteAgentProvider().parse()
         )
         payload.dim_commentary["0_basic"].evidence_paths = [
             "raw.dimensions.0_basic.data.history"
@@ -1387,7 +1387,7 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
 
     def test_explanatory_suffix_after_exact_leaf_path_is_removed(self) -> None:
         payload = AgentAnalysisPayload.model_validate(
-            _LiteAgentProvider().parse()
+            LiteAgentProvider().parse()
         )
         payload.panel_evidence_paths = [
             "panel.signal_distribution.bearish characteristic path unavailable; corrected below"
@@ -1416,7 +1416,7 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
 
     def test_unknown_child_path_is_not_silently_rewritten(self) -> None:
         payload = AgentAnalysisPayload.model_validate(
-            _LiteAgentProvider().parse()
+            LiteAgentProvider().parse()
         )
         payload.panel_evidence_paths = [
             "panel.signal_distribution.bearish.unavailable"
@@ -1441,7 +1441,7 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
             execute_native_analysis,
         )
 
-        provider = _LiteAgentProvider()
+        provider = LiteAgentProvider()
         provider.settings = SimpleNamespace(
             uzi_llm_max_concurrency=4,
             uzi_portfolio_stock_concurrency=3,

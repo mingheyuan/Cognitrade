@@ -10,7 +10,7 @@ from domain_packs.finance_ashare.subagents.uzi_392_analysis import (
 )
 
 
-def _review(**updates):
+def make_native_review(**updates):
     kwargs = {
         "symbol": "688041.SH", "profile": "medium", "school": None,
         "raw": {"ticker": "688041.SH", "market": "A", "dimensions": {}},
@@ -32,7 +32,7 @@ def test_native_failure_and_skill_failure_have_separate_counts():
                              issue="native missing data", evidence="data={}")]
 
     with patch.object(native, "CHECKS", [check_data]):
-        result = _review(agent_analysis={"agent_reviewed": True, "great_divide_override": {
+        result = make_native_review(agent_analysis={"agent_reviewed": True, "great_divide_override": {
             "punchline": "Offline complete debate fixture; not a real investment conclusion",
             "bull_say_rounds": ["Frozen fixture fact 12"] * 3,
             "bear_say_rounds": ["Frozen fixture risk 12"] * 3,
@@ -68,7 +68,7 @@ def test_native_checks_see_unmodified_nullable_and_valuation_fields():
         raise TypeError("native nullable input")
 
     with patch.object(native, "CHECKS", [check_original, check_broken]):
-        result = _review(raw=raw)
+        result = make_native_review(raw=raw)
     assert seen == [original]
     assert raw == original
     assert result["native_python_review"]["issues"] == [native.Issue(
@@ -81,7 +81,7 @@ def test_model_failure_is_not_reported_as_native_check_failure():
     _initialize_native_imports()
     native = importlib.import_module("lib.self_review")
     with patch.object(native, "CHECKS", []):
-        result = _review(agent_validation_issues=[{
+        result = make_native_review(agent_validation_issues=[{
             "severity": "error", "field": "agent_analysis", "message": "queue expired",
             "failure_records": [{"stage": "dimensions_1_5", "kind": "llm_queue_timeout",
                                  "error_type": "UziRequestDeadline"}],

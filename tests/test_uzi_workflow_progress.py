@@ -7,14 +7,17 @@ from domain_packs.finance_ashare.subagents import uzi_agent_roleplay as roleplay
 from domain_packs.finance_ashare.subagents import (
     uzi_qualitative_deep_dive as qualitative,
 )
-from tests.test_uzi_deep_roleplay import _panel, _RoleplayProvider
-from tests.test_uzi_qualitative_deep_dive import _Provider, _rows
+from tests.test_uzi_deep_roleplay import RoleplayProvider, make_roleplay_panel
+from tests.test_uzi_qualitative_deep_dive import (
+    QualitativeProvider,
+    make_qualitative_rows,
+)
 
 
 def test_standalone_research_progress_counts_validated_groups():
     progress = []
-    result = qualitative.apply_qualitative_deep_dive({}, snapshot_rows=_rows(),
-        llm_provider=_Provider(), progress_callback=progress.append)
+    result = qualitative.apply_qualitative_deep_dive({}, snapshot_rows=make_qualitative_rows(),
+        llm_provider=QualitativeProvider(), progress_callback=progress.append)
     assert result["qualitative_agent_execution"]["status"] == "completed"
     validated = [row for row in progress if row.get("stage_phase") == "validated"]
     assert [row["completed_stages"] for row in validated] == [1, 2, 3]
@@ -22,11 +25,11 @@ def test_standalone_research_progress_counts_validated_groups():
 
 
 def test_roleplay_reports_validated_and_cached_groups(tmp_path):
-    provider = _RoleplayProvider()
+    provider = RoleplayProvider()
     provider.settings = SimpleNamespace(workspace_root=tmp_path, uzi_llm_max_concurrency=4)
     for cache_hit in (False, True):
         progress = []
-        result = roleplay.apply_deep_agent_roleplay(_panel("deep"), features={},
+        result = roleplay.apply_deep_agent_roleplay(make_roleplay_panel("deep"), features={},
             llm_provider=provider, progress_callback=progress.append)
         assert result["roleplay"]["status"] == "completed"
         validated = [row for row in progress if row.get("stage_phase") == "validated"]
@@ -38,8 +41,8 @@ def test_roleplay_reports_validated_and_cached_groups(tmp_path):
 def test_display_failure_cannot_change_native_roleplay_result():
     def broken_display(_):
         raise OSError("display unavailable")
-    result = roleplay.apply_deep_agent_roleplay(_panel("deep"), features={},
-        llm_provider=_RoleplayProvider(), progress_callback=broken_display)
+    result = roleplay.apply_deep_agent_roleplay(make_roleplay_panel("deep"), features={},
+        llm_provider=RoleplayProvider(), progress_callback=broken_display)
     assert result["roleplay"]["status"] == "completed"
     assert result["roleplay"]["completed_group_count"] == 5
 
@@ -53,8 +56,8 @@ def test_research_rejection_does_not_promise_unconditional_retry(monkeypatch, fa
         raise failure
     monkeypatch.setattr(qualitative, "_evaluate_group", fail)
     progress = []
-    qualitative.apply_qualitative_deep_dive({}, snapshot_rows=_rows(),
-        llm_provider=_Provider(), progress_callback=progress.append)
+    qualitative.apply_qualitative_deep_dive({}, snapshot_rows=make_qualitative_rows(),
+        llm_provider=QualitativeProvider(), progress_callback=progress.append)
     rejected = [row for row in progress if row.get("stage_phase") == "failed"]
     assert len(rejected) == 3
     assert all(expected in row["next_action"] for row in rejected)
@@ -63,7 +66,7 @@ def test_research_rejection_does_not_promise_unconditional_retry(monkeypatch, fa
 
 def test_full_workflow_phase_counts_do_not_jump_back_after_research(monkeypatch):
     from domain_packs.finance_ashare.subagents import uzi_392_analysis as host
-    from tests.test_uzi_392_analysis import _lite_snapshots, _LiteAgentProvider
+    from tests.test_uzi_392_analysis import LiteAgentProvider, make_lite_snapshots
     from tests.test_uzi_synthesis_qualitative_context import PASS_REVIEW, research
 
     def groups(count, name, result):
@@ -82,8 +85,8 @@ def test_full_workflow_phase_counts_do_not_jump_back_after_research(monkeypatch)
         "per_investor_override": {}}))
     monkeypatch.setattr(host, "run_native_self_review", lambda **kwargs: PASS_REVIEW)
     progress = []
-    host.execute_native_analysis(_lite_snapshots(), ["600000"], profile="medium", full_agent_workflow=True,
-                                 llm_provider=_LiteAgentProvider(), progress_callback=progress.append)
+    host.execute_native_analysis(make_lite_snapshots(), ["600000"], profile="medium", full_agent_workflow=True,
+                                 llm_provider=LiteAgentProvider(), progress_callback=progress.append)
     tracked = [row for row in progress if row.get("progress_scope") == "stock_agent_stages"]
     assert tracked
     assert [row["progress_percent"] for row in tracked] == sorted(row["progress_percent"] for row in tracked)

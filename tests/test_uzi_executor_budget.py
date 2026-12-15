@@ -126,7 +126,7 @@ def test_fifth_actual_roleplay_group_records_executor_wait(monkeypatch):
     from domain_packs.finance_ashare.subagents.uzi_agent_roleplay import (
         apply_deep_agent_roleplay,
     )
-    from tests.test_uzi_deep_roleplay import _panel, _RoleplayProvider
+    from tests.test_uzi_deep_roleplay import RoleplayProvider, make_roleplay_panel
 
     now = [1000.0]
     monkeypatch.setattr(support, "monotonic", lambda: now[0])
@@ -144,7 +144,7 @@ def test_fifth_actual_roleplay_group_records_executor_wait(monkeypatch):
 
     monkeypatch.setattr(role_module, "submit_uzi_stage", record_submit)
 
-    class WaitingProvider(_RoleplayProvider):
+    class WaitingProvider(RoleplayProvider):
         def parse(self, **kwargs):
             with lock:
                 count[0] += 1
@@ -157,7 +157,7 @@ def test_fifth_actual_roleplay_group_records_executor_wait(monkeypatch):
     provider.settings = SimpleNamespace(uzi_llm_max_concurrency=4)
     controlled = support.with_uzi_request_control(provider, progress_callback=progress.append)
     with ThreadPoolExecutor(max_workers=1) as runner:
-        task = runner.submit(apply_deep_agent_roleplay, _panel("deep"), features={}, llm_provider=controlled)
+        task = runner.submit(apply_deep_agent_roleplay, make_roleplay_panel("deep"), features={}, llm_provider=controlled)
         assert entered.wait(5)
         assert enqueued.wait(5)
         now[0] += 37

@@ -6,8 +6,8 @@ import pytest
 
 from domain_packs.finance_ashare.subagents import uzi_392_analysis as host
 from domain_packs.finance_ashare.subagents.uzi_llm_support import UziStageFailures
-from tests.test_uzi_392_analysis import _lite_snapshots, _LiteAgentProvider
-from tests.test_uzi_model_failure_classification import _scoped_failure_review
+from tests.test_uzi_392_analysis import LiteAgentProvider, make_lite_snapshots
+from tests.test_uzi_model_failure_classification import make_scoped_failure_review
 
 
 def failure(stage, kind="agent_content_invalid"):
@@ -42,15 +42,15 @@ def test_repair_research_then_repair_panel_then_generate_once():
         order.append("narrative")
         return {"agent_reviewed": True}
 
-    rows = _lite_snapshots()
+    rows = make_lite_snapshots()
     original = deepcopy(rows)
     with (patch.object(host, "apply_qualitative_deep_dive", side_effect=research),
           patch.object(host, "build_native_panel_overrides", side_effect=panel),
           patch.object(host, "_generate_agent_analysis", side_effect=narrative),
           patch.object(host, "_validate_agent_analysis", return_value=[]),
-          patch.object(host, "run_native_self_review", side_effect=_scoped_failure_review)):
+          patch.object(host, "run_native_self_review", side_effect=make_scoped_failure_review)):
         result = host.execute_native_analysis(rows, ["600000"], profile="medium",
-            full_agent_workflow=True, llm_provider=_LiteAgentProvider())
+            full_agent_workflow=True, llm_provider=LiteAgentProvider())
     assert order == ["research_invalid", "research_ok", "panel_invalid", "panel_ok", "narrative"]
     assert result["report_allowed"] and rows == original
 
@@ -76,9 +76,9 @@ def test_exhausted_dependency_prevents_futile_new_wave(failed_stage):
     with (patch.object(host, "apply_qualitative_deep_dive", side_effect=research),
           patch.object(host, "build_native_panel_overrides", side_effect=panel),
           patch.object(host, "_generate_agent_analysis", side_effect=narrative),
-          patch.object(host, "run_native_self_review", side_effect=_scoped_failure_review)):
-        result = host.execute_native_analysis(_lite_snapshots(), ["600000"], profile="medium",
-            full_agent_workflow=True, llm_provider=_LiteAgentProvider())
+          patch.object(host, "run_native_self_review", side_effect=make_scoped_failure_review)):
+        result = host.execute_native_analysis(make_lite_snapshots(), ["600000"], profile="medium",
+            full_agent_workflow=True, llm_provider=LiteAgentProvider())
     expected = ["research"] if failed_stage.startswith("qualitative") else (
         ["research", "panel"] if failed_stage.startswith("roleplay") else ["research", "panel", "narrative"])
     assert order == expected

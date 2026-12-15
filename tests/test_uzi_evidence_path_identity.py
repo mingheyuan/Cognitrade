@@ -89,7 +89,7 @@ def test_split_year_and_array_paths_preserve_both_identities(frozen):
 
 def test_actual_analysis_stages_preserve_year_evidence_and_reuse_valid_cache(tmp_path, monkeypatch):
     from domain_packs.finance_ashare.subagents import uzi_392_analysis as host
-    from tests.test_uzi_392_analysis import _lite_snapshots
+    from tests.test_uzi_392_analysis import make_lite_snapshots
     from tests.test_uzi_synthesis_qualitative_context import CaptureProvider, research
 
     def denied(*args, **kwargs):
@@ -98,7 +98,7 @@ def test_actual_analysis_stages_preserve_year_evidence_and_reuse_valid_cache(tmp
     monkeypatch.setattr(socket.socket, "connect", denied)
     host._initialize_native_imports()
     prepared = host._prepare_native_computation(
-        host.build_uzi_raw(_lite_snapshots(), "600000"), profile="medium", school=None,
+        host.build_uzi_raw(make_lite_snapshots(), "600000"), profile="medium", school=None,
     )
     raw = prepared["raw_after_derivation"]
     raw["dimensions"]["0_basic"]["data"]["prices_by_year"] = {"2024": 12.5}

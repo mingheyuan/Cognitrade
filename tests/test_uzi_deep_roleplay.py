@@ -30,7 +30,7 @@ def _snapshots() -> list[dict]:
     return list(json.loads(fixture.read_text(encoding="utf-8"))["snapshots"])
 
 
-def _panel(profile: str) -> dict:
+def make_roleplay_panel(profile: str) -> dict:
     votes = [
         {
             "investor_id": str(row["id"]),
@@ -55,7 +55,7 @@ def _panel(profile: str) -> dict:
     }
 
 
-class _RoleplayProvider:
+class RoleplayProvider:
     available = True
 
     def __init__(self, *, incomplete: bool = False) -> None:
@@ -93,7 +93,7 @@ class _RoleplayProvider:
             raise AssertionError(f"unexpected schema: {schema}")
 
 
-class _FlakyRoleplayProvider(_RoleplayProvider):
+class _FlakyRoleplayProvider(RoleplayProvider):
     def __init__(self, workspace_root: Path) -> None:
         super().__init__()
         self.settings = SimpleNamespace(
@@ -316,8 +316,8 @@ class UziDeepRoleplayTests(unittest.TestCase):
             )
 
     def test_medium_never_invokes_agent_roleplay(self) -> None:
-        provider = _RoleplayProvider()
-        panel = _panel("medium")
+        provider = RoleplayProvider()
+        panel = make_roleplay_panel("medium")
         result = apply_deep_agent_roleplay(panel, features=self.features, llm_provider=provider)
         self.assertEqual(result["roleplay"]["status"], "not_requested")
         self.assertFalse(result["roleplay"]["required"])
@@ -325,7 +325,7 @@ class UziDeepRoleplayTests(unittest.TestCase):
         self.assertEqual(len(result["votes"]), 66)
 
     def test_deep_requires_agent_os_provider_instead_of_silent_rule_fallback(self) -> None:
-        panel = _panel("deep")
+        panel = make_roleplay_panel("deep")
         result = apply_deep_agent_roleplay(panel, features=self.features, llm_provider=None)
         self.assertEqual(len(result["votes"]), 66)
         self.assertEqual(result["quality_status"], "data_gap")
@@ -335,8 +335,8 @@ class UziDeepRoleplayTests(unittest.TestCase):
         self.assertEqual(result["per_investor_override"], {})
 
     def test_deep_roleplays_all_66_seats_in_five_prefix_stable_groups(self) -> None:
-        provider = _RoleplayProvider()
-        panel = _panel("deep")
+        provider = RoleplayProvider()
+        panel = make_roleplay_panel("deep")
         result = apply_deep_agent_roleplay(panel, features=self.features, llm_provider=provider)
 
         self.assertEqual(result["roleplay"]["status"], "completed")
@@ -350,9 +350,9 @@ class UziDeepRoleplayTests(unittest.TestCase):
         self.assertTrue(all("original_rule_score" in vote for vote in result["votes"]))
 
     def test_full_agent_workflow_roleplays_medium_panel_too(self) -> None:
-        provider = _RoleplayProvider()
+        provider = RoleplayProvider()
         result = apply_deep_agent_roleplay(
-            _panel("medium"),
+            make_roleplay_panel("medium"),
             features=self.features,
             llm_provider=provider,
             required=True,
@@ -364,7 +364,7 @@ class UziDeepRoleplayTests(unittest.TestCase):
 
     def test_valid_roleplay_groups_resume_from_stage_cache(self) -> None:
         with TemporaryDirectory() as temporary:
-            first_provider = _RoleplayProvider()
+            first_provider = RoleplayProvider()
             first_provider.settings = SimpleNamespace(
                 workspace_root=Path(temporary),
                 provider_name="test",
@@ -372,14 +372,14 @@ class UziDeepRoleplayTests(unittest.TestCase):
                 uzi_llm_max_concurrency=2,
             )
             first = apply_deep_agent_roleplay(
-                _panel("deep"),
+                make_roleplay_panel("deep"),
                 features=self.features,
                 llm_provider=first_provider,
             )
-            second_provider = _RoleplayProvider()
+            second_provider = RoleplayProvider()
             second_provider.settings = first_provider.settings
             second = apply_deep_agent_roleplay(
-                _panel("deep"),
+                make_roleplay_panel("deep"),
                 features=self.features,
                 llm_provider=second_provider,
             )
@@ -393,12 +393,12 @@ class UziDeepRoleplayTests(unittest.TestCase):
         with TemporaryDirectory() as temporary:
             provider = _FlakyRoleplayProvider(Path(temporary))
             first = apply_deep_agent_roleplay(
-                _panel("deep"),
+                make_roleplay_panel("deep"),
                 features=self.features,
                 llm_provider=provider,
             )
             second = apply_deep_agent_roleplay(
-                _panel("deep"),
+                make_roleplay_panel("deep"),
                 features=self.features,
                 llm_provider=provider,
             )
@@ -412,8 +412,8 @@ class UziDeepRoleplayTests(unittest.TestCase):
         )
 
     def test_incomplete_group_does_not_partially_claim_deep_completion(self) -> None:
-        provider = _RoleplayProvider(incomplete=True)
-        panel = _panel("deep")
+        provider = RoleplayProvider(incomplete=True)
+        panel = make_roleplay_panel("deep")
         result = apply_deep_agent_roleplay(panel, features=self.features, llm_provider=provider)
         self.assertEqual(result["quality_status"], "data_gap")
         self.assertEqual(result["roleplay"]["status"], "incomplete")

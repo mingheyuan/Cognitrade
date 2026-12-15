@@ -24,7 +24,7 @@ _GROUP_DIMENSIONS = {
 
 
 def test_historical_qualitative_evidence_requires_frozen_archive_content() -> None:
-    rows = _rows()
+    rows = make_qualitative_rows()
     rows[0]["query_manifest"] = {"pit_mode": "historical_reconstruction"}
     assert _dimension_context(rows, "3_macro")["allowed_urls"] == []
     rows[0]["source_refs"] = [
@@ -61,7 +61,7 @@ def test_same_frozen_document_preserves_two_distinct_evidence_records() -> None:
     assert len(context["evidence_records"]) == 2
 
 
-def _deep_base() -> dict:
+def build_deep_base() -> dict:
     return {
         "methodology_version": "3.9.4-adapted",
         "profile": "deep",
@@ -72,7 +72,7 @@ def _deep_base() -> dict:
     }
 
 
-def _rows() -> list[dict]:
+def make_qualitative_rows() -> list[dict]:
     mapping = {
         "macro": "3_macro",
         "policy": "13_policy",
@@ -100,7 +100,7 @@ def _rows() -> list[dict]:
     ]
 
 
-class _Provider:
+class QualitativeProvider:
     available = True
 
     def __init__(self, *, hallucinate=False, reuse_single_url=False, disclose_missing=False, duplicate_finding=False,
@@ -176,7 +176,7 @@ class _Provider:
         return QualitativeGroupResult(agent_reviewed=True, group_label=label, dimensions=dimensions)
 
 
-class _FlakyCachedProvider(_Provider):
+class _FlakyCachedProvider(QualitativeProvider):
     def __init__(self, workspace_root: Path) -> None:
         super().__init__()
         self.settings = SimpleNamespace(
@@ -216,7 +216,7 @@ class _RepairAwareProvider(_FlakyCachedProvider):
         original = self.hallucinate
         self.hallucinate = label.startswith("B") and attempt == 1
         try:
-            return _Provider.parse(
+            return QualitativeProvider.parse(
                 self,
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
@@ -230,9 +230,9 @@ class _RepairAwareProvider(_FlakyCachedProvider):
 class UziQualitativeDeepDiveTests(unittest.TestCase):
     def test_full_agent_lite_uses_the_same_six_dimension_gate(self) -> None:
         result = apply_qualitative_deep_dive(
-            _deep_base(),
-            snapshot_rows=_rows(),
-            llm_provider=_Provider(),
+            build_deep_base(),
+            snapshot_rows=make_qualitative_rows(),
+            llm_provider=QualitativeProvider(),
             research_profile="lite",
         )
 
@@ -241,8 +241,8 @@ class UziQualitativeDeepDiveTests(unittest.TestCase):
 
     def test_provider_unavailable_is_a_blocking_deep_gap(self) -> None:
         result = apply_qualitative_deep_dive(
-            _deep_base(),
-            snapshot_rows=_rows(),
+            build_deep_base(),
+            snapshot_rows=make_qualitative_rows(),
             llm_provider=None,
         )
         self.assertEqual(result["quality_status"], "data_gap")
@@ -251,11 +251,11 @@ class UziQualitativeDeepDiveTests(unittest.TestCase):
         self.assertIn("qualitative_deep_dive_required", result["data_gap"])
 
     def test_missing_cited_sources_are_checked_after_model_attempt(self) -> None:
-        provider = _Provider()
-        rows = _rows()
+        provider = QualitativeProvider()
+        rows = make_qualitative_rows()
         rows[0]["facts"]["sources"] = rows[0]["facts"]["sources"][:1]
         result = apply_qualitative_deep_dive(
-            _deep_base(),
+            build_deep_base(),
             snapshot_rows=rows,
             llm_provider=provider,
         )
@@ -264,8 +264,8 @@ class UziQualitativeDeepDiveTests(unittest.TestCase):
         self.assertIn("missing_dimensions:13_policy,3_macro", result["qualitative_agent_execution"]["errors"])
 
     def test_neighbor_dimension_urls_cannot_satisfy_a_missing_dimension(self) -> None:
-        provider = _Provider()
-        rows = _rows()
+        provider = QualitativeProvider()
+        rows = make_qualitative_rows()
         materials = next(row for row in rows if row["snapshot_type"] == "materials")
         materials["facts"]["sources"] = []
         rows.append({
@@ -283,7 +283,7 @@ class UziQualitativeDeepDiveTests(unittest.TestCase):
         })
 
         result = apply_qualitative_deep_dive(
-            _deep_base(),
+            build_deep_base(),
             snapshot_rows=rows,
             llm_provider=provider,
         )
@@ -296,11 +296,11 @@ class UziQualitativeDeepDiveTests(unittest.TestCase):
         self.assertEqual(len(provider.system_prompts), 3)
 
     def test_same_url_can_support_two_distinct_findings(self) -> None:
-        rows = _rows()
+        rows = make_qualitative_rows()
         for row in rows:
             row["facts"]["sources"] = row["facts"]["sources"][:1]
-        provider = _Provider(reuse_single_url=True)
-        result = apply_qualitative_deep_dive(_deep_base(), snapshot_rows=rows, llm_provider=provider)
+        provider = QualitativeProvider(reuse_single_url=True)
+        result = apply_qualitative_deep_dive(build_deep_base(), snapshot_rows=rows, llm_provider=provider)
 
         self.assertEqual(result["qualitative_agent_execution"]["status"], "completed")
         self.assertEqual(result["qualitative_agent_execution"]["evidence_count"], 12)
@@ -310,11 +310,11 @@ class UziQualitativeDeepDiveTests(unittest.TestCase):
             self.assertNotEqual(row["evidence"][0]["finding"], row["evidence"][1]["finding"])
 
     def test_one_fact_and_explicit_unknown_do_not_invent_a_second_source(self) -> None:
-        rows = _rows()
+        rows = make_qualitative_rows()
         for row in rows:
             row["facts"]["sources"] = row["facts"]["sources"][:1]
         result = apply_qualitative_deep_dive(
-            _deep_base(), snapshot_rows=rows, llm_provider=_Provider(disclose_missing=True),
+            build_deep_base(), snapshot_rows=rows, llm_provider=QualitativeProvider(disclose_missing=True),
         )
 
         self.assertEqual(result["qualitative_agent_execution"]["status"], "incomplete")
@@ -330,7 +330,7 @@ class UziQualitativeDeepDiveTests(unittest.TestCase):
 
     def test_two_citations_with_extra_unknown_keep_disclosure_out_of_evidence(self) -> None:
         result = apply_qualitative_deep_dive(
-            _deep_base(), snapshot_rows=_rows(), llm_provider=_Provider(extra_disclosure=True),
+            build_deep_base(), snapshot_rows=make_qualitative_rows(), llm_provider=QualitativeProvider(extra_disclosure=True),
         )
         self.assertEqual(result["qualitative_agent_execution"]["status"], "completed")
         self.assertEqual(result["qualitative_agent_execution"]["evidence_count"], 12)
@@ -341,7 +341,7 @@ class UziQualitativeDeepDiveTests(unittest.TestCase):
 
     def test_unknown_source_with_real_frozen_url_is_still_an_actual_citation(self) -> None:
         result = apply_qualitative_deep_dive(
-            _deep_base(), snapshot_rows=_rows(), llm_provider=_Provider(unknown_cited_source=True),
+            build_deep_base(), snapshot_rows=make_qualitative_rows(), llm_provider=QualitativeProvider(unknown_cited_source=True),
         )
         self.assertEqual(result["qualitative_agent_execution"]["status"], "completed")
         self.assertEqual(result["qualitative_agent_execution"]["evidence_count"], 12)
@@ -349,11 +349,11 @@ class UziQualitativeDeepDiveTests(unittest.TestCase):
                             for row in result["qualitative_deep_dive"].values()))
 
     def test_all_unknown_is_preserved_but_cannot_complete_native_output(self) -> None:
-        rows = _rows()
+        rows = make_qualitative_rows()
         for row in rows:
             row["facts"]["sources"] = []
-        provider = _Provider(disclose_missing=True)
-        result = apply_qualitative_deep_dive(_deep_base(), snapshot_rows=rows, llm_provider=provider)
+        provider = QualitativeProvider(disclose_missing=True)
+        result = apply_qualitative_deep_dive(build_deep_base(), snapshot_rows=rows, llm_provider=provider)
 
         self.assertEqual(len(provider.system_prompts), 3)
         self.assertEqual(result["qualitative_agent_execution"]["status"], "incomplete")
@@ -369,7 +369,7 @@ class UziQualitativeDeepDiveTests(unittest.TestCase):
 
     def test_duplicate_finding_cannot_pad_evidence_count(self) -> None:
         result = apply_qualitative_deep_dive(
-            _deep_base(), snapshot_rows=_rows(), llm_provider=_Provider(duplicate_finding=True),
+            build_deep_base(), snapshot_rows=make_qualitative_rows(), llm_provider=QualitativeProvider(duplicate_finding=True),
         )
         self.assertEqual(result["qualitative_agent_execution"]["status"], "incomplete")
         self.assertTrue(any(
@@ -385,10 +385,10 @@ class UziQualitativeDeepDiveTests(unittest.TestCase):
             QualitativeEvidence(source="年报", finding="本期收入同比增长已经实际披露")
 
     def test_three_parallel_groups_cover_six_dimensions_with_grounded_urls(self) -> None:
-        provider = _Provider()
+        provider = QualitativeProvider()
         result = apply_qualitative_deep_dive(
-            _deep_base(),
-            snapshot_rows=_rows(),
+            build_deep_base(),
+            snapshot_rows=make_qualitative_rows(),
             llm_provider=provider,
         )
         self.assertEqual(result["quality_status"], "available")
@@ -404,9 +404,9 @@ class UziQualitativeDeepDiveTests(unittest.TestCase):
 
     def test_ungrounded_model_url_invalidates_completion(self) -> None:
         result = apply_qualitative_deep_dive(
-            _deep_base(),
-            snapshot_rows=_rows(),
-            llm_provider=_Provider(hallucinate=True),
+            build_deep_base(),
+            snapshot_rows=make_qualitative_rows(),
+            llm_provider=QualitativeProvider(hallucinate=True),
         )
         self.assertEqual(result["quality_status"], "data_gap")
         self.assertFalse(result["agent_reviewed"])
@@ -418,14 +418,14 @@ class UziQualitativeDeepDiveTests(unittest.TestCase):
             progress: list[dict] = []
 
             first = apply_qualitative_deep_dive(
-                _deep_base(),
-                snapshot_rows=_rows(),
+                build_deep_base(),
+                snapshot_rows=make_qualitative_rows(),
                 llm_provider=provider,
                 progress_callback=progress.append,
             )
             second = apply_qualitative_deep_dive(
-                _deep_base(),
-                snapshot_rows=_rows(),
+                build_deep_base(),
+                snapshot_rows=make_qualitative_rows(),
                 llm_provider=provider,
             )
 
@@ -451,13 +451,13 @@ class UziQualitativeDeepDiveTests(unittest.TestCase):
         with TemporaryDirectory() as temporary_directory:
             provider = _FlakyCachedProvider(Path(temporary_directory))
             first = apply_qualitative_deep_dive(
-                _deep_base(),
-                snapshot_rows=_rows(),
+                build_deep_base(),
+                snapshot_rows=make_qualitative_rows(),
                 llm_provider=provider,
             )
             second = apply_qualitative_deep_dive(
-                _deep_base(),
-                snapshot_rows=_rows(),
+                build_deep_base(),
+                snapshot_rows=make_qualitative_rows(),
                 llm_provider=provider,
             )
             self.assertEqual(first["qualitative_agent_execution"]["status"], "incomplete")
@@ -473,8 +473,8 @@ class UziQualitativeDeepDiveTests(unittest.TestCase):
             cache_file.write_text(json.dumps(envelope), encoding="utf-8")
 
             third = apply_qualitative_deep_dive(
-                _deep_base(),
-                snapshot_rows=_rows(),
+                build_deep_base(),
+                snapshot_rows=make_qualitative_rows(),
                 llm_provider=provider,
             )
 
@@ -485,19 +485,19 @@ class UziQualitativeDeepDiveTests(unittest.TestCase):
         with TemporaryDirectory() as temporary_directory:
             provider = _RepairAwareProvider(Path(temporary_directory))
             first = apply_qualitative_deep_dive(
-                _deep_base(),
-                snapshot_rows=_rows(),
+                build_deep_base(),
+                snapshot_rows=make_qualitative_rows(),
                 llm_provider=provider,
             )
             second = apply_qualitative_deep_dive(
-                _deep_base(),
-                snapshot_rows=_rows(),
+                build_deep_base(),
+                snapshot_rows=make_qualitative_rows(),
                 llm_provider=provider,
                 repair_feedback=first["qualitative_agent_execution"]["errors"],
             )
             third = apply_qualitative_deep_dive(
-                _deep_base(),
-                snapshot_rows=_rows(),
+                build_deep_base(),
+                snapshot_rows=make_qualitative_rows(),
                 llm_provider=provider,
             )
 

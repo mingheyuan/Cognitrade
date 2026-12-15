@@ -29,7 +29,7 @@ from tests.market_data.test_company_profile_rebuild import (
 )
 from tests.market_data.test_pit_core import AS_OF, NOW
 from tests.test_uzi_fixed_basic_collector_bridge import (
-    _fixed,
+    make_fixed_snapshot,
 )
 from tests.test_uzi_fixed_basic_collector_bridge import (
     offline as _bridge_fixture,
@@ -71,7 +71,7 @@ def test_bound_historical_basic_reaches_scoped_consumers_without_market(bridge_o
         observed.append((args[6:] if len(args) > 6 else (), deepcopy(options)))
         return original(*args, **options)
     monkeypatch.setattr(collector, "_run_snapshot_skill", invoke)
-    fixed = {symbol: bound(raw, symbol) for symbol, raw in _fixed().items()}
+    fixed = {symbol: bound(raw, symbol) for symbol, raw in make_fixed_snapshot().items()}
     before = deepcopy(fixed)
     rows = collector.collect_snapshots(**kwargs, fixed_basic_by_symbol=fixed,
                                        as_of_date=DAY, cutoff_at=CUTOFF)
@@ -83,7 +83,7 @@ def test_bound_historical_basic_reaches_scoped_consumers_without_market(bridge_o
 
 
 def test_historical_industry_metrics_consume_bound_identity_without_reclassification(monkeypatch):
-    fixed = bound(_fixed()["688041.SH"], "688041.SH")
+    fixed = bound(make_fixed_snapshot()["688041.SH"], "688041.SH")
     seen = []
     def no_reclassification(*args, **kwargs):
         pytest.fail("fixed identity must not be replaced by a separate classification query")
@@ -113,7 +113,7 @@ def test_materials_to_futures_retains_actual_history_proof(bridge_offline, monke
             "proof_basis": "date_filtered_provider_series"}
         return row
     monkeypatch.setattr(collector, "_run_snapshot_skill", source)
-    fixed = {symbol: bound(raw, symbol) for symbol, raw in _fixed().items()}
+    fixed = {symbol: bound(raw, symbol) for symbol, raw in make_fixed_snapshot().items()}
     rows = collector.collect_snapshots(**{**kwargs, "snapshot_types": ["materials", "futures"]},
         fixed_basic_by_symbol=fixed, as_of_date=DAY, cutoff_at=CUTOFF)
     material = next(row for row in rows if row["snapshot_type"] == "materials")
@@ -126,7 +126,7 @@ def test_materials_to_futures_retains_actual_history_proof(bridge_offline, monke
 
 def test_fixed_materials_wrong_day_rejected_before_source(bridge_offline):
     kwargs, calls = bridge_offline
-    fixed = {symbol: bound(raw, symbol) for symbol, raw in _fixed().items()}
+    fixed = {symbol: bound(raw, symbol) for symbol, raw in make_fixed_snapshot().items()}
     materials = {"688041.SH": bound({"data": {"industry": "集成电路"}}, "688041.SH",
         day=DAY + timedelta(days=1), dimension="8_materials")}
     with pytest.raises(ValueError, match="fixed_pit_binding_invalid"):
@@ -139,7 +139,7 @@ def test_fixed_policy_query_uses_bound_historical_identity_and_end_date(monkeypa
     from domain_packs.finance_ashare.skills.policy_snapshot.skill import (
         PolicySnapshotSkill,
     )
-    fixed = bound(_fixed()["688041.SH"], "688041.SH")
+    fixed = bound(make_fixed_snapshot()["688041.SH"], "688041.SH")
     skill = PolicySnapshotSkill()
     calls = []
     monkeypatch.setattr(skill.adapter, "get_policy_snapshot", lambda **kw: calls.append(kw) or {
@@ -178,7 +178,7 @@ def test_rebuild_dispatches_only_authorized_historical_sources_and_persists_boun
 @pytest.mark.parametrize("mutation", ["missing", "date", "symbol", "dimension", "hash", "naive", "cutoff_day"])
 def test_bad_fixed_history_binding_stops_before_any_source(bridge_offline, mutation):
     kwargs, calls = bridge_offline
-    fixed = {symbol: bound(raw, symbol) for symbol, raw in _fixed().items()}
+    fixed = {symbol: bound(raw, symbol) for symbol, raw in make_fixed_snapshot().items()}
     raw = fixed["688041.SH"]
     if mutation == "missing":
         raw.pop("_pit_context")
@@ -204,7 +204,7 @@ def test_historical_peers_self_identity_does_not_revert_to_provider_name(monkeyp
     from domain_packs.finance_ashare.skills.fundamental_snapshot.skill import (
         FundamentalSnapshotSkill,
     )
-    fixed = bound(_fixed()["688041.SH"], "688041.SH")
+    fixed = bound(make_fixed_snapshot()["688041.SH"], "688041.SH")
     monkeypatch.setattr(FundamentalSnapshotSkill, "run", lambda *a, **kw: {
         "facts": {"info": {"股票简称": "旧公司名", "industry": "旧行业"}}})
     monkeypatch.setattr(AkSharePitContextAdapter, "_industry_metrics", lambda *a, **kw: ({}, []))
@@ -220,7 +220,7 @@ def test_historical_peers_self_identity_does_not_revert_to_provider_name(monkeyp
 @pytest.mark.parametrize("industry", ["集成电路", ""])
 def test_historical_lhb_consumes_native_industry_presence_but_never_live_statistics(monkeypatch, industry):
     from domain_packs.finance_ashare.skills.lhb_snapshot.skill import LHBSnapshotSkill
-    raw = deepcopy(_fixed()["688041.SH"])
+    raw = deepcopy(make_fixed_snapshot()["688041.SH"])
     raw["data"]["industry"] = industry
     fixed = bound(raw, "688041.SH")
     skill = LHBSnapshotSkill()

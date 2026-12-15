@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from domain_packs.finance_ashare.subagents import uzi_agent_roleplay as roleplay
-from tests.test_uzi_deep_roleplay import _panel, _RoleplayProvider
+from tests.test_uzi_deep_roleplay import RoleplayProvider, make_roleplay_panel
 
 
 @pytest.fixture(autouse=True)
@@ -27,7 +27,7 @@ def assignment(prompt):
 
 def test_every_actual_group_has_an_explicit_current_seat_assignment():
     counts = {"A+B": 15, "C": 7, "D+E": 11, "F": 24, "G+H+I": 9}
-    for label, votes in roleplay._nonempty_batches(_panel("deep")["votes"]):
+    for label, votes in roleplay._nonempty_batches(make_roleplay_panel("deep")["votes"]):
         prompt = roleplay._batch_user_prompt(label, votes)
         code = label.split(" · ")[0]
         assert assignment(prompt) == {
@@ -38,7 +38,7 @@ def test_every_actual_group_has_an_explicit_current_seat_assignment():
         assert "合法 skip" in prompt
 
 
-class AssignedProvider(_RoleplayProvider):
+class AssignedProvider(RoleplayProvider):
     def __init__(self, workspace):
         super().__init__()
         self.settings = SimpleNamespace(workspace_root=workspace, uzi_llm_max_concurrency=2)
@@ -60,9 +60,9 @@ def seed_legacy_cache(provider, *, incomplete_ab=False):
     prompt = roleplay._system_prompt(json.dumps(roleplay._prompt_features(features),
         ensure_ascii=False, sort_keys=True, separators=(",", ":")))
     paths = []
-    for label, votes in roleplay._nonempty_batches(_panel("deep")["votes"]):
+    for label, votes in roleplay._nonempty_batches(make_roleplay_panel("deep")["votes"]):
         legacy = roleplay._batch_user_prompt(label, votes, include_assignment=False)
-        payload = _RoleplayProvider().parse(system_prompt=prompt, user_prompt=legacy,
+        payload = RoleplayProvider().parse(system_prompt=prompt, user_prompt=legacy,
             schema=roleplay.AgentRoleplayBatch)
         if incomplete_ab and label.startswith("A+B"):
             missing = {"andreessen", "chamath", "gerstner", "gurley", "naval"}
@@ -82,7 +82,7 @@ def test_only_actual_missing_group_calls_model_when_legacy_groups_are_complete(t
     provider = AssignedProvider(tmp_path)
     paths = seed_legacy_cache(provider, incomplete_ab=True)
     before = hashes(paths)
-    panel = _panel("deep")
+    panel = make_roleplay_panel("deep")
     original = deepcopy(panel)
     progress = []
     result = roleplay.apply_deep_agent_roleplay(panel, features={"price":10.0}, required=True,
@@ -101,7 +101,7 @@ def test_new_raw_input_cannot_reuse_legacy_assignment_cache(tmp_path):
     provider = AssignedProvider(tmp_path)
     paths = seed_legacy_cache(provider)
     before = hashes(paths)
-    result = roleplay.apply_deep_agent_roleplay(_panel("deep"), features={"price":11.0}, required=True,
+    result = roleplay.apply_deep_agent_roleplay(make_roleplay_panel("deep"), features={"price":11.0}, required=True,
         llm_provider=provider)
     assert result["roleplay"]["status"] == "completed", result["roleplay"]
     assert len(provider.assignments) == 5

@@ -39,7 +39,7 @@ def _row(snapshot_type: str, data: dict) -> dict:
     }
 
 
-def _snapshots() -> list[dict]:
+def make_native_snapshots() -> list[dict]:
     return [
         _row(
             "market",
@@ -105,7 +105,7 @@ def _complete_method_snapshots() -> list[dict]:
     ``test_uzi_392_analysis`` imports the historical ``_snapshots`` fixture,
     so keep that fixture stable and enrich a private copy for method tests.
     """
-    rows = _snapshots()
+    rows = make_native_snapshots()
     enrichments = {
         "events": {
             "event_timeline": ["2026-08-01 业绩增长"],
