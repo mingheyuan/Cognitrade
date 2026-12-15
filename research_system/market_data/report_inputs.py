@@ -39,6 +39,19 @@ from research_system.market_data.native_projection import (
 from research_system.market_data.quant_auxiliary import (
     VERSION as QUANT_AUXILIARY_VERSION,
 )
+from research_system.market_data.report_gateways import (
+    ConfiguredDatabase,
+    ExchangeTimezoneSource,
+    FundManifestWriter,
+    FundParentResolver,
+    FundReferenceValidator,
+    ManifestEditor,
+    ManifestGateway,
+    ManifestReader,
+    ManifestReferenceValidator,
+    RuntimeSettingsSource,
+    ScopedManifestReader,
+)
 from research_system.market_data.report_manifests import (
     ReportInputError,
     bundle_hashes_for_symbols,
@@ -122,7 +135,7 @@ class ReportInputGateway(Protocol):
         """Reload one exact persisted manifest without resolving newer Bundles."""
 
 
-class DatabaseReportInputGateway:
+class DatabaseReportInputGateway(ManifestGateway):
     """Freeze report manifests from already-published database Bundles.
 
     This adapter intentionally uses ``latest_bundle`` rather than publishing or
@@ -401,7 +414,7 @@ class DatabaseReportInputGateway:
         expected_hash = str(manifest_hash or "").strip().lower()
         from contextlib import nullcontext
 
-        in_memory_sqlite = str(getattr(self.database, "database_url", "")) in {
+        in_memory_sqlite = isinstance(self.database, ConfiguredDatabase) and self.database.database_url in {
             "sqlite://",
             "sqlite:///:memory:",
         }
@@ -833,6 +846,16 @@ class ReportInputService:
 
     def __init__(self, gateway: ReportInputGateway) -> None:
         self.gateway = gateway
+        # Embedded gateways can implement only stock freezing or reference checks.
+        self._reader = gateway if isinstance(gateway, ManifestReader) else None
+        self._scoped_reader = gateway if isinstance(gateway, ScopedManifestReader) else None
+        self._fund_writer = gateway if isinstance(gateway, FundManifestWriter) else None
+        self._fund_parent = gateway if isinstance(gateway, FundParentResolver) else None
+        self._reference_validator = gateway if isinstance(gateway, ManifestReferenceValidator) else None
+        self._fund_validator = gateway if isinstance(gateway, FundReferenceValidator) else None
+        self._editor = gateway if isinstance(gateway, ManifestEditor) else None
+        self._runtime = gateway if isinstance(gateway, RuntimeSettingsSource) else None
+        self._exchange = gateway if isinstance(gateway, ExchangeTimezoneSource) else None
 
     def load_manifest_reference(self, *, manifest_id: str, manifest_hash: str,
                                 tenant_id: str | None, user_id: str | None) -> dict[str, Any]:
@@ -844,10 +867,9 @@ class ReportInputService:
     def revise_manifest(self, *, manifest_id: str, manifest_hash: str,
                         symbols: Sequence[str], tenant_id: str | None,
                         user_id: str | None) -> dict[str, Any]:
-        revise = getattr(self.gateway, "revise_report_manifest", None)
-        if not callable(revise):
+        if self._editor is None:
             raise ReportInputError("report_input_revision_unsupported", "当前输入存储不支持局部修订")
-        return normalize_manifest(revise(
+        return normalize_manifest(self._editor.revise_report_manifest(
             manifest_id=manifest_id, manifest_hash=manifest_hash, symbols=symbols,
             tenant_id=tenant_id, user_id=user_id,
         ))
@@ -869,7 +891,8 @@ class ReportInputService:
         if all(pins.get(key) for key in ("workflow_commit", "model_id", "prompt_hash")):
             from research_system.strategies.runtime_pins import deployed_workflow_pins
 
-            actual = deployed_workflow_pins(getattr(self.gateway, "runtime_settings", None))
+            settings = self._runtime.runtime_settings if self._runtime is not None else None
+            actual = deployed_workflow_pins(settings)
             mismatches = [key for key, value in actual.items() if key in pins and pins[key] != value]
             profile = _research_profile(request)
             if profile and pins.get("research_profile") and pins["research_profile"] != profile:
@@ -919,10 +942,9 @@ class ReportInputService:
         fund_bundle_id: str | None = None,
         tenant_id: str | None = None, user_id: str | None = None,
     ) -> dict[str, Any]:
-        resolver = getattr(self.gateway, "resolve_fund_report_parent", None)
-        if not callable(resolver):
+        if self._fund_parent is None:
             raise ReportInputError("fund_bundle_gateway_unavailable", "当前报告入口不支持基金 Bundle")
-        return dict(resolver(fund_code=fund_code, as_of_date=parse_report_date(as_of_date),
+        return dict(self._fund_parent.resolve_fund_report_parent(fund_code=fund_code, as_of_date=parse_report_date(as_of_date),
             fund_bundle_id=fund_bundle_id, tenant_id=tenant_id, user_id=user_id))
 
     def validate_pinned_manifest_reference(self, request: RequestEnvelope) -> bool:
@@ -951,11 +973,10 @@ class ReportInputService:
                 "report_manifest_pin_incomplete",
                 "精确报告输入必须同时提供 manifest ID 和 hash",
             )
-        validator = getattr(self.gateway, "validate_frozen_report_manifest_reference", None)
-        if not callable(validator):
+        if self._reference_validator is None:
             return False
         requested_symbols = self.request_symbols(request)
-        trusted = validator(
+        trusted = self._reference_validator.validate_frozen_report_manifest_reference(
             manifest_id=pinned_manifest_id,
             manifest_hash=pinned_manifest_hash,
             tenant_id=request.tenant_id,
@@ -984,13 +1005,12 @@ class ReportInputService:
                 raise ReportInputError(
                     "report_manifest_pin_incomplete", "精确报告输入必须同时提供 manifest ID 和 hash"
                 )
-            loader = getattr(self.gateway, "load_frozen_report_manifest", None)
-            if not callable(loader):
+            if self._reader is None:
                 raise ReportInputError(
                     "report_manifest_loader_unavailable", "当前报告输入网关不能加载已冻结 Manifest"
                 )
             symbols = self.request_symbols(request)
-            payload = loader(
+            payload = self._reader.load_frozen_report_manifest(
                 manifest_id=manifest_id,
                 manifest_hash=manifest_hash,
                 tenant_id=request.tenant_id,
@@ -1011,22 +1031,21 @@ class ReportInputService:
             bundle=request.slots.get("market_data_bundle"),
             symbols=symbols,
         )
-        scoped_loader = getattr(self.gateway, "load_frozen_report_manifest_items", None)
-        loader = (
-            scoped_loader
-            if callable(scoped_loader)
-            else getattr(self.gateway, "load_frozen_report_manifest", None)
-        )
-        if not callable(loader):
-            return request
         supplied = request.slots["report_data_manifest"]
-        args = {
-            "manifest_id": str(supplied.get("manifest_id") or supplied.get("id") or ""),
-            "manifest_hash": str(supplied.get("manifest_hash") or ""),
-            "tenant_id": request.tenant_id,
-            "user_id": request.user_id,
-        }
-        payload = scoped_loader(**args, symbols=symbols) if callable(scoped_loader) else loader(**args)
+        manifest_id = str(supplied.get("manifest_id") or supplied.get("id") or "")
+        manifest_hash = str(supplied.get("manifest_hash") or "")
+        if self._scoped_reader is not None:
+            payload = self._scoped_reader.load_frozen_report_manifest_items(
+                manifest_id=manifest_id, manifest_hash=manifest_hash,
+                tenant_id=request.tenant_id, user_id=request.user_id, symbols=symbols,
+            )
+        elif self._reader is not None:
+            payload = self._reader.load_frozen_report_manifest(
+                manifest_id=manifest_id, manifest_hash=manifest_hash,
+                tenant_id=request.tenant_id, user_id=request.user_id,
+            )
+        else:
+            return request
         return self._project_verified_request(request, payload, symbols)
 
     @staticmethod
@@ -1066,7 +1085,9 @@ class ReportInputService:
             symbols,
             as_of_date=_request_as_of_date(
                 request,
-                exchange_timezone=str(getattr(self.gateway, "default_exchange_timezone", "Asia/Shanghai")),
+                exchange_timezone=(
+                    str(self._exchange.default_exchange_timezone) if self._exchange is not None else "Asia/Shanghai"
+                ),
             ),
             tenant_id=request.tenant_id,
             user_id=request.user_id,
@@ -1128,7 +1149,7 @@ class ReportInputService:
     def has_fund_report_lineage(self) -> bool:
         """Whether this service can bind reports to a persisted fund parent."""
 
-        return callable(getattr(self.gateway, "freeze_fund_report_manifest", None))
+        return self._fund_writer is not None
 
     def freeze_fund_holdings(
         self,
@@ -1150,8 +1171,7 @@ class ReportInputService:
         """
 
         expected = unique_report_symbols(expected_symbols)
-        freezer = getattr(self.gateway, "freeze_fund_report_manifest", None)
-        if not callable(freezer):
+        if self._fund_writer is None:
             return self.freeze_symbols(
                 expected,
                 as_of_date=as_of_date,
@@ -1160,7 +1180,7 @@ class ReportInputService:
                 workflow_pins=workflow_pins,
                 context=context,
             )
-        payload = freezer(
+        payload = self._fund_writer.freeze_fund_report_manifest(
             fund_code=fund_code,
             as_of_date=parse_report_date(as_of_date),
             tenant_id=tenant_id,
@@ -1192,14 +1212,13 @@ class ReportInputService:
         """Reload and verify a previously frozen fund portfolio manifest."""
 
         expected = unique_report_symbols(expected_symbols)
-        loader = getattr(self.gateway, "load_frozen_report_manifest", None)
-        if not self.has_fund_report_lineage or not callable(loader):
+        if not self.has_fund_report_lineage or self._reader is None:
             # Compatibility boundary for old injected gateways.  Production's
             # DatabaseReportInputGateway never enters this branch.
             return normalize_manifest(manifest, expected_symbols=expected)
         supplied = normalize_manifest(manifest, expected_symbols=expected)
         trusted = normalize_manifest(
-            loader(
+            self._reader.load_frozen_report_manifest(
                 manifest_id=supplied["manifest_id"],
                 manifest_hash=supplied["manifest_hash"],
                 tenant_id=tenant_id,
@@ -1214,12 +1233,11 @@ class ReportInputService:
         self, manifest: Mapping[str, Any], *, fund_code: str,
         expected_symbols: Iterable[str], tenant_id: str | None, user_id: str | None,
     ) -> dict[str, Any]:
-        validator = getattr(self.gateway, "validate_fund_report_manifest_reference", None)
         expected = unique_report_symbols(expected_symbols)
-        if not callable(validator):
+        if self._fund_validator is None:
             return self.load_fund_report_manifest(manifest, fund_code=fund_code,
                 expected_symbols=expected, tenant_id=tenant_id, user_id=user_id)
-        return dict(validator(manifest_id=str(manifest.get("manifest_id") or manifest.get("id") or ""),
+        return dict(self._fund_validator.validate_fund_report_manifest_reference(manifest_id=str(manifest.get("manifest_id") or manifest.get("id") or ""),
             manifest_hash=str(manifest.get("manifest_hash") or ""), fund_code=fund_code,
             expected_symbols=expected, tenant_id=tenant_id, user_id=user_id))
 
