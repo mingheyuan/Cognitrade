@@ -1,22 +1,27 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING
 
 from research_system.schemas.tools import ToolDefinition
 
+if TYPE_CHECKING:
+    from research_system.runtime.core.tool_registry import CoreToolRegistry
 
-def register_builtin_tools(registry: Any) -> None:
+
+def register_builtin_tools(registry: CoreToolRegistry) -> None:
     """Register the domain-neutral tools exposed to the Main Agent."""
+    _register_context_tools(registry)
+    _register_workspace_tools(registry)
+    _register_conversation_tools(registry)
+
+
+def _register_context_tools(registry: CoreToolRegistry) -> None:
     from research_system.runtime.core.tool_registry import (
-        followup_task,
         inspect_artifacts,
         inspect_graph,
-        invoke_skill,
         query_memory,
-        read_file,
         request_intake,
         run_status,
-        search_files,
     )
 
     registry.register(
@@ -89,6 +94,15 @@ def register_builtin_tools(registry: Any) -> None:
         ),
         run_status,
     )
+
+
+def _register_workspace_tools(registry: CoreToolRegistry) -> None:
+    from research_system.runtime.core.tool_registry import (
+        invoke_skill,
+        read_file,
+        search_files,
+    )
+
     registry.register(
         ToolDefinition(
             name="core.file.read",
@@ -144,6 +158,11 @@ def register_builtin_tools(registry: Any) -> None:
         ),
         invoke_skill,
     )
+
+
+def _register_conversation_tools(registry: CoreToolRegistry) -> None:
+    from research_system.runtime.core.tool_registry import followup_task
+
     registry.register(
         ToolDefinition(
             name="core.task.clarify",
@@ -161,8 +180,8 @@ def register_builtin_tools(registry: Any) -> None:
             parallel_safe=True,
         ),
         lambda arguments, _context: {
-            "question": str(arguments.get("question") or "").strip(),
-            "missing_fields": list(arguments.get("missing_fields") or []),
+            "question": str(arguments["question"]).strip(),
+            "missing_fields": list(arguments.get("missing_fields", ())),
         },
     )
     registry.register(
@@ -207,7 +226,7 @@ def register_builtin_tools(registry: Any) -> None:
             permissions=["conversation:write"],
             parallel_safe=True,
         ),
-        lambda arguments, _context: {"message": str(arguments.get("message") or "")},
+        lambda arguments, _context: {"message": str(arguments["message"])},
     )
 
 
