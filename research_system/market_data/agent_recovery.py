@@ -105,7 +105,7 @@ def recover_collection_job_draft(
             "failures": [],
         }
     )
-    prepared = _load_draft_inputs(database, job_id=job_id, registry=registry)
+    prepared = load_draft_inputs(database, job_id=job_id, registry=registry)
     if not prepared["scopes"]:
         research_stages, research_summary = _recover_research_pipeline(
             database, job_id=job_id, settings=settings, registry=registry,
@@ -164,7 +164,7 @@ def recover_collection_job_draft(
         settings=settings,
         cancellation=cancellation,
     )
-    persisted = _persist_recovered_snapshots(
+    persisted = persist_recovered_snapshots(
         database,
         job_id=job_id,
         registry=registry,
@@ -516,7 +516,7 @@ def load_coverage_snapshots(
     return rows
 
 
-def _load_draft_inputs(
+def load_draft_inputs(
     database: StrategyDatabase,
     *,
     job_id: str,
@@ -653,7 +653,7 @@ def project_native_snapshot(
     }
 
 
-def _persist_recovered_snapshots(
+def persist_recovered_snapshots(
     database: StrategyDatabase,
     *,
     job_id: str,
@@ -836,6 +836,8 @@ def _cancelled(cancellation: Any | None) -> bool:
 __all__ = [
     "DraftAgentRecoveryError",
     "load_coverage_snapshots",
+    "load_draft_inputs",
+    "persist_recovered_snapshots",
     "preserve_recovery_input_provenance",
     "project_native_snapshot",
     "recover_collection_job_draft",

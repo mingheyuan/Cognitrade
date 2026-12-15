@@ -22,8 +22,8 @@ from domain_packs.finance_ashare.vendor.uzi_3_9_2.search_budget import (
 )
 from research_system.contracts.collection_jobs import CollectionJobRequest
 from research_system.market_data.agent_recovery import (
-    _load_draft_inputs,
-    _persist_recovered_snapshots,
+    load_draft_inputs,
+    persist_recovered_snapshots,
     snapshot_identity,
 )
 from research_system.market_data.contracts import canonical_hash
@@ -116,7 +116,7 @@ def run_collection_postfetch(database, *, job_id, registry, settings, task_ids,
             return {"status": "not_run", "reason_code": "postfetch_job_not_mutable"}
     if task_ids is None or isinstance(task_ids, (str, bytes)):
         raise ValueError("postfetch requires the explicit claimed task IDs")
-    prepared = _load_draft_inputs(database, job_id=job_id, registry=registry,
+    prepared = load_draft_inputs(database, job_id=job_id, registry=registry,
                                  requested_task_ids=task_ids)
     if not prepared["scopes"]:
         return {"status": "not_run", "reason_code": "no_current_day_postfetch_scope",
@@ -151,7 +151,7 @@ def run_collection_postfetch(database, *, job_id, registry, settings, task_ids,
     compact = {key: deepcopy(value) for key, value in result.items() if key != "observations"}
     if progress_callback:
         progress_callback(compact)
-    persisted = _persist_recovered_snapshots(database, job_id=job_id, registry=registry,
+    persisted = persist_recovered_snapshots(database, job_id=job_id, registry=registry,
         snapshots=snapshots, before_hashes=originals, task_ids=prepared["task_ids"],
         allowed_scopes=prepared["scopes"], write_fence=write_fence, cancellation=cancellation,
         deadline_at=deadline_at,

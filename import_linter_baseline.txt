@@ -150,5 +150,3 @@ api research_system.api.sse -> research_system.runtime.storage.jsonl
 api research_system.api.validation -> research_system.schemas.protocol
 api research_system.api.veighna_paper_adapter -> research_system.runtime.event_store
 api research_system.api.veighna_paper_adapter -> research_system.runtime.presentation.display
-private research_system/market_data/native_postfetch.py -> research_system.market_data.agent_recovery._load_draft_inputs
-private research_system/market_data/native_postfetch.py -> research_system.market_data.agent_recovery._persist_recovered_snapshots

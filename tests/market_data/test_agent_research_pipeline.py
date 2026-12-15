@@ -13,13 +13,13 @@ from research_system.market_data import agent_recovery as recovery
 def offline_recovery(monkeypatch):
     monkeypatch.setattr("socket.socket.connect", lambda *args, **kwargs: pytest.fail("recovery wiring test attempted network"))
     monkeypatch.setattr("socket.create_connection", lambda *args, **kwargs: pytest.fail("recovery wiring test attempted network"))
-    monkeypatch.setattr(recovery, "_persist_recovered_snapshots", lambda *args, **kwargs: [])
+    monkeypatch.setattr(recovery, "persist_recovered_snapshots", lambda *args, **kwargs: [])
     monkeypatch.setattr(recovery, "_coverage_after_recovery", lambda *args, **kwargs: [])
     monkeypatch.setattr(recovery, "recover_uzi_draft_snapshots", lambda *args, **kwargs: {"attempted": 0, "succeeded": 0, "failed": 0})
 
 
 def _prepared(monkeypatch, historical):
-    monkeypatch.setattr(recovery, "_load_draft_inputs", lambda *args, **kwargs: {
+    monkeypatch.setattr(recovery, "load_draft_inputs", lambda *args, **kwargs: {
         "scopes": [] if historical else [{"symbol": "600519.SH"}],
         "snapshots": [], "symbols": ["600519.SH"], "task_ids": {},
         "skipped_historical_scopes": [{"as_of_date": "2026-08-20"}] if historical else [],
