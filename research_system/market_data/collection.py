@@ -5,12 +5,14 @@ import os
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from copy import deepcopy
-from contextlib import ExitStack, contextmanager
-from datetime import date, datetime, timedelta, timezone
+from dataclasses import dataclass, field
+from datetime import UTC, date, datetime, timedelta, timezone
+from enum import StrEnum
 from threading import Event, Lock, RLock, Thread
 from time import monotonic
-from typing import Any
+from typing import Any, TypedDict
 from zoneinfo import ZoneInfo
 
 LOGGER = logging.getLogger(__name__)
@@ -132,6 +134,541 @@ class _LeaseSignals:
     def __init__(self) -> None:
         self.lost = Event()
         self.cancel_requested = Event()
+
+
+class CollectionPhase(StrEnum):
+    QUEUED = "queued"
+    FETCHING = "fetching"
+    PERSISTING = "persisting"
+    ARCHIVING = "archiving"
+    PROPOSING = "proposing"
+    AWAITING_FREEZE = "awaiting_freeze"
+    FROZEN = "frozen"
+    FAILED = "failed"
+    RELEASED = "released"
+    CANCELLED = "cancelled"
+
+
+class CollectionSpec(TypedDict):
+    id: str
+    job_id: str
+    symbol: str
+    market: str
+    exchange_timezone: str
+    dimension: str
+    start_date: date
+    end_date: date
+
+
+SnapshotIndex = dict[tuple[str, str, date], dict[str, Any]]
+
+
+@dataclass(frozen=True, slots=True)
+class CollectionClaim:
+    tasks: list[CollectionSpec]
+    mode: str
+    origin: str | None
+    lease_deadline: datetime
+
+
+@dataclass(slots=True)
+class ProviderCheckpoint:
+    coordinator: MarketDataCollectionCoordinator
+    job_id: str
+    worker_id: str
+    as_of: date
+    symbols: tuple[str, ...]
+    total: int
+    lock: Lock = field(init=False, default_factory=Lock)
+    started_tick: float
+    started_at: str = field(init=False, default_factory=lambda: datetime.now(UTC).isoformat())
+    persisted_at: float = field(init=False, default=0.0)
+    completed: int = field(init=False, default=-1)
+    phase: str | None = field(init=False, default=None)
+    symbol: str | None = field(init=False, default=None)
+
+    def parse_progress(self, progress: Mapping[str, Any]) -> None:
+        completed = max(0, int(progress.get("completed") or 0))
+        total = max(1, int(progress.get("total") or self.total))
+        phase = str(progress.get("phase") or "collecting")
+        snapshot_type = str(progress.get("snapshot_type") or "") or None
+        reported = str(progress.get("symbol") or "")
+        symbol = reported if reported in self.symbols else (self.symbols[0] if len(self.symbols) == 1 else None)
+        tick = monotonic()
+        # Emit changes of phase or stock immediately and serialize concurrent callback writes.
+        with self.lock:
+            if phase == self.phase and symbol == self.symbol and completed < total:
+                delta = completed - self.completed
+                elapsed = tick - self.persisted_at
+                if (delta <= 0 and elapsed < 1.0) or (delta == 1 and elapsed < 0.75):
+                    return
+            try:
+                self.coordinator._record_provider_progress(
+                    self.job_id,
+                    worker_id=self.worker_id,
+                    as_of_date=self.as_of,
+                    completed=completed,
+                    total=total,
+                    phase=phase,
+                    snapshot_type=snapshot_type,
+                    symbol=symbol,
+                    scope_symbols=self.symbols,
+                    started_at=self.started_at,
+                    elapsed_seconds=max(0.0, tick - self.started_tick),
+                )
+            except OperationalError as exc:
+                LOGGER.warning(
+                    "Skipping transient provider progress write due to DB lock on job %s: %s", self.job_id, exc
+                )
+            else:
+                self.completed, self.persisted_at = completed, tick
+                self.phase, self.symbol = phase, symbol
+
+
+@dataclass(slots=True)
+class DerivationWave:
+    coordinator: MarketDataCollectionCoordinator
+    as_of: date
+    deadline: float
+    cancellation: _CancellationView
+    index: SnapshotIndex
+    results_lock: Lock = field(init=False, default_factory=Lock)
+    preferred_lock: Lock = field(init=False, default_factory=Lock)
+    preferred: Mapping[str, Any] | None = field(init=False, default=None)
+    pending_source: Event | None = field(init=False, default=None)
+    search_lock: Lock = field(init=False, default_factory=Lock)
+    pending_searches: dict[str, Event] = field(init=False, default_factory=dict)
+    searches: dict[str, Mapping[str, Any]] = field(init=False, default_factory=dict)
+
+    def acquire_macro(self, symbol: str, settings: Settings) -> Mapping[str, Any]:
+        from research_system.market_data.preferred_archive_sources import (
+            acquire_preferred_archive_source,
+            rebind_macro_preferred_receipt,
+        )
+
+        # One preferred receipt per date, rebound to each requesting symbol.
+        while True:
+            with self.preferred_lock:
+                if self.preferred is not None:
+                    return rebind_macro_preferred_receipt(self.preferred, symbol=symbol)
+                if self.pending_source is None:
+                    pending = self.pending_source = Event()
+                    break
+                pending = self.pending_source
+            pending.wait(timeout=30.0)
+        try:
+            acquired = acquire_preferred_archive_source(
+                dimension="3_macro",
+                symbol=symbol,
+                as_of_date=self.as_of,
+                settings=settings,
+            )
+            with self.preferred_lock:
+                self.preferred = deepcopy(acquired)
+            return acquired
+        finally:
+            with self.preferred_lock:
+                self.pending_source = None
+            pending.set()
+
+    def parse_macro_search(
+        self,
+        preferred: Mapping[str, Any],
+        prepared: Mapping[str, Any],
+        exchange_timezone: str,
+        settings: Settings,
+    ) -> Mapping[str, Any]:
+        from research_system.market_data.preferred_archive_sources import (
+            apply_macro_search_fallback,
+            complete_macro_source_fallback,
+        )
+
+        basic = prepared.get("basic") or {}
+        industry = str(basic.get("industry") or "综合")
+        while True:
+            with self.search_lock:
+                saved = self.searches.get(industry)
+                if saved is not None:
+                    break
+                pending = self.pending_searches.get(industry)
+                if pending is None:
+                    owner = self.pending_searches[industry] = Event()
+                    break
+            pending.wait(timeout=60.0)
+        if saved is not None:
+            return apply_macro_search_fallback(preferred, saved)
+        try:
+            completed = complete_macro_source_fallback(
+                preferred,
+                basic=basic,
+                as_of_date=self.as_of,
+                exchange_timezone=exchange_timezone,
+                settings=settings,
+                deadline_at=self.deadline,
+                cancellation=self.cancellation,
+            )
+            if completed.get("native_search") is not None:
+                with self.search_lock:
+                    self.searches[industry] = deepcopy(completed["native_search"])
+            return completed
+        finally:
+            with self.search_lock:
+                del self.pending_searches[industry]
+            owner.set()
+
+    def prepare_snapshot(self, spec: CollectionSpec) -> None:
+        if self.cancellation.is_set():
+            return
+        coordinator = self.coordinator
+        macro = spec["dimension"] == "3_macro"
+        if macro:
+            from research_system.market_data.macro_derivation import (
+                prepare_macro_derivation as prepare,
+            )
+        else:
+            from research_system.market_data.moat_derivation import (
+                prepare_moat_derivation as prepare,
+            )
+
+        settings = coordinator.settings or Settings.from_env()
+        preferred = None
+        # An injected transport must never implicitly acquire from the live provider.
+        if coordinator.collector is collect_snapshots:
+            from research_system.market_data.preferred_archive_sources import (
+                acquire_preferred_archive_source,
+            )
+
+            preferred = (
+                self.acquire_macro(spec["symbol"], settings)
+                if macro
+                else acquire_preferred_archive_source(
+                    dimension=spec["dimension"],
+                    symbol=spec["symbol"],
+                    as_of_date=self.as_of,
+                    settings=settings,
+                )
+            )
+        prepared = prepare(
+            coordinator.database,
+            spec=spec,
+            as_of_date=self.as_of,
+            registry=coordinator.registry,
+            deadline_at=self.deadline,
+            cancellation=self.cancellation,
+        )
+        if preferred is not None:
+            prepared["preferred_source"] = (
+                self.parse_macro_search(preferred, prepared, spec["exchange_timezone"], settings)
+                if macro
+                else preferred
+            )
+        kind = coordinator.registry.get(spec["dimension"]).snapshot_type
+        with self.results_lock:
+            self.index[symbol_key(spec["symbol"]), kind, self.as_of] = {
+                "snapshot_type": kind,
+                "quality_status": "available",
+                "_pit_native_derivation": prepared,
+            }
+
+    def prepare_all(self, specs: list[CollectionSpec], concurrency: int) -> None:
+        workers = min(len(specs), max(1, concurrency))
+        if workers <= 1:
+            for spec in specs:
+                self.prepare_snapshot(spec)
+        else:
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="md-derive") as pool:
+                futures = [pool.submit(self.prepare_snapshot, spec) for spec in specs]
+                for future in as_completed(futures):
+                    future.result()
+
+
+@dataclass(slots=True)
+class CollectionWork:
+    coordinator: MarketDataCollectionCoordinator
+    job_id: str
+    worker_id: str
+    claim: CollectionClaim
+    cancellation: _CancellationView
+    snapshots: SnapshotIndex = field(init=False, default_factory=dict)
+    provider_errors: dict[date, Exception] = field(init=False, default_factory=dict)
+    deadline: float | None = field(init=False, default=None)
+
+    def select_daily_requests(self, as_of: date) -> list[CollectionSpec]:
+        specs = [spec for spec in self.claim.tasks if spec["start_date"] <= as_of <= spec["end_date"]]
+        derivations = [
+            spec
+            for spec in specs
+            if self.claim.origin == "manual"
+            and spec["dimension"] in {"3_macro", "14_moat"}
+            and as_of != self.coordinator._local_today(spec["exchange_timezone"])
+        ]
+        active = [
+            spec
+            for spec in derivations
+            if not self.cancellation.is_set()
+            and self.coordinator._needs_provider(spec, mode=self.claim.mode, as_of_date=as_of)
+        ]
+        if active:
+            # Historical derivation and all later archive stages share the same deadline.
+            if self.deadline is None:
+                count = len({spec["symbol"] for spec in self.claim.tasks})
+                self.deadline = monotonic() + self.coordinator._research_archive_budget_seconds(count)
+            wave = DerivationWave(self.coordinator, as_of, self.deadline, self.cancellation, self.snapshots)
+            wave.prepare_all(active, self.coordinator._job_concurrency(self.job_id))
+        return [
+            spec
+            for spec in specs
+            if spec not in derivations
+            and self.coordinator._needs_provider(spec, mode=self.claim.mode, as_of_date=as_of)
+            and (
+                as_of == self.coordinator._local_today(spec["exchange_timezone"])
+                or capability_for_dimension(spec["dimension"]).can_reconstruct
+            )
+        ]
+
+    def fetch_sources(self) -> CollectionPhase:
+        dates = sorted(
+            {day for spec in self.claim.tasks for day in date_range(spec["start_date"], spec["end_date"])}
+        )
+        for day in dates:
+            specs = self.select_daily_requests(day)
+            if specs and not self.cancellation.is_set():
+                self.fetch_day(day, specs)
+        return CollectionPhase.PERSISTING
+
+    def fetch_day(self, as_of: date, specs: list[CollectionSpec]) -> None:
+        registry = self.coordinator.registry
+        symbols = list(dict.fromkeys(spec["symbol"] for spec in specs))
+        dimensions = dict.fromkeys(spec["dimension"] for spec in specs)
+        types = [registry.get(dimension).snapshot_type for dimension in dimensions]
+        # Dependency expansion must not turn a scoped retry into a full workflow.
+        root_route = {contract.snapshot_type for contract in registry}.issubset(types)
+        if "market" not in types and UZI_BASIC_DEPENDENT_SNAPSHOT_TYPES.intersection(types):
+            types.insert(0, "market")
+        checkpoint = ProviderCheckpoint(
+            self.coordinator, self.job_id, self.worker_id, as_of, tuple(symbols), len(specs), monotonic()
+        )
+        checkpoint.parse_progress(
+            {"phase": "starting", "snapshot_type": types[0], "completed": 0, "total": len(specs)}
+        )
+        try:
+            snapshots = self.query_provider(specs, symbols, types, root_route, checkpoint)
+        except Exception as exc:  # noqa: BLE001 - provider failure becomes task state
+            record_runtime_failure("market.provider_day", exc)
+            self.provider_errors[as_of] = exc
+        else:
+            checkpoint.parse_progress(
+                {"phase": "persisting", "snapshot_type": None, "completed": len(specs), "total": len(specs)}
+            )
+            self.parse_snapshots(as_of, specs, snapshots)
+
+    def query_provider(
+        self,
+        specs: list[CollectionSpec],
+        symbols: list[str],
+        types: list[str],
+        root_route: bool,
+        checkpoint: ProviderCheckpoint,
+    ) -> Iterable[Mapping[str, Any]]:
+        as_of = checkpoint.as_of
+        today = self.coordinator._local_today
+        return self.coordinator.collector(
+            query=(
+                "显式 Point-in-Time 行情数据采集"
+                if all(as_of == today(spec["exchange_timezone"]) for spec in specs)
+                else f"历史 Point-in-Time 自动重建，截至 {as_of.isoformat()}"
+            ),
+            symbols=symbols,
+            snapshot_types=types,
+            cache_root=None,
+            research_profile="deep",
+            max_workers=self.coordinator._job_concurrency(self.job_id),
+            uzi_root_route=root_route,
+            uzi_root_route_mode="skill",
+            no_resume=root_route,
+            cancellation=self.cancellation,
+            progress_callback=checkpoint.parse_progress,
+            as_of_date=as_of if any(as_of != today(spec["exchange_timezone"]) for spec in specs) else None,
+            cutoff_at=(
+                cutoff_at_for_date(as_of, specs[0]["exchange_timezone"])
+                if any(as_of != today(spec["exchange_timezone"]) for spec in specs)
+                else None
+            ),
+        )
+
+    def parse_snapshots(self, as_of: date, specs: list[CollectionSpec], snapshots: Iterable[object]) -> None:
+        dimensions = {
+            self.coordinator.registry.get(spec["dimension"]).snapshot_type: spec["dimension"] for spec in specs
+        }
+        historical = any(as_of != self.coordinator._local_today(spec["exchange_timezone"]) for spec in specs)
+        for snapshot in snapshots:
+            if not isinstance(snapshot, Mapping):
+                continue
+            kind = str(snapshot.get("snapshot_type") or "")
+            dimension = dimensions.get(kind)
+            prepared = dict(snapshot)
+            if historical:
+                if dimension is None:
+                    continue
+                reconstruction = dict(prepared.get("historical_reconstruction") or {})
+                if (
+                    reconstruction.get("safe") is not True
+                    or reconstruction.get("requested_as_of_date") != as_of.isoformat()
+                ):
+                    rebuilt = reconstruct_historical_snapshot(prepared, dimension=dimension, as_of_date=as_of)
+                    if rebuilt is None:
+                        continue
+                    prepared = rebuilt
+            collector = self.coordinator.price_evidence_collector
+            if dimension == "2_kline" and collector is not None and not self.cancellation.is_set():
+                prepared = enrich_kline_snapshot(prepared, as_of_date=as_of, collector=collector)
+            self.snapshots[symbol_key(str(prepared.get("symbol") or "")), kind, as_of] = prepared
+
+    def persist_tasks(self) -> CollectionPhase:
+        for spec in self.claim.tasks:
+            if self.cancellation.is_set():
+                self.coordinator._cancel_task(spec["id"], job_id=self.job_id, worker_id=self.worker_id)
+                continue
+            try:
+                self.coordinator._process_task(
+                    spec,
+                    by_key=self.snapshots,
+                    provider_errors=self.provider_errors,
+                    worker_id=self.worker_id,
+                )
+            except Exception as exc:  # noqa: BLE001 - isolate one task from the batch
+                record_runtime_failure("market.run_task", exc)
+                self.coordinator._fail_task(
+                    spec["id"], exc, stage="task", job_id=self.job_id, worker_id=self.worker_id
+                )
+        if not self.coordinator._checkpoint_source_settlement(self.job_id, worker_id=self.worker_id):
+            return CollectionPhase.RELEASED
+        return CollectionPhase.ARCHIVING
+
+    def archive_research(self) -> CollectionPhase:
+        if not self.cancellation.is_set():
+            self.coordinator._run_research_archive_stage(
+                self.job_id,
+                worker_id=self.worker_id,
+                cancellation=self.cancellation,
+                deadline_at=self.deadline,
+                task_ids=tuple(spec["id"] for spec in self.claim.tasks),
+            )
+        return CollectionPhase.PROPOSING
+
+    def run_under_lease(self) -> CollectionPhase:
+        steps = {
+            CollectionPhase.FETCHING: self.fetch_sources,
+            CollectionPhase.PERSISTING: self.persist_tasks,
+            CollectionPhase.ARCHIVING: self.archive_research,
+        }
+        phase = CollectionPhase.FETCHING
+        while phase in steps:
+            phase = steps[phase]()
+        return phase
+
+
+def claim_collection(database: StrategyDatabase, job_id: str, worker_id: str) -> CollectionClaim | CollectionPhase:
+    with database.session() as session:
+        job = session.get(MarketDataCollectionJob, job_id)
+        if (
+            job is None
+            or job.job_type not in EQUITY_COLLECTION_JOB_TYPES
+            or job.status != CollectionPhase.QUEUED.value
+        ):
+            return CollectionPhase.RELEASED
+        if job.cancel_requested:
+            return CollectionPhase.CANCELLED
+        now = datetime.now(UTC)
+        deadline = now + COLLECTION_LEASE_DURATION
+        claimed = session.execute(
+            update(MarketDataCollectionJob)
+            .where(
+                MarketDataCollectionJob.id == job_id,
+                MarketDataCollectionJob.status == CollectionStatus.QUEUED.value,
+                MarketDataCollectionJob.cancel_requested.is_(False),
+            )
+            .values(
+                status=CollectionStatus.RUNNING.value,
+                started_at=func.coalesce(MarketDataCollectionJob.started_at, now),
+                updated_at=now,
+                lease_owner=worker_id,
+                lease_until=deadline,
+            )
+        )
+        if claimed.rowcount != 1:
+            return CollectionPhase.RELEASED
+        session.refresh(job)
+        tasks = list(
+            session.scalars(
+                select(MarketDataCollectionTask).where(
+                    MarketDataCollectionTask.job_id == job.id,
+                    MarketDataCollectionTask.status == CollectionStatus.QUEUED.value,
+                )
+            )
+        )
+        specs: list[CollectionSpec] = []
+        for task in tasks:
+            specs.append(
+                CollectionSpec(
+                    id=task.id,
+                    job_id=job.id,
+                    symbol=task.symbol,
+                    market=task.market,
+                    exchange_timezone=task.exchange_timezone,
+                    dimension=task.dimension,
+                    start_date=task.start_date,
+                    end_date=task.end_date,
+                )
+            )
+            task.status = CollectionStatus.RUNNING.value
+            task.attempt_count += 1
+            task.lease_owner = worker_id
+            task.lease_until = deadline
+            task.completed_at = None
+            task.updated_at = now
+        return CollectionClaim(specs, job.mode, job.origin, deadline)
+
+
+def settle_collection_tasks(tasks: list[MarketDataCollectionTask], cancelled: bool, now: datetime) -> str:
+    if cancelled:
+        for task in tasks:
+            if task.status not in {CollectionStatus.QUEUED.value, CollectionStatus.RUNNING.value}:
+                continue
+            task.status = CollectionStatus.CANCELLED.value
+            task.retryable = False
+            task.next_retry_at = None
+            task.last_error_code = "collection_cancelled"
+            task.last_error_message = "采集任务已取消"
+            task.lease_owner = None
+            task.lease_until = None
+            task.updated_at = now
+            task.completed_at = now
+        return CollectionStatus.CANCELLED.value
+    if tasks and all(task.status == CollectionStatus.SUCCEEDED.value for task in tasks):
+        return CollectionStatus.SUCCEEDED.value
+    if any(task.status in {CollectionStatus.SUCCEEDED.value, CollectionStatus.PARTIAL.value} for task in tasks):
+        return CollectionStatus.PARTIAL.value
+    return CollectionStatus.FAILED.value
+
+
+def await_collection_freeze(
+    coordinator: MarketDataCollectionCoordinator, job_id: str, candidate: Mapping[str, str], publish_when_complete: bool
+) -> CollectionPhase:
+    if not publish_when_complete:
+        return CollectionPhase.AWAITING_FREEZE
+    try:
+        coordinator._confirm_freeze_job(
+            job_id,
+            proposal_hash=candidate["proposal_hash"],
+            acknowledge_degraded=True,
+            published_by="collection_subscription",
+        )
+    except CollectionJobError as exc:
+        # Acquisition is already committed. The publication checkpoint explains the gap.
+        record_runtime_failure("market.auto_freeze", exc)
+        return CollectionPhase.AWAITING_FREEZE
+    return CollectionPhase.FROZEN
 
 
 class MarketDataCollectionCoordinator:
@@ -1753,553 +2290,27 @@ class MarketDataCollectionCoordinator:
     @trace_collection
     def _run_job(self, job_id: str, cancellation: Event) -> None:
         worker_id = f"market-data:{generate_ulid()}"
-        leases = ExitStack()
-        lease_signals = _LeaseSignals()
-        claimed_lease_deadline = datetime.now(timezone.utc)
+        signals: _LeaseSignals | None = None
         try:
-            cancel_before_start = False
-            task_specs: list[dict[str, Any]] = []
-            job_mode = "missing_or_stale"
-            job_origin = None
-            with self.database.session() as session:
-                job = session.get(MarketDataCollectionJob, job_id)
-                if (
-                    job is None
-                    or job.job_type not in EQUITY_COLLECTION_JOB_TYPES
-                    or job.status != CollectionStatus.QUEUED.value
-                ):
-                    return
-                cancel_before_start = job.cancel_requested
-                if not cancel_before_start:
-                    now = datetime.now(timezone.utc)
-                    claimed = session.execute(
-                        update(MarketDataCollectionJob)
-                        .where(
-                            MarketDataCollectionJob.id == job_id,
-                            MarketDataCollectionJob.status
-                            == CollectionStatus.QUEUED.value,
-                            MarketDataCollectionJob.cancel_requested.is_(False),
-                        )
-                        .values(
-                            status=CollectionStatus.RUNNING.value,
-                            started_at=func.coalesce(
-                                MarketDataCollectionJob.started_at, now
-                            ),
-                            updated_at=now,
-                            lease_owner=worker_id,
-                            lease_until=now + COLLECTION_LEASE_DURATION,
-                        )
-                    )
-                    if claimed.rowcount != 1:
-                        return
-                    claimed_lease_deadline = now + COLLECTION_LEASE_DURATION
-                    session.refresh(job)
-                    tasks = list(
-                        session.scalars(
-                            select(MarketDataCollectionTask).where(
-                                MarketDataCollectionTask.job_id == job.id,
-                                MarketDataCollectionTask.status
-                                == CollectionStatus.QUEUED.value,
-                            )
-                        )
-                    )
-                    task_specs = [
-                        {
-                            "id": task.id,
-                            "job_id": job.id,
-                            "symbol": task.symbol,
-                            "market": task.market,
-                            "exchange_timezone": task.exchange_timezone,
-                            "dimension": task.dimension,
-                            "start_date": task.start_date,
-                            "end_date": task.end_date,
-                        }
-                        for task in tasks
-                    ]
-                    job_mode = job.mode
-                    job_origin = job.origin
-                    for task in tasks:
-                        task.status = CollectionStatus.RUNNING.value
-                        task.attempt_count += 1
-                        task.lease_owner = worker_id
-                        task.lease_until = now + COLLECTION_LEASE_DURATION
-                        task.completed_at = None
-                        task.updated_at = now
-            if cancel_before_start:
-                self._finish_job(job_id, cancelled=True)
+            claim = claim_collection(self.database, job_id, worker_id)
+            if isinstance(claim, CollectionPhase):
+                if claim is CollectionPhase.CANCELLED:
+                    self._finish_job(job_id, cancelled=True)
                 return
-            lease_signals = leases.enter_context(
-                self._lease_heartbeat(
-                    job_id,
-                    worker_id,
-                    recovery=False,
-                    lease_deadline=claimed_lease_deadline,
+            with self._lease_heartbeat(
+                job_id, worker_id, recovery=False, lease_deadline=claim.lease_deadline,
+            ) as signals:
+                cancelled = _CancellationView(cancellation, signals.lost, signals.cancel_requested)
+                phase = CollectionWork(self, job_id, worker_id, claim, cancelled).run_under_lease()
+            if phase is CollectionPhase.PROPOSING and not signals.lost.is_set():
+                self._finish_job(
+                    job_id, cancelled=cancellation.is_set() or signals.cancel_requested.is_set(),
+                    worker_id=worker_id,
                 )
-            )
-            worker_cancellation = _CancellationView(
-                cancellation,
-                lease_signals.lost,
-                lease_signals.cancel_requested,
-            )
-            by_key: dict[tuple[str, str, date], dict[str, Any]] = {}
-            provider_errors: dict[date, Exception] = {}
-            # One budget for explicit historical native derivation and any
-            # later archive stages. No per-stock native timer reset.
-            research_deadline = None
-            requested_dates = sorted(
-                {
-                    as_of
-                    for spec in task_specs
-                    for as_of in date_range(spec["start_date"], spec["end_date"])
-                }
-            )
-            for as_of in requested_dates:
-                derivation_specs = [
-                    spec for spec in task_specs
-                    if job_origin == "manual" and spec["dimension"] in {"3_macro", "14_moat"}
-                    and spec["start_date"] <= as_of <= spec["end_date"]
-                    and as_of != self._local_today(spec["exchange_timezone"])
-                ]
-                active_derivation_specs = [
-                    spec for spec in derivation_specs
-                    if not worker_cancellation.is_set()
-                    and self._needs_provider(spec, mode=job_mode, as_of_date=as_of)
-                ]
-                if active_derivation_specs and research_deadline is None:
-                    symbol_count = len({spec["symbol"] for spec in task_specs}) or 1
-                    research_deadline = monotonic() + self._research_archive_budget_seconds(symbol_count)
-
-                macro_preferred_lock = Lock()
-                macro_preferred_inflight: dict[str, Event] = {}
-                macro_preferred_cache: dict[str, dict[str, Any]] = {}
-                macro_search_lock = Lock()
-                macro_search_inflight: dict[tuple[str, str], Event] = {}
-                macro_search_cache: dict[tuple[str, str], dict[str, Any]] = {}
-                derivation_results_lock = Lock()
-
-                def _run_derivation_spec(
-                    spec: Mapping[str, Any],
-                    _as_of: date = as_of,
-                    _deadline: float | None = research_deadline,
-                ) -> None:
-                    if worker_cancellation.is_set():
-                        return
-                    if spec["dimension"] == "3_macro":
-                        from research_system.market_data.macro_derivation import (
-                            prepare_macro_derivation as prepare,
-                        )
-                    else:
-                        from research_system.market_data.moat_derivation import (
-                            prepare_moat_derivation as prepare,
-                        )
-                    effective_settings = self.settings or Settings.from_env()
-                    preferred_source = None
-                    # Custom/offline transports must never acquire through an
-                    # implicit live client. The production path tries both
-                    # configured TuShare endpoints before the archive fallback.
-                    if self.collector is collect_snapshots:
-                        from research_system.market_data.preferred_archive_sources import (
-                            acquire_preferred_archive_source,
-                            rebind_macro_preferred_receipt,
-                        )
-                        if spec["dimension"] == "3_macro":
-                            macro_key = _as_of.isoformat()
-                            while True:
-                                with macro_preferred_lock:
-                                    cached = macro_preferred_cache.get(macro_key)
-                                    if cached is not None:
-                                        preferred_source = rebind_macro_preferred_receipt(
-                                            cached, symbol=spec["symbol"]
-                                        )
-                                        break
-                                    inflight = macro_preferred_inflight.get(macro_key)
-                                    if inflight is None:
-                                        inflight = Event()
-                                        macro_preferred_inflight[macro_key] = inflight
-                                        owner = True
-                                        break
-                                    owner = False
-                                if not owner:
-                                    inflight.wait(timeout=30.0)
-                                    with macro_preferred_lock:
-                                        if macro_key not in macro_preferred_cache:
-                                            continue
-                            if preferred_source is None:
-                                try:
-                                    acquired = acquire_preferred_archive_source(
-                                        dimension="3_macro",
-                                        symbol=spec["symbol"],
-                                        as_of_date=_as_of,
-                                        settings=effective_settings,
-                                    )
-                                    with macro_preferred_lock:
-                                        macro_preferred_cache[macro_key] = deepcopy(acquired)
-                                    preferred_source = acquired
-                                finally:
-                                    with macro_preferred_lock:
-                                        macro_preferred_inflight.pop(macro_key, None)
-                                    inflight.set()
-                        else:
-                            preferred_source = acquire_preferred_archive_source(
-                                dimension=spec["dimension"],
-                                symbol=spec["symbol"],
-                                as_of_date=_as_of,
-                                settings=effective_settings,
-                            )
-                    prepared = prepare(
-                        self.database, spec=spec, as_of_date=_as_of, registry=self.registry,
-                        deadline_at=_deadline, cancellation=worker_cancellation,
-                    )
-                    if preferred_source is not None:
-                        if spec["dimension"] == "3_macro":
-                            from research_system.market_data.preferred_archive_sources import (
-                                apply_macro_search_fallback,
-                                complete_macro_source_fallback,
-                            )
-                            industry = str((prepared.get("basic") or {}).get("industry") or "综合")
-                            search_key = (_as_of.isoformat(), industry)
-                            cached_search = None
-                            search_inflight = None
-                            search_owner = False
-                            while True:
-                                with macro_search_lock:
-                                    if search_key in macro_search_cache:
-                                        cached_search = macro_search_cache[search_key]
-                                        break
-                                    search_inflight = macro_search_inflight.get(search_key)
-                                    if search_inflight is None:
-                                        search_inflight = Event()
-                                        macro_search_inflight[search_key] = search_inflight
-                                        search_owner = True
-                                        break
-                                search_inflight.wait(timeout=60.0)
-                                with macro_search_lock:
-                                    if search_key in macro_search_cache:
-                                        cached_search = macro_search_cache[search_key]
-                                        break
-                            if search_owner:
-                                try:
-                                    completed = complete_macro_source_fallback(
-                                        preferred_source, basic=prepared.get("basic") or {}, as_of_date=_as_of,
-                                        exchange_timezone=spec["exchange_timezone"],
-                                        settings=effective_settings,
-                                        deadline_at=_deadline, cancellation=worker_cancellation,
-                                    )
-                                    if isinstance(completed, Mapping) and completed.get("native_search") is not None:
-                                        with macro_search_lock:
-                                            macro_search_cache[search_key] = deepcopy(completed["native_search"])
-                                    preferred_source = completed
-                                finally:
-                                    with macro_search_lock:
-                                        macro_search_inflight.pop(search_key, None)
-                                    if search_inflight is not None:
-                                        search_inflight.set()
-                            elif cached_search is not None:
-                                preferred_source = apply_macro_search_fallback(preferred_source, cached_search)
-                            else:
-                                preferred_source = complete_macro_source_fallback(
-                                    preferred_source, basic=prepared.get("basic") or {}, as_of_date=_as_of,
-                                    exchange_timezone=spec["exchange_timezone"],
-                                    settings=effective_settings,
-                                    deadline_at=_deadline, cancellation=worker_cancellation,
-                                )
-                        prepared["preferred_source"] = preferred_source
-                    snapshot_type = self.registry.get(spec["dimension"]).snapshot_type
-                    with derivation_results_lock:
-                        by_key[(symbol_key(spec["symbol"]), snapshot_type, _as_of)] = {
-                            "snapshot_type": snapshot_type, "quality_status": "available",
-                            "_pit_native_derivation": prepared,
-                        }
-
-                if active_derivation_specs:
-                    derive_workers = min(len(active_derivation_specs), max(1, self._job_concurrency(job_id)))
-                    if derive_workers <= 1:
-                        for spec in active_derivation_specs:
-                            _run_derivation_spec(spec)
-                    else:
-                        with ThreadPoolExecutor(max_workers=derive_workers, thread_name_prefix="md-derive") as derive_pool:
-                            derive_futures = [derive_pool.submit(_run_derivation_spec, spec) for spec in active_derivation_specs]
-                            for future in as_completed(derive_futures):
-                                future.result()
-                provider_specs = [
-                    spec
-                    for spec in task_specs
-                    if spec["start_date"] <= as_of <= spec["end_date"]
-                    and spec not in derivation_specs
-                    and self._needs_provider(spec, mode=job_mode, as_of_date=as_of)
-                    and (
-                        as_of == self._local_today(spec["exchange_timezone"])
-                        or capability_for_dimension(spec["dimension"]).can_reconstruct
-                    )
-                ]
-                if not provider_specs or worker_cancellation.is_set():
-                    continue
-                symbols = list(dict.fromkeys(spec["symbol"] for spec in provider_specs))
-                dimensions = list(
-                    dict.fromkeys(spec["dimension"] for spec in provider_specs)
-                )
-                snapshot_types = [
-                    self.registry.get(dimension).snapshot_type
-                    for dimension in dimensions
-                ]
-                full_workflow_snapshot_types = {
-                    contract.snapshot_type for contract in self.registry
-                }
-                use_uzi_root_route = full_workflow_snapshot_types.issubset(
-                    set(snapshot_types)
-                )
-                if (
-                    "market" not in snapshot_types
-                    and UZI_BASIC_DEPENDENT_SNAPSHOT_TYPES.intersection(snapshot_types)
-                ):
-                    # Native UZI dimensions such as industry/futures consume
-                    # dimension 0 as a dependency inside the same provider wave.
-                    snapshot_types.insert(0, "market")
-                provider_progress_lock = Lock()
-                provider_progress_state: dict[str, Any] = {
-                    "completed": -1,
-                    "persisted_at": 0.0,
-                    "started_tick": monotonic(),
-                    "started_at": iso(datetime.now(timezone.utc)),
-                }
-                provider_total = len(provider_specs)
-                provider_as_of = as_of
-
-                def record_provider_progress(
-                    progress: Mapping[str, Any],
-                    *,
-                    _total: int = provider_total,
-                    _as_of: date = provider_as_of,
-                    _lock: Lock = provider_progress_lock,
-                    _state: dict[str, Any] = provider_progress_state,
-                    _symbols: tuple[str, ...] = tuple(symbols),
-                ) -> None:
-                    completed = max(0, int(progress.get("completed") or 0))
-                    total = max(1, int(progress.get("total") or _total))
-                    phase = str(progress.get("phase") or "collecting")
-                    snapshot_type = str(progress.get("snapshot_type") or "") or None
-                    reported_symbol = str(progress.get("symbol") or "")
-                    symbol = reported_symbol if reported_symbol in _symbols else (
-                        _symbols[0] if len(_symbols) == 1 else None
-                    )
-                    tick = monotonic()
-                    with _lock:
-                        previous_completed = int(_state.get("completed") or 0)
-                        previous_tick = float(_state.get("persisted_at") or 0.0)
-                        activity_changed = (
-                            phase != _state.get("phase")
-                            or symbol != _state.get("symbol")
-                        )
-                        # Five symbol pipelines emit concurrently.  Persist a
-                        # useful heartbeat without turning every fetch event
-                        # into a database write. Phase transitions are not a
-                        # heartbeat: starting -> collecting can happen before
-                        # one dimension has returned and must be visible now.
-                        if (
-                            not activity_changed
-                            and completed < total
-                            and completed <= previous_completed
-                            and tick - previous_tick < 1.0
-                        ):
-                            return
-                        if (
-                            not activity_changed
-                            and completed < total
-                            and completed > previous_completed
-                            and completed - previous_completed < 2
-                            and tick - previous_tick < 0.75
-                        ):
-                            return
-                        # Keep checkpoint writes in callback order; a delayed
-                        # earlier DB write must not overwrite a newer phase.
-                        try:
-                            self._record_provider_progress(
-                                job_id,
-                                worker_id=worker_id,
-                                as_of_date=_as_of,
-                                completed=completed,
-                                total=total,
-                                phase=phase,
-                                snapshot_type=snapshot_type,
-                                symbol=symbol,
-                                scope_symbols=_symbols,
-                                started_at=_state["started_at"],
-                                elapsed_seconds=max(0.0, tick - _state["started_tick"]),
-                            )
-                        except OperationalError as progress_exc:
-                            LOGGER.warning(
-                                "Skipping transient provider progress write due to DB lock on job %s: %s",
-                                job_id,
-                                progress_exc,
-                            )
-                            return
-                        _state.update({"completed": completed, "persisted_at": tick,
-                                       "phase": phase, "symbol": symbol})
-
-                record_provider_progress(
-                    {
-                        "phase": "starting",
-                        "snapshot_type": snapshot_types[0] if snapshot_types else None,
-                        "completed": 0,
-                        "total": len(provider_specs),
-                    }
-                )
-                try:
-                    snapshots = self.collector(
-                        query=(
-                            "显式 Point-in-Time 行情数据采集"
-                            if all(
-                                as_of == self._local_today(spec["exchange_timezone"])
-                                for spec in provider_specs
-                            )
-                            else f"历史 Point-in-Time 自动重建，截至 {as_of.isoformat()}"
-                        ),
-                        symbols=symbols,
-                        snapshot_types=snapshot_types,
-                        cache_root=None,
-                        research_profile="deep",
-                        max_workers=self._job_concurrency(job_id),
-                        # A complete run retains SKILL main() envelopes inside
-                        # the isolated scheduler, not root-CLI normalization.
-                        # A scoped retry must call only the
-                        # requested dimension (+ market dependency), otherwise
-                        # retrying one failed slot silently reruns all fetchers.
-                        uzi_root_route=use_uzi_root_route,
-                        uzi_root_route_mode="skill",
-                        no_resume=use_uzi_root_route,
-                        cancellation=worker_cancellation,
-                        progress_callback=record_provider_progress,
-                        as_of_date=(
-                            as_of
-                            if any(
-                                as_of != self._local_today(spec["exchange_timezone"])
-                                for spec in provider_specs
-                            )
-                            else None
-                        ),
-                        cutoff_at=(
-                            cutoff_at_for_date(
-                                as_of,
-                                provider_specs[0]["exchange_timezone"],
-                            )
-                            if any(
-                                as_of != self._local_today(spec["exchange_timezone"])
-                                for spec in provider_specs
-                            )
-                            else None
-                        ),
-                    )
-                except Exception as exc:  # noqa: BLE001 - provider failure becomes task state
-                    record_runtime_failure("market.provider_day", exc)
-                    provider_errors[as_of] = exc
-                    continue
-                record_provider_progress(
-                    {
-                        "phase": "persisting",
-                        "snapshot_type": None,
-                        "completed": len(provider_specs),
-                        "total": len(provider_specs),
-                    }
-                )
-                dimension_by_type = {
-                    self.registry.get(spec["dimension"]).snapshot_type: spec[
-                        "dimension"
-                    ]
-                    for spec in provider_specs
-                }
-                historical = any(
-                    as_of != self._local_today(spec["exchange_timezone"])
-                    for spec in provider_specs
-                )
-                for snapshot in snapshots:
-                    if not isinstance(snapshot, Mapping):
-                        continue
-                    snapshot_type = str(snapshot.get("snapshot_type") or "")
-                    dimension = dimension_by_type.get(snapshot_type)
-                    prepared = dict(snapshot)
-                    if historical:
-                        if dimension is None:
-                            continue
-                        reconstruction = dict(
-                            prepared.get("historical_reconstruction") or {}
-                        )
-                        reconstructed = (
-                            prepared
-                            if reconstruction.get("safe") is True
-                            and reconstruction.get("requested_as_of_date")
-                            == as_of.isoformat()
-                            else reconstruct_historical_snapshot(
-                                prepared,
-                                dimension=dimension,
-                                as_of_date=as_of,
-                            )
-                        )
-                        if reconstructed is None:
-                            continue
-                        prepared = reconstructed
-                    if dimension == "2_kline" and self.price_evidence_collector is not None and not worker_cancellation.is_set():
-                        # This is the explicit provider wave, outside database
-                        # transactions. Report generation/replay cannot reach it.
-                        prepared = enrich_kline_snapshot(
-                            prepared, as_of_date=as_of, collector=self.price_evidence_collector,
-                        )
-                    key = (
-                        symbol_key(str(prepared.get("symbol") or "")),
-                        snapshot_type,
-                        as_of,
-                    )
-                    by_key[key] = prepared
-
-            for spec in task_specs:
-                if worker_cancellation.is_set():
-                    self._cancel_task(
-                        spec["id"],
-                        job_id=job_id,
-                        worker_id=worker_id,
-                    )
-                    continue
-                try:
-                    self._process_task(
-                        spec,
-                        by_key=by_key,
-                        provider_errors=provider_errors,
-                        worker_id=worker_id,
-                    )
-                except Exception as exc:  # noqa: BLE001 - isolate one task from the batch
-                    record_runtime_failure("market.run_task", exc)
-                    self._fail_task(
-                        spec["id"],
-                        exc,
-                        stage="task",
-                        job_id=job_id,
-                        worker_id=worker_id,
-                    )
-            # Source slots settle before document/research work. Persist their
-            # actual counts now without making the whole job terminal or
-            # allowing publication while later stages are still running.
-            if not self._checkpoint_source_settlement(job_id, worker_id=worker_id):
-                return
-            if not worker_cancellation.is_set():
-                self._run_research_archive_stage(job_id, worker_id=worker_id,
-                    cancellation=worker_cancellation, deadline_at=research_deadline,
-                    task_ids=tuple(spec["id"] for spec in task_specs))
-            leases.close()
-            if lease_signals.lost.is_set():
-                return
-            self._finish_job(
-                job_id,
-                cancelled=(
-                    cancellation.is_set() or lease_signals.cancel_requested.is_set()
-                ),
-                worker_id=worker_id,
-            )
         except Exception as exc:  # noqa: BLE001 - worker boundary persists terminal failure
             record_runtime_failure("market.run_job", exc)
-            leases.close()
-            if not lease_signals.lost.is_set():
+            if signals is None or not signals.lost.is_set():
                 self._fail_job(job_id, exc, worker_id=worker_id)
-        finally:
-            leases.close()
 
     def _research_archive_budget_seconds(self, symbol_count: int) -> float:
         """Scale the archive/derivation stage budget linearly with job symbol count."""
@@ -2529,9 +2540,9 @@ class MarketDataCollectionCoordinator:
 
     def _process_task(
         self,
-        spec: dict[str, Any],
+        spec: CollectionSpec,
         *,
-        by_key: dict[tuple[str, str, date], dict[str, Any]],
+        by_key: SnapshotIndex,
         provider_errors: dict[date, Exception],
         worker_id: str,
     ) -> None:
@@ -3044,7 +3055,7 @@ class MarketDataCollectionCoordinator:
             task.completed_at = datetime.now(timezone.utc)
 
     def _needs_provider(
-        self, spec: dict[str, Any], *, mode: str, as_of_date: date
+        self, spec: CollectionSpec, *, mode: str, as_of_date: date
     ) -> bool:
         """Return false before the provider wave when a fresh slot already exists."""
 
@@ -3222,8 +3233,7 @@ class MarketDataCollectionCoordinator:
         *,
         cancelled: bool = False,
         worker_id: str | None = None,
-    ) -> None:
-        publish_when_complete = False
+    ) -> CollectionPhase:
         with self.database.session() as session:
             if worker_id is not None and not self._fence_collection_worker(
                 session,
@@ -3231,10 +3241,10 @@ class MarketDataCollectionCoordinator:
                 worker_id,
                 allow_cancel_requested=True,
             ):
-                return
+                return CollectionPhase.RELEASED
             job = session.get(MarketDataCollectionJob, job_id)
             if job is None:
-                return
+                return CollectionPhase.RELEASED
             tasks = list(
                 session.scalars(
                     select(MarketDataCollectionTask).where(
@@ -3244,36 +3254,7 @@ class MarketDataCollectionCoordinator:
             )
             now = datetime.now(timezone.utc)
             was_cancelled = cancelled or job.cancel_requested
-            if was_cancelled:
-                for task in tasks:
-                    if task.status not in {
-                        CollectionStatus.QUEUED.value,
-                        CollectionStatus.RUNNING.value,
-                    }:
-                        continue
-                    task.status = CollectionStatus.CANCELLED.value
-                    task.retryable = False
-                    task.next_retry_at = None
-                    task.last_error_code = "collection_cancelled"
-                    task.last_error_message = "采集任务已取消"
-                    task.lease_owner = None
-                    task.lease_until = None
-                    task.updated_at = now
-                    task.completed_at = now
-            if was_cancelled:
-                final_status = CollectionStatus.CANCELLED.value
-            elif tasks and all(
-                task.status == CollectionStatus.SUCCEEDED.value for task in tasks
-            ):
-                final_status = CollectionStatus.SUCCEEDED.value
-            elif any(
-                task.status
-                in {CollectionStatus.SUCCEEDED.value, CollectionStatus.PARTIAL.value}
-                for task in tasks
-            ):
-                final_status = CollectionStatus.PARTIAL.value
-            else:
-                final_status = CollectionStatus.FAILED.value
+            final_status = settle_collection_tasks(tasks, was_cancelled, now)
             archive_progress = self._set_job_progress(job, tasks)
             if (
                 final_status == CollectionStatus.SUCCEEDED.value
@@ -3292,18 +3273,11 @@ class MarketDataCollectionCoordinator:
             job.updated_at = now
             job.completed_at = now
         candidate = self._refresh_publication_candidate(job_id)
-        if publish_when_complete and candidate is not None:
-            try:
-                self._confirm_freeze_job(
-                    job_id,
-                    proposal_hash=candidate["proposal_hash"],
-                    acknowledge_degraded=True,
-                    published_by="collection_subscription",
-                )
-            except CollectionJobError:
-                # Acquisition completion is durable even if publication is
-                # blocked; the job payload exposes the exact confirmation gap.
-                pass
+        if was_cancelled:
+            return CollectionPhase.CANCELLED
+        if candidate is None:
+            return CollectionPhase.FAILED
+        return await_collection_freeze(self, job_id, candidate, publish_when_complete)
 
     def _publish_if_complete(
         self,
