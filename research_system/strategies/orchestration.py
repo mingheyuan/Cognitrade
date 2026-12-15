@@ -10,7 +10,6 @@ from typing import Any, Iterable, Literal
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
-from domain_packs.finance_ashare.holding_reports import freeze_fund_holdings
 from research_system.common import hashing
 from research_system.contracts.report_jobs import (
     ManifestReference,
@@ -19,6 +18,7 @@ from research_system.contracts.report_jobs import (
 )
 from research_system.market_data.report_inputs import bundle_hashes_for_symbols
 from research_system.runtime.core.id_utils import generate_ulid
+from research_system.runtime.domain_packs.finance import finance
 from research_system.runtime.event_store import record_runtime_failure
 from research_system.strategies.contracts import (
     JobStatus,
@@ -77,6 +77,8 @@ from research_system.strategies.reports.report_sets import (
 )
 from research_system.strategies.repository import StrategyRepository
 from research_system.strategies.service import OwnerScope
+
+freeze_fund_holdings = finance.holdings.freeze_fund_holdings
 
 
 def frozen_analysis_input_hashes(manifest: dict | None, symbols: Iterable[str]) -> dict[str, str]:

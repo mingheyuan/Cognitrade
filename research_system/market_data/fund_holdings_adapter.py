@@ -8,10 +8,6 @@ from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
 
-from domain_packs.finance_ashare.holding_reports import (
-    FundHoldingReportError,
-    freeze_fund_holdings,
-)
 from research_system.common.numbers import parse_non_boolean_float
 from research_system.common.timeutil import parse_calendar_date
 from research_system.market_data.contracts import (
@@ -40,6 +36,11 @@ from research_system.market_data.instruments import (
     SecurityIdentityError,
     SecurityIdentityResolver,
 )
+from research_system.runtime.domain_packs.finance import finance
+
+_holdings = finance.holdings
+FundHoldingReportError = _holdings.FundHoldingReportError
+freeze_fund_holdings = _holdings.freeze_fund_holdings
 
 
 class FundHoldingsAdapterError(ValueError):

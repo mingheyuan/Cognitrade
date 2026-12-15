@@ -3,14 +3,28 @@
 from research_system.runtime.domain_packs.providers import (
     FinanceProvider,
     FundMaster,
+    HoldingReports,
     Methodology,
     PublicationProvider,
+    ReportRenderer,
     SecurityMaster,
     SnapshotCollector,
 )
 
 
 class AShareServices(FinanceProvider):
+    @property
+    def holdings(self) -> HoldingReports:
+        from . import holding_reports
+
+        return holding_reports
+
+    @property
+    def renderer(self) -> ReportRenderer:
+        from . import reporting
+
+        return reporting
+
     @property
     def collect_snapshots(self) -> SnapshotCollector:
         from .tools.snapshot_collector import collect_snapshots

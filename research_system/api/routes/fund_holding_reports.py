@@ -6,12 +6,6 @@ from urllib.parse import quote
 from fastapi import APIRouter, Depends, Query, Response
 from starlette.concurrency import run_in_threadpool
 
-from domain_packs.finance_ashare.holding_reports import (
-    FundCandidateUnavailableError,
-    FundSnapshotUnavailableError,
-    FundTypeUnsupportedError,
-    StaleHoldingsConfirmationRequired,
-)
 from research_system.api.dependencies import (
     ApiPrincipal,
     get_fund_holding_reports,
@@ -29,6 +23,13 @@ from research_system.api.models import (
 )
 from research_system.api.route_support import call_public_service
 from research_system.api.validation import safe_identifier
+from research_system.runtime import finance
+
+_holdings = finance.holdings
+FundCandidateUnavailableError = _holdings.FundCandidateUnavailableError
+FundSnapshotUnavailableError = _holdings.FundSnapshotUnavailableError
+FundTypeUnsupportedError = _holdings.FundTypeUnsupportedError
+StaleHoldingsConfirmationRequired = _holdings.StaleHoldingsConfirmationRequired
 
 router = APIRouter(tags=["fund-holding-reports"])
 

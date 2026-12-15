@@ -91,7 +91,81 @@ class PublicationProvider(Methodology, Protocol):
     def prompt_contract(self) -> dict[str, object]: ...
 
 
+class HoldingReports(Protocol):
+    @property
+    def FundHoldingReportError(self) -> type[ValueError]: ...
+
+    @property
+    def FundSnapshotUnavailableError(self) -> type[ValueError]: ...
+
+    @property
+    def FundCandidateUnavailableError(self) -> type[ValueError]: ...
+
+    @property
+    def FundTypeUnsupportedError(self) -> type[ValueError]: ...
+
+    @property
+    def StaleHoldingsConfirmationRequired(self) -> type[ValueError]: ...
+
+    def freeze_fund_holdings(
+        self,
+        artifacts: Iterable[dict[str, object]],
+        *,
+        fund_code: str,
+        source_artifact_id: str | None = ...,
+        now: datetime | date | None = ...,
+        top_n: int = ...,
+    ) -> dict[str, object]: ...
+
+    def require_stale_confirmation(
+        self, frozen: dict[str, object], *, confirmed: bool,
+    ) -> None: ...
+
+
+class RenderedReport(Protocol):
+    @property
+    def html(self) -> str: ...
+
+    @property
+    def filename_stem(self) -> str: ...
+
+    @property
+    def symbol(self) -> str: ...
+
+    @property
+    def source_artifact_ids(self) -> tuple[str, ...]: ...
+
+
+class ReportRenderer(Protocol):
+    @property
+    def ReportArtifactMissingError(self) -> type[ValueError]: ...
+
+    @property
+    def ReportImageUnavailableError(self) -> type[RuntimeError]: ...
+
+    @property
+    def ReportPdfUnavailableError(self) -> type[RuntimeError]: ...
+
+    def render_uzi_native_html(
+        self, artifacts: Iterable[dict[str, object]], *, run_id: str, symbol: str | None = ...,
+    ) -> RenderedReport: ...
+
+    def render_uzi_native_one_liner(
+        self, artifacts: Iterable[dict[str, object]], *, report_locator: str,
+    ) -> tuple[str, str]: ...
+
+    def render_uzi_native_pdf(self, html_document: str) -> bytes: ...
+
+    def render_uzi_native_image(self, html_document: str, *, selector: str) -> bytes: ...
+
+
 class FinanceProvider(Protocol):
+    @property
+    def holdings(self) -> HoldingReports: ...
+
+    @property
+    def renderer(self) -> ReportRenderer: ...
+
     @property
     def collect_snapshots(self) -> SnapshotCollector: ...
 

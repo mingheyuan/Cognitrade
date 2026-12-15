@@ -13,15 +13,6 @@ from threading import RLock
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from domain_packs.finance_ashare.holding_reports import (
-    StaleHoldingsConfirmationRequired,
-    freeze_fund_holdings,
-    require_stale_confirmation,
-)
-from domain_packs.finance_ashare.reporting import (
-    render_uzi_native_html,
-    render_uzi_native_pdf,
-)
 from research_system.common import utc_now_iso
 from research_system.market_data import (
     ReportInputError,
@@ -32,6 +23,7 @@ from research_system.market_data import (
 from research_system.runtime import (
     ArtifactBoard,
     append_jsonl,
+    finance,
     generate_ulid,
     localize_public_error_fields,
     localize_runtime_error,
@@ -40,6 +32,14 @@ from research_system.runtime import (
     write_json,
 )
 from research_system.schemas import ArtifactProducer, ArtifactRecord, RequestEnvelope
+
+_holdings = finance.holdings
+StaleHoldingsConfirmationRequired = _holdings.StaleHoldingsConfirmationRequired
+freeze_fund_holdings = _holdings.freeze_fund_holdings
+require_stale_confirmation = _holdings.require_stale_confirmation
+_renderer = finance.renderer
+render_uzi_native_html = _renderer.render_uzi_native_html
+render_uzi_native_pdf = _renderer.render_uzi_native_pdf
 
 _BATCH_FILE = "fund_holding_batch.json"
 _TERMINAL_ITEM_STATUSES = {

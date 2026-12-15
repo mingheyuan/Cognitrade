@@ -7,15 +7,6 @@ from fastapi import APIRouter, Depends, Header, Query, Response
 from fastapi.responses import StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
-from domain_packs.finance_ashare.reporting import (
-    ReportArtifactMissingError,
-    ReportImageUnavailableError,
-    ReportPdfUnavailableError,
-    render_uzi_native_html,
-    render_uzi_native_image,
-    render_uzi_native_one_liner,
-    render_uzi_native_pdf,
-)
 from research_system.api.dependencies import (
     ApiPrincipal,
     get_event_source,
@@ -33,8 +24,17 @@ from research_system.api.route_support import (
     research_validation_capabilities,
 )
 from research_system.api.validation import safe_identifier, validate_research_request
-from research_system.runtime import localize_public_error_fields
+from research_system.runtime import finance, localize_public_error_fields
 from research_system.schemas import RequestEnvelope, ResponseEnvelope
+
+_renderer = finance.renderer
+ReportArtifactMissingError = _renderer.ReportArtifactMissingError
+ReportImageUnavailableError = _renderer.ReportImageUnavailableError
+ReportPdfUnavailableError = _renderer.ReportPdfUnavailableError
+render_uzi_native_html = _renderer.render_uzi_native_html
+render_uzi_native_image = _renderer.render_uzi_native_image
+render_uzi_native_one_liner = _renderer.render_uzi_native_one_liner
+render_uzi_native_pdf = _renderer.render_uzi_native_pdf
 
 RunStatusFilter = Literal[
     "received",
