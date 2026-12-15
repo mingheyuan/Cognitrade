@@ -3,7 +3,8 @@ from __future__ import annotations
 import logging
 from collections.abc import Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
-from datetime import UTC, date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timezone
+from functools import partial
 from threading import Event, RLock
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -22,6 +23,7 @@ from research_system.market_data import (
     collection_recovery,
     collection_requests,
     collection_resume,
+    collection_settlement,
     collection_store,
     collection_tasks,
 )
@@ -51,7 +53,6 @@ from research_system.market_data.collection_tasks import (
     CollectionSpec,
     SnapshotIndex,
     TaskAttempt,
-    collection_failure_details,
     date_range,
     symbol_key,
 )
@@ -69,7 +70,6 @@ from research_system.market_data.kline_price_evidence import (
 from research_system.market_data.models import (
     MarketDataCollectionJob,
     MarketDataCollectionTask,
-    MarketDataCollectionTaskResult,
     MarketDataSnapshot,
 )
 from research_system.market_data.repository import MarketDataRepository
@@ -91,6 +91,7 @@ MissingResult = collection_tasks.MissingResult
 NativeInput = collection_tasks.NativeInput
 ReuseSnapshot = collection_tasks.ReuseSnapshot
 collection_result_error = collection_tasks.collection_result_error
+settle_collection_tasks = collection_settlement.settle_collection_tasks
 
 LOGGER = logging.getLogger(__name__)
 collect_snapshots = finance.collect_snapshots
@@ -177,28 +178,6 @@ def claim_collection(database: StrategyDatabase, job_id: str, worker_id: str) ->
         return CollectionClaim(specs, job.mode, job.origin, deadline)
 
 
-def settle_collection_tasks(tasks: list[MarketDataCollectionTask], cancelled: bool, now: datetime) -> str:
-    if cancelled:
-        for task in tasks:
-            if task.status not in {CollectionStatus.QUEUED.value, CollectionStatus.RUNNING.value}:
-                continue
-            task.status = CollectionStatus.CANCELLED.value
-            task.retryable = False
-            task.next_retry_at = None
-            task.last_error_code = "collection_cancelled"
-            task.last_error_message = "采集任务已取消"
-            task.lease_owner = None
-            task.lease_until = None
-            task.updated_at = now
-            task.completed_at = now
-        return CollectionStatus.CANCELLED.value
-    if tasks and all(task.status == CollectionStatus.SUCCEEDED.value for task in tasks):
-        return CollectionStatus.SUCCEEDED.value
-    if any(task.status in {CollectionStatus.SUCCEEDED.value, CollectionStatus.PARTIAL.value} for task in tasks):
-        return CollectionStatus.PARTIAL.value
-    return CollectionStatus.FAILED.value
-
-
 def await_collection_freeze(
     coordinator: MarketDataCollectionCoordinator, job_id: str,
     candidate: collection_publication.FreezeReference, publish_when_complete: bool,
@@ -270,6 +249,9 @@ class MarketDataCollectionCoordinator:
         self._lock = RLock()
         self.publication = collection_publication.CollectionPublication(database, registry, self._lock)
         self.recovery = collection_recovery.CollectionRecovery(database, self.leases, self._lock)
+        self.settlement = collection_settlement.CollectionSettlement(
+            database, self.leases, self.publication, partial(await_collection_freeze, self),
+        )
 
     @property
     def _uses_native_collector(self) -> bool:
@@ -658,7 +640,7 @@ class MarketDataCollectionCoordinator:
             claim = claim_collection(self.database, job_id, worker_id)
             if isinstance(claim, CollectionPhase):
                 if claim is CollectionPhase.CANCELLED:
-                    self._finish_job(job_id, cancelled=True)
+                    self.settlement.finish_job(job_id, cancelled=True)
                 return
             with self.leases.lease_heartbeat(
                 job_id, worker_id, recovery=False, lease_deadline=claim.lease_deadline,
@@ -666,28 +648,14 @@ class MarketDataCollectionCoordinator:
                 cancelled = _CancellationView(cancellation, signals.lost, signals.cancel_requested)
                 phase = CollectionWork(self, job_id, worker_id, claim, cancelled).run_under_lease()
             if phase is CollectionPhase.PROPOSING and not signals.lost.is_set():
-                self._finish_job(
+                self.settlement.finish_job(
                     job_id, cancelled=cancellation.is_set() or signals.cancel_requested.is_set(),
                     worker_id=worker_id,
                 )
         except Exception as exc:  # noqa: BLE001 - worker boundary persists terminal failure
             record_runtime_failure("market.run_job", exc)
             if signals is None or not signals.lost.is_set():
-                self._fail_job(job_id, exc, worker_id=worker_id)
-
-    def _checkpoint_source_settlement(self, job_id: str, *, worker_id: str) -> bool:
-        with self.database.session() as session:
-            if not self.leases.fence_collection_worker(
-                session, job_id, worker_id, allow_cancel_requested=True,
-            ):
-                return False
-            job = session.get(MarketDataCollectionJob, job_id)
-            tasks = list(session.scalars(select(MarketDataCollectionTask).where(
-                MarketDataCollectionTask.job_id == job_id,
-            )))
-            collection_store.set_job_progress(job, tasks)
-            job.updated_at = datetime.now(UTC)
-            return True
+                self.settlement.fail_job(job_id, exc, worker_id=worker_id)
 
     def _process_task(
         self,
@@ -774,241 +742,6 @@ class MarketDataCollectionCoordinator:
                 ):
                     missing.append(dimension)
             return missing
-
-    def _finish_job(
-        self,
-        job_id: str,
-        *,
-        cancelled: bool = False,
-        worker_id: str | None = None,
-    ) -> CollectionPhase:
-        with self.database.session() as session:
-            if worker_id is not None and not self.leases.fence_collection_worker(
-                session,
-                job_id,
-                worker_id,
-                allow_cancel_requested=True,
-            ):
-                return CollectionPhase.RELEASED
-            job = session.get(MarketDataCollectionJob, job_id)
-            if job is None:
-                return CollectionPhase.RELEASED
-            tasks = list(
-                session.scalars(
-                    select(MarketDataCollectionTask).where(
-                        MarketDataCollectionTask.job_id == job.id
-                    )
-                )
-            )
-            now = datetime.now(timezone.utc)
-            was_cancelled = cancelled or job.cancel_requested
-            final_status = settle_collection_tasks(tasks, was_cancelled, now)
-            archive_progress = collection_store.set_job_progress(job, tasks)
-            if (
-                final_status == CollectionStatus.SUCCEEDED.value
-                and archive_progress is not None
-                and archive_progress.failed_at_deadline
-            ):
-                final_status = CollectionStatus.PARTIAL.value
-                if not job.error_summary:
-                    job.error_summary = "research_archive_deadline_exceeded"
-            publish_when_complete = bool(
-                job.publish_when_complete and not was_cancelled
-            )
-            job.status = final_status
-            job.lease_owner = None
-            job.lease_until = None
-            job.updated_at = now
-            job.completed_at = now
-        candidate = self.publication.refresh_candidate(job_id)
-        if was_cancelled:
-            return CollectionPhase.CANCELLED
-        if candidate is None:
-            return CollectionPhase.FAILED
-        return await_collection_freeze(self, job_id, candidate, publish_when_complete)
-
-    def _cancel_task(
-        self,
-        task_id: str,
-        *,
-        job_id: str | None = None,
-        worker_id: str | None = None,
-    ) -> None:
-        with self.database.session() as session:
-            if worker_id is not None and (
-                job_id is None
-                or not self.leases.fence_collection_worker(
-                    session,
-                    job_id,
-                    worker_id,
-                    allow_cancel_requested=True,
-                )
-            ):
-                return
-            task = session.get(MarketDataCollectionTask, task_id)
-            if task is None or (
-                worker_id is not None
-                and (
-                    task.status != CollectionStatus.RUNNING.value
-                    or task.lease_owner != worker_id
-                )
-            ):
-                return
-            task.status = CollectionStatus.CANCELLED.value
-            task.retryable = False
-            task.next_retry_at = None
-            task.last_error_code = "collection_cancelled"
-            task.last_error_message = "采集任务已取消"
-            task.lease_owner = None
-            task.lease_until = None
-            task.updated_at = datetime.now(timezone.utc)
-            task.completed_at = datetime.now(timezone.utc)
-
-    def _fail_task(
-        self,
-        task_id: str,
-        exc: Exception,
-        *,
-        stage: str,
-        job_id: str | None = None,
-        worker_id: str | None = None,
-    ) -> None:
-        error_code, error_message, retryable = collection_failure_details(exc, stage=stage)
-        with self.database.session() as session:
-            if worker_id is not None and (
-                job_id is None
-                or not self.leases.fence_collection_worker(session, job_id, worker_id)
-            ):
-                return
-            task = session.get(MarketDataCollectionTask, task_id)
-            if task is None or (
-                worker_id is not None
-                and (
-                    task.status != CollectionStatus.RUNNING.value
-                    or task.lease_owner != worker_id
-                )
-            ):
-                return
-            now = datetime.now(timezone.utc)
-            attempt = task.attempt_count
-            existing_dates = set(
-                session.scalars(
-                    select(MarketDataCollectionTaskResult.as_of_date).where(
-                        MarketDataCollectionTaskResult.task_id == task.id,
-                        MarketDataCollectionTaskResult.attempt == attempt,
-                    )
-                )
-            )
-            finished_dates: list[str] = []
-            for as_of in date_range(task.start_date, task.end_date):
-                finished_dates.append(as_of.isoformat())
-                if as_of in existing_dates:
-                    continue
-                session.add(
-                    MarketDataCollectionTaskResult(
-                        task_id=task.id,
-                        as_of_date=as_of,
-                        attempt=attempt,
-                        status="failed",
-                        provider_status=f"{stage}_error",
-                        error_code=error_code,
-                        error_message=error_message,
-                        retryable=retryable,
-                        started_at=now,
-                    )
-                )
-            task.status = CollectionStatus.FAILED.value
-            task.retryable = retryable
-            task.last_error_code = error_code
-            task.last_error_message = error_message
-            task.next_retry_at = (
-                now + timedelta(seconds=min(60, 2 ** max(1, attempt)))
-                if retryable and attempt < task.max_attempts
-                else None
-            )
-            task.checkpoint_json = {
-                "attempt": attempt,
-                "finished_dates": finished_dates,
-            }
-            task.lease_owner = None
-            task.lease_until = None
-            task.updated_at = now
-            task.completed_at = now
-
-    def _fail_job(
-        self,
-        job_id: str,
-        exc: Exception,
-        *,
-        worker_id: str | None = None,
-    ) -> None:
-        error_code, error_message, retryable = collection_failure_details(
-            exc, stage="worker"
-        )
-        with self.database.session() as session:
-            if worker_id is not None and not self.leases.fence_collection_worker(
-                session,
-                job_id,
-                worker_id,
-                allow_cancel_requested=True,
-            ):
-                return
-            job = session.get(MarketDataCollectionJob, job_id)
-            if job is None:
-                return
-            now = datetime.now(timezone.utc)
-            cancelled = job.cancel_requested
-            tasks = list(
-                session.scalars(
-                    select(MarketDataCollectionTask).where(
-                        MarketDataCollectionTask.job_id == job.id
-                    )
-                )
-            )
-            for task in tasks:
-                if task.status not in {
-                    CollectionStatus.QUEUED.value,
-                    CollectionStatus.RUNNING.value,
-                }:
-                    continue
-                task.status = (
-                    CollectionStatus.CANCELLED.value
-                    if cancelled
-                    else CollectionStatus.FAILED.value
-                )
-                task.retryable = False if cancelled else retryable
-                task.last_error_code = (
-                    "collection_cancelled" if cancelled else error_code
-                )
-                task.last_error_message = (
-                    "采集任务已取消" if cancelled else error_message
-                )
-                task.next_retry_at = (
-                    now + timedelta(seconds=min(60, 2 ** max(1, task.attempt_count)))
-                    if not cancelled
-                    and retryable
-                    and task.attempt_count < task.max_attempts
-                    else None
-                )
-                task.lease_owner = None
-                task.lease_until = None
-                task.updated_at = now
-                task.completed_at = now
-            job.status = (
-                CollectionStatus.CANCELLED.value
-                if cancelled
-                else CollectionStatus.FAILED.value
-            )
-            job.error_summary = (
-                "collection_cancelled: collection job was cancelled"
-                if cancelled
-                else f"{error_code}: {error_message}"
-            )
-            collection_store.set_job_progress(job, tasks)
-            job.lease_owner = None
-            job.lease_until = None
-            job.updated_at = now
-            job.completed_at = now
 
     def _record_provider_progress(
         self,

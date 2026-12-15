@@ -679,7 +679,7 @@ class CollectionCoordinatorTests(unittest.TestCase):
                 task.lease_owner = "worker"
                 task.lease_until = datetime.now(timezone.utc) + timedelta(minutes=5)
 
-        self.coordinator._fail_job(job["id"], RuntimeError("sensitive-worker-detail"))
+        self.coordinator.settlement.fail_job(job["id"], RuntimeError("sensitive-worker-detail"))
 
         completed = self.coordinator.get_job(
             job["id"], tenant_id="tenant", user_id="user"
@@ -734,7 +734,7 @@ class CollectionCoordinatorTests(unittest.TestCase):
                 task.status = "running"
                 task.lease_owner = "worker"
 
-        self.coordinator._finish_job(job["id"], cancelled=True)
+        self.coordinator.settlement.finish_job(job["id"], cancelled=True)
 
         completed = self.coordinator.get_job(
             job["id"], tenant_id="tenant", user_id="user"
@@ -1670,8 +1670,8 @@ class CollectionCoordinatorTests(unittest.TestCase):
             task.lease_owner = "replacement-worker"
             task.lease_until = row.lease_until
 
-        self.coordinator._finish_job(job["id"], worker_id="stale-worker")
-        self.coordinator._fail_job(
+        self.coordinator.settlement.finish_job(job["id"], worker_id="stale-worker")
+        self.coordinator.settlement.fail_job(
             job["id"], RuntimeError("old worker"), worker_id="stale-worker"
         )
 
@@ -1790,8 +1790,8 @@ class CollectionCoordinatorTests(unittest.TestCase):
         self.assertFalse(
             self.coordinator.leases.renew_collection_lease(job["id"], "expired-worker")
         )
-        self.coordinator._finish_job(job["id"], worker_id="expired-worker")
-        self.coordinator._fail_job(
+        self.coordinator.settlement.finish_job(job["id"], worker_id="expired-worker")
+        self.coordinator.settlement.fail_job(
             job["id"], RuntimeError("expired"), worker_id="expired-worker"
         )
         persisted = self.coordinator.get_job(

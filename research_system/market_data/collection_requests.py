@@ -458,7 +458,7 @@ class CollectionWork:
     def persist_tasks(self) -> CollectionPhase:
         for spec in self.claim.tasks:
             if self.cancellation.is_set():
-                self.coordinator._cancel_task(spec["id"], job_id=self.job_id, worker_id=self.worker_id)
+                self.coordinator.settlement.cancel_task(spec["id"], job_id=self.job_id, worker_id=self.worker_id)
                 continue
             try:
                 self.coordinator._process_task(
@@ -469,10 +469,10 @@ class CollectionWork:
                 )
             except Exception as exc:  # noqa: BLE001 - isolate one task from the batch
                 record_runtime_failure("market.run_task", exc)
-                self.coordinator._fail_task(
+                self.coordinator.settlement.fail_task(
                     spec["id"], exc, stage="task", job_id=self.job_id, worker_id=self.worker_id
                 )
-        if not self.coordinator._checkpoint_source_settlement(self.job_id, worker_id=self.worker_id):
+        if not self.coordinator.settlement.checkpoint_sources(self.job_id, worker_id=self.worker_id):
             return CollectionPhase.RELEASED
         return CollectionPhase.ARCHIVING
 

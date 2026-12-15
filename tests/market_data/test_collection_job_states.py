@@ -86,9 +86,9 @@ def test_scoped_dependency_does_not_request_full_workflow(
 def test_failed_settlement_stops_before_archiving(coordinator: MarketDataCollectionCoordinator) -> None:
     key = queue_job(coordinator)
     with (
-        patch.object(coordinator, "_checkpoint_source_settlement", return_value=False) as settle,
+        patch.object(coordinator.settlement, "checkpoint_sources", return_value=False) as settle,
         patch.object(coordinator.archive, "run_stages") as archive,
-        patch.object(coordinator, "_finish_job") as finish,
+        patch.object(coordinator.settlement, "finish_job") as finish,
     ):
         coordinator.run_job_now(key)
     settle.assert_called_once()
@@ -111,7 +111,7 @@ def test_lost_lease_cannot_publish_after_archive(coordinator: MarketDataCollecti
     with (
         patch.object(coordinator.leases, "lease_heartbeat", lose_at_exit),
         patch.object(coordinator.archive, "run_stages") as archive,
-        patch.object(coordinator, "_finish_job") as finish,
+        patch.object(coordinator.settlement, "finish_job") as finish,
     ):
         coordinator.run_job_now(key)
     archive.assert_called_once()

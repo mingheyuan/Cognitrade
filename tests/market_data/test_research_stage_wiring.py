@@ -199,7 +199,7 @@ def test_research_archive_budget_scales_with_symbols_and_downgrades_deadline_exc
         tasks = session.query(MarketDataCollectionTask).filter_by(job_id=job["id"]).all()
         for t in tasks:
             t.status = "succeeded"
-    coordinator._finish_job(job["id"], cancelled=False, worker_id="worker")
+    coordinator.settlement.finish_job(job["id"], cancelled=False, worker_id="worker")
     with coordinator.database.session() as session:
         refreshed = session.get(MarketDataCollectionJob, job["id"])
         assert refreshed.status == "partial"

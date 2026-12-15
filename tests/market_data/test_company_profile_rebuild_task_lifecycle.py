@@ -45,7 +45,7 @@ def failed_rows(options):
 
 
 def finish(state, coordinator):
-    coordinator._finish_job(state["job_id"])
+    coordinator.settlement.finish_job(state["job_id"])
     return coordinator.get_job(state["job_id"], tenant_id="offline", user_id="offline")
 
 
