@@ -18,6 +18,7 @@ from research_system.market_data.native_projection import project_native_result
 from research_system.market_data.report_inputs import DatabaseReportInputGateway
 from research_system.strategies.database import StrategyDatabase
 from tests.market_data.test_pit_core import AS_OF, NOW, seed_strict_bundle
+from tests.replay.export_native import native_case, read_reference
 from tests.replay.export_projection import projection_case, read_manifest
 from tests.replay.export_scores import score_case
 from tests.replay.frozen import market_repository
@@ -50,11 +51,13 @@ def test_preserves_inputs_before_and_after_projection(tmp_path: Path) -> None:
             closing(sqlite3.connect(backup)) as copy,
         ):
             raw.driver_connection.backup(copy)
+    reference = read_reference(backup, manifest["manifest_id"])
     archive = tmp_path / f"report-data-manifest-{content_hash(manifest)}.json"
     archive.write_text(json.dumps(manifest, default=str), encoding="utf-8")
     with market_repository(backup) as repository:
         projection = projection_case(repository, archive)
         score = score_case(repository, archive, symbols[0])
+        native = native_case(repository, reference, reference["items"][0])
         archive.write_text("{}", encoding="utf-8")
         with pytest.raises(ValueError, match="Archive content hash mismatch"):
             read_manifest(repository, archive)
@@ -84,3 +87,6 @@ def test_preserves_inputs_before_and_after_projection(tmp_path: Path) -> None:
         import_module("lib.pipeline.score_fns").score_dimensions(raw_data)
         == score["expected"]["scores"]
     )
+    assert native["symbol"] == score["symbol"]
+    for key in ("raw_hash", "features_hash", "scores"):
+        assert native["expected"][key] == score["expected"][key]
