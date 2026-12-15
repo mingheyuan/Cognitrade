@@ -23,7 +23,7 @@ from research_system.api.chat_service import ChatService
 from research_system.api.config import ApiConfig
 from research_system.api.dependencies import (
     ApiRuntimeState,
-    _authenticate_principal,
+    authenticate_principal,
     require_principal,
 )
 from research_system.api.errors import ApiError, install_exception_handlers
@@ -186,7 +186,7 @@ def _idempotency_principal(request: Request, runtime: Any):
                 credentials=token.strip(),
             )
     try:
-        return _authenticate_principal(request, runtime.config, credentials)
+        return authenticate_principal(request, runtime.config, credentials)
     except ApiError:
         # The route's auth dependency owns the original HTTP error.
         LOGGER.debug("Skipping idempotency reservation for an unauthenticated request")

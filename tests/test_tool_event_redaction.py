@@ -2,18 +2,18 @@ from __future__ import annotations
 
 import unittest
 
-from research_system.runtime.core.tool_registry import _redact_arguments
+from research_system.runtime.core.tool_registry import redact_arguments
 
 
 class ToolEventRedactionTests(unittest.TestCase):
     def test_small_arguments_remain_inspectable(self) -> None:
         self.assertEqual(
-            _redact_arguments({"symbol": "600519", "count": 2}),
+            redact_arguments({"symbol": "600519", "count": 2}),
             {"symbol": "600519", "count": 2},
         )
 
     def test_large_nested_argument_is_replaced_by_a_hash_receipt(self) -> None:
-        redacted = _redact_arguments(
+        redacted = redact_arguments(
             {
                 "request": {
                     "snapshots": [{"payload": "x" * 1_000} for _ in range(100)],

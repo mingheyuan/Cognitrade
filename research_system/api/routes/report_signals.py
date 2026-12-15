@@ -318,11 +318,11 @@ async def get_uzi_factors(
         )
         return {
             **data,
-            "available_runs": await run_in_threadpool(_list_uzi_runs, settings.runs_root),
+            "available_runs": await run_in_threadpool(list_uzi_runs, settings.runs_root),
             "catalog": [item for item in FORMAL_FACTOR_CATALOG if item["group"].startswith("uzi_")],
         }
     return await run_in_threadpool(
-        _extract_uzi_factors_from_runs,
+        extract_uzi_factors_from_runs,
         settings.runs_root,
         run_id=run_id,
         symbol=symbol,
@@ -377,7 +377,7 @@ def _has_uzi_analysis(path: Path) -> bool:
     return False
 
 
-def _list_uzi_runs(runs_root: Path, *, limit: int = 12) -> list[dict[str, Any]]:
+def list_uzi_runs(runs_root: Path, *, limit: int = 12) -> list[dict[str, Any]]:
     root = Path(runs_root)
     if not root.is_dir():
         return []
@@ -410,13 +410,13 @@ def _list_uzi_runs(runs_root: Path, *, limit: int = 12) -> list[dict[str, Any]]:
     return runs
 
 
-def _extract_uzi_factors_from_runs(
+def extract_uzi_factors_from_runs(
     runs_root: Path,
     *,
     run_id: str | None = None,
     symbol: str | None = None,
 ) -> dict[str, Any]:
-    available_runs = _list_uzi_runs(runs_root)
+    available_runs = list_uzi_runs(runs_root)
     chosen_run_id = str(run_id or "").strip() or (available_runs[0]["run_id"] if available_runs else "")
     catalog = [item for item in FORMAL_FACTOR_CATALOG if item["group"].startswith("uzi_")]
     if not chosen_run_id:

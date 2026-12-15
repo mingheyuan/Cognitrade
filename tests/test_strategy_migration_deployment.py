@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from research_system.runtime.diagnostics.status.deployment_preflight import (
-    _strategy_storage_checks,
+    strategy_storage_checks,
 )
 from research_system.strategies.database import StrategyDatabase
 from research_system.strategies.migration_backup import backup_migration_state
@@ -142,7 +142,7 @@ class StrategyDeploymentPreflightTests(unittest.TestCase):
                 )
                 self.assertEqual(process.returncode, 0, process.stdout)
             with patch.dict(os.environ, environment, clear=False):
-                checks = _strategy_storage_checks(workspace)
+                checks = strategy_storage_checks(workspace)
             self.assertTrue(all(check["passed"] for check in checks), checks)
 
             downgraded = subprocess.run(
@@ -391,7 +391,7 @@ class StrategyDeploymentPreflightTests(unittest.TestCase):
                 },
                 clear=False,
             ):
-                checks = _strategy_storage_checks(workspace)
+                checks = strategy_storage_checks(workspace)
         self.assertTrue(all(check["passed"] for check in checks), checks)
 
     def test_unmigrated_database_and_implicit_bootstrap_fail_closed(self) -> None:
@@ -409,7 +409,7 @@ class StrategyDeploymentPreflightTests(unittest.TestCase):
                 },
                 clear=False,
             ):
-                checks = _strategy_storage_checks(workspace)
+                checks = strategy_storage_checks(workspace)
         by_name = {check["name"]: check for check in checks}
         self.assertFalse(by_name["strategy-database"]["passed"])
         self.assertFalse(by_name["strategy-database-migration-policy"]["passed"])

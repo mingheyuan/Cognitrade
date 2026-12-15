@@ -808,7 +808,7 @@ class CoreToolRegistry:
             "request_id": call.request_id,
             "graph_revision": call.graph_revision,
             "node_id": call.node_id,
-            "arguments": _redact_arguments(call.arguments),
+            "arguments": redact_arguments(call.arguments),
             "idempotency_key": call.idempotency_key,
         }
         if definition is not None:
@@ -1093,7 +1093,7 @@ def register_mcp_tools(
     return registry
 
 
-def _inspect_artifacts(arguments: dict[str, Any], context: CoreToolContext) -> dict[str, Any]:
+def inspect_artifacts(arguments: dict[str, Any], context: CoreToolContext) -> dict[str, Any]:
     board = context.artifact_board
     if board is None:
         return {"artifacts": []}
@@ -1110,7 +1110,7 @@ def _inspect_artifacts(arguments: dict[str, Any], context: CoreToolContext) -> d
     return {"artifacts": [item.model_dump(mode="json") for item in artifacts[-limit:]]}
 
 
-def _query_memory(arguments: dict[str, Any], context: CoreToolContext) -> dict[str, Any]:
+def query_memory(arguments: dict[str, Any], context: CoreToolContext) -> dict[str, Any]:
     if context.memory_store is None:
         return {"memories": []}
     records = context.memory_store.list(
@@ -1132,12 +1132,12 @@ def _query_memory(arguments: dict[str, Any], context: CoreToolContext) -> dict[s
     }
 
 
-def _inspect_graph(arguments: dict[str, Any], context: CoreToolContext) -> dict[str, Any]:
+def inspect_graph(arguments: dict[str, Any], context: CoreToolContext) -> dict[str, Any]:
     graph = context.graph_supplier() if context.graph_supplier is not None else None
     return graph or {"mode": "core", "graph": None}
 
 
-def _request_intake(arguments: dict[str, Any], context: CoreToolContext) -> dict[str, Any]:
+def request_intake(arguments: dict[str, Any], context: CoreToolContext) -> dict[str, Any]:
     resolver = context.request_intake_supplier
     if resolver is None:
         raise CoreToolError("no RequestIntake resolver is registered")
@@ -1154,14 +1154,14 @@ def _request_intake(arguments: dict[str, Any], context: CoreToolContext) -> dict
     return {"decision": decision.model_dump(mode="json")}
 
 
-def _followup_task(arguments: dict[str, Any], context: CoreToolContext) -> dict[str, Any]:
+def followup_task(arguments: dict[str, Any], context: CoreToolContext) -> dict[str, Any]:
     if context.followup_task_handler is None:
         raise CoreToolError("followup_task is unavailable outside a TurnRunner context")
     request = FollowupTaskRequest.model_validate(arguments)
     return context.followup_task_handler(request).model_dump(mode="json")
 
 
-def _run_status(arguments: dict[str, Any], context: CoreToolContext) -> dict[str, Any]:
+def run_status(arguments: dict[str, Any], context: CoreToolContext) -> dict[str, Any]:
     state = read_json(context.run_root / "main_agent_state.json")
     if state is None:
         state = read_json(context.run_root / "run_state.json") or {
@@ -1171,7 +1171,7 @@ def _run_status(arguments: dict[str, Any], context: CoreToolContext) -> dict[str
     return dict(state)
 
 
-def _read_file(arguments: dict[str, Any], context: CoreToolContext) -> dict[str, Any]:
+def read_file(arguments: dict[str, Any], context: CoreToolContext) -> dict[str, Any]:
     path = _resolve_workspace_path(str(arguments.get("path") or ""), context)
     max_chars = min(max(int(arguments.get("max_chars") or 200_000), 1), 1_000_000)
     content = path.read_text(encoding="utf-8")[:max_chars]
@@ -1183,7 +1183,7 @@ def _read_file(arguments: dict[str, Any], context: CoreToolContext) -> dict[str,
     }
 
 
-def _search_files(arguments: dict[str, Any], context: CoreToolContext) -> dict[str, Any]:
+def search_files(arguments: dict[str, Any], context: CoreToolContext) -> dict[str, Any]:
     query = str(arguments.get("query") or "")
     root = _resolve_workspace_path(str(arguments.get("path") or "."), context)
     limit = min(max(int(arguments.get("limit") or 50), 1), 100)
@@ -1204,7 +1204,7 @@ def _search_files(arguments: dict[str, Any], context: CoreToolContext) -> dict[s
     return {"matches": matches}
 
 
-def _invoke_skill(arguments: dict[str, Any], context: CoreToolContext) -> dict[str, Any]:
+def invoke_skill(arguments: dict[str, Any], context: CoreToolContext) -> dict[str, Any]:
     skill_name = str(arguments.get("skill_name") or "").strip()
     if not skill_name:
         raise CoreToolError("skill_name is required")
@@ -1236,7 +1236,7 @@ def _resolve_workspace_path(raw_path: str, context: CoreToolContext) -> Path:
     return resolved
 
 
-def _redact_arguments(arguments: dict[str, Any]) -> dict[str, Any]:
+def redact_arguments(arguments: dict[str, Any]) -> dict[str, Any]:
     redacted: dict[str, Any] = {}
     for key, value in arguments.items():
         if re.search(r"token|secret|password|api[_-]?key", str(key), re.IGNORECASE):

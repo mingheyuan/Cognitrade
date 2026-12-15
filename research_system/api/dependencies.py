@@ -166,10 +166,10 @@ def require_principal(
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_BEARER_AUTH)] = None,
 ) -> ApiPrincipal:
     config = get_api_runtime(request).config
-    return _authenticate_principal(request, config, credentials)
+    return authenticate_principal(request, config, credentials)
 
 
-def _authenticate_principal(
+def authenticate_principal(
     request: Request,
     config: ApiConfig,
     credentials: HTTPAuthorizationCredentials | None,

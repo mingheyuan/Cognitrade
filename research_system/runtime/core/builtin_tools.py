@@ -8,15 +8,15 @@ from research_system.schemas.tools import ToolDefinition
 def register_builtin_tools(registry: Any) -> None:
     """Register the domain-neutral tools exposed to the Main Agent."""
     from research_system.runtime.core.tool_registry import (
-        _followup_task,
-        _inspect_artifacts,
-        _inspect_graph,
-        _invoke_skill,
-        _query_memory,
-        _read_file,
-        _request_intake,
-        _run_status,
-        _search_files,
+        followup_task,
+        inspect_artifacts,
+        inspect_graph,
+        invoke_skill,
+        query_memory,
+        read_file,
+        request_intake,
+        run_status,
+        search_files,
     )
 
     registry.register(
@@ -35,7 +35,7 @@ def register_builtin_tools(registry: Any) -> None:
             permissions=["artifact:read"],
             parallel_safe=True,
         ),
-        _inspect_artifacts,
+        inspect_artifacts,
     )
     registry.register(
         ToolDefinition(
@@ -54,7 +54,7 @@ def register_builtin_tools(registry: Any) -> None:
             permissions=["memory:read"],
             parallel_safe=True,
         ),
-        _query_memory,
+        query_memory,
     )
     registry.register(
         ToolDefinition(
@@ -65,7 +65,7 @@ def register_builtin_tools(registry: Any) -> None:
             permissions=["request:intake"],
             parallel_safe=False,
         ),
-        _request_intake,
+        request_intake,
     )
     registry.register(
         ToolDefinition(
@@ -76,7 +76,7 @@ def register_builtin_tools(registry: Any) -> None:
             permissions=["graph:read"],
             parallel_safe=True,
         ),
-        _inspect_graph,
+        inspect_graph,
     )
     registry.register(
         ToolDefinition(
@@ -87,7 +87,7 @@ def register_builtin_tools(registry: Any) -> None:
             permissions=["run:read"],
             parallel_safe=True,
         ),
-        _run_status,
+        run_status,
     )
     registry.register(
         ToolDefinition(
@@ -105,7 +105,7 @@ def register_builtin_tools(registry: Any) -> None:
             permissions=["file:read"],
             parallel_safe=True,
         ),
-        _read_file,
+        read_file,
     )
     registry.register(
         ToolDefinition(
@@ -124,7 +124,7 @@ def register_builtin_tools(registry: Any) -> None:
             permissions=["file:read"],
             parallel_safe=True,
         ),
-        _search_files,
+        search_files,
     )
     registry.register(
         ToolDefinition(
@@ -142,7 +142,7 @@ def register_builtin_tools(registry: Any) -> None:
             permissions=["skill:invoke"],
             parallel_safe=False,
         ),
-        _invoke_skill,
+        invoke_skill,
     )
     registry.register(
         ToolDefinition(
@@ -192,7 +192,7 @@ def register_builtin_tools(registry: Any) -> None:
             idempotency_required=True,
             allowed_callers=["main_agent", "system"],
         ),
-        _followup_task,
+        followup_task,
     )
     registry.register(
         ToolDefinition(

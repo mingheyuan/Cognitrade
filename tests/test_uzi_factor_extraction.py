@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import call, mock_open, patch
 
-from research_system.api.routes.report_signals import _extract_uzi_factors_from_runs, _list_uzi_runs
+from research_system.api.routes.report_signals import extract_uzi_factors_from_runs, list_uzi_runs
 from research_system.strategies.contracts import (
     FORMAL_FACTOR_CATALOG,
     REGISTERED_HOLDING_FACTORS,
@@ -65,7 +65,7 @@ class UziFactorExtractionTests(unittest.TestCase):
             (run / "artifact_board.jsonl").touch()
             board = mock_open(read_data=b"x" * (size - len(marker) + 1) + marker + b"x" * (2 * size))
             with patch.object(Path, "open", board):
-                runs = _list_uzi_runs(Path(tmp))
+                runs = list_uzi_runs(Path(tmp))
             self.assertEqual([row["run_id"] for row in runs], ["split"])
             self.assertEqual(board.return_value.read.call_args_list, [call(size), call(size)])
 
@@ -144,7 +144,7 @@ class UziFactorExtractionTests(unittest.TestCase):
                 "\n".join(json.dumps(a, ensure_ascii=False) for a in artifacts),
                 encoding="utf-8",
             )
-            resp = _extract_uzi_factors_from_runs(runs_root, run_id="run-test-1")
+            resp = extract_uzi_factors_from_runs(runs_root, run_id="run-test-1")
             self.assertEqual(resp["source"]["run_id"], "run-test-1")
             self.assertEqual(len(resp["stocks"]), 2)
             self.assertAlmostEqual(resp["portfolio_factors"]["uzi_overall_score"], 62.3, places=2)

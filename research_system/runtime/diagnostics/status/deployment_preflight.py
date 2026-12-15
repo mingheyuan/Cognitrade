@@ -165,7 +165,7 @@ def _workspace_checks(workspace_root: Path | None) -> list[dict[str, Any]]:
     return checks
 
 
-def _strategy_storage_checks(workspace_root: Path | None) -> list[dict[str, Any]]:
+def strategy_storage_checks(workspace_root: Path | None) -> list[dict[str, Any]]:
     if workspace_root is None:
         return []
     database_url = str(os.environ.get("COGNITRADE_DATABASE_URL") or "").strip()
@@ -306,7 +306,7 @@ def build_deployment_report(
         )
 
     workspace = _workspace_checks(workspace_root)
-    strategy_storage = _strategy_storage_checks(workspace_root) if require_strategy_storage else []
+    strategy_storage = strategy_storage_checks(workspace_root) if require_strategy_storage else []
     missing_packages = [item["distribution"] for item in packages if not item["available"]]
     failed_probes = [item["name"] for item in probes if not item["passed"]]
     failed_paths = [item["path"] for item in workspace if not item["passed"]]
