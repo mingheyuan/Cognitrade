@@ -111,6 +111,7 @@ class DimensionQueries:
         self.client = client
         self.target = target
         self.deadline = monotonic() + 22
+        self._foreign_quote_cache: dict[tuple[str, str, str], tuple[date, list[dict[str, object]]]] = {}
         self.request_timeout = getattr(client, "timeout", 15.0)
         self.query_attempts: list[dict[str, Any]] = []
         self.errors: list[dict[str, str]] = []
@@ -581,7 +582,11 @@ def collect_preferred_dimension(
         return None
     if (managed_valuation or dimension == "11_governance") and as_of_date is None:
         target = datetime.now(ZoneInfo("Asia/Shanghai")).date()
-    from .tushare_foreign_equity_adapter import classify_foreign_ticker, collect_foreign_dimension
+    from ..tushare.foreign_equity import (
+        classify_foreign_ticker,
+        collect_foreign_dimension,
+    )
+
     foreign = classify_foreign_ticker(raw) if not valid_stock else None
     foreign_supported = foreign is not None and dimension in {"0_basic", "1_financials", "2_kline", "10_valuation"}
     suffix = SUPPORTED_DIMENSIONS.get(dimension)

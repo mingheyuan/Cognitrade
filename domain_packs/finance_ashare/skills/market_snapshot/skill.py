@@ -60,7 +60,10 @@ class MarketSnapshotSkill:
     ) -> dict[str, Any]:
         target_date = as_of_date or date.today()
         snapshot_date = target_date.isoformat()
-        from research_system.adapters.vendors.tushare_foreign_equity_adapter import classify_foreign_ticker
+        from research_system.adapters.tushare.foreign_equity import (
+            classify_foreign_ticker,
+        )
+
         foreign = classify_foreign_ticker(symbol) if symbol else None
         route = self.market_router.classify(symbol=foreign[1] if foreign else symbol, query=query)
         providers = self._providers(route.market or "cn_equity")
@@ -89,7 +92,10 @@ class MarketSnapshotSkill:
             for provider_id, adapter in self.adapters.items()
         }
         if self.provider_registry and route.market in {"hk_equity", "us_equity"}:
-            from research_system.adapters.vendors.tushare_foreign_equity_adapter import load_foreign_snapshot
+            from research_system.adapters.tushare.foreign_equity import (
+                load_foreign_snapshot,
+            )
+
             for provider in providers:
                 if provider.source_id in {"tushare_proxy", "tushare"}:
                     loaders[provider.provider_id] = lambda current=provider: load_foreign_snapshot(

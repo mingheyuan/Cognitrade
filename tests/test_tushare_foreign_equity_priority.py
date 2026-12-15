@@ -4,7 +4,7 @@ from time import monotonic
 
 import pytest
 
-from research_system.adapters.vendors.tushare_foreign_equity_adapter import (
+from research_system.adapters.tushare.foreign_equity import (
     classify_foreign_ticker, collect_foreign_dimension,
 )
 
@@ -16,6 +16,7 @@ class Queries:
         self.responses = responses or {}
         self.calls, self.errors = [], []
         self.deadline = monotonic() + 30
+        self._foreign_quote_cache = {}
 
     def rows(self, api, **params):
         self.calls.append((api, params))
@@ -241,7 +242,7 @@ def fake_clients(monkeypatch, responses, calls):
                 raise value
             return Frame(value)
 
-    monkeypatch.setattr("research_system.adapters.vendors.tushare_client.create_tushare_client", lambda *_, **kw: Client(kw["source_id"]))
+    monkeypatch.setattr("research_system.adapters.tushare.client.create_tushare_client", lambda *_, **kw: Client(kw["source_id"]))
     monkeypatch.setattr("research_system.adapters.vendors.provider_registry.find_spec", lambda _: object())
 
 
@@ -311,7 +312,7 @@ def test_fundamental_skill_preserves_reporting_currency_and_fills_only_missing_f
 
 
 def test_host_foreign_loader_preserves_financials_when_all_current_statement_calls_fail(tmp_path, monkeypatch):
-    from research_system.adapters.vendors.tushare_foreign_equity_adapter import load_foreign_snapshot
+    from research_system.adapters.tushare.foreign_equity import load_foreign_snapshot
     calls = []
     fake_clients(monkeypatch, {"tushare_proxy": {"us_fina_indicator": [indicator()], "us_income": TimeoutError(),
                                                "us_balancesheet": PermissionError(), "us_cashflow": PermissionError()}}, calls)

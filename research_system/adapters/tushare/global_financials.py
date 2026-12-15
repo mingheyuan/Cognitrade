@@ -169,7 +169,7 @@ def _domestic_statements(query: DimensionQueries, symbol: str, start: str) -> li
 def _foreign_statement(
     query: DimensionQueries, route: tuple[str, str], start: str, historical: bool
 ) -> _Statement:
-    from research_system.adapters.vendors.tushare_foreign_equity_adapter import (
+    from research_system.adapters.tushare.foreign_equity import (
         fetch_financial_rows,
         is_annual_report,
         parse_foreign_report_day,
@@ -201,7 +201,7 @@ def _publication(row: dict[str, object]) -> object:
 def _statement_facts(
     symbol: str, provider: str, tables: list[_Statement], market: str
 ) -> AnnualFacts:
-    from research_system.adapters.vendors.tushare_foreign_equity_adapter import (
+    from research_system.adapters.tushare.foreign_equity import (
         normalize_report_currency,
     )
 
@@ -260,11 +260,11 @@ def collect_preferred_global_financials(
     trace: Rows | None = None,
     deadline: float | None = None,
 ) -> AnnualFacts:
+    from research_system.adapters.tushare.foreign_equity import (
+        classify_foreign_ticker,
+    )
     from research_system.adapters.vendors.tushare_dimension_router import (
         DimensionQueries,
-    )
-    from research_system.adapters.vendors.tushare_foreign_equity_adapter import (
-        classify_foreign_ticker,
     )
     from research_system.configuration import Settings
 
