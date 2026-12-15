@@ -148,7 +148,6 @@ max-statements = 60
 "research_system/runtime/core/main_agent.py" = ["C901", "I001", "PLR0912", "UP017", "UP035"]
 "research_system/runtime/core/mcp_tool_adapter.py" = ["C901", "PLR0912"]
 "research_system/runtime/core/time_utils.py" = ["UP017"]
-"research_system/runtime/core/tool_registry.py" = ["C901", "I001", "PLR0912", "PLR0915", "TRY300", "UP017", "UP035", "UP037"]
 "research_system/runtime/diagnostics/__init__.py" = ["F822"]
 "research_system/runtime/diagnostics/doctoring/__init__.py" = ["F822"]
 "research_system/runtime/diagnostics/doctoring/doctor.py" = ["I001"]

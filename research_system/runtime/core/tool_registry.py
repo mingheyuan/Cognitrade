@@ -1,24 +1,22 @@
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
-from contextvars import copy_context
-from dataclasses import dataclass
-from datetime import datetime, timezone
 import hashlib
 import json
-from pathlib import Path
 import re
 from collections import deque
+from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
+from contextvars import copy_context
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
 from threading import Event, RLock, Semaphore, Thread
 from time import monotonic
-from typing import Any, Callable
+from typing import Any
 
 import jsonschema
 
-from research_system.runtime.storage.jsonl import read_json, write_json
-from research_system.runtime.core.approvals import HumanApprovalStore
-from research_system.runtime.event_store import record_runtime_failure, append_canonical_event
-from research_system.runtime.presentation.display import localize_runtime_error
 from research_system.adapters.storage.resource_lease import (
     FileResourceLeaseStore,
     ResourceLease,
@@ -26,17 +24,25 @@ from research_system.adapters.storage.resource_lease import (
     ResourceLeaseStoreError,
     build_resource_lease_store,
 )
+from research_system.runtime.core.approvals import HumanApprovalStore
+from research_system.runtime.event_store import (
+    append_canonical_event,
+    record_runtime_failure,
+)
+from research_system.runtime.presentation.display import localize_runtime_error
+from research_system.runtime.storage.jsonl import read_json, write_json
 from research_system.schemas.core_runtime import (
     CoreToolCall,
     CoreToolResult,
 )
 from research_system.schemas.events import EventEnvelope
+from research_system.schemas.state_machine import ToolCallStatus
 from research_system.schemas.tools import ToolDefinition
 from research_system.schemas.turn_runtime import FollowupTaskRequest, FollowupTaskResult
 
 
 def utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 class CoreToolError(RuntimeError):
@@ -108,7 +114,7 @@ class _ResourceLeaseHeartbeat:
         lease: _ResourceLease,
         lease_seconds: float,
         context: CoreToolContext,
-        registry: "CoreToolRegistry",
+        registry: CoreToolRegistry,
         call: CoreToolCall,
         definition: ToolDefinition,
     ) -> None:
@@ -176,6 +182,329 @@ class _ResourceLeaseHeartbeat:
         )
 
 
+@dataclass
+class _ToolInvocation:
+    registry: CoreToolRegistry
+    context: CoreToolContext
+    tool_name: str
+    arguments: dict[str, object]
+    graph_revision: int | None
+    node_id: str | None
+
+    def dispatch(self) -> CoreToolResult:
+        try:
+            definition = self.registry.definition(self.tool_name)
+        except CoreToolError as exc:
+            return self._rejected(str(exc))
+        denied = self._check_caller(definition)
+        if denied is not None:
+            return denied
+        if definition.requires_approval:
+            approval = self._check_approval()
+            if approval is not None:
+                return approval
+        if definition.idempotency_required and not self.context.idempotency_key:
+            return self._rejected("Tool 调用需要 idempotency_key")
+        if self.context.cancellation is not None and self.context.cancellation.is_set():
+            return self._rejected("Tool 调用已在执行前取消", status="cancelled")
+        invalid = self._parse_arguments(definition)
+        if invalid is not None:
+            return invalid
+        if not self.registry._acquire_rate_slot(self.tool_name, definition, self.context):
+            return self._rejected("Tool 调用频率已超过限制")
+        receipt = self.registry._load_idempotency_receipt(self.context, self.tool_name)
+        if receipt is not None:
+            return self._parse_receipt(definition, receipt)
+        return self._reserve_execution(definition)
+
+    def _call(self) -> CoreToolCall:
+        return CoreToolCall(
+            tool_name=self.tool_name,
+            arguments=self.arguments,
+            actor=self.context.actor,
+            run_id=self.context.run_id,
+            thread_id=self.context.thread_id,
+            request_id=self.context.request_id,
+            graph_revision=self.graph_revision,
+            node_id=self.node_id,
+            idempotency_key=self.context.idempotency_key,
+        )
+
+    def _rejected(
+        self,
+        error: str,
+        *,
+        status: ToolCallStatus = "rejected",
+        retryable: bool = False,
+        metadata: dict[str, object] | None = None,
+    ) -> CoreToolResult:
+        call = self._call()
+        result = CoreToolResult(
+            call_id=call.call_id,
+            tool_name=self.tool_name,
+            status=status,
+            error=localize_runtime_error(error, fallback="Tool 调用被拒绝。"),
+            retryable=retryable,
+            metadata=metadata if metadata is not None else {},
+        )
+        self.registry._emit(self.context, "tool_call_rejected", call=call, result=result)
+        return result
+
+    def _check_caller(self, definition: ToolDefinition) -> CoreToolResult | None:
+        context = self.context
+        if context.allowed_tools is not None and self.tool_name not in context.allowed_tools:
+            return self._rejected("Tool 不在当前调用方策略允许范围内")
+        caller = "subagent" if context.actor.startswith("subagent:") else context.actor
+        if caller not in definition.allowed_callers:
+            return self._rejected(f"Tool 不适用于当前调用方类型：{caller}")
+        if context.allowed_permissions is not None and not set(definition.permissions).issubset(
+            context.allowed_permissions
+        ):
+            return self._rejected("Tool 权限超出当前调用方策略范围")
+        if context.authorize_call is not None and not context.authorize_call():
+            return self._rejected("当前运行的 Tool 调用预算已耗尽")
+        return None
+
+    def _check_approval(self) -> CoreToolResult | None:
+        context = self.context
+        if context.hook_runtime is not None:
+            allowed, _ = context.hook_runtime.run_event(
+                "PermissionRequest",
+                {
+                    "run_id": context.run_id,
+                    "thread_id": context.thread_id,
+                    "request_id": context.request_id,
+                    "turn_id": context.turn_id,
+                    "tool_name": self.tool_name,
+                    "arguments": dict(self.arguments),
+                    "approval_id": context.approval_id,
+                },
+            )
+            if not allowed:
+                return self._rejected("PermissionRequest hook 已阻止 Tool 调用")
+        if not context.approval_id:
+            if context.approval_store is None:
+                return self._rejected("Tool 执行前需要人工审批")
+            approval_id = self.registry._request_tool_approval(
+                context=context,
+                tool_name=self.tool_name,
+                arguments=self.arguments,
+                graph_revision=self.graph_revision,
+                node_id=self.node_id,
+            )
+            return self.registry._approval_required(
+                context=context,
+                tool_name=self.tool_name,
+                arguments=self.arguments,
+                graph_revision=self.graph_revision,
+                node_id=self.node_id,
+                approval_id=approval_id,
+            )
+        if context.authorize_approval is None:
+            return self._rejected("未配置 Tool 审批授权器")
+        if not context.authorize_approval(context.approval_id):
+            return self._rejected("Tool 审批无效或已被撤销")
+        return None
+
+    def _parse_arguments(self, definition: ToolDefinition) -> CoreToolResult | None:
+        context = self.context
+        if context.hook_runtime is not None:
+            allowed, rewritten = context.hook_runtime.run_event(
+                "PreToolUse",
+                {
+                    "run_id": context.run_id,
+                    "thread_id": context.thread_id,
+                    "request_id": context.request_id,
+                    "tool_name": self.tool_name,
+                    "arguments": dict(self.arguments),
+                    "node_id": self.node_id,
+                },
+            )
+            if not allowed:
+                return self._rejected("PreToolUse hook 已阻止 Tool 调用")
+            if isinstance(rewritten.get("arguments"), dict):
+                self.arguments = rewritten["arguments"]
+        # Handlers may mutate their input. Keep a shallow copy after the hook has selected it.
+        self.arguments = dict(self.arguments)
+        try:
+            jsonschema.validate(instance=self.arguments, schema=definition.input_schema or {"type": "object"})
+        except jsonschema.ValidationError:
+            return self._rejected("Tool 输入 schema 校验失败，请检查参数格式。")
+        return None
+
+    def _parse_receipt(self, definition: ToolDefinition, receipt: Mapping[str, Any]) -> CoreToolResult:
+        call = self._call()
+        result = CoreToolResult(
+            call_id=call.call_id,
+            tool_name=self.tool_name,
+            status="completed",
+            output=dict(receipt),
+            source_refs=list(receipt.get("source_refs") or []),
+            metadata={"idempotency_hit": True},
+        )
+        self.registry._emit(
+            self.context, "tool_call_idempotency_hit", call=call, definition=definition, result=result
+        )
+        return result
+
+    def _capacity_rejection(self) -> CoreToolResult:
+        signal = self.context.cancellation
+        return self._rejected(
+            "已达到 Tool 并发上限，或调用已取消",
+            status="cancelled" if signal and signal.is_set() else "rejected",
+        )
+
+    def _reserve_execution(self, definition: ToolDefinition) -> CoreToolResult:
+        context = self.context
+        global_slot = context.tool_semaphore
+        if global_slot is not None and not self.registry._acquire_slot(global_slot, context.cancellation):
+            return self._capacity_rejection()
+        tool_slot = self.registry._semaphores.get(self.tool_name)
+        if tool_slot is not None and not self.registry._acquire_slot(tool_slot, context.cancellation):
+            if global_slot is not None:
+                global_slot.release()
+            return self._capacity_rejection()
+        slots = tuple(s for s in (tool_slot, global_slot) if s is not None)
+        call = self._call()
+        try:
+            lease = self.registry._acquire_resource_lease(
+                tool_name=self.tool_name,
+                definition=definition,
+                payload=self.arguments,
+                context=context,
+            )
+        except CoreToolError as exc:
+            for slot in slots:
+                slot.release()
+            return self._rejected(str(exc))
+        if definition.resource_key_fields and lease is None:
+            for slot in slots:
+                slot.release()
+            return self._rejected(
+                "Tool 资源租约当前由另一个 Worker 持有",
+                retryable=True,
+                metadata={"resource_key_fields": list(definition.resource_key_fields)},
+            )
+        started_at, heartbeat = self._start_execution(definition, call, lease)
+        try:
+            return self._run_handler(definition, call, started_at, heartbeat)
+        finally:
+            if heartbeat is not None:
+                heartbeat.stop()
+            for slot in slots:
+                slot.release()
+            if lease is not None:
+                self.registry._release_resource_lease(lease, context=context, call=call, definition=definition)
+
+    def _start_execution(
+        self,
+        definition: ToolDefinition,
+        call: CoreToolCall,
+        lease: _ResourceLease | None,
+    ) -> tuple[datetime, _ResourceLeaseHeartbeat | None]:
+        if lease is not None:
+            self.registry._emit(
+                self.context,
+                "tool_resource_lease_acquired",
+                call=call,
+                definition=definition,
+                extra={
+                    "resource_key": lease.resource_key,
+                    "lease_id": lease.lease_id,
+                    "lease_expires_at": lease.expires_at,
+                },
+            )
+        self.registry._emit(self.context, "tool_call_started", call=call, definition=definition)
+        started_at = utc_now()
+        if lease is None:
+            return started_at, None
+        heartbeat = _ResourceLeaseHeartbeat(
+            lease=lease,
+            lease_seconds=definition.resource_lease_seconds,
+            context=self.context,
+            registry=self.registry,
+            call=call,
+            definition=definition,
+        )
+        heartbeat.start()
+        return started_at, heartbeat
+
+    def _run_handler(
+        self,
+        definition: ToolDefinition,
+        call: CoreToolCall,
+        started_at: datetime,
+        heartbeat: _ResourceLeaseHeartbeat | None,
+    ) -> CoreToolResult:
+        try:
+            raw_output = self.registry._execute_handler(
+                tool_name=self.tool_name,
+                definition=definition,
+                payload=self.arguments,
+                context=self.context,
+                call=call,
+            )
+            if heartbeat is not None and heartbeat.lost_event.is_set():
+                raise CoreToolError("Tool resource lease was lost during execution")
+            result = self._parse_output(raw_output, definition, call, started_at)
+            self.registry._save_idempotency_receipt(self.context, result)
+            self.registry._emit(self.context, "tool_call_completed", call=call, result=result)
+            self._notify_hook(result)
+        except Exception as exc:  # noqa: BLE001 - A failed tool produces its own receipt and releases the resource lease.
+            record_runtime_failure("tools.invoke", exc)
+            result = CoreToolResult(
+                call_id=call.call_id,
+                tool_name=self.tool_name,
+                status="failed",
+                error=localize_runtime_error(exc, fallback="Tool 执行失败，请稍后重试。"),
+                started_at=started_at,
+                completed_at=utc_now(),
+            )
+            self.registry._emit(self.context, "tool_call_failed", call=call, result=result)
+            self._notify_hook(result)
+        return result
+
+    def _parse_output(
+        self,
+        raw_output: Mapping[str, Any],
+        definition: ToolDefinition,
+        call: CoreToolCall,
+        started_at: datetime,
+    ) -> CoreToolResult:
+        output = dict(raw_output or {})
+        jsonschema.validate(instance=output, schema=definition.output_schema or {"type": "object"})
+        if definition.source_refs_required and not output.get("source_refs"):
+            raise CoreToolError("Tool output is missing required source_refs")
+        return CoreToolResult(
+            call_id=call.call_id,
+            tool_name=self.tool_name,
+            status="completed",
+            output=output,
+            started_at=started_at,
+            completed_at=utc_now(),
+            source_refs=list(output.get("source_refs") or []),
+        )
+
+    def _notify_hook(self, result: CoreToolResult) -> None:
+        if self.context.hook_runtime is not None:
+            self.context.hook_runtime.run_event(
+                "PostToolUse",
+                {
+                    "run_id": self.context.run_id,
+                    "thread_id": self.context.thread_id,
+                    "request_id": self.context.request_id,
+                    "tool_name": self.tool_name,
+                    "call_id": result.call_id,
+                    "status": result.status,
+                    **(
+                        {"output": dict(result.output)}
+                        if result.status == "completed"
+                        else {"error": result.error}
+                    ),
+                },
+            )
+
+
 class CoreToolRegistry:
     """Single registry for Agent OS Core tools and Pack-provided adapters."""
 
@@ -239,392 +568,15 @@ class CoreToolRegistry:
         graph_revision: int | None = None,
         node_id: str | None = None,
     ) -> CoreToolResult:
-        try:
-            definition = self.definition(tool_name)
-        except CoreToolError as exc:
-            return self._rejected(
-                context=context,
-                tool_name=tool_name,
-                arguments=arguments or {},
-                graph_revision=graph_revision,
-                node_id=node_id,
-                error=str(exc),
-            )
-        if context.allowed_tools is not None and tool_name not in context.allowed_tools:
-            return self._rejected(
-                context=context,
-                tool_name=tool_name,
-                arguments=arguments or {},
-                graph_revision=graph_revision,
-                node_id=node_id,
-                error="Tool 不在当前调用方策略允许范围内",
-            )
-        caller_kind = "subagent" if context.actor.startswith("subagent:") else context.actor
-        if caller_kind not in definition.allowed_callers:
-            return self._rejected(
-                context=context,
-                tool_name=tool_name,
-                arguments=arguments or {},
-                graph_revision=graph_revision,
-                node_id=node_id,
-                error=f"Tool 不适用于当前调用方类型：{caller_kind}",
-            )
-        if (
-            context.allowed_permissions is not None
-            and not set(definition.permissions).issubset(context.allowed_permissions)
-        ):
-            return self._rejected(
-                context=context,
-                tool_name=tool_name,
-                arguments=arguments or {},
-                graph_revision=graph_revision,
-                node_id=node_id,
-                error="Tool 权限超出当前调用方策略范围",
-            )
-        if context.authorize_call is not None and not context.authorize_call():
-            return self._rejected(
-                context=context,
-                tool_name=tool_name,
-                arguments=arguments or {},
-                graph_revision=graph_revision,
-                node_id=node_id,
-                error="当前运行的 Tool 调用预算已耗尽",
-            )
-        if definition.requires_approval:
-            if context.hook_runtime is not None:
-                allowed, _ = context.hook_runtime.run_event(
-                    "PermissionRequest",
-                    {
-                        "run_id": context.run_id,
-                        "thread_id": context.thread_id,
-                        "request_id": context.request_id,
-                        "turn_id": context.turn_id,
-                        "tool_name": tool_name,
-                        "arguments": dict(arguments or {}),
-                        "approval_id": context.approval_id,
-                    },
-                )
-                if not allowed:
-                    return self._rejected(
-                        context=context,
-                        tool_name=tool_name,
-                        arguments=arguments or {},
-                        graph_revision=graph_revision,
-                        node_id=node_id,
-                        error="PermissionRequest hook 已阻止 Tool 调用",
-                    )
-            if not context.approval_id:
-                if context.approval_store is None:
-                    return self._rejected(
-                        context=context,
-                        tool_name=tool_name,
-                        arguments=arguments or {},
-                        graph_revision=graph_revision,
-                        node_id=node_id,
-                        error="Tool 执行前需要人工审批",
-                    )
-                approval_id = self._request_tool_approval(
-                    context=context,
-                    tool_name=tool_name,
-                    arguments=arguments or {},
-                    graph_revision=graph_revision,
-                    node_id=node_id,
-                )
-                return self._approval_required(
-                    context=context,
-                    tool_name=tool_name,
-                    arguments=arguments or {},
-                    graph_revision=graph_revision,
-                    node_id=node_id,
-                    approval_id=approval_id,
-                )
-            if context.authorize_approval is None:
-                return self._rejected(
-                    context=context,
-                    tool_name=tool_name,
-                    arguments=arguments or {},
-                    graph_revision=graph_revision,
-                    node_id=node_id,
-                    error="未配置 Tool 审批授权器",
-                )
-            if not context.authorize_approval(context.approval_id):
-                return self._rejected(
-                    context=context,
-                    tool_name=tool_name,
-                    arguments=arguments or {},
-                    graph_revision=graph_revision,
-                    node_id=node_id,
-                error="Tool 审批无效或已被撤销",
-                )
-        if definition.idempotency_required and not context.idempotency_key:
-            return self._rejected(
-                context=context,
-                tool_name=tool_name,
-                arguments=arguments or {},
-                graph_revision=graph_revision,
-                node_id=node_id,
-                error="Tool 调用需要 idempotency_key",
-            )
-        if context.cancellation is not None and context.cancellation.is_set():
-            return self._rejected(
-                context=context,
-                tool_name=tool_name,
-                arguments=arguments or {},
-                graph_revision=graph_revision,
-                node_id=node_id,
-                error="Tool 调用已在执行前取消",
-                status="cancelled",
-            )
-
-        if context.hook_runtime is not None:
-            allowed, rewritten = context.hook_runtime.run_event(
-                "PreToolUse",
-                {
-                    "run_id": context.run_id,
-                    "thread_id": context.thread_id,
-                    "request_id": context.request_id,
-                    "tool_name": tool_name,
-                    "arguments": dict(arguments or {}),
-                    "node_id": node_id,
-                },
-            )
-            if not allowed:
-                return self._rejected(
-                    context=context,
-                    tool_name=tool_name,
-                    arguments=arguments or {},
-                    graph_revision=graph_revision,
-                    node_id=node_id,
-                    error="PreToolUse hook 已阻止 Tool 调用",
-                )
-            if isinstance(rewritten.get("arguments"), dict):
-                arguments = dict(rewritten["arguments"])
-        payload = dict(arguments or {})
-        try:
-            jsonschema.validate(instance=payload, schema=definition.input_schema or {"type": "object"})
-        except jsonschema.ValidationError:
-            return self._rejected(
-                context=context,
-                tool_name=tool_name,
-                arguments=payload,
-                graph_revision=graph_revision,
-                node_id=node_id,
-                    error="Tool 输入 schema 校验失败，请检查参数格式。",
-            )
-
-        if not self._acquire_rate_slot(tool_name, definition, context):
-            return self._rejected(
-                context=context,
-                tool_name=tool_name,
-                arguments=payload,
-                graph_revision=graph_revision,
-                node_id=node_id,
-                error="Tool 调用频率已超过限制",
-            )
-
-        receipt = self._load_idempotency_receipt(context, tool_name)
-        if receipt is not None:
-            call = CoreToolCall(
-                tool_name=tool_name,
-                arguments=payload,
-                actor=context.actor,
-                run_id=context.run_id,
-                thread_id=context.thread_id,
-                request_id=context.request_id,
-                graph_revision=graph_revision,
-                node_id=node_id,
-                idempotency_key=context.idempotency_key,
-            )
-            result = CoreToolResult(
-                call_id=call.call_id,
-                tool_name=tool_name,
-                status="completed",
-                output=dict(receipt),
-                source_refs=list(receipt.get("source_refs") or []),
-                metadata={"idempotency_hit": True},
-            )
-            self._emit(context, "tool_call_idempotency_hit", call=call, definition=definition, result=result)
-            return result
-
-        global_semaphore = context.tool_semaphore
-        if global_semaphore is not None and not self._acquire_slot(
-            global_semaphore, context.cancellation
-        ):
-            return self._rejected(
-                context=context,
-                tool_name=tool_name,
-                arguments=payload,
-                graph_revision=graph_revision,
-                node_id=node_id,
-                error="已达到 Tool 并发上限，或调用已取消",
-                status="cancelled" if context.cancellation and context.cancellation.is_set() else "rejected",
-            )
-        semaphore = self._semaphores.get(tool_name)
-        if semaphore is not None and not self._acquire_slot(semaphore, context.cancellation):
-            if global_semaphore is not None:
-                global_semaphore.release()
-            return self._rejected(
-                context=context,
-                tool_name=tool_name,
-                arguments=payload,
-                graph_revision=graph_revision,
-                node_id=node_id,
-                error="已达到 Tool 并发上限，或调用已取消",
-                status="cancelled" if context.cancellation and context.cancellation.is_set() else "rejected",
-            )
-
-        call = CoreToolCall(
+        invocation = _ToolInvocation(
+            registry=self,
+            context=context,
             tool_name=tool_name,
-            arguments=payload,
-            actor=context.actor,
-            run_id=context.run_id,
-            thread_id=context.thread_id,
-            request_id=context.request_id,
+            arguments=arguments if arguments is not None else {},
             graph_revision=graph_revision,
             node_id=node_id,
-            idempotency_key=context.idempotency_key,
         )
-        resource_lease: _ResourceLease | None = None
-        try:
-            resource_lease = self._acquire_resource_lease(
-                tool_name=tool_name,
-                definition=definition,
-                payload=payload,
-                context=context,
-            )
-        except CoreToolError as exc:
-            if semaphore is not None:
-                semaphore.release()
-            if global_semaphore is not None:
-                global_semaphore.release()
-            return self._rejected(
-                context=context,
-                tool_name=tool_name,
-                arguments=payload,
-                graph_revision=graph_revision,
-                node_id=node_id,
-                error=str(exc),
-            )
-        if definition.resource_key_fields and resource_lease is None:
-            if semaphore is not None:
-                semaphore.release()
-            if global_semaphore is not None:
-                global_semaphore.release()
-            return self._rejected(
-                context=context,
-                tool_name=tool_name,
-                arguments=payload,
-                graph_revision=graph_revision,
-                node_id=node_id,
-                error="Tool 资源租约当前由另一个 Worker 持有",
-                retryable=True,
-                metadata={"resource_key_fields": list(definition.resource_key_fields)},
-            )
-        if resource_lease is not None:
-            self._emit(
-                context,
-                "tool_resource_lease_acquired",
-                call=call,
-                definition=definition,
-                extra={
-                    "resource_key": resource_lease.resource_key,
-                    "lease_id": resource_lease.lease_id,
-                    "lease_expires_at": resource_lease.expires_at,
-                },
-            )
-        self._emit(context, "tool_call_started", call=call, definition=definition)
-        started_at = utc_now()
-        heartbeat = (
-            _ResourceLeaseHeartbeat(
-                lease=resource_lease,
-                lease_seconds=definition.resource_lease_seconds,
-                context=context,
-                registry=self,
-                call=call,
-                definition=definition,
-            )
-            if resource_lease is not None
-            else None
-        )
-        if heartbeat is not None:
-            heartbeat.start()
-        try:
-            try:
-                raw_output = self._execute_handler(
-                    tool_name=tool_name,
-                    definition=definition,
-                    payload=payload,
-                    context=context,
-                    call=call,
-                )
-                if heartbeat is not None and heartbeat.lost_event.is_set():
-                    raise CoreToolError("Tool resource lease was lost during execution")
-                output = dict(raw_output or {})
-                jsonschema.validate(
-                    instance=output,
-                    schema=definition.output_schema or {"type": "object"},
-                )
-                if definition.source_refs_required and not output.get("source_refs"):
-                    raise CoreToolError("Tool output is missing required source_refs")
-                result = CoreToolResult(
-                    call_id=call.call_id,
-                    tool_name=tool_name,
-                    status="completed",
-                    output=output,
-                    started_at=started_at,
-                    completed_at=utc_now(),
-                    source_refs=list(output.get("source_refs") or []),
-                )
-                self._save_idempotency_receipt(context, result)
-                self._emit(context, "tool_call_completed", call=call, result=result)
-                if context.hook_runtime is not None:
-                    context.hook_runtime.run_event(
-                        "PostToolUse",
-                        {
-                            "run_id": context.run_id,
-                            "thread_id": context.thread_id,
-                            "request_id": context.request_id,
-                            "tool_name": tool_name,
-                            "call_id": call.call_id,
-                            "status": result.status,
-                            "output": dict(result.output),
-                        },
-                    )
-                return result
-            except Exception as exc:  # noqa: BLE001 - A failed tool produces its own receipt and releases the resource lease.
-                record_runtime_failure("tools.invoke", exc)
-                result = CoreToolResult(
-                    call_id=call.call_id,
-                    tool_name=tool_name,
-                    status="failed",
-                    error=localize_runtime_error(exc, fallback="Tool 执行失败，请稍后重试。"),
-                    started_at=started_at,
-                    completed_at=utc_now(),
-                )
-                self._emit(context, "tool_call_failed", call=call, result=result)
-                if context.hook_runtime is not None:
-                    context.hook_runtime.run_event(
-                        "PostToolUse",
-                        {
-                            "run_id": context.run_id,
-                            "thread_id": context.thread_id,
-                            "request_id": context.request_id,
-                            "tool_name": tool_name,
-                            "call_id": call.call_id,
-                            "status": result.status,
-                            "error": result.error,
-                        },
-                    )
-                return result
-        finally:
-            if heartbeat is not None:
-                heartbeat.stop()
-            if semaphore is not None:
-                semaphore.release()
-            if global_semaphore is not None:
-                global_semaphore.release()
-            if resource_lease is not None:
-                self._release_resource_lease(resource_lease, context=context, call=call, definition=definition)
+        return invocation.dispatch()
 
     @staticmethod
     def _acquire_slot(semaphore: Semaphore, cancellation: Event | None) -> bool:
@@ -677,41 +629,6 @@ class CoreToolRegistry:
         else:
             raise CoreToolError("Tool execution exhausted retry policy")
         raise failure
-
-    def _rejected(
-        self,
-        *,
-        context: CoreToolContext,
-        tool_name: str,
-        arguments: dict[str, Any],
-        graph_revision: int | None,
-        node_id: str | None,
-        error: str,
-        status: str = "rejected",
-        retryable: bool = False,
-        metadata: dict[str, Any] | None = None,
-    ) -> CoreToolResult:
-        call = CoreToolCall(
-            tool_name=tool_name,
-            arguments=dict(arguments),
-            actor=context.actor,
-            run_id=context.run_id,
-            thread_id=context.thread_id,
-            request_id=context.request_id,
-            graph_revision=graph_revision,
-            node_id=node_id,
-            idempotency_key=context.idempotency_key,
-        )
-        result = CoreToolResult(
-            call_id=call.call_id,
-            tool_name=tool_name,
-            status=status,
-            error=localize_runtime_error(error, fallback="Tool 调用被拒绝。"),
-            retryable=retryable,
-            metadata=dict(metadata or {}),
-        )
-        self._emit(context, "tool_call_rejected", call=call, result=result)
-        return result
 
     @staticmethod
     def _approval_id(
@@ -798,7 +715,7 @@ class CoreToolRegistry:
         result: CoreToolResult | None = None,
         extra: dict[str, Any] | None = None,
     ) -> None:
-        payload = {
+        payload: dict[str, object] = {
             "event_type": event_type,
             "tool_name": call.tool_name,
             "call_id": call.call_id,
