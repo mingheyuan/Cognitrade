@@ -10,11 +10,13 @@ import math
 from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
 from time import monotonic
-from typing import Any
+from typing import Any, cast
 from zoneinfo import ZoneInfo
 
 from research_system.adapters.vendors.baostock_socket_safety import baostock_session
 from research_system.common.symbols import parse_price_evidence_code
+from research_system.contracts import KlineSnapshot
+from research_system.market_data.dimension_contracts import get_dimension_contract
 from research_system.market_data.ingestion import _query_proof_errors
 from research_system.runtime.event_store import record_runtime_failure
 
@@ -27,12 +29,10 @@ def has_complete_price_evidence(snapshot: Any, as_of_date: date) -> bool:
         return False
     payload = dict(snapshot.payload_json or {})
     manifest = dict(snapshot.query_manifest_json or {})
-    adjustment = str(
-        dict(manifest.get("coverage") or {}).get("ohlcv_adjustment")
-        or dict(payload.get("raw") or {}).get("ohlcv_adjustment")
-        or ""
-    ).lower()
-    if adjustment not in {"none", "unadjusted", "raw"} or not payload.get("ohlcv"):
+    prices = cast(KlineSnapshot, get_dimension_contract("2_kline").read(payload))
+    coverage = manifest.get("coverage")
+    basis = coverage.get("ohlcv_adjustment") if coverage else None
+    if not prices.uses_unadjusted_prices(basis) or not prices.ohlcv:
         return False
     queries = manifest.get("field_queries") or {}
     for field in FIELDS:

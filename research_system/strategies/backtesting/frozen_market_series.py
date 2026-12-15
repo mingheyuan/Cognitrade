@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import math
 from datetime import date
-from typing import Any
+from typing import Any, cast
 
 from sqlalchemy import select
 
+from research_system.contracts import KlineSnapshot
 from research_system.market_data.contracts import cutoff_at_for_date
+from research_system.market_data.dimension_contracts import get_dimension_contract
 from research_system.market_data.ingestion import (
     _query_proof_errors,
     snapshot_content_hash,
@@ -153,14 +155,11 @@ def read_frozen_market_rows(
             .limit(100)
         )
         for snapshot in candidates:
-            payload = dict(snapshot.payload_json or {})
-            raw = dict(payload.get("raw") or {})
-            query = dict(snapshot.query_manifest_json or {})
+            payload = snapshot.payload_json
+            prices = cast(KlineSnapshot, get_dimension_contract("2_kline").read(payload))
+            query = snapshot.query_manifest_json
             coverage = dict(query.get("coverage") or {})
-            adjustment = str(
-                coverage.get("ohlcv_adjustment") or raw.get("ohlcv_adjustment") or ""
-            ).lower()
-            if adjustment not in {"none", "unadjusted", "raw"}:
+            if not prices.uses_unadjusted_prices(coverage.get("ohlcv_adjustment")):
                 rejected.append(
                     {
                         "snapshot_id": snapshot.id,
@@ -210,10 +209,9 @@ def read_frozen_market_rows(
                     status_code=409,
                     details={"snapshot_id": snapshot.id},
                 )
-            rows = [
-                dict(row) for row in payload.get("ohlcv") or [] if isinstance(row, dict)
+            selected = [
+                dict(row) for row in prices.execution_rows if _day(row.get("date")) in sessions
             ]
-            selected = [row for row in rows if _day(row.get("date")) in sessions]
             if any(_day(row["date"]) > snapshot.as_of_date for row in selected):
                 rejected.append(
                     {
