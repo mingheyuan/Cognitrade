@@ -4,7 +4,7 @@ from time import monotonic
 
 import pytest
 
-from research_system.adapters.vendors.tushare_fund_holders_enrichment import enrich_fund_holders
+from research_system.adapters.tushare.fund_holders import enrich_fund_holders
 
 DAY = date(2026, 9, 24)
 
@@ -255,11 +255,11 @@ def test_fewer_than_ten_nav_points_stays_lite(monkeypatch):
 
 
 def test_keyed_details_fill_nav_after_priority_merge_without_scope_or_order_change(monkeypatch):
+    from research_system.adapters.tushare.fund_holders import (
+        finalize_fund_holders,
+    )
     from research_system.adapters.vendors.tushare_dimension_router import (
         merge_dimension_fields,
-    )
-    from research_system.adapters.vendors.tushare_fund_holders_enrichment import (
-        finalize_fund_holders,
     )
 
     monkeypatch.setenv("UZI_FUND_STATS_TOP", "1")
@@ -349,7 +349,7 @@ def test_incomplete_same_period_market_values_cannot_create_rank(monkeypatch):
 
 
 def test_finalizer_clears_only_gaps_filled_by_lower_source():
-    from research_system.adapters.vendors.tushare_fund_holders_enrichment import finalize_fund_holders
+    from research_system.adapters.tushare.fund_holders import finalize_fund_holders
     row = {"ts_code": "000001.OF", "fund_code": "000001", "position_trend": None,
            "holding_detail_gaps": {"position_trend": "not observed", "rank_in_fund": "not observed"}}
     result = finalize_fund_holders({"fund_managers": [row], "fund_details_by_code": {"000001.OF": {"position_trend": "持平"}}})

@@ -418,7 +418,7 @@ def collect_fund_holders(q: DimensionQueries, ticker: str, historical: bool = Fa
     data = {"reporting_period": parse_date_prefix_iso(period), "total_funds_holding": len(funds), "funds": funds,
             "holdings_scope": "all reported funds, active/passive classification not established",
             "fund_portfolio_raw": holdings}
-    from .tushare_fund_holders_enrichment import enrich_fund_holders
+    from ..tushare.fund_holders import enrich_fund_holders
     return enrich_fund_holders(q, ticker, data, historical=historical)
 
 
@@ -824,7 +824,7 @@ def collect_preferred_dimension(
     if not merged and not managed_valuation:
         return None
     if dimension in {"fund_holders", "6_fund_holders"}:
-        from .tushare_fund_holders_enrichment import finalize_fund_holders
+        from ..tushare.fund_holders import finalize_fund_holders
         merged = finalize_fund_holders(merged)
     return {"ticker": code, "market": foreign[0] if foreign_supported else "A", "data": merged, "source": f"{primary_source}:{suffix}",
             "fallback": False, "_source": {"provider_id": f"{primary_source}_{suffix}", "source_id": primary_source, "vendor": primary_source},
