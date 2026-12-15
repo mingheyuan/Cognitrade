@@ -4,10 +4,11 @@ from collections.abc import Callable, Iterable, Mapping
 from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
 from time import monotonic
-from typing import Any
+from typing import TYPE_CHECKING, Any, Protocol
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from domain_packs.finance_ashare.tools.uzi_data_recovery import (
     recover_uzi_draft_snapshots,
@@ -15,7 +16,7 @@ from domain_packs.finance_ashare.tools.uzi_data_recovery import (
 from research_system.common.timeutil import as_aware_utc
 from research_system.market_data.bundles import native_transport_facts
 from research_system.market_data.contracts import (
-    EvidenceInput,
+    SnapshotIngestInput,
     canonical_hash,
     cutoff_at_for_date,
 )
@@ -28,9 +29,14 @@ from research_system.market_data.ingestion import SnapshotIngestionService
 from research_system.market_data.models import (
     MarketDataCollectionJob,
     MarketDataCollectionTask,
+    MarketDataEvidence,
     MarketDataSnapshot,
 )
 from research_system.market_data.native_projection import project_native_result
+from research_system.market_data.recovery_evidence import (
+    RecoverySource,
+    parse_postfetch_observations,
+)
 from research_system.market_data.repository import MarketDataRepository
 from research_system.market_data.research_collection import recover_research_documents
 from research_system.market_data.resolver import SnapshotResolver
@@ -38,6 +44,14 @@ from research_system.market_data.uzi_adapter import UziSnapshotAdapter
 from research_system.runtime.event_store import record_runtime_failure
 from research_system.runtime.platform.settings import Settings
 from research_system.strategies.database import StrategyDatabase
+
+if TYPE_CHECKING:
+    from research_system.market_data.research_archive import ResearchDocumentStore
+
+
+class _Cancellation(Protocol):
+    def is_set(self) -> bool: ...
+
 
 SnapshotCollector = Callable[..., list[dict[str, Any]]]
 ResearchPipeline = Callable[[], Mapping[str, dict[str, Any]]]
@@ -246,7 +260,7 @@ def _recover_research_pipeline(
     return stages, summary
 
 
-def _postfetch_observation_store(settings):
+def _postfetch_observation_store(settings: Settings) -> ResearchDocumentStore | None:
     root = getattr(settings, "workspace_root", None)
     if root is None:
         return None
@@ -571,7 +585,7 @@ def _native_snapshot(
     snapshot_type: str,
     symbol: str,
     as_of_date: date,
-    evidence=(),
+    evidence: Iterable[MarketDataEvidence] = (),
     cutoff_at: datetime | None = None,
 ) -> dict[str, Any]:
     if row is None:
@@ -636,11 +650,11 @@ def _persist_recovered_snapshots(
     before_hashes: dict[tuple[str, str, str], str],
     task_ids: dict[tuple[str, str], str],
     allowed_scopes: list[dict[str, Any]],
-    write_fence=None,
-    cancellation=None,
+    write_fence: Callable[[Session], bool] | None = None,
+    cancellation: _Cancellation | None = None,
     deadline_at: float | None = None,
-    observation_store=None,
-    on_persist=None,
+    observation_store: ResearchDocumentStore | None = None,
+    on_persist: Callable[[Session, str, MarketDataSnapshot], None] | None = None,
 ) -> list[dict[str, Any]]:
     scope_by_key = {
         (scope["symbol"], scope["as_of_date"]): scope for scope in allowed_scopes
@@ -687,36 +701,7 @@ def _persist_recovered_snapshots(
                 "performed_at": now.isoformat(),
             }
             _preserve_recovery_input_provenance(repository, recovered, ingest)
-            postfetch = (recovered.get("facts") or {}).get("_uzi_postfetch")
-            if isinstance(postfetch, Mapping) and observation_store is not None:
-                from research_system.market_data.contracts import (
-                    EvidenceGrade,
-                    canonical_json,
-                )
-
-                receipts = []
-                for observation in postfetch.get("observations", []):
-                    receipt = {key: deepcopy(value) for key, value in observation.items() if key != "response"}
-                    if "response" in observation:
-                        content = canonical_json(observation["response"]).encode("utf-8")
-                        digest, reference = observation_store.put(content, suffix="json")
-                        observed = datetime.fromisoformat(observation["observed_at"])
-                        receipt.update(content_hash=digest, content_ref=reference)
-                        ingest.evidence.append(EvidenceInput(
-                            provider=observation["source_id"], source_kind="native_postfetch_observation",
-                            source_url=(observation.get("request") or {}).get("url"),
-                            content_hash=digest, content_ref=reference, mime_type="application/json",
-                            observed_at=observed, published_at=observed, grade=EvidenceGrade.C,
-                            immutable_proof=True, metadata={"purpose": "native_postfetch_input",
-                                "dimension": dimension, "request": observation.get("request"),
-                                "version": postfetch["version"], "historical_reconstruction": False,
-                                "research_document": False, "publication_time_basis": "observed_upper_bound",
-                                "source_published_at": None},
-                        ))
-                    receipts.append(receipt)
-                ingest.query_manifest["native_postfetch"] = {"version": postfetch["version"], "observations": receipts}
-                if isinstance(postfetch.get("search_budget"), Mapping):
-                    ingest.query_manifest["native_postfetch"]["search_budget"] = deepcopy(postfetch["search_budget"])
+            parse_postfetch_observations(recovered, ingest, dimension, observation_store)
             row = ingestion.ingest(ingest)
             if on_persist is not None:
                 on_persist(session, task_id, row)
@@ -735,89 +720,36 @@ def _persist_recovered_snapshots(
     return persisted
 
 
-def _preserve_recovery_input_provenance(repository, recovered, ingest):
-    """Keep source observations separate from the projected working result."""
-    facts = recovered.get("facts") or {}
+def _parse_recovery_binding(facts: Mapping[str, object]) -> tuple[str, object] | None:
     binding = facts.get("_market_data_input_snapshot")
     if not isinstance(binding, Mapping):
+        return None
+    return str(binding.get("snapshot_id") or ""), binding.get("content_hash")
+
+
+def _preserve_recovery_input_provenance(
+    repository: MarketDataRepository,
+    recovered: Mapping[str, Any],
+    ingest: SnapshotIngestInput,
+) -> None:
+    """Keep source observations separate from the projected working result."""
+    facts = recovered.get("facts")
+    if not facts or (binding := _parse_recovery_binding(facts)) is None:
         return
-    original = repository.get_snapshot(str(binding.get("snapshot_id") or ""))
-    if original is None or original.content_hash != binding.get("content_hash") or (
+    snapshot_id, content_hash = binding
+    original = repository.get_snapshot(snapshot_id)
+    if original is None or original.content_hash != content_hash or (
         original.symbol, original.market, original.dimension, original.as_of_date
     ) != (ingest.symbol, ingest.market, ingest.dimension, ingest.as_of_date):
         raise DraftAgentRecoveryError("agent_recovery_input_mismatch", "Agent 补采输入的快照版本或范围已不一致")
-    payload = original.payload_json or {}
-    envelope = payload.get("_uzi_collector_original_result", payload.get("_uzi_raw_result"))
-    if isinstance(envelope, Mapping):
-        ingest.payload["_uzi_collector_original_result"] = deepcopy(dict(envelope))
-    ingest.query_manifest["agent_recovery"].update(
-        input_snapshot_id=original.id, input_snapshot_hash=original.content_hash,
-        working_result="project_native_result", original_collector_result="payload._uzi_collector_original_result",
-    )
-    ingest.field_sources = {**deepcopy(original.field_sources_json or {}), **ingest.field_sources}
-    if ingest.dimension == "2_kline":
-        orig_manifest = original.query_manifest_json or {}
-        if isinstance(orig_manifest.get("price_evidence"), Mapping) and not ingest.query_manifest.get("price_evidence"):
-            ingest.query_manifest["price_evidence"] = deepcopy(dict(orig_manifest["price_evidence"]))
-        orig_queries = orig_manifest.get("field_queries")
-        for field in ("corporate_actions", "adjustment_factors"):
-            if not ingest.payload.get(field) and isinstance(payload.get(field), list):
-                ingest.payload[field] = deepcopy(payload[field])
-            if (
-                isinstance(orig_queries, Mapping)
-                and isinstance(orig_queries.get(field), Mapping)
-                and field not in (ingest.query_manifest.get("field_queries") or {})
-            ):
-                ingest.query_manifest.setdefault("field_queries", {})[field] = deepcopy(
-                    dict(orig_queries[field])
-                )
-        orig_adj = str(
-            (orig_manifest.get("coverage") or {}).get("ohlcv_adjustment") or ""
-        ).strip().lower()
-        new_adj = str(
-            (ingest.query_manifest.get("coverage") or {}).get("ohlcv_adjustment") or ""
-        ).strip().lower()
-        if (
-            orig_adj in {"none", "unadjusted", "raw"}
-            and new_adj not in {"none", "unadjusted", "raw"}
-            and isinstance(payload.get("ohlcv"), list)
-            and payload.get("ohlcv")
-        ):
-            ingest.payload["ohlcv"] = deepcopy(payload["ohlcv"])
-            ingest.query_manifest["coverage"] = {
-                **dict(ingest.query_manifest.get("coverage") or {}),
-                "ohlcv_adjustment": orig_adj,
-            }
+    source = RecoverySource.from_db(original)
+    source.preserve_source(ingest)
     evidence = repository.list_snapshot_evidence(original.id)
-    transported = native_transport_facts(original, evidence=evidence, cutoff_at=cutoff_at_for_date(original.as_of_date, original.exchange_timezone))
-    transport_keys = ("_uzi_root_fields", "_uzi_top_level_fields")
-    unchanged_transport = all(
-        (key in facts) == (key in transported) and facts.get(key) == transported.get(key)
-        for key in transport_keys
+    transported = native_transport_facts(
+        original, evidence=evidence,
+        cutoff_at=cutoff_at_for_date(original.as_of_date, original.exchange_timezone),
     )
-    if unchanged_transport and (original.query_manifest_json or {}).get("native_symbol_transport"):
-        for key in transport_keys:
-            if key in payload:
-                ingest.payload[key] = deepcopy(payload[key])
-        ingest.query_manifest["native_symbol_transport"] = deepcopy(original.query_manifest_json["native_symbol_transport"])
-        # A copy of a prior observation is not a newly fetched root bonus.
-        ingest.evidence = [row for row in ingest.evidence if row.source_kind != "native_symbol_transport"]
-    known = {row.evidence_key() for row in ingest.evidence}
-    for row in evidence:
-        if row.source_kind == "native_symbol_transport" and not unchanged_transport:
-            continue
-        item = EvidenceInput(
-            provider=row.provider, source_url=row.source_url, source_kind=row.source_kind,
-            title=row.title, mime_type=row.mime_type, content_hash=row.content_hash,
-            content_ref=row.content_ref, inline_content=row.inline_content,
-            published_at=as_aware_utc(row.published_at), observed_at=as_aware_utc(row.observed_at),
-            grade=row.grade, immutable_proof=row.immutable_proof, is_manual=row.is_manual,
-            metadata=deepcopy(row.metadata_json or {}),
-        )
-        key = item.evidence_key()
-        if key not in known:
-            known.add(key)
-            ingest.evidence.append(item)
+    source.preserve_evidence(ingest, facts, transported, evidence)
 
 
 def _coverage_after_recovery(
