@@ -11,9 +11,10 @@ from __future__ import annotations
 import math
 import re
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from copy import deepcopy
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
@@ -21,7 +22,10 @@ from threading import Event
 from time import monotonic
 from typing import (
     TYPE_CHECKING,
+    Any,
     Literal,
+    NamedTuple,
+    NotRequired,
     Protocol,
     TypedDict,
     cast,
@@ -31,6 +35,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    JsonValue,
     StrictBool,
     StrictFloat,
     StrictInt,
@@ -101,6 +106,7 @@ from research_system.market_data.resolver import (
     SnapshotResolver,
     snapshot_pit_visibility_errors,
 )
+from research_system.persistence.database import StrategyDatabase
 from research_system.runtime.domain_packs.finance import finance
 from research_system.runtime.domain_packs.providers import Cancellation
 from research_system.runtime.event_store import record_runtime_failure
@@ -1003,7 +1009,10 @@ def request_fact_proposals(provider, *, group_label, dimensions, inputs, deadlin
         return output
 
 
-def recompute_native_facts(raw, *, profile, deadline_at, cancellation=None, native_recompute=None):
+def recompute_native_facts(
+    raw: dict[str, object], *, profile: str, deadline_at: float | None,
+    cancellation: Cancellation | None = None, native_recompute: _Recompute | None = None,
+) -> dict[str, object]:
     if reason := _stop_reason(deadline_at, cancellation):
         return {"status": reason}
     if native_recompute is None:
@@ -1014,10 +1023,12 @@ def recompute_native_facts(raw, *, profile, deadline_at, cancellation=None, nati
     return {"status": status, "input_hash": before, "output_hash": canonical_hash(result), "result": result}
 
 
-def build_native_input_row(snapshot, *, evidence, cutoff_at):
+def build_native_input_row(
+    snapshot: MarketDataSnapshot, *, evidence: Iterable[MarketDataEvidence], cutoff_at: datetime,
+) -> _NativeRow:
     # Do not trim the input to the six edited dimensions, or lose the native
     # root/bonus presence transports when the collector stored them.
-    facts = {"_uzi_raw_result": project_native_result(snapshot)}
+    facts: dict[str, object] = {"_uzi_raw_result": project_native_result(snapshot)}
     facts.update(native_transport_facts(snapshot, evidence=evidence, cutoff_at=cutoff_at))
     return {"symbol": snapshot.symbol,
             "snapshot_type": capability_for_dimension(snapshot.dimension).snapshot_type,
@@ -1025,7 +1036,10 @@ def build_native_input_row(snapshot, *, evidence, cutoff_at):
             "facts": facts}
 
 
-def _scope_group_results(provider, *, requested, inputs, deadline_at, cancellation, profile):
+def _scope_group_results(
+    provider: object, *, requested: set[str], inputs: dict[str, Mapping[str, Any]],
+    deadline_at: float | None, cancellation: Cancellation | None, profile: str,
+) -> Iterator[tuple[str, Mapping[str, Any]]]:
     """Parallel research over one already-fixed symbol/day, without DB access.
 
     These three orchestration workers still enter parse_uzi_structured's shared
@@ -1033,7 +1047,8 @@ def _scope_group_results(provider, *, requested, inputs, deadline_at, cancellati
     second scope in flight. The owner consumes results and persists revisions.
     """
     with ThreadPoolExecutor(max_workers=len(QUALITATIVE_GROUPS), thread_name_prefix="uzi-research-facts") as pool:
-        pending, skipped = {}, []
+        pending = {}
+        skipped: list[tuple[str, Mapping[str, Any]]] = []
         for label, dimensions in QUALITATIVE_GROUPS:
             if not set(dimensions) & requested:
                 continue
@@ -1065,213 +1080,374 @@ def _scope_group_results(provider, *, requested, inputs, deadline_at, cancellati
             yield label, output
 
 
-def run_research_enrichment(database, *, job_id, registry, provider, deadline_at,
-                            cancellation=None, profile="medium", native_recompute=None,
-                            progress_callback=None, write_fence=None, task_ids=None):
-    """Caller explicitly opts in and supplies the existing job's common deadline.
+class _EnrichmentReport(TypedDict):
+    version: str
+    status: str
+    groups: list[dict[str, object]]
+    revisions: list[dict[str, object]]
+    rejected: list[dict[str, object]]
+    recomputations: list[dict[str, object]]
+    company_profile_rebuilds: list[dict[str, object]]
+    report_delivery_assessed: bool
+    reason_code: NotRequired[str]
 
-    Three research groups run in parallel over each fixed symbol/day input;
-    shared physical model limits, timer budget and report-side authority stay unchanged.
-    Only dimensions in the supplied task IDs can be revised. ``None`` retains
-    the existing explicit whole-job direct-call contract; coordinator workers
-    always supply their claimed wave IDs. An empty set grants no authority.
+
+class _ResearchDay(NamedTuple):
+    symbol: str
+    market: str
+    zone: str
+    as_of: date
+
+
+def _requested_tasks(
+    session: Session, job_id: str, task_ids: Iterable[str] | None, report: _EnrichmentReport,
+) -> list[MarketDataCollectionTask]:
+    query = select(MarketDataCollectionTask).where(MarketDataCollectionTask.job_id == job_id)
+    selected = None
+    if task_ids is not None:
+        try:
+            if isinstance(task_ids, (str, bytes)):
+                raise TypeError("invalid task IDs")
+            selected = frozenset(task_ids)
+            if any(not isinstance(key, str) or not key for key in selected):
+                raise ValueError("invalid task IDs")
+        except (TypeError, ValueError):
+            # A malformed selection cannot authorize the whole collection job.
+            report["status"] = "input_invalid"
+            report["rejected"].append({"reason": "research_task_scope_invalid"})
+            return []
+        if not selected:
+            report["status"] = "not_requested"
+            report["reason_code"] = "research_task_scope_empty"
+            return []
+        query = query.where(MarketDataCollectionTask.id.in_(selected))
+    tasks = list(session.scalars(query))
+    if selected is not None and {task.id for task in tasks} != selected:
+        report["status"] = "input_invalid"
+        report["rejected"].append({"reason": "research_task_scope_invalid"})
+        return []
+    return tasks
+
+
+def _requested_research_days(
+    session: Session, job_id: str, task_ids: Iterable[str] | None, report: _EnrichmentReport,
+) -> dict[_ResearchDay, set[str]]:
+    job = session.get(MarketDataCollectionJob, job_id)
+    if job is None:
+        raise ValueError("collection job not found")
+    if job.origin != "manual":
+        report["status"] = "explicit_collection_required"
+        return {}
+    if job.cancel_requested:
+        report["status"] = "cancelled"
+        return {}
+    scopes: dict[_ResearchDay, set[str]] = defaultdict(set)
+    for task in _requested_tasks(session, job_id, task_ids, report):
+        if task.dimension in FACT_FIELDS or task.dimension == "0_basic":
+            for offset in range((task.end_date - task.start_date).days + 1):
+                day = _ResearchDay(
+                    task.symbol, task.market, task.exchange_timezone, task.start_date + timedelta(days=offset)
+                )
+                scopes[day].add(task.dimension)
+    return scopes
+
+
+class _NativeRow(TypedDict):
+    symbol: str
+    snapshot_type: str
+    snapshot_id: str
+    content_hash: str
+    facts: dict[str, object]
+
+
+class _Recompute(Protocol):
+    def __call__(
+        self, raw: dict[str, object], *, profile: str, school: str | None
+    ) -> dict[str, object]: ...
+
+
+def _snapshot_inputs(rows: Mapping[str, _NativeRow]) -> list[dict[str, str]]:
+    return [
+        {"dimension": key, "snapshot_id": row["snapshot_id"], "content_hash": row["content_hash"]}
+        for key, row in sorted(rows.items())
+    ]
+
+
+def _research_input_from_db(
+    snapshot: MarketDataSnapshot, evidence: list[MarketDataEvidence], cutoff: datetime,
+    as_of: date, revision_allowed: bool,
+) -> dict[str, object]:
+    try:
+        documents = _research_documents(snapshot, evidence, cutoff)
+    except ResearchTextError as exc:
+        return {
+            "snapshot_id": snapshot.id, "snapshot_hash": snapshot.content_hash,
+            "documents": [], "allowed_urls": [], "input_error": {"reason": exc.code},
+        }
+    return {
+        "snapshot_id": snapshot.id, "snapshot_hash": snapshot.content_hash,
+        "symbol": snapshot.symbol, "revision_allowed": revision_allowed,
+        "raw": deepcopy(snapshot.payload_json.get("raw") or {}),
+        "as_of_date": as_of.isoformat(),
+        "allowed_urls": list(dict.fromkeys(row["url"] for row in documents)),
+        "documents": documents,
+    }
+
+
+def _add_profile_input(
+    inputs: dict[str, Mapping[str, Any]], snapshots: Mapping[str, MarketDataSnapshot],
+    repo: MarketDataRepository, cutoff: datetime,
+) -> None:
+    basic = snapshots.get("0_basic")
+    try:
+        if basic is None:
+            raise CompanyProfileRefusal("profile_basic_snapshot_missing")
+        inputs["_company_profile_scope"] = build_company_profile_scope(
+            repo, basic_snapshot=basic, cutoff_at=cutoff,
+            source_snapshots=[snapshots[key] for key in ("7_industry", "15_events") if key in snapshots],
+        )
+    except (CompanyProfileRefusal, ResearchTextError) as exc:
+        inputs["_company_profile_error"] = {
+            "dimension": "0_basic",
+            "reason": exc.reason if isinstance(exc, CompanyProfileRefusal) else exc.code,
+        }
+
+
+@dataclass(frozen=True)
+class _ResearchInputs:
+    day: _ResearchDay
+    cutoff: datetime
+    dimensions: set[str]
+    allowed_ids: set[str]
+    context: dict[str, Mapping[str, Any]]
+    rows: dict[str, _NativeRow]
+
+    @classmethod
+    def from_db(
+        cls, repo: MarketDataRepository, registry: DimensionRegistry,
+        day: _ResearchDay, requested: set[str],
+    ) -> _ResearchInputs:
+        coverage = SnapshotResolver(repo, registry=registry).coverage(
+            day.symbol, day.market, day.as_of, exchange_timezone=day.zone
+        )
+        snapshots = {
+            row.dimension: repo.require_snapshot(row.snapshot_id)
+            for row in coverage.dimensions if row.snapshot_id
+        }
+        cutoff = cutoff_at_for_date(day.as_of, day.zone)
+        evidence = {row.id: repo.list_snapshot_evidence(row.id) for row in snapshots.values()}
+        # Read both partners for the native questions. Only the selected snapshot IDs permit edits.
+        dimensions = requested | ({"7_industry"} if "0_basic" in requested else set())
+        paired = {key for _, keys in QUALITATIVE_GROUPS if dimensions.intersection(keys) for key in keys}
+        inputs: dict[str, Mapping[str, Any]] = {}
+        for key in sorted(paired):
+            if (snapshot := snapshots.get(key)) is not None:
+                inputs[key] = _research_input_from_db(
+                    snapshot, evidence[snapshot.id], cutoff, day.as_of, key in requested
+                )
+        allowed = {
+            row.id for row in snapshots.values()
+            if row.dimension in requested and row.dimension in FACT_FIELDS
+        }
+        if "0_basic" in requested:
+            _add_profile_input(inputs, snapshots, repo, cutoff)
+        rows = {
+            key: build_native_input_row(snapshot, evidence=evidence[snapshot.id], cutoff_at=cutoff)
+            for key, snapshot in snapshots.items()
+        }
+        inputs["_read_only_context"] = {
+            "symbol": day.symbol, "market": day.market,
+            "as_of_date": day.as_of.isoformat(), "exchange_timezone": day.zone,
+            "cutoff_at": cutoff.isoformat(),
+            "requested_dimensions": sorted(requested),
+            "snapshot_inputs": _snapshot_inputs(rows),
+            "dimensions": {
+                key: deepcopy(row["facts"]["_uzi_raw_result"])
+                for key, row in sorted(rows.items())
+            },
+        }
+        return cls(day, cutoff, dimensions, allowed, inputs, rows)
+
+
+
+@dataclass
+class _ResearchRun:
+    database: StrategyDatabase
+    job_id: str
+    registry: DimensionRegistry
+    provider: object
+    deadline_at: float | None
+    cancellation: Cancellation | None
+    profile: str
+    native_recompute: _Recompute | None
+    progress_callback: Callable[[_EnrichmentReport], None] | None
+    write_fence: Callable[[Session], bool] | None
+    report: _EnrichmentReport
+
+    def persist_progress(self) -> None:
+        if self.progress_callback is not None:
+            # The owning worker applies the lease fence and merges progress.
+            self.progress_callback(deepcopy(self.report))
+            return
+        with self.database.session() as session:
+            job = session.get(MarketDataCollectionJob, self.job_id)
+            if job is None:
+                raise ValueError("collection job not found")
+            job.checkpoint_json = {**dict(job.checkpoint_json or {}), "research_enrichment": deepcopy(self.report)}
+            progress = CollectionJobProgress.from_db(job.progress_json)
+            progress.research_enrichment = cast(dict[str, JsonValue], deepcopy(self.report))
+            job.progress_json = progress.to_db()
+
+    def record_changes(self, changes: _AppliedChanges, accepted: list[_Revision]) -> None:
+        accepted.extend(changes["revisions"])
+        # Projection payloads are for recomputation only, never for the progress log.
+        self.report["revisions"].extend(
+            {key: value for key, value in row.items() if key != "native_projection"}
+            for row in changes["revisions"]
+        )
+        self.report["rejected"].extend(changes["rejected"])
+
+    def apply_groups(self, scope: _ResearchInputs) -> list[_Revision]:
+        accepted: list[_Revision] = []
+        for label, output in _scope_group_results(
+            self.provider, requested=scope.dimensions, inputs=scope.context, deadline_at=self.deadline_at,
+            cancellation=self.cancellation, profile=self.profile,
+        ):
+            identity = {"symbol": scope.day.symbol, "as_of_date": scope.day.as_of.isoformat(), "group": label}
+            self.report["groups"].append({**identity, **output})
+            self.report["rejected"].extend(
+                {**identity, **row} for row in output.get("proposal_rejections", [])
+            )
+            with self.database.session() as session:
+                applied = persist_fact_revisions(
+                    MarketDataRepository(session), proposals=output["proposals"],
+                    registry=self.registry, job_id=self.job_id, allowed_snapshot_ids=scope.allowed_ids,
+                    deadline_at=self.deadline_at, cancellation=self.cancellation, write_fence=self.write_fence,
+                )
+            self.record_changes(applied, accepted)
+            profile_scope = scope.context.get("_company_profile_scope")
+            if profile_scope and (proposals := output.get("company_profile_proposals")):
+                with self.database.session() as session:
+                    profile = persist_company_profile_revisions(
+                        MarketDataRepository(session), proposals=proposals, scope=profile_scope,
+                        authorized_basic_snapshot_ids={profile_scope["target"]["snapshot_id"]},
+                        registry=self.registry, job_id=self.job_id, deadline_at=self.deadline_at,
+                        cancellation=self.cancellation, write_fence=self.write_fence,
+                    )
+                self.record_changes(profile, accepted)
+            self.persist_progress()
+        return accepted
+
+    def check_dependencies(
+        self, scope: _ResearchInputs, accepted: list[_Revision],
+    ) -> dict[str, object] | None:
+        # Only this scope's fixed inputs and accepted revisions are authoritative.
+        rebuild = None
+        with self.database.session() as session:
+            repo = MarketDataRepository(session)
+            selected = {key: repo.require_snapshot(row["snapshot_id"]) for key, row in scope.rows.items()}
+            for change in accepted:
+                selected[change["dimension"]] = repo.require_snapshot(change["snapshot_id"])
+            dependencies = check_company_profile_dependencies(selected)
+            if dependencies["status"] != "not_required":
+                basic = selected["0_basic"]
+                marker = basic.query_manifest_json.get("company_profile_revision")
+                rebuild = {
+                    "symbol": scope.day.symbol, "as_of_date": scope.day.as_of.isoformat(),
+                    "status": "completed" if dependencies["can_freeze"] else "missing_dependency",
+                    "reason": "company_profile_dependencies_bound" if dependencies["can_freeze"]
+                              else "company_profile_dependencies_require_rebuild",
+                    "dependency_fingerprint": dependencies["dependency_fingerprint"],
+                    "basic_snapshot_id": basic.id,
+                    "required": deepcopy(marker.get("rebuild_required", {})) if isinstance(marker, dict) else {},
+                    "pending_dimensions": dependencies["pending_dimensions"],
+                    "issues": dependencies["issues"],
+                }
+                self.report["company_profile_rebuilds"].append(rebuild)
+            if accepted and dependencies["can_freeze"]:
+                for change in accepted:
+                    revision = selected[change["dimension"]]
+                    scope.rows[change["dimension"]] = build_native_input_row(
+                        revision, evidence=repo.list_snapshot_evidence(revision.id), cutoff_at=scope.cutoff,
+                    )
+        return rebuild
+
+    def recompute(
+        self, scope: _ResearchInputs, rebuild: dict[str, object] | None,
+        build_uzi_raw: Callable[[list[dict[str, object]], str], dict[str, object]],
+    ) -> None:
+        if rebuild and rebuild["status"] != "completed":
+            # Do not score the revised identity against unreconstructed industry or peer data.
+            self.report["recomputations"].append(deepcopy(rebuild))
+            return
+        try:
+            raw = build_uzi_raw(cast(list[dict[str, object]], list(scope.rows.values())), scope.day.symbol)
+            recomputed = recompute_native_facts(
+                raw, profile=self.profile, deadline_at=self.deadline_at, cancellation=self.cancellation,
+                native_recompute=self.native_recompute,
+            )
+            self.report["recomputations"].append({
+                "symbol": scope.day.symbol, "as_of_date": scope.day.as_of.isoformat(),
+                "snapshot_inputs": _snapshot_inputs(scope.rows),
+                **{key: value for key, value in recomputed.items() if key != "result"},
+            })
+        except Exception as exc:  # noqa: BLE001 - native recompute failure is not a model-output repair
+            record_runtime_failure("research.recompute", exc)
+            self.report["recomputations"].append({
+                "symbol": scope.day.symbol, "status": "failed",
+                "failure": {
+                    "stage": "research_native_recompute", "kind": "pipeline_failure",
+                    "error_type": type(exc).__name__,
+                },
+            })
+
+
+def run_research_enrichment(
+    database: StrategyDatabase, *, job_id: str, registry: DimensionRegistry, provider: object,
+    deadline_at: float | None, cancellation: Cancellation | None = None, profile: str = "medium",
+    native_recompute: _Recompute | None = None,
+    progress_callback: Callable[[_EnrichmentReport], None] | None = None,
+    write_fence: Callable[[Session], bool] | None = None, task_ids: Iterable[str] | None = None,
+) -> _EnrichmentReport:
+    """Process a fixed day at a time under the original job deadline and lease.
+
+    None selects the full job. An explicit empty task selection grants no authority.
+    Research groups run in parallel. Their owner persists each group in completion order.
     """
     build_uzi_raw = finance.native_methods.build_uzi_raw
     if write_fence is not None:
         cancellation = _LocalCancellation(cancellation)
-    result = {"version": ENRICHMENT_VERSION, "status": "running", "groups": [], "revisions": [], "rejected": [], "recomputations": [], "company_profile_rebuilds": [], "report_delivery_assessed": False}
-
-    def persist_progress():
-        if progress_callback is not None:
-            # The owning worker applies its lease fence and state merge. Do
-            # not independently overwrite its progress or a newer generation.
-            progress_callback(deepcopy(result))
-            return
-        with database.session() as session:
-            job = session.get(MarketDataCollectionJob, job_id)
-            if job is None:
-                raise ValueError("collection job not found")
-            job.checkpoint_json = {**dict(job.checkpoint_json or {}), "research_enrichment": deepcopy(result)}
-            progress = CollectionJobProgress.from_db(job.progress_json)
-            progress.research_enrichment = deepcopy(result)
-            job.progress_json = progress.to_db()
-
+    result: _EnrichmentReport = {
+        "version": ENRICHMENT_VERSION, "status": "running", "groups": [], "revisions": [],
+        "rejected": [], "recomputations": [], "company_profile_rebuilds": [],
+        "report_delivery_assessed": False,
+    }
+    run = _ResearchRun(
+        database, job_id, registry, provider, deadline_at, cancellation, profile,
+        native_recompute, progress_callback, write_fence, result,
+    )
     with database.session() as session:
-        job = session.get(MarketDataCollectionJob, job_id)
-        if job is None:
-            raise ValueError("collection job not found")
-        if job.origin != "manual":
-            return {**result, "status": "explicit_collection_required"}
-        if job.cancel_requested:
-            return {**result, "status": "cancelled"}
-        query = select(MarketDataCollectionTask).where(MarketDataCollectionTask.job_id == job_id)
-        if task_ids is not None:
-            try:
-                if isinstance(task_ids, (str, bytes)):
-                    raise TypeError("invalid task IDs")
-                task_ids = frozenset(task_ids)
-                if any(not isinstance(key, str) or not key for key in task_ids):
-                    raise ValueError("invalid task IDs")
-            except (TypeError, ValueError):
-                return {**result, "status": "input_invalid", "rejected": [{"reason": "research_task_scope_invalid"}]}
-            if not task_ids:
-                return {**result, "status": "not_requested", "reason_code": "research_task_scope_empty"}
-            query = query.where(MarketDataCollectionTask.id.in_(task_ids))
-        tasks = list(session.scalars(query))
-        if task_ids is not None and {task.id for task in tasks} != task_ids:
-            return {**result, "status": "input_invalid", "rejected": [{"reason": "research_task_scope_invalid"}]}
-        scopes = defaultdict(set)
-        for task in tasks:
-            if task.dimension in FACT_FIELDS or task.dimension == "0_basic":
-                for offset in range((task.end_date - task.start_date).days + 1):
-                    scopes[(task.symbol, task.market, task.exchange_timezone, task.start_date + timedelta(days=offset))].add(task.dimension)
-    for (symbol, market, zone, as_of), requested in scopes.items():
+        scopes = _requested_research_days(session, job_id, task_ids, result)
+    if result["status"] != "running":
+        return result
+    for day, requested in scopes.items():
         if reason := _stop_reason(deadline_at, cancellation):
             result["status"] = reason
             break
         with database.session() as session:
-            repo = MarketDataRepository(session)
-            coverage = SnapshotResolver(repo, registry=registry).coverage(symbol, market, as_of, exchange_timezone=zone)
-            snapshots = {row.dimension: repo.require_snapshot(row.snapshot_id) for row in coverage.dimensions if row.snapshot_id}
-            cutoff = cutoff_at_for_date(as_of, zone)
-            evidence_by_snapshot = {row.id: repo.list_snapshot_evidence(row.id) for row in snapshots.values()}
-            inputs = {}
-            # A one-dimension retry still answers the native paired research
-            # questions. Read the partner's existing PIT-safe evidence only;
-            # selected_ids below remains the sole revision authority.
-            research_requested = requested | ({"7_industry"} if "0_basic" in requested else set())
-            research_dimensions = {key for _, keys in QUALITATIVE_GROUPS if research_requested.intersection(keys) for key in keys}
-            for dimension in sorted(research_dimensions):
-                snapshot = snapshots.get(dimension)
-                if snapshot is None:
-                    continue
-                try:
-                    documents = _research_documents(snapshot, evidence_by_snapshot[snapshot.id], cutoff)
-                except ResearchTextError as exc:
-                    inputs[dimension] = {"snapshot_id": snapshot.id, "snapshot_hash": snapshot.content_hash,
-                                         "documents": [], "allowed_urls": [],
-                                         "input_error": {"reason": exc.code}}
-                    continue
-                inputs[dimension] = {
-                    "snapshot_id": snapshot.id, "snapshot_hash": snapshot.content_hash,
-                    "symbol": snapshot.symbol,
-                    "revision_allowed": dimension in requested,
-                    "raw": deepcopy(snapshot.payload_json.get("raw") or {}),
-                    "as_of_date": as_of.isoformat(),
-                    "allowed_urls": list(dict.fromkeys(row["url"] for row in documents)),
-                    "documents": documents,
-                }
-            selected_ids = {row.id for row in snapshots.values() if row.dimension in requested and row.dimension in FACT_FIELDS}
-            if "0_basic" in requested:
-                basic = snapshots.get("0_basic")
-                try:
-                    if basic is None:
-                        raise CompanyProfileRefusal("profile_basic_snapshot_missing")
-                    inputs["_company_profile_scope"] = build_company_profile_scope(
-                        repo, basic_snapshot=basic, cutoff_at=cutoff,
-                        source_snapshots=[snapshots[key] for key in ("7_industry", "15_events") if key in snapshots],
-                    )
-                except (CompanyProfileRefusal, ResearchTextError) as exc:
-                    inputs["_company_profile_error"] = {"dimension": "0_basic", "reason": getattr(exc, "reason", None) or exc.code}
-            prepared_rows = {dimension: build_native_input_row(snapshot, evidence=evidence_by_snapshot[snapshot.id], cutoff_at=cutoff) for dimension, snapshot in snapshots.items()}
-            # Coverage has already enforced the same symbol/day and PIT
-            # visibility. Reuse those native projections as read-only model
-            # context, without admitting their URLs or snapshots for editing.
-            inputs["_read_only_context"] = {
-                "symbol": symbol, "market": market,
-                "as_of_date": as_of.isoformat(), "exchange_timezone": zone,
-                "cutoff_at": cutoff.isoformat(),
-                "requested_dimensions": sorted(requested),
-                "snapshot_inputs": [
-                    {"dimension": key, "snapshot_id": row["snapshot_id"],
-                     "content_hash": row["content_hash"]}
-                    for key, row in sorted(prepared_rows.items())
-                ],
-                "dimensions": {
-                    key: deepcopy(row["facts"]["_uzi_raw_result"])
-                    for key, row in sorted(prepared_rows.items())
-                },
-            }
-        accepted_for_scope = []
-        profile_rebuild = None
-        for label, output in _scope_group_results(
-            provider, requested=research_requested, inputs=inputs, deadline_at=deadline_at,
-            cancellation=cancellation, profile=profile,
-        ):
-            result["groups"].append({"symbol": symbol, "as_of_date": as_of.isoformat(), "group": label, **output})
-            result["rejected"].extend(
-                {"symbol": symbol, "as_of_date": as_of.isoformat(), "group": label, **row}
-                for row in output.get("proposal_rejections", [])
-            )
-            with database.session() as session:
-                applied = persist_fact_revisions(MarketDataRepository(session), proposals=output["proposals"], registry=registry, job_id=job_id, allowed_snapshot_ids=selected_ids, deadline_at=deadline_at, cancellation=cancellation, write_fence=write_fence)
-            accepted_for_scope.extend(applied["revisions"])
-            result["revisions"].extend([{k: v for k, v in row.items() if k != "native_projection"} for row in applied["revisions"]])
-            result["rejected"].extend(applied["rejected"])
-            if (profile_scope := inputs.get("_company_profile_scope")) and (proposals := output.get("company_profile_proposals")):
-                with database.session() as session:
-                    applied_profile = persist_company_profile_revisions(
-                        MarketDataRepository(session), proposals=proposals, scope=profile_scope,
-                        authorized_basic_snapshot_ids={profile_scope["target"]["snapshot_id"]},
-                        registry=registry, job_id=job_id, deadline_at=deadline_at,
-                        cancellation=cancellation, write_fence=write_fence,
-                    )
-                accepted_for_scope.extend(applied_profile["revisions"])
-                result["revisions"].extend([{key: value for key, value in row.items() if key != "native_projection"}
-                                            for row in applied_profile["revisions"]])
-                result["rejected"].extend(applied_profile["rejected"])
-            persist_progress()
+            scope = _ResearchInputs.from_db(MarketDataRepository(session), registry, day, requested)
+        accepted = run.apply_groups(scope)
         if reason := _stop_reason(deadline_at, cancellation):
             result["status"] = reason
             break
-        with database.session() as session:
-            repo = MarketDataRepository(session)
-            # Inspect this request's fixed inputs plus its accepted revisions,
-            # not whatever another job may now expose as the latest version.
-            selected = {key: repo.require_snapshot(row["snapshot_id"])
-                        for key, row in prepared_rows.items()}
-            for row in accepted_for_scope:
-                selected[row["dimension"]] = repo.require_snapshot(row["snapshot_id"])
-            dependency_check = check_company_profile_dependencies(selected)
-            if dependency_check["status"] != "not_required":
-                basic = selected["0_basic"]
-                profile_marker = basic.query_manifest_json.get("company_profile_revision")
-                profile_rebuild = {
-                    "symbol": symbol, "as_of_date": as_of.isoformat(),
-                    "status": "completed" if dependency_check["can_freeze"] else "missing_dependency",
-                    "reason": "company_profile_dependencies_bound" if dependency_check["can_freeze"]
-                              else "company_profile_dependencies_require_rebuild",
-                    "dependency_fingerprint": dependency_check["dependency_fingerprint"],
-                    "basic_snapshot_id": basic.id,
-                    "required": deepcopy(profile_marker.get("rebuild_required", {})) if isinstance(profile_marker, dict) else {},
-                    "pending_dimensions": dependency_check["pending_dimensions"],
-                    "issues": dependency_check["issues"],
-                }
-                result["company_profile_rebuilds"].append(profile_rebuild)
-            if accepted_for_scope and dependency_check["can_freeze"]:
-                for row in accepted_for_scope:
-                    revision = selected[row["dimension"]]
-                    prepared_rows[row["dimension"]] = build_native_input_row(
-                        revision, evidence=repo.list_snapshot_evidence(revision.id), cutoff_at=cutoff,
-                    )
-        if accepted_for_scope:
-            if profile_rebuild and profile_rebuild["status"] != "completed":
-                # Task 1.5–3 recomputation does not rebuild raw industry/peer
-                # inputs. Never score a revised identity with those old facts.
-                result["recomputations"].append(deepcopy(profile_rebuild))
-                continue
-            try:
-                recomputed = recompute_native_facts(build_uzi_raw(list(prepared_rows.values()), symbol), profile=profile, deadline_at=deadline_at, cancellation=cancellation, native_recompute=native_recompute)
-                # Do not copy raw documents/large native graphs into job logs.
-                result["recomputations"].append({"symbol": symbol, "as_of_date": as_of.isoformat(), "snapshot_inputs": [{"dimension": key, "snapshot_id": row["snapshot_id"], "content_hash": row["content_hash"]} for key, row in sorted(prepared_rows.items())], **{key: value for key, value in recomputed.items() if key != "result"}})
-            except Exception as exc:  # noqa: BLE001 - native recompute failure is not a model-output repair
-                record_runtime_failure("research.recompute", exc)
-                result["recomputations"].append({"symbol": symbol, "status": "failed", "failure": {
-                    "stage": "research_native_recompute", "kind": "pipeline_failure",
-                    "error_type": type(exc).__name__,
-                }})
+        rebuild = run.check_dependencies(scope, accepted)
+        if accepted:
+            run.recompute(scope, rebuild, build_uzi_raw)
     if result["status"] == "running":
-        failures = result["rejected"] or any(row["status"] != "completed" for row in [*result["groups"], *result["recomputations"], *result["company_profile_rebuilds"]])
+        failures = result["rejected"] or any(
+            row["status"] != "completed"
+            for row in [*result["groups"], *result["recomputations"], *result["company_profile_rebuilds"]]
+        )
         result["status"] = "partial" if failures else "completed"
-    persist_progress()
+    run.persist_progress()
     return result
