@@ -1,21 +1,26 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
-from contextvars import ContextVar
-from functools import wraps
 import hashlib
 import json
 import os
 import sys
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from functools import wraps
 from pathlib import Path
 from threading import RLock
 from time import monotonic
-from typing import Any, Iterator
+from typing import TYPE_CHECKING, Any, Protocol
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
 from research_system.common.failures import record_runtime_failure
 from research_system.runtime.storage.jsonl import append_jsonl
+
+if TYPE_CHECKING:
+    from research_system.contracts.native_fields import FieldRegistry
 
 
 _LOCK_GUARD = RLock()
@@ -346,16 +351,558 @@ def safe_source_url(value: Any) -> str | None:
         return None
 
 
-def _native_field_contracts():
+def _native_field_contracts() -> tuple[FieldRegistry, tuple[str | None, ...], str]:
     """Share the pinned native declarations with ingestion validation."""
     from research_system.contracts.native_fields import native_field_contracts
 
     return native_field_contracts()
 
 
-def observe_data_fields(*, payload: dict, field_sources: dict, attributes: dict,
-                        evidence: list[dict] = (), required_fields=(),
-                        row_requirements=(), allowed_empty_fields=None) -> None:
+class _RowRequirement(Protocol):
+    @property
+    def path(self) -> str: ...
+
+    @property
+    def item_required_keys(self) -> tuple[str, ...]: ...
+
+
+_FieldClass = tuple[str, str, str, str, str]
+_SourceMeta = tuple[dict[str, object], str, str, str]
+
+
+class _SourceBindings:
+    def __init__(self, field_sources: Mapping[str, object], origin: object) -> None:
+        self.field_sources = field_sources
+        self.default_origin = origin
+        self.has_indexed_source = any(
+            any(part.isdigit() for part in str(key).split(".")) for key in field_sources
+        )
+        self.source_path_cache: dict[tuple[str, str], str | None] = {}
+        self.source_meta_cache: dict[str | None, _SourceMeta] = {}
+
+    def resolve(self, path: str, schema: str, canonical: str) -> str | None:
+        if not self.field_sources:
+            return None
+        if self.has_indexed_source:
+            return self.find_source((path, schema, canonical))
+        key = (schema, canonical)
+        if key not in self.source_path_cache:
+            self.source_path_cache[key] = self.find_source(key)
+        return self.source_path_cache[key]
+
+    def find_source(self, paths: tuple[str, ...]) -> str | None:
+        candidates = list(paths)
+        for depth in range(1, max(candidate.count(".") for candidate in paths) + 1):
+            candidates.extend(
+                candidate.rsplit(".", depth)[0] for candidate in paths if candidate.count(".") >= depth
+            )
+        return next(
+            (candidate for candidate in (*candidates, "$") if candidate in self.field_sources), None
+        )
+
+    def metadata(self, source_path: str | None) -> _SourceMeta:
+        cached = self.source_meta_cache.get(source_path)
+        if cached is not None:
+            return cached
+        declared = self.field_sources.get(source_path) if source_path is not None else None
+        origin = self.default_origin
+        source: dict[str, object] = {}
+        if isinstance(declared, str):
+            source["provider"] = declared
+            if source_path not in {None, "$"} and origin != "manual":
+                origin = "provider"
+        elif isinstance(declared, dict):
+            for key in ("provider", "origin", "evidence_ids", "source_snapshot_ids", "derived_at"):
+                if key in declared:
+                    source[key] = declared[key]
+            source["source_url"] = safe_source_url(declared.get("source_url") or declared.get("url"))
+            if declared.get("origin") in {"provider", "manual", "derived"}:
+                origin = declared["origin"]
+            elif declared.get("derived_at") or declared.get("source_snapshot_ids"):
+                origin = "derived"
+        origins: dict[object, str] = {"provider": "direct", "derived": "derived", "manual": "manual"}
+        origin_type = origins.get(origin, "unknown")
+        source_json = json.dumps(source, sort_keys=True, default=str)
+        source_fingerprint = hashlib.sha256((source_json + origin_type).encode()).hexdigest()
+        meta = (source, origin_type, source_json, source_fingerprint)
+        self.source_meta_cache[source_path] = meta
+        return meta
+
+
+@dataclass
+class _FieldRules:
+    payload: Mapping[str, object]
+    attributes: dict[str, object]
+    native_prefix: str
+    native_data: dict[str, object]
+    native_required: set[str]
+    native_optional: set[str]
+    host_required: set[str]
+    host_rows: set[str]
+    contract_roots: set[str]
+    disclosure: bool
+    sentinels: set[str | None]
+    reported_gaps: set[str] | None
+    native_allowed_empty: dict[str, str]
+    allowed_empty: Mapping[str, str]
+    unretained_empty: bool
+    row_requirements: Iterable[_RowRequirement]
+    root_matches_native_cache: dict[str, bool] = field(default_factory=dict)
+    classify_cache: dict[str, _FieldClass] = field(default_factory=dict)
+
+    def matches_native(self, key_name: str) -> bool:
+        cached = self.root_matches_native_cache.get(key_name)
+        if cached is None:
+            cached = (
+                key_name in self.native_data
+                and key_name in self.payload
+                and self.payload[key_name] == self.native_data[key_name]
+            )
+            self.root_matches_native_cache[key_name] = cached
+        return cached
+
+    def is_empty(self, value: object) -> bool:
+        if value is None:
+            return True
+        if isinstance(value, str):
+            stripped = value.strip()
+            return not stripped or stripped in self.sentinels
+        return isinstance(value, (list, tuple, set, dict)) and len(value) == 0
+
+    def layer(self, root: str, canonical: str, in_native: bool) -> str:
+        layer = "native" if in_native else "normalized"
+        if root == "_series_points":
+            layer = "series"
+        elif root in {"raw", "_uzi_raw_result", "_market_data_audit"} and not in_native:
+            layer = "raw"
+        elif self.native_prefix and root not in self.host_required and self.matches_native(root):
+            # Report transport can repeat the same native fact at its root.
+            layer = "raw"
+        if self.native_prefix and in_native:
+            native_root = canonical.split(".", 1)[0]
+            if (
+                native_root in self.host_required
+                and native_root not in self.native_required
+                and native_root not in self.native_optional
+                and self.matches_native(native_root)
+            ):
+                # Keep the declared ingestion view visible; this exact
+                # native-wrapper copy adds no independent contract fact.
+                layer = "raw"
+        return layer
+
+    def classify(self, schema: str) -> _FieldClass:
+        cached = self.classify_cache.get(schema)
+        if cached is not None:
+            return cached
+        root = schema.split(".", 1)[0]
+        in_native = not self.native_prefix or schema.startswith(self.native_prefix)
+        canonical = schema[len(self.native_prefix) :] if self.native_prefix and in_native else schema
+        layer = self.layer(root, canonical, in_native)
+        logical = canonical
+        for prefix in ("_uzi_raw_result.data.", "raw."):
+            if logical.startswith(prefix):
+                logical = logical[len(prefix) :]
+                break
+        if self.disclosure and root in {
+            "availability",
+            "reason_code",
+            "message",
+            "excluded_from_scoring",
+        }:
+            result = ("metadata", "metadata", "none", layer, canonical)
+        elif root in {
+            "data_gap",
+            "data_gaps",
+            "missing_fields",
+            "degrade_reason",
+            "_uzi_execution",
+            "_uzi_symbol_route_failed",
+        }:
+            result = ("diagnostic", "diagnostic", "none", layer, canonical)
+        elif schema.startswith("_uzi_raw_result.") and not schema.startswith("_uzi_raw_result.data."):
+            member = schema.split(".")[1]
+            role = (
+                "diagnostic"
+                if member in {"error", "errors", "_timeout", "fallback", "_pipeline", "data_gaps"}
+                else "metadata"
+            )
+            result = (role, role, "none", "raw", canonical)
+        elif logical.startswith("price_evidence.") and logical.split(".")[1] in {
+            "error_reason",
+            "errors",
+            "retryable",
+            "status",
+        }:
+            result = ("diagnostic", "diagnostic", "none", layer, canonical)
+        elif (
+            logical == "history.adjust"
+            or (root.startswith("_uzi_") and root != "_uzi_raw_result")
+            or root in {"availability", "quality_status"}
+        ):
+            result = ("metadata", "metadata", "none", layer, canonical)
+        elif in_native and canonical in self.native_required:
+            result = ("data", "required", "native_uzi", layer, canonical)
+        elif in_native and canonical in self.native_optional:
+            result = ("data", "optional", "native_uzi", layer, canonical)
+        elif schema in self.host_required or schema in self.host_rows:
+            result = ("data", "required", "ingestion", layer, canonical)
+        else:
+            result = ("data", "unknown", "none", layer, canonical)
+        self.classify_cache[schema] = result
+        return result
+
+
+def _set_empty_policy(
+    attributes: dict[str, object], dimension: str | None, native_data: dict[str, object]
+) -> None:
+    if dimension == "16_lhb":
+        attributes["empty_value_policy"] = "lhb_query_proof_v1"
+    elif dimension == "15_events" and isinstance(native_data.get("events_query_coverage"), dict):
+        attributes["empty_value_policy"] = "events_query_proof_v1"
+    elif dimension == "11_governance" and isinstance(native_data.get("insider_trades_coverage"), dict):
+        attributes["empty_value_policy"] = "governance_insider_proof_v1"
+
+
+def _parse_gap_report(payload: Mapping[str, object], attributes: dict[str, object]) -> list[str] | None:
+    envelope = payload.get("_uzi_raw_result")
+    pipeline = envelope.get("_pipeline") if isinstance(envelope, dict) else None
+    pipeline = pipeline if isinstance(pipeline, dict) else {}
+    reported_gaps = pipeline.get("data_gaps")
+    gaps = reported_gaps if isinstance(reported_gaps, list) else None
+    attributes.update(
+        native_gap_basis="contract_presence_projection",
+        native_reported_quality=pipeline.get("quality"),
+        native_reported_gaps_available=gaps is not None,
+    )
+    return gaps
+
+
+def _read_field_contracts() -> tuple[FieldRegistry, tuple[str | None, ...], str]:
+    try:
+        contracts, sentinels, native_version = _native_field_contracts()
+    except (
+        ImportError,
+        OSError,
+        SyntaxError,
+        StopIteration,
+        AttributeError,
+        TypeError,
+        ValueError,
+    ) as exc:
+        record_runtime_failure("telemetry.field_contract", exc)
+        # Registries without the optional native declarations still have their own field rules.
+        contracts, sentinels, native_version = {}, (None, ""), "unavailable"
+    return contracts, sentinels, native_version
+
+
+def _parse_field_rules(
+    payload: Mapping[str, object],
+    context: Mapping[str, object],
+    required_fields: Iterable[str],
+    row_requirements: Iterable[_RowRequirement],
+    allowed_empty_fields: Mapping[str, str] | None,
+) -> _FieldRules:
+    contracts, sentinels, native_version = _read_field_contracts()
+    supplied = context.get("dimension")
+    native_dimension = supplied in contracts
+    dimension = supplied if isinstance(supplied, str) else None
+    spec = (
+        contracts[dimension]
+        if not context.get("series_key") and dimension is not None and native_dimension
+        else {}
+    )
+    native_required = set(spec.get("required", ()))
+    native_optional = set(spec.get("optional", ()))
+    attributes = {
+        **context,
+        "field_contract_version": "3",
+        "native_contract_version": native_version,
+        "field_observation_id": uuid4().hex,
+    }
+    disclosure = attributes.get("record_kind") == "gap_disclosure" or (
+        payload.get("availability") == "historically_unavailable"
+        and payload.get("excluded_from_scoring") is True
+    )
+    reported_gaps = _parse_gap_report(payload, attributes)
+    from research_system.contracts.native_fields import (
+        EVIDENCE_INSUFFICIENT,
+        native_allowed_empty_fields,
+        native_contract_data,
+    )
+
+    native_prefix, native_data = native_contract_data(payload)
+    native_allowed_empty = (
+        native_allowed_empty_fields(dimension, payload) if dimension is not None else {}
+    )
+    _set_empty_policy(attributes, dimension, native_data)
+    # Strict verified-empty snapshots may have no retained native bytes.
+    # A collection outcome alone cannot reconstruct absent native fields.
+    unretained_empty = attributes.get("availability") == "verified_empty" and not payload
+    # Neither normalized aliases nor extra row/count contracts can promote
+    # a native optional/undeclared field to required, including old snapshots
+    # re-observed under the current instrumentation version.
+    host_required = set(required_fields) if not native_dimension and not unretained_empty else set()
+    if native_dimension:
+        row_requirements = ()
+    if unretained_empty:
+        native_required, native_optional = set(), set()
+    host_rows = {f"{r.path}.*.{key}" for r in row_requirements for key in r.item_required_keys}
+    native_declared = native_required | native_optional
+    native_roots = {native_prefix + key for key in native_declared}
+    contract_roots = native_roots | host_required
+    reported_gaps_set = set(reported_gaps) if reported_gaps is not None else None
+    return _FieldRules(
+        payload=payload,
+        attributes=attributes,
+        native_prefix=native_prefix,
+        native_data=native_data,
+        native_required=native_required,
+        native_optional=native_optional,
+        host_required=host_required,
+        host_rows=host_rows,
+        contract_roots=contract_roots,
+        disclosure=disclosure,
+        sentinels={*sentinels, EVIDENCE_INSUFFICIENT},
+        reported_gaps=reported_gaps_set,
+        native_allowed_empty=native_allowed_empty,
+        allowed_empty=allowed_empty_fields or {},
+        unretained_empty=unretained_empty,
+        row_requirements=row_requirements,
+    )
+
+
+@dataclass
+class _FieldTotals:
+    attributes: dict[str, object]
+    source: dict[str, object]
+    value_count: int = 0
+    empty_count: int = 0
+    missing_count: int = 0
+    optional_missing_count: int = 0
+    native_gap_count: int = 0
+    allowed_empty_count: int = 0
+    unknown_empty_count: int = 0
+    states: set[str] = field(default_factory=set)
+    statuses: set[str] = field(default_factory=set)
+    reasons: set[str] = field(default_factory=set)
+
+    def count(self, role: str, requirement: str, basis: str, state: str, reason: str | None) -> None:
+        self.value_count += 1
+        self.states.add(state)
+        empty = state != "present"
+        if empty:
+            self.empty_count += 1
+            if reason:
+                self.allowed_empty_count += 1
+                self.reasons.add(reason)
+                self.statuses.add("allowed_empty")
+                return
+            if basis == "native_uzi":
+                self.native_gap_count += 1
+            if requirement == "required":
+                self.missing_count += 1
+                self.statuses.add("required_gap")
+                return
+            if requirement == "optional":
+                self.optional_missing_count += 1
+                self.statuses.add("optional_gap")
+                return
+            if requirement == "unknown":
+                self.unknown_empty_count += 1
+                self.statuses.add("unknown_empty")
+                return
+        self.statuses.add(role if role in {"diagnostic", "metadata"} else "present")
+
+    def emit(self, context: dict[str, object]) -> None:
+        priority = (
+            "required_gap",
+            "optional_gap",
+            "unknown_empty",
+            "allowed_empty",
+            "diagnostic",
+            "metadata",
+            "present",
+        )
+        telemetry_event(
+            "data.field",
+            attributes={
+                **context,
+                **self.attributes,
+                "value_count": self.value_count,
+                "empty_count": self.empty_count,
+                "missing_count": self.missing_count,
+                "optional_missing_count": self.optional_missing_count,
+                "native_gap_count": self.native_gap_count,
+                "allowed_empty_count": self.allowed_empty_count,
+                "unknown_empty_count": self.unknown_empty_count,
+                "data_missing": bool(self.missing_count),
+                "field_state": next(iter(self.states)) if len(self.states) == 1 else "mixed",
+                "field_status": next(status for status in priority if status in self.statuses),
+                "empty_allowed": bool(self.allowed_empty_count),
+                "empty_reason": ",".join(sorted(self.reasons)),
+            },
+            body={"source": self.source},
+        )
+
+
+class _FieldObservation:
+    def __init__(self, rules: _FieldRules, field_sources: Mapping[str, object]) -> None:
+        self.rules = rules
+        self.sources = _SourceBindings(field_sources, rules.attributes.get("origin", "unknown"))
+        self.records: dict[tuple[str, str, str], _FieldTotals] = {}
+        self.observed_paths: set[str] = set()
+        self.track_observed_paths = bool(rules.row_requirements)
+
+    def add(self, path: str, schema: str, value: object, absent: bool) -> None:
+        if self.track_observed_paths:
+            self.observed_paths.add(path)
+        role, requirement, basis, layer, canonical = self.rules.classify(schema)
+        source_path = self.sources.resolve(path, schema, canonical)
+        source, origin_type, source_json, source_fingerprint = self.sources.metadata(source_path)
+        state = "absent" if absent else "empty" if self.rules.is_empty(value) else "present"
+        reason = None
+        if not absent:
+            # A host waiver cannot override a native requirement.
+            reason = (
+                self.rules.native_allowed_empty.get(canonical)
+                if basis == "native_uzi"
+                else self.rules.allowed_empty.get(schema)
+            )
+            if role == "metadata" and schema.endswith("history.adjust") and value == "":
+                reason = "unadjusted_price_configuration"
+
+        key = (schema, source_json, origin_type)
+        row = self.records.get(key)
+        if row is None:
+            reported_gaps_set = self.rules.reported_gaps
+            columns = {
+                "field_path": schema,
+                "canonical_field_path": canonical,
+                "field_role": role,
+                "field_requirement": requirement,
+                "contract_basis": basis,
+                "field_layer": layer,
+                "native_reported_gap": (canonical in reported_gaps_set)
+                if reported_gaps_set is not None and basis == "native_uzi"
+                else None,
+                "origin_type": origin_type,
+                "source_fingerprint": source_fingerprint,
+                "source_scope": "field"
+                if source_path not in {None, "$"}
+                else "snapshot"
+                if source_path
+                else "unknown",
+                "source_binding": source_path,
+                "provider": source.get("provider"),
+                "origin_scope": "unknown"
+                if origin_type == "unknown"
+                else "field"
+                if source_path not in {None, "$"}
+                else "snapshot",
+            }
+            row = _FieldTotals(columns, source)
+            self.records[key] = row
+        row.count(role, requirement, basis, state, reason)
+
+    def walk(self, value: object, path: str, schema: str) -> None:
+        if schema in self.rules.contract_roots and isinstance(value, (dict, list)) and value:
+            # Native validation examines the container, not each child.
+            self.add(path, schema, value, absent=False)
+        if isinstance(value, dict) and value:
+            for key, child in value.items():
+                self.walk(child, f"{path}.{key}".lstrip("."), f"{schema}.{key}".lstrip("."))
+        elif isinstance(value, list) and value:
+            for index, child in enumerate(value):
+                self.walk(child, f"{path}.{index}", f"{schema}.*")
+            # Heterogeneous rows are valid. Only declared required row keys
+            # below produce absent observations; never union all row keys.
+        else:
+            self.add(path or "$", schema or "$", value, absent=False)
+
+    def lookup(self, path: str) -> tuple[bool, object]:
+        value: object = self.rules.payload
+        for segment in path.split("."):
+            if not isinstance(value, dict) or segment not in value:
+                return False, None
+            value = value[segment]
+        return True, value
+
+    def collect(self) -> None:
+        if not self.rules.unretained_empty:
+            self.walk(self.rules.payload, "", "")
+        for path in sorted(self.rules.contract_roots):
+            exists, _ = self.lookup(path)
+            if not exists:
+                self.add(path, path, None, absent=True)
+        for requirement in self.rules.row_requirements:
+            exists, rows = self.lookup(requirement.path)
+            if exists and isinstance(rows, list):
+                for index, row in enumerate(rows):
+                    if isinstance(row, dict):
+                        for key in requirement.item_required_keys:
+                            path = f"{requirement.path}.{index}.{key}"
+                            if key not in row and path not in self.observed_paths:
+                                self.add(path, f"{requirement.path}.*.{key}", None, absent=True)
+
+    def emit(self, evidence: Iterable[Mapping[str, object]]) -> None:
+        attributes = self.rules.attributes
+        records = self.records
+        for record in records.values():
+            record.emit(attributes)
+        counts = {
+            "missing_field_count": sum(bool(r.missing_count) for r in records.values()),
+            "optional_missing_field_count": sum(
+                bool(r.optional_missing_count) for r in records.values()
+            ),
+            "native_gap_field_count": sum(bool(r.native_gap_count) for r in records.values()),
+            "unknown_empty_field_count": sum(bool(r.unknown_empty_count) for r in records.values()),
+            "allowed_empty_field_count": sum(bool(r.allowed_empty_count) for r in records.values()),
+        }
+        aggregate = _USAGE.get()
+        if attributes.get("usage") == "report_input" and aggregate is not None:
+            with aggregate["lock"]:
+                aggregate["missing_input_field_count"] += counts["missing_field_count"]
+                for key in (
+                    "optional_missing_field_count",
+                    "native_gap_field_count",
+                    "unknown_empty_field_count",
+                ):
+                    aggregate[key] = aggregate.get(key, 0) + counts[key]
+        for proof in evidence:
+            telemetry_event(
+                "data.source",
+                attributes={
+                    **attributes,
+                    "evidence_id": proof.get("id") or proof.get("evidence_id"),
+                    "provider": proof.get("provider"),
+                    "source_url": safe_source_url(proof.get("source_url") or proof.get("url")),
+                    "source_kind": proof.get("source_kind"),
+                    "evidence_hash": proof.get("content_hash"),
+                },
+            )
+        telemetry_event(
+            "data.snapshot",
+            attributes={
+                **attributes,
+                **counts,
+                "field_count": len(records),
+                "data_missing": str(attributes.get("availability", "")).lower() == "data_gap"
+                or counts["missing_field_count"] > 0,
+            },
+        )
+
+
+def observe_data_fields(
+    *,
+    payload: dict[str, object],
+    field_sources: Mapping[str, object],
+    attributes: Mapping[str, object],
+    evidence: Iterable[Mapping[str, object]] = (),
+    required_fields: Iterable[str] = (),
+    row_requirements: Iterable[_RowRequirement] = (),
+    allowed_empty_fields: Mapping[str, str] | None = None,
+) -> None:
     """Project UZI field gaps exclusively from the pinned native declarations.
 
     UZI validates declared top-level fields only; optional gaps still affect its
@@ -366,308 +913,12 @@ def observe_data_fields(*, payload: dict, field_sources: dict, attributes: dict,
     if not telemetry_enabled():
         return
     try:
-        try:
-            contracts, sentinels, native_version = _native_field_contracts()
-        except (ImportError, OSError, SyntaxError, StopIteration, AttributeError, TypeError, ValueError) as exc:
-            record_runtime_failure("telemetry.field_contract", exc)
-            # Registries without the optional native declarations still have their own field rules.
-            contracts, sentinels, native_version = {}, (None, ""), "unavailable"
-        native_dimension = attributes.get("dimension") in contracts
-        spec = {} if attributes.get("series_key") else contracts.get(attributes.get("dimension"), {})
-        native_required = set(spec.get("required", ()))
-        native_optional = set(spec.get("optional", ()))
-        allowed_empty_fields = allowed_empty_fields or {}
-        attributes = {**attributes, "field_contract_version": "3", "native_contract_version": native_version,
-                      "field_observation_id": uuid4().hex}
-        records: dict[tuple, dict] = {}
-        observed_paths: set[str] = set()
-        disclosure = attributes.get("record_kind") == "gap_disclosure" or (
-            payload.get("availability") == "historically_unavailable" and payload.get("excluded_from_scoring") is True)
-        envelope = payload.get("_uzi_raw_result")
-        pipeline = envelope.get("_pipeline") if isinstance(envelope, dict) else None
-        pipeline = pipeline if isinstance(pipeline, dict) else {}
-        reported_gaps = pipeline.get("data_gaps")
-        attributes.update(native_gap_basis="contract_presence_projection",
-                          native_reported_quality=pipeline.get("quality"),
-                          native_reported_gaps_available=isinstance(reported_gaps, list))
-        from research_system.contracts.native_fields import (
-            EVIDENCE_INSUFFICIENT,
-            native_allowed_empty_fields,
-            native_contract_data,
+        rules = _parse_field_rules(
+            payload, attributes, required_fields, row_requirements, allowed_empty_fields
         )
-
-        native_prefix, native_data = native_contract_data(payload)
-        native_allowed_empty = native_allowed_empty_fields(attributes.get("dimension"), payload)
-        if attributes.get("dimension") == "16_lhb":
-            attributes["empty_value_policy"] = "lhb_query_proof_v1"
-        elif attributes.get("dimension") == "15_events" and isinstance(native_data.get("events_query_coverage"), dict):
-            attributes["empty_value_policy"] = "events_query_proof_v1"
-        elif attributes.get("dimension") == "11_governance" and isinstance(native_data.get("insider_trades_coverage"), dict):
-            attributes["empty_value_policy"] = "governance_insider_proof_v1"
-        # Strict verified-empty snapshots may have no retained native bytes.
-        # A collection outcome alone cannot reconstruct absent native fields.
-        unretained_empty = attributes.get("availability") == "verified_empty" and not payload
-        # Neither normalized aliases nor extra row/count contracts can promote
-        # a native optional/undeclared field to required, including old snapshots
-        # re-observed under the current instrumentation version.
-        host_required = set(required_fields) if not native_dimension and not unretained_empty else set()
-        if native_dimension:
-            row_requirements = ()
-        if unretained_empty:
-            native_required, native_optional = set(), set()
-        host_rows = {f"{r.path}.*.{key}" for r in row_requirements for key in r.item_required_keys}
-        native_declared = native_required | native_optional
-        native_roots = {native_prefix + key for key in native_declared}
-        contract_roots = native_roots | host_required
-        reported_gaps_set = set(reported_gaps) if isinstance(reported_gaps, list) else None
-        sentinels_set = set(sentinels)
-        track_observed_paths = bool(row_requirements)
-        has_indexed_field_source = any(
-            any(seg.isdigit() for seg in str(k).split("."))
-            for k in field_sources
-        )
-        default_origin = attributes.get("origin", "unknown")
-        root_matches_native_cache: dict[str, bool] = {}
-        classify_cache: dict[str, tuple[str, str, str, str, str]] = {}
-        source_path_cache: dict[tuple[str, str], str | None] = {}
-        source_meta_cache: dict[str | None, tuple[dict[str, Any], str, str, str]] = {}
-
-        def _root_matches_native(key_name: str) -> bool:
-            cached = root_matches_native_cache.get(key_name)
-            if cached is None:
-                cached = (
-                    key_name in native_data
-                    and key_name in payload
-                    and payload[key_name] == native_data[key_name]
-                )
-                root_matches_native_cache[key_name] = cached
-            return cached
-
-        def empty_value(value):
-            if value is None:
-                return True
-            if isinstance(value, str):
-                stripped = value.strip()
-                return not stripped or stripped == EVIDENCE_INSUFFICIENT or stripped in sentinels_set
-            return isinstance(value, (list, tuple, set, dict)) and len(value) == 0
-
-        def classify(schema):
-            cached = classify_cache.get(schema)
-            if cached is not None:
-                return cached
-            root = schema.split(".", 1)[0]
-            in_native = not native_prefix or schema.startswith(native_prefix)
-            canonical = schema[len(native_prefix):] if native_prefix and in_native else schema
-            layer = "native" if in_native else "normalized"
-            if root == "_series_points":
-                layer = "series"
-            elif root in {"raw", "_uzi_raw_result", "_market_data_audit"} and not in_native:
-                layer = "raw"
-            elif native_prefix and root not in host_required and _root_matches_native(root):
-                # Report transport can repeat the same native fact at its root.
-                layer = "raw"
-            if native_prefix and in_native:
-                native_root = canonical.split(".", 1)[0]
-                if (native_root in host_required and native_root not in native_declared
-                        and _root_matches_native(native_root)):
-                    # Keep the declared ingestion view visible; this exact
-                    # native-wrapper copy adds no independent contract fact.
-                    layer = "raw"
-            logical = canonical
-            for prefix in ("_uzi_raw_result.data.", "raw."):
-                if logical.startswith(prefix):
-                    logical = logical[len(prefix):]
-                    break
-            if disclosure and root in {"availability", "reason_code", "message", "excluded_from_scoring"}:
-                result = ("metadata", "metadata", "none", layer, canonical)
-            elif root in {"data_gap", "data_gaps", "missing_fields", "degrade_reason", "_uzi_execution", "_uzi_symbol_route_failed"}:
-                result = ("diagnostic", "diagnostic", "none", layer, canonical)
-            elif schema.startswith("_uzi_raw_result.") and not schema.startswith("_uzi_raw_result.data."):
-                member = schema.split(".")[1]
-                role = "diagnostic" if member in {"error", "errors", "_timeout", "fallback", "_pipeline", "data_gaps"} else "metadata"
-                result = (role, role, "none", "raw", canonical)
-            elif logical.startswith("price_evidence.") and logical.split(".")[1] in {"error_reason", "errors", "retryable", "status"}:
-                result = ("diagnostic", "diagnostic", "none", layer, canonical)
-            elif logical == "history.adjust" or (root.startswith("_uzi_") and root != "_uzi_raw_result") or root in {"availability", "quality_status"}:
-                result = ("metadata", "metadata", "none", layer, canonical)
-            elif in_native and canonical in native_required:
-                result = ("data", "required", "native_uzi", layer, canonical)
-            elif in_native and canonical in native_optional:
-                result = ("data", "optional", "native_uzi", layer, canonical)
-            elif schema in host_required or schema in host_rows:
-                result = ("data", "required", "ingestion", layer, canonical)
-            else:
-                result = ("data", "unknown", "none", layer, canonical)
-            classify_cache[schema] = result
-            return result
-
-        def _resolve_source_path(path: str, schema: str, canonical: str) -> str | None:
-            if not field_sources:
-                return None
-            if not has_indexed_field_source:
-                cache_key = (schema, canonical)
-                if cache_key in source_path_cache:
-                    return source_path_cache[cache_key]
-                paths = (schema, canonical)
-                candidates = list(paths)
-                for depth in range(1, max(candidate.count(".") for candidate in paths) + 1):
-                    candidates.extend(candidate.rsplit(".", depth)[0] for candidate in paths if candidate.count(".") >= depth)
-                resolved = next((candidate for candidate in (*candidates, "$") if candidate in field_sources), None)
-                source_path_cache[cache_key] = resolved
-                return resolved
-            paths = (path, schema, canonical)
-            candidates = list(paths)
-            for depth in range(1, max(candidate.count(".") for candidate in paths) + 1):
-                candidates.extend(candidate.rsplit(".", depth)[0] for candidate in paths if candidate.count(".") >= depth)
-            return next((candidate for candidate in (*candidates, "$") if candidate in field_sources), None)
-
-        def _source_meta(source_path: str | None) -> tuple[dict[str, Any], str, str, str]:
-            cached = source_meta_cache.get(source_path)
-            if cached is not None:
-                return cached
-            declared = field_sources.get(source_path) if source_path is not None else None
-            origin = default_origin
-            source: dict[str, Any] = {}
-            if isinstance(declared, str):
-                source["provider"] = declared
-                if source_path not in {None, "$"} and origin != "manual":
-                    origin = "provider"
-            elif isinstance(declared, dict):
-                for key in ("provider", "origin", "evidence_ids", "source_snapshot_ids", "derived_at"):
-                    if key in declared:
-                        source[key] = declared[key]
-                source["source_url"] = safe_source_url(declared.get("source_url") or declared.get("url"))
-                if declared.get("origin") in {"provider", "manual", "derived"}:
-                    origin = declared["origin"]
-                elif declared.get("derived_at") or declared.get("source_snapshot_ids"):
-                    origin = "derived"
-            origin_type = {"provider": "direct", "derived": "derived", "manual": "manual"}.get(origin, "unknown")
-            source_json = json.dumps(source, sort_keys=True, default=str)
-            source_fingerprint = hashlib.sha256((source_json + origin_type).encode()).hexdigest()
-            meta = (source, origin_type, source_json, source_fingerprint)
-            source_meta_cache[source_path] = meta
-            return meta
-
-        def add(path, schema, value, absent=False):
-            if track_observed_paths:
-                observed_paths.add(path)
-            role, requirement, basis, layer, canonical = classify(schema)
-            source_path = _resolve_source_path(path, schema, canonical)
-            source, origin_type, source_json, source_fingerprint = _source_meta(source_path)
-            empty = absent or empty_value(value)
-            reason = (native_allowed_empty.get(canonical) if basis == "native_uzi" else allowed_empty_fields.get(schema)) if not absent else None
-            # Adapter configuration: empty adjust means unadjusted, not no data.
-            if role == "metadata" and schema.endswith("history.adjust") and value == "" and not absent:
-                reason = "unadjusted_price_configuration"
-            # Only the explicit proved LHB exception can waive native emptiness;
-            # arbitrary host hints cannot waive other declared native fields.
-            legal_empty = empty and bool(reason) and (basis != "native_uzi" or canonical in native_allowed_empty)
-            required_gap = empty and requirement == "required" and not legal_empty
-            optional_gap = empty and requirement == "optional" and not legal_empty
-            unknown_empty = empty and requirement == "unknown" and not legal_empty
-            native_gap = empty and basis == "native_uzi" and not legal_empty
-            state = "absent" if absent else "empty" if empty else "present"
-            status = ("required_gap" if required_gap else "optional_gap" if optional_gap else
-                      "allowed_empty" if legal_empty else "diagnostic" if role == "diagnostic" else
-                      "metadata" if role == "metadata" else "unknown_empty" if unknown_empty else "present")
-            key = (schema, source_json, origin_type)
-            row = records.get(key)
-            if row is None:
-                row = {"field_path": schema, "canonical_field_path": canonical,
-                    "field_role": role, "field_requirement": requirement, "contract_basis": basis, "field_layer": layer,
-                    "native_reported_gap": (canonical in reported_gaps_set) if reported_gaps_set is not None and basis == "native_uzi" else None,
-                    "origin_type": origin_type,
-                    "source_fingerprint": source_fingerprint,
-                    "source_scope": "field" if source_path not in {None, "$"} else "snapshot" if source_path else "unknown",
-                    "source_binding": source_path, "provider": source.get("provider"),
-                    "origin_scope": "unknown" if origin_type == "unknown" else "field" if source_path not in {None, "$"} else "snapshot",
-                    "source": source, "value_count": 0, "empty_count": 0, "missing_count": 0,
-                    "optional_missing_count": 0, "native_gap_count": 0, "allowed_empty_count": 0,
-                    "unknown_empty_count": 0, "states": set(), "statuses": set(), "empty_reasons": set()}
-                records[key] = row
-            row["value_count"] += 1
-            if empty:
-                row["empty_count"] += 1
-                if required_gap:
-                    row["missing_count"] += 1
-                if optional_gap:
-                    row["optional_missing_count"] += 1
-                if native_gap:
-                    row["native_gap_count"] += 1
-                if legal_empty:
-                    row["allowed_empty_count"] += 1
-                    row["empty_reasons"].add(reason)
-                if unknown_empty:
-                    row["unknown_empty_count"] += 1
-            row["states"].add(state)
-            row["statuses"].add(status)
-
-        def walk(value, path="", schema=""):
-            if schema in contract_roots and isinstance(value, (dict, list)) and value:
-                # Native validation examines the container, not each child.
-                add(path, schema, value)
-            if isinstance(value, dict) and value:
-                for key, child in value.items():
-                    walk(child, f"{path}.{key}".lstrip("."), f"{schema}.{key}".lstrip("."))
-            elif isinstance(value, list) and value:
-                for index, child in enumerate(value):
-                    walk(child, f"{path}.{index}", f"{schema}.*")
-                # Heterogeneous rows are valid. Only declared required row keys
-                # below produce absent observations; never union all row keys.
-            else:
-                add(path or "$", schema or "$", value)
-
-        def lookup(path):
-            value = payload
-            for segment in path.split("."):
-                if not isinstance(value, dict) or segment not in value:
-                    return False, None
-                value = value[segment]
-            return True, value
-
-        if not unretained_empty:
-            walk(payload)
-        for path in sorted(contract_roots):
-            exists, value = lookup(path)
-            if not exists:
-                add(path, path, None, absent=True)
-        for requirement in row_requirements:
-            exists, rows = lookup(requirement.path)
-            if exists and isinstance(rows, list):
-                for index, row in enumerate(rows):
-                    if isinstance(row, dict):
-                        for key in requirement.item_required_keys:
-                            path = f"{requirement.path}.{index}.{key}"
-                            if key not in row and path not in observed_paths:
-                                add(path, f"{requirement.path}.*.{key}", None, absent=True)
-        priority = ("required_gap", "optional_gap", "unknown_empty", "allowed_empty", "diagnostic", "metadata", "present")
-        for record in records.values():
-            states = record.pop("states")
-            statuses = record.pop("statuses")
-            reasons = record.pop("empty_reasons")
-            source = record.pop("source")
-            telemetry_event("data.field", attributes={**attributes, **record,
-                "data_missing": bool(record["missing_count"]), "field_state": next(iter(states)) if len(states) == 1 else "mixed",
-                "field_status": next(status for status in priority if status in statuses),
-                "empty_allowed": bool(record["allowed_empty_count"]), "empty_reason": ",".join(sorted(reasons))}, body={"source": source})
-        counts = {"missing_field_count": sum(bool(r["missing_count"]) for r in records.values()),
-                  "optional_missing_field_count": sum(bool(r["optional_missing_count"]) for r in records.values()),
-                  "native_gap_field_count": sum(bool(r["native_gap_count"]) for r in records.values()),
-                  "unknown_empty_field_count": sum(bool(r["unknown_empty_count"]) for r in records.values()),
-                  "allowed_empty_field_count": sum(bool(r["allowed_empty_count"]) for r in records.values())}
-        aggregate = _USAGE.get()
-        if attributes.get("usage") == "report_input" and aggregate is not None:
-            with aggregate["lock"]:
-                aggregate["missing_input_field_count"] += counts["missing_field_count"]
-                for key in ("optional_missing_field_count", "native_gap_field_count", "unknown_empty_field_count"):
-                    aggregate[key] = aggregate.get(key, 0) + counts[key]
-        for proof in evidence:
-            telemetry_event("data.source", attributes={**attributes,
-                "evidence_id": proof.get("id") or proof.get("evidence_id"),
-                "provider": proof.get("provider"), "source_url": safe_source_url(proof.get("source_url") or proof.get("url")),
-                "source_kind": proof.get("source_kind"), "evidence_hash": proof.get("content_hash")})
-        telemetry_event("data.snapshot", attributes={**attributes, **counts,
-            "field_count": len(records), "data_missing": str(attributes.get("availability", "")).lower() == "data_gap" or counts["missing_field_count"] > 0})
+        observation = _FieldObservation(rules, field_sources)
+        observation.collect()
+        observation.emit(evidence)
     except Exception as exc:  # noqa: BLE001 - Field observation is isolated from snapshot persistence.
         record_runtime_failure("telemetry.project_fields", exc)
 
