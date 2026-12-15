@@ -3,12 +3,14 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import logging
 import shutil
 import tempfile
+from collections.abc import Callable
 from contextlib import ExitStack
 from pathlib import Path
 from types import ModuleType, TracebackType
-from typing import Callable
+from typing import Any
 
 import yaml
 
@@ -48,7 +50,271 @@ def _move_active_pack(destination: Path, parent: Path, prefix: str, rollback: Ex
     return backup
 
 
-class DomainPackRegistry:
+def _parse_pack_yaml(path: Path) -> object:
+    return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+
+
+class _PackCatalog:
+    """Resolve versioned pack definitions, schemas and installed entry points."""
+
+    def __init__(self) -> None:
+        self._manifests: dict[str, DomainPackManifest] = {}
+        self._pack_paths: dict[str, Path] = {}
+        self._pack_digests: dict[str, str] = {}
+        self._versioned_manifests: dict[tuple[str, str], DomainPackManifest] = {}
+        self._versioned_paths: dict[tuple[str, str], Path] = {}
+        self._versioned_digests: dict[tuple[str, str], str] = {}
+        self._modules: dict[tuple[str, str, str], ModuleType] = {}
+        self._artifact_schemas: dict[tuple[str, str, str], dict[str, object]] = {}
+
+    def pack_digest(self, domain_id: str, *, version: str | None = None) -> str:
+        manifest = self.get(domain_id, version=version)
+        if version is None or manifest.version == self._manifests.get(domain_id, manifest).version:
+            try:
+                return self._pack_digests[domain_id]
+            except KeyError as exc:
+                raise KeyError(f"domain pack has no installed payload: {domain_id}") from exc
+        try:
+            return self._versioned_digests[(domain_id, manifest.version)]
+        except KeyError as exc:
+            raise KeyError(
+                f"domain pack has no installed payload: {domain_id}@{manifest.version}"
+            ) from exc
+
+    def get(self, domain_id: str, *, version: str | None = None) -> DomainPackManifest:
+        if version is None:
+            try:
+                return self._manifests[domain_id]
+            except KeyError as exc:
+                raise KeyError(f"unknown domain pack: {domain_id}") from exc
+        key = (domain_id, version)
+        try:
+            if (
+                self._manifests.get(domain_id, None) is not None
+                and self._manifests[domain_id].version == version
+            ):
+                return self._manifests[domain_id]
+            return self._versioned_manifests[key]
+        except KeyError as exc:
+            raise KeyError(f"unknown domain pack version: {domain_id}@{version}") from exc
+
+    def pack_path(self, domain_id: str, *, version: str | None = None) -> Path:
+        if version is None:
+            try:
+                return self._pack_paths[domain_id]
+            except KeyError as exc:
+                raise KeyError(f"domain pack has no installed path: {domain_id}") from exc
+        active = self._manifests.get(domain_id)
+        if active is not None and active.version == version:
+            return self._pack_paths[domain_id]
+        try:
+            return self._versioned_paths[(domain_id, version)]
+        except KeyError as exc:
+            raise KeyError(f"domain pack has no installed version path: {domain_id}@{version}") from exc
+
+    def capabilities(
+        self,
+        *,
+        domain_id: str,
+        capability: str | None = None,
+        produces: str | None = None,
+        version: str | None = None,
+    ) -> list[CapabilityDefinition]:
+        rows = list(self.get(domain_id, version=version).capabilities)
+        if capability is not None:
+            rows = [row for row in rows if row.capability == capability]
+        if produces is not None:
+            rows = [row for row in rows if produces in {port.artifact_type for port in row.produces}]
+        return rows
+
+    def tool_definitions(
+        self,
+        *,
+        domain_id: str,
+        version: str | None = None,
+    ) -> list[PackToolDefinition]:
+        """Load declarative Tool contracts owned by an installed Pack."""
+        try:
+            pack_root = self.pack_path(domain_id, version=version)
+        except KeyError:
+            # In-memory manifests without an installed path have no on-disk tools.
+            logging.getLogger(__name__).debug("No installed path for declared pack tools")
+            return []
+        definitions: list[PackToolDefinition] = []
+        for path in sorted((pack_root / "tools").glob("*.yaml")):
+            payload = _parse_pack_yaml(path)
+            if not isinstance(payload, dict) or not payload.get("name"):
+                continue
+            # Pack-owned tools use read-only/subagent defaults at the Registry boundary.
+            payload = dict(payload)
+            payload.setdefault("namespace", "pack")
+            payload.setdefault("side_effect_level", "read_only")
+            payload.setdefault("allowed_callers", ["subagent"])
+            definition = PackToolDefinition.model_validate(payload)
+            if not definition.implementation:
+                definition = definition.model_copy(
+                    update={
+                        "implementation": f"tools.{path.stem}:invoke",
+                    }
+                )
+            definitions.append(definition)
+        return definitions
+
+    def skill_definitions(
+        self,
+        *,
+        domain_id: str,
+        version: str | None = None,
+    ) -> list[SkillDefinition]:
+        """Return the version-pinned Skill contracts owned by a Pack."""
+        return list(self.get(domain_id, version=version).skills)
+
+    def resolve_skill(
+        self,
+        *,
+        domain_id: str,
+        skill_name: str,
+        version: str | None = None,
+    ) -> Callable[..., Any]:
+        definitions = [
+            item
+            for item in self.skill_definitions(domain_id=domain_id, version=version)
+            if item.skill_name == skill_name
+        ]
+        if not definitions:
+            raise KeyError(f"unknown domain Skill: {domain_id}:{skill_name}")
+        return self.resolve_callable(
+            domain_id=domain_id,
+            implementation=definitions[0].implementation,
+            version=version,
+        )
+
+    def resolve_executor(
+        self,
+        *,
+        domain_id: str,
+        capability: str,
+        version: str | None = None,
+        subagent_type: str | None = None,
+    ) -> Callable[..., Any]:
+        definitions = self.capabilities(
+            domain_id=domain_id,
+            capability=capability,
+            version=version,
+        )
+        if subagent_type:
+            definitions = [item for item in definitions if item.subagent_type == subagent_type]
+        if not definitions:
+            raise KeyError(f"unknown domain capability: {domain_id}:{capability}")
+        implementation = str(definitions[0].implementation or "").strip()
+        if not implementation:
+            raise ValueError(f"capability has no executable implementation: {domain_id}:{capability}")
+        return self.resolve_callable(
+            domain_id=domain_id,
+            implementation=implementation,
+            version=version,
+        )
+
+    def resolve_callable(
+        self,
+        *,
+        domain_id: str,
+        implementation: str,
+        version: str | None = None,
+    ) -> Callable[..., Any]:
+        """Load a callable declared by an installed pack without escaping its root."""
+        if ":" not in implementation:
+            raise ValueError(
+                f"domain implementation must be module:function: {domain_id}:{implementation}"
+            )
+        module_ref, function_name = implementation.rsplit(":", 1)
+        relative_module = Path(*module_ref.split("."))
+        pack_root = self.pack_path(domain_id, version=version)
+        module_path = (pack_root / relative_module).with_suffix(".py").resolve()
+        if pack_root not in module_path.parents or not module_path.is_file():
+            raise ValueError(
+                f"capability implementation escapes or is missing from its pack: {implementation}"
+            )
+        effective_version = version or self.get(domain_id).version
+        cache_key = (domain_id, effective_version, str(module_path))
+        module = self._modules.get(cache_key)
+        if module is None:
+            module_name = (
+                f"cognitrade_domain_pack_{domain_id}_{effective_version}_"
+                f"{module_path.stem}_{abs(hash(module_path))}"
+            )
+            spec = importlib.util.spec_from_file_location(module_name, module_path)
+            if spec is None or spec.loader is None:
+                raise ImportError(f"cannot load domain capability module: {module_path}")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            self._modules[cache_key] = module
+        # Installed packs choose their own entry point names in the manifest.
+        executor: object = getattr(module, function_name, None)
+        if not callable(executor):
+            raise TypeError(f"domain capability implementation is not callable: {implementation}")
+        return executor
+
+    def artifact_schema(
+        self,
+        *,
+        domain_id: str,
+        artifact_type: str,
+        version: str | None = None,
+    ) -> dict[str, object]:
+        effective_version = version or self.get(domain_id).version
+        cache_key = (domain_id, effective_version, artifact_type)
+        cached = self._artifact_schemas.get(cache_key)
+        if cached is not None:
+            return dict(cached)
+        manifest = self.get(domain_id)
+        definition = next(
+            (item for item in manifest.artifact_types if item.artifact_type == artifact_type),
+            None,
+        )
+        if definition is None:
+            raise KeyError(f"unknown domain artifact type: {domain_id}:{artifact_type}")
+        if definition.json_schema:
+            schema = dict(definition.json_schema)
+        else:
+            path = (
+                self.pack_path(domain_id, version=version)
+                / "artifact_schemas"
+                / f"{artifact_type}.json"
+            )
+            schema = json.loads(path.read_text(encoding="utf-8"))
+        self._artifact_schemas[cache_key] = schema
+        return dict(schema)
+
+    def evaluations(
+        self,
+        *,
+        domain_id: str,
+        version: str | None = None,
+    ) -> list[PackEvaluationDefinition]:
+        """Load and validate Pack-owned evaluation declarations."""
+        pack_root = self.pack_path(domain_id, version=version)
+        manifest = self.get(domain_id, version=version)
+        definitions: list[PackEvaluationDefinition] = []
+        seen: set[str] = set()
+        for relative_path in manifest.evaluations:
+            path = (pack_root / str(relative_path)).resolve()
+            if pack_root not in path.parents or not path.is_file():
+                raise ValueError(
+                    f"Pack evaluation path escapes or is missing: {domain_id}:{relative_path}"
+                )
+            payload = _parse_pack_yaml(path)
+            definition = PackEvaluationDefinition.model_validate(payload)
+            if definition.evaluation_id in seen:
+                raise ValueError(
+                    f"duplicate Pack evaluation: {domain_id}:{definition.evaluation_id}"
+                )
+            seen.add(definition.evaluation_id)
+            definitions.append(definition)
+        return definitions
+
+
+class DomainPackRegistry(_PackCatalog):
     ARCHIVE_DIRECTORY = ".versions"
     REQUIRED_DIRECTORIES = (
         "ontology",
@@ -75,14 +341,7 @@ class DomainPackRegistry:
             str(domain_id): {str(digest).strip().lower() for digest in digests if str(digest).strip()}
             for domain_id, digests in (trusted_digests or {}).items()
         }
-        self._manifests: dict[str, DomainPackManifest] = {}
-        self._pack_paths: dict[str, Path] = {}
-        self._pack_digests: dict[str, str] = {}
-        self._versioned_manifests: dict[tuple[str, str], DomainPackManifest] = {}
-        self._versioned_paths: dict[tuple[str, str], Path] = {}
-        self._versioned_digests: dict[tuple[str, str], str] = {}
-        self._modules: dict[tuple[str, str, str], ModuleType] = {}
-        self._artifact_schemas: dict[tuple[str, str, str], dict] = {}
+        super().__init__()
         for manifest in manifests or []:
             self.register(manifest)
         self.validate_dependencies()
@@ -94,7 +353,7 @@ class DomainPackRegistry:
         *,
         require_integrity: bool = False,
         trusted_digests: dict[str, list[str]] | None = None,
-    ) -> "DomainPackRegistry":
+    ) -> DomainPackRegistry:
         registry = cls(
             root=root,
             require_integrity=require_integrity,
@@ -103,7 +362,7 @@ class DomainPackRegistry:
         if not root.exists():
             return registry
         for manifest_path in sorted(root.glob("*/domain.yaml")):
-            payload = yaml.safe_load(manifest_path.read_text(encoding="utf-8")) or {}
+            payload = _parse_pack_yaml(manifest_path)
             manifest = DomainPackManifest.model_validate(payload)
             registry.register(manifest, pack_path=manifest_path.parent)
         registry._load_archived_versions(root)
@@ -146,7 +405,7 @@ class DomainPackRegistry:
         if not archive_root.is_dir():
             return
         for manifest_path in sorted(archive_root.glob("*/*/domain.yaml")):
-            payload = yaml.safe_load(manifest_path.read_text(encoding="utf-8")) or {}
+            payload = _parse_pack_yaml(manifest_path)
             manifest = DomainPackManifest.model_validate(payload)
             key = (manifest.domain_id, manifest.version)
             if key in self._versioned_manifests:
@@ -234,7 +493,7 @@ class DomainPackRegistry:
             reverse=True,
         )
 
-    def reload(self, root: Path | None = None) -> "DomainPackRegistry":
+    def reload(self, root: Path | None = None) -> DomainPackRegistry:
         """Build a fresh registry snapshot without mutating active callers."""
 
         source_root = (root or self.root)
@@ -264,7 +523,7 @@ class DomainPackRegistry:
             source = source.parent
         if not source.is_dir() or not (source / "domain.yaml").is_file():
             raise ValueError(f"Pack source must contain domain.yaml: {source}")
-        payload = yaml.safe_load((source / "domain.yaml").read_text(encoding="utf-8")) or {}
+        payload = _parse_pack_yaml(source / "domain.yaml")
         manifest = DomainPackManifest.model_validate(payload)
         self._validate_pack_layout(manifest, source)
         destination = (self.root / manifest.domain_id).resolve()
@@ -335,20 +594,6 @@ class DomainPackRegistry:
         _on_rollback(rollback, "packs.remove_partial_archive", lambda: shutil.rmtree(archive))
         shutil.copytree(backup, archive, dirs_exist_ok=True)
 
-    def pack_digest(self, domain_id: str, *, version: str | None = None) -> str:
-        manifest = self.get(domain_id, version=version)
-        if version is None or manifest.version == self._manifests.get(domain_id, manifest).version:
-            try:
-                return self._pack_digests[domain_id]
-            except KeyError as exc:
-                raise KeyError(f"domain pack has no installed payload: {domain_id}") from exc
-        try:
-            return self._versioned_digests[(domain_id, manifest.version)]
-        except KeyError as exc:
-            raise KeyError(
-                f"domain pack has no installed payload: {domain_id}@{manifest.version}"
-            ) from exc
-
     @classmethod
     def payload_digest(cls, pack_root: Path) -> str:
         """Hash deterministic Pack payload files, excluding the self-describing manifest."""
@@ -395,7 +640,7 @@ class DomainPackRegistry:
             return False
         return not (max_version and candidate > cls._version_key(max_version))
 
-    def _adopt(self, other: "DomainPackRegistry") -> None:
+    def _adopt(self, other: DomainPackRegistry) -> None:
         self.root = other.root
         self._manifests = other._manifests
         self._pack_paths = other._pack_paths
@@ -463,238 +708,8 @@ class DomainPackRegistry:
                 f"{domain_id}:{implementation}"
             )
 
-    def get(self, domain_id: str, *, version: str | None = None) -> DomainPackManifest:
-        if version is None:
-            try:
-                return self._manifests[domain_id]
-            except KeyError as exc:
-                raise KeyError(f"unknown domain pack: {domain_id}") from exc
-        key = (domain_id, version)
-        try:
-            if self._manifests.get(domain_id, None) is not None and self._manifests[domain_id].version == version:
-                return self._manifests[domain_id]
-            return self._versioned_manifests[key]
-        except KeyError as exc:
-            raise KeyError(f"unknown domain pack version: {domain_id}@{version}") from exc
-
     def list(self) -> list[DomainPackManifest]:
         return [self._manifests[domain_id] for domain_id in sorted(self._manifests)]
-
-    def pack_path(self, domain_id: str, *, version: str | None = None) -> Path:
-        if version is None:
-            try:
-                return self._pack_paths[domain_id]
-            except KeyError as exc:
-                raise KeyError(f"domain pack has no installed path: {domain_id}") from exc
-        active = self._manifests.get(domain_id)
-        if active is not None and active.version == version:
-            return self._pack_paths[domain_id]
-        try:
-            return self._versioned_paths[(domain_id, version)]
-        except KeyError as exc:
-            raise KeyError(f"domain pack has no installed version path: {domain_id}@{version}") from exc
-
-    def capabilities(
-        self,
-        *,
-        domain_id: str,
-        capability: str | None = None,
-        produces: str | None = None,
-        version: str | None = None,
-    ) -> list[CapabilityDefinition]:
-        rows = list(self.get(domain_id, version=version).capabilities)
-        if capability is not None:
-            rows = [row for row in rows if row.capability == capability]
-        if produces is not None:
-            rows = [
-                row
-                for row in rows
-                if produces in {port.artifact_type for port in row.produces}
-            ]
-        return rows
-
-    def tool_definitions(
-        self,
-        *,
-        domain_id: str,
-        version: str | None = None,
-    ) -> list[PackToolDefinition]:
-        """Load declarative Tool contracts owned by an installed Pack."""
-        try:
-            pack_root = self.pack_path(domain_id, version=version)
-        except KeyError:
-            return []
-        definitions: list[PackToolDefinition] = []
-        for path in sorted((pack_root / "tools").glob("*.yaml")):
-            payload = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-            if not isinstance(payload, dict) or not payload.get("name"):
-                continue
-            # Pack-owned tools use read-only/subagent defaults at the Registry boundary.
-            payload = dict(payload)
-            payload.setdefault("namespace", "pack")
-            payload.setdefault("side_effect_level", "read_only")
-            payload.setdefault("allowed_callers", ["subagent"])
-            definition = PackToolDefinition.model_validate(payload)
-            if not definition.implementation:
-                definition = definition.model_copy(
-                    update={
-                        "implementation": f"tools.{path.stem}:invoke",
-                    }
-                )
-            definitions.append(definition)
-        return definitions
-
-    def skill_definitions(
-        self,
-        *,
-        domain_id: str,
-        version: str | None = None,
-    ) -> list[SkillDefinition]:
-        """Return the version-pinned Skill contracts owned by a Pack."""
-        return list(self.get(domain_id, version=version).skills)
-
-    def resolve_skill(
-        self,
-        *,
-        domain_id: str,
-        skill_name: str,
-        version: str | None = None,
-    ) -> Callable:
-        definitions = [
-            item
-            for item in self.skill_definitions(domain_id=domain_id, version=version)
-            if item.skill_name == skill_name
-        ]
-        if not definitions:
-            raise KeyError(f"unknown domain Skill: {domain_id}:{skill_name}")
-        return self.resolve_callable(
-            domain_id=domain_id,
-            implementation=definitions[0].implementation,
-            version=version,
-        )
-
-    def resolve_executor(
-        self,
-        *,
-        domain_id: str,
-        capability: str,
-        version: str | None = None,
-        subagent_type: str | None = None,
-    ) -> Callable:
-        definitions = self.capabilities(
-            domain_id=domain_id,
-            capability=capability,
-            version=version,
-        )
-        if subagent_type:
-            definitions = [
-                item for item in definitions if item.subagent_type == subagent_type
-            ]
-        if not definitions:
-            raise KeyError(f"unknown domain capability: {domain_id}:{capability}")
-        implementation = str(definitions[0].implementation or "").strip()
-        if not implementation:
-            raise ValueError(
-                f"capability has no executable implementation: {domain_id}:{capability}"
-            )
-        return self.resolve_callable(
-            domain_id=domain_id,
-            implementation=implementation,
-            version=version,
-        )
-
-    def resolve_callable(
-        self,
-        *,
-        domain_id: str,
-        implementation: str,
-        version: str | None = None,
-    ) -> Callable:
-        """Load a callable declared by an installed pack without escaping its root."""
-        if ":" not in implementation:
-            raise ValueError(
-                f"domain implementation must be module:function: {domain_id}:{implementation}"
-            )
-        module_ref, function_name = implementation.rsplit(":", 1)
-        relative_module = Path(*module_ref.split("."))
-        pack_root = self.pack_path(domain_id, version=version)
-        module_path = (pack_root / relative_module).with_suffix(".py").resolve()
-        if pack_root not in module_path.parents or not module_path.is_file():
-            raise ValueError(
-                f"capability implementation escapes or is missing from its pack: {implementation}"
-            )
-        effective_version = version or self.get(domain_id).version
-        cache_key = (domain_id, effective_version, str(module_path))
-        module = self._modules.get(cache_key)
-        if module is None:
-            module_name = (
-                f"cognitrade_domain_pack_{domain_id}_{effective_version}_"
-                f"{module_path.stem}_{abs(hash(module_path))}"
-            )
-            spec = importlib.util.spec_from_file_location(module_name, module_path)
-            if spec is None or spec.loader is None:
-                raise ImportError(f"cannot load domain capability module: {module_path}")
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-            self._modules[cache_key] = module
-        executor = getattr(module, function_name, None)
-        if not callable(executor):
-            raise TypeError(f"domain capability implementation is not callable: {implementation}")
-        return executor
-
-    def artifact_schema(
-        self,
-        *,
-        domain_id: str,
-        artifact_type: str,
-        version: str | None = None,
-    ) -> dict:
-        effective_version = version or self.get(domain_id).version
-        cache_key = (domain_id, effective_version, artifact_type)
-        cached = self._artifact_schemas.get(cache_key)
-        if cached is not None:
-            return dict(cached)
-        manifest = self.get(domain_id)
-        definition = next(
-            (item for item in manifest.artifact_types if item.artifact_type == artifact_type),
-            None,
-        )
-        if definition is None:
-            raise KeyError(f"unknown domain artifact type: {domain_id}:{artifact_type}")
-        if definition.json_schema:
-            schema = dict(definition.json_schema)
-        else:
-            path = self.pack_path(domain_id, version=version) / "artifact_schemas" / f"{artifact_type}.json"
-            schema = json.loads(path.read_text(encoding="utf-8"))
-        self._artifact_schemas[cache_key] = schema
-        return dict(schema)
-
-    def evaluations(
-        self,
-        *,
-        domain_id: str,
-        version: str | None = None,
-    ) -> list[PackEvaluationDefinition]:
-        """Load and validate Pack-owned evaluation declarations."""
-        pack_root = self.pack_path(domain_id, version=version)
-        manifest = self.get(domain_id, version=version)
-        definitions: list[PackEvaluationDefinition] = []
-        seen: set[str] = set()
-        for relative_path in manifest.evaluations:
-            path = (pack_root / str(relative_path)).resolve()
-            if pack_root not in path.parents or not path.is_file():
-                raise ValueError(
-                    f"Pack evaluation path escapes or is missing: {domain_id}:{relative_path}"
-                )
-            payload = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-            definition = PackEvaluationDefinition.model_validate(payload)
-            if definition.evaluation_id in seen:
-                raise ValueError(
-                    f"duplicate Pack evaluation: {domain_id}:{definition.evaluation_id}"
-                )
-            seen.add(definition.evaluation_id)
-            definitions.append(definition)
-        return definitions
 
 
 __all__ = ["DomainPackRegistry"]

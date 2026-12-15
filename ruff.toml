@@ -154,7 +154,6 @@ max-statements = 60
 "research_system/runtime/diagnostics/status/__init__.py" = ["F822", "RUF022"]
 "research_system/runtime/diagnostics/status/deployment_preflight.py" = ["I001", "UP022", "UP035"]
 "research_system/runtime/diagnostics/status/uzi_provider_smoke.py" = ["I001"]
-"research_system/runtime/domain_packs/registry.py" = ["C901", "I001", "PLR0912", "PLR0915", "TRY300", "UP035", "UP037"]
 "research_system/runtime/event_store.py" = ["B039", "C420", "I001", "PLC2701", "TRY300"]
 "research_system/runtime/execution/__init__.py" = ["I001"]
 "research_system/runtime/execution/core/__init__.py" = ["I001"]
