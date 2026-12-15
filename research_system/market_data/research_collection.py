@@ -350,7 +350,11 @@ class _ArchiveRun:
             settings = self.settings
             store = _document_store(settings)
             # External configurations can omit the browser integration entirely.
-            browser_enabled = getattr(settings, "browser_sources_enabled", False)
+            browser_enabled = (
+                settings.browser_sources_enabled
+                if type(settings) is Settings
+                else getattr(settings, "browser_sources_enabled", False)
+            )
             self.transports.collector = ResearchArchiveCollector(
                 store=store,
                 browser_adapter=UziBrowserAdapter(cast(Settings, settings))
