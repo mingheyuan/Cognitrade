@@ -1098,32 +1098,6 @@ def _scoped_capital_flow_recovery_snapshot(
     return bind_recovery_evidence(checked, "capital_flow", as_of_date, cutoff_at)
 
 
-_HISTORICAL_BOUNDED_MARKET_SOURCES = frozenset({"tushare", "tushare_proxy"})
-_HISTORICAL_MARKET_OVERVIEW_KEYS = frozenset(
-    {
-        "pe_ttm",
-        "pe_dynamic",
-        "pb",
-        "market_cap",
-        "market_cap_raw",
-        "float_market_cap",
-        "circulating_cap_raw",
-        "turnover_rate",
-        "amplitude",
-        "volume",
-        "turnover",
-        "total_shares",
-        "float_shares",
-        "free_shares",
-        "eps",
-        "bps",
-        "high_52w",
-        "low_52w",
-        "ytd_return_pct",
-    }
-)
-
-
 def _run_recovery_with_deadline(
     loader: Callable[[], dict[str, Any]],
     *,
@@ -1256,30 +1230,6 @@ _PROVIDER_RECOVERIES: dict[str, RecoveryHandler] = {
 }
 
 
-def _peer_observation_count(data: dict[str, Any]) -> int:
-    rows = data.get("peer_table") or data.get("peer_comparison") or []
-    if isinstance(rows, list):
-        non_self = [
-            row for row in rows if not isinstance(row, dict) or not row.get("is_self")
-        ]
-        # Some upstream tables omit is_self.  A table with at least two rows
-        # necessarily contains a comparison even when it cannot label self.
-        local_count = (
-            len(non_self)
-            if any(isinstance(row, dict) and row.get("is_self") for row in rows)
-            else max(0, len(rows) - 1)
-        )
-    else:
-        local_count = 0
-    global_comparison = data.get("global_peer_comparison")
-    global_count = (
-        int(global_comparison.get("peer_count") or 0)
-        if isinstance(global_comparison, dict)
-        else 0
-    )
-    return max(local_count, global_count)
-
-
 def _instantiate_skill(skill_cls: Callable[..., T], provider_registry: VendorProviderRegistry | None) -> T:
     if (
         provider_registry is not None
@@ -1299,96 +1249,6 @@ _snapshot_cache_context = _CACHE.context
 _snapshot_cache_path = _CACHE.path
 _load_snapshot_cache = _CACHE.load
 _save_snapshot_cache = _CACHE.save
-
-
-def _normalized_security_code(value: Any) -> str:
-    """Return the six-digit A-share code used by UZI row payloads."""
-
-    text = str(value or "").strip().upper()
-    if not text:
-        return ""
-    for token in (
-        text.split(".", 1)[0],
-        text[2:] if text[:2] in {"SH", "SZ", "BJ"} else text,
-    ):
-        digits = "".join(character for character in token if character.isdigit())
-        if len(digits) >= 6:
-            return digits[-6:]
-    return ""
-
-
-def _rows_include_symbol(rows: Any, *, symbol: str) -> bool:
-    if not isinstance(rows, list) or not rows:
-        return False
-    target = _normalized_security_code(symbol)
-    if not target:
-        return False
-    code_fields = ("代码", "股票代码", "证券代码", "symbol", "ticker", "code")
-    return any(
-        isinstance(row, dict)
-        and any(
-            _normalized_security_code(row.get(field)) == target
-            for field in code_fields
-            if row.get(field) is not None
-        )
-        for row in rows
-    )
-
-
-def _capital_flow_has_target_observation(
-    data: dict[str, Any],
-    *,
-    symbol: str,
-) -> bool:
-    """Reject the fixed UZI capital-flow skeleton as a real observation.
-
-    The pinned fetcher always returns quarter labels and zero-valued series,
-    and its current GDHS call can return an unrelated all-market slice.  Those
-    values keep the upstream payload intact but must not make the host claim
-    that target-security capital-flow data is available.
-    """
-
-    main_flow = data.get("main_fund_flow_20d")
-    if isinstance(main_flow, list) and any(
-        isinstance(row, dict) and row for row in main_flow
-    ):
-        return True
-
-    northbound = data.get("northbound")
-    if isinstance(northbound, dict):
-        history = northbound.get("flow_history")
-        if isinstance(history, list) and any(
-            isinstance(row, dict) and row for row in history
-        ):
-            return True
-
-    for field in (
-        "margin_recent",
-        "holder_count_history",
-        "block_trades_recent",
-        "unlock_recent",
-    ):
-        if _rows_include_symbol(data.get(field), symbol=symbol):
-            return True
-
-    unlock_schedule = data.get("unlock_schedule")
-    if isinstance(unlock_schedule, list) and any(
-        isinstance(row, dict) and row for row in unlock_schedule
-    ):
-        return True
-
-    institutional = data.get("institutional_history")
-    if isinstance(institutional, dict) and any(
-        isinstance(value, (int, float)) and not isinstance(value, bool) and value != 0
-        for field in ("fund", "qfii", "shehui")
-        for value in (institutional.get(field) or [])
-    ):
-        return True
-
-    market_value_history = data.get("mv_history_30d")
-    return isinstance(market_value_history, list) and any(
-        isinstance(row, dict) and row for row in market_value_history
-    )
 
 
 def _missing_scope_snapshot(*, query: str, snapshot_type: str) -> dict[str, Any]:
