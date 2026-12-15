@@ -98,7 +98,7 @@ def _native_topic_search(
     return rows
 
 
-def _search_publication(
+def verify_search_publication(
     http: PublicationClient,
     url: str,
     *,
@@ -350,7 +350,7 @@ class _MacroTopics:
             return None
         if url not in self.verified:
             try:
-                self.verified[url] = _search_publication(
+                self.verified[url] = verify_search_publication(
                     self.http,
                     url,
                     cutoff=self.cutoff,

@@ -24,7 +24,7 @@ from research_system.contracts.collection_jobs import CollectionJobRequest
 from research_system.market_data.agent_recovery import (
     _load_draft_inputs,
     _persist_recovered_snapshots,
-    _snapshot_identity,
+    snapshot_identity,
 )
 from research_system.market_data.contracts import canonical_hash
 from research_system.market_data.models import (
@@ -127,7 +127,7 @@ def run_collection_postfetch(database, *, job_id, registry, settings, task_ids,
     snapshots = prepared["snapshots"]
     search_budgets = collect_search_budgets(database, job_id=job_id,
         task_ids=prepared["task_ids"].values(), scopes=prepared["scopes"])
-    originals = {_snapshot_identity(row): canonical_hash(row) for row in snapshots}
+    originals = {snapshot_identity(row): canonical_hash(row) for row in snapshots}
     parent_cancellation = cancellation
 
     class WorkerCancellation:

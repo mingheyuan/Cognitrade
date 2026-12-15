@@ -152,7 +152,7 @@ def recover_collection_job_draft(
 
     snapshots = prepared["snapshots"]
     before_hashes = {
-        _snapshot_identity(snapshot): canonical_hash(snapshot)
+        snapshot_identity(snapshot): canonical_hash(snapshot)
         for snapshot in snapshots
     }
     recovery = recover_uzi_draft_snapshots(
@@ -561,7 +561,7 @@ def _load_draft_inputs(
                         continue
                     row = rows_by_dimension.get(contract.dimension)
                     snapshots.append(
-                        _native_snapshot(
+                        project_native_snapshot(
                             row=row,
                             snapshot_type=contract.snapshot_type,
                             symbol=task.symbol,
@@ -579,7 +579,7 @@ def _load_draft_inputs(
     }
 
 
-def _native_snapshot(
+def project_native_snapshot(
     *,
     row: MarketDataSnapshot | None,
     snapshot_type: str,
@@ -672,7 +672,7 @@ def _persist_recovered_snapshots(
                 deadline_at is not None and monotonic() >= deadline_at
             ) or (write_fence is not None and not write_fence(session)):
                 raise DraftAgentRecoveryError("postfetch_worker_stopped", "补搜写入已取消、超时或租约失效")
-            identity = _snapshot_identity(snapshot)
+            identity = snapshot_identity(snapshot)
             if canonical_hash(snapshot) == before_hashes.get(identity):
                 continue
             symbol, snapshot_type, as_of_text = identity
@@ -700,7 +700,7 @@ def _persist_recovered_snapshots(
                 "job_id": job_id,
                 "performed_at": now.isoformat(),
             }
-            _preserve_recovery_input_provenance(repository, recovered, ingest)
+            preserve_recovery_input_provenance(repository, recovered, ingest)
             parse_postfetch_observations(recovered, ingest, dimension, observation_store)
             row = ingestion.ingest(ingest)
             if on_persist is not None:
@@ -727,7 +727,7 @@ def _parse_recovery_binding(facts: Mapping[str, object]) -> tuple[str, object] |
     return str(binding.get("snapshot_id") or ""), binding.get("content_hash")
 
 
-def _preserve_recovery_input_provenance(
+def preserve_recovery_input_provenance(
     repository: MarketDataRepository,
     recovered: Mapping[str, Any],
     ingest: SnapshotIngestInput,
@@ -786,7 +786,7 @@ def _coverage_after_recovery(
     return rows
 
 
-def _snapshot_identity(snapshot: dict[str, Any]) -> tuple[str, str, str]:
+def snapshot_identity(snapshot: dict[str, Any]) -> tuple[str, str, str]:
     return (
         str(snapshot.get("symbol") or "").strip().upper(),
         str(snapshot.get("snapshot_type") or "").strip(),
@@ -823,5 +823,8 @@ def _cancelled(cancellation: Any | None) -> bool:
 
 __all__ = [
     "DraftAgentRecoveryError",
+    "preserve_recovery_input_provenance",
+    "project_native_snapshot",
     "recover_collection_job_draft",
+    "snapshot_identity",
 ]

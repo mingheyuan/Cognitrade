@@ -317,9 +317,10 @@ def test_explicit_missing_or_stale_collection_repairs_old_missing_proof_and_then
 
 def test_qfq_preferred_kline_preserves_unadjusted_ohlcv_and_survives_recovery_provenance(tmp_path):
     from zoneinfo import ZoneInfo
+
     from research_system.market_data.agent_recovery import (
-        _native_snapshot,
-        _preserve_recovery_input_provenance,
+        preserve_recovery_input_provenance,
+        project_native_snapshot,
     )
 
     today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
@@ -379,8 +380,8 @@ def test_qfq_preferred_kline_preserves_unadjusted_ohlcv_and_survives_recovery_pr
             row1 = SnapshotIngestionService(repo).ingest(ingest1)
             assert has_complete_price_evidence(row1, today)
 
-            # Simulate native_postfetch round-trip through _native_snapshot + adapt + provenance preservation
-            projected = _native_snapshot(
+            # Simulate native_postfetch round-trip through project_native_snapshot + adapt + provenance preservation
+            projected = project_native_snapshot(
                 row=row1,
                 snapshot_type="kline",
                 symbol="600519.SH",
@@ -395,7 +396,7 @@ def test_qfq_preferred_kline_preserves_unadjusted_ohlcv_and_survives_recovery_pr
                 as_of_date=today,
             )
             ingest2.query_manifest["agent_recovery"] = {"job_id": "job-1"}
-            _preserve_recovery_input_provenance(repo, projected, ingest2)
+            preserve_recovery_input_provenance(repo, projected, ingest2)
             row2 = SnapshotIngestionService(repo).ingest(ingest2)
             assert has_complete_price_evidence(row2, today)
             assert row2.payload_json["ohlcv"] == unadjusted_bars

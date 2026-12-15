@@ -28,7 +28,7 @@ def collect_policy_search(*, industry, as_of_date, cutoff_at=None, workspace_roo
     import requests
     from domain_packs.finance_ashare.vendor.uzi_3_9_2.source_priority import _bounded_enrichment
     from research_system.market_data.contracts import cutoff_at_for_date
-    from research_system.market_data.native_macro import _search_publication
+    from research_system.market_data.native_macro import verify_search_publication
 
     target = as_of_date or datetime.now().astimezone().date()
     cutoff = cutoff_at or cutoff_at_for_date(target, "Asia/Shanghai")
@@ -153,7 +153,7 @@ def collect_policy_search(*, industry, as_of_date, cutoff_at=None, workspace_roo
                         try:
                             def check_publication(url=url):
                                 try:
-                                    return {"proof": _search_publication(http, url, cutoff=cutoff,
+                                    return {"proof": verify_search_publication(http, url, cutoff=cutoff,
                                         lower=lower, deadline_at=topic_deadline, cancellation=cancellation)}
                                 except ValueError as exc:
                                     return {"rejection": str(exc)}
