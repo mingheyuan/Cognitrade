@@ -4,7 +4,7 @@ import hashlib
 import json
 import re
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextvars import copy_context
@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from threading import Event, RLock, Semaphore, Thread
 from time import monotonic
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, cast
 
 import jsonschema
 
@@ -34,11 +34,45 @@ from research_system.runtime.storage.jsonl import read_json, write_json
 from research_system.schemas.core_runtime import (
     CoreToolCall,
     CoreToolResult,
+    RequestIntakeDecision,
 )
 from research_system.schemas.events import EventEnvelope
+from research_system.schemas.memory import MemoryLayer
 from research_system.schemas.state_machine import ToolCallStatus
 from research_system.schemas.tools import ToolDefinition
 from research_system.schemas.turn_runtime import FollowupTaskRequest, FollowupTaskResult
+
+if TYPE_CHECKING:
+    from research_system.adapters.vendors.mcp_source_registry import (
+        McpServerSource,
+        McpSourceRegistry,
+    )
+    from research_system.configuration import Settings
+    from research_system.runtime.core.artifact_board import ArtifactBoard
+    from research_system.schemas.domain_pack import DomainPackManifest
+    from research_system.services.memory.layers import LayeredMemoryStore
+
+
+class _PackTools(Protocol):
+    def list(self) -> Sequence[DomainPackManifest]: ...
+
+    def tool_definitions(self, *, domain_id: str) -> Sequence[ToolDefinition]: ...
+
+    def resolve_callable(self, *, domain_id: str, implementation: str) -> _ToolHandler: ...
+
+
+class _ToolHooks(Protocol):
+    def run_event(self, event: str, payload: dict[str, object]) -> tuple[bool, dict[str, object]]: ...
+
+
+class _SkillRunner(Protocol):
+    def run(self, skill_name: str, **kwargs: object) -> dict[str, object]: ...
+
+
+class _FileMatch(TypedDict):
+    path: str
+    line: int
+    text: str
 
 
 def utc_now() -> datetime:
@@ -61,12 +95,12 @@ class CoreToolContext:
     worker_id: str | None = None
     user_id: str | None = None
     tenant_id: str | None = None
-    artifact_board: Any | None = None
-    memory_store: Any | None = None
-    skill_runtime: Any | None = None
-    settings: Any | None = None
-    graph_supplier: Callable[[], dict[str, Any] | None] | None = None
-    request_intake_supplier: Callable[..., Any] | None = None
+    artifact_board: ArtifactBoard | None = None
+    memory_store: LayeredMemoryStore | None = None
+    skill_runtime: _SkillRunner | None = None
+    settings: Settings | None = None
+    graph_supplier: Callable[[], dict[str, object] | None] | None = None
+    request_intake_supplier: Callable[..., RequestIntakeDecision] | None = None
     cancellation: Event | None = None
     event_callback: Callable[[dict[str, Any]], None] | None = None
     progress_emitter: Callable[[dict[str, Any]], None] | None = None
@@ -78,15 +112,19 @@ class CoreToolContext:
     idempotency_key: str | None = None
     rate_limit_key: str | None = None
     tool_semaphore: Semaphore | None = None
-    hook_runtime: Any | None = None
+    hook_runtime: _ToolHooks | None = None
     followup_task_handler: Callable[[FollowupTaskRequest], FollowupTaskResult] | None = None
     approval_store: HumanApprovalStore | None = None
+
+
+# Each handler's argument types come from its own JSON Schema.
+_ToolHandler = Callable[[dict[str, Any], CoreToolContext], dict[str, object]]
 
 
 @dataclass(frozen=True)
 class _RegisteredTool:
     definition: ToolDefinition
-    handler: Callable[[dict[str, Any], CoreToolContext], dict[str, Any]]
+    handler: _ToolHandler
 
 
 @dataclass
@@ -322,8 +360,9 @@ class _ToolInvocation:
             )
             if not allowed:
                 return self._rejected("PreToolUse hook 已阻止 Tool 调用")
-            if isinstance(rewritten.get("arguments"), dict):
-                self.arguments = rewritten["arguments"]
+            override = rewritten.get("arguments")
+            if isinstance(override, dict):
+                self.arguments = override
         # Handlers may mutate their input. Keep a shallow copy after the hook has selected it.
         self.arguments = dict(self.arguments)
         try:
@@ -332,14 +371,14 @@ class _ToolInvocation:
             return self._rejected("Tool 输入 schema 校验失败，请检查参数格式。")
         return None
 
-    def _parse_receipt(self, definition: ToolDefinition, receipt: Mapping[str, Any]) -> CoreToolResult:
+    def _parse_receipt(self, definition: ToolDefinition, receipt: Mapping[str, object]) -> CoreToolResult:
         call = self._call()
         result = CoreToolResult(
             call_id=call.call_id,
             tool_name=self.tool_name,
             status="completed",
             output=dict(receipt),
-            source_refs=list(receipt.get("source_refs") or []),
+            source_refs=_parse_tool_refs(receipt),
             metadata={"idempotency_hit": True},
         )
         self.registry._emit(
@@ -466,12 +505,12 @@ class _ToolInvocation:
 
     def _parse_output(
         self,
-        raw_output: Mapping[str, Any],
+        raw_output: Mapping[str, object],
         definition: ToolDefinition,
         call: CoreToolCall,
         started_at: datetime,
     ) -> CoreToolResult:
-        output = dict(raw_output or {})
+        output = _parse_tool_mapping(raw_output)
         jsonschema.validate(instance=output, schema=definition.output_schema or {"type": "object"})
         if definition.source_refs_required and not output.get("source_refs"):
             raise CoreToolError("Tool output is missing required source_refs")
@@ -482,7 +521,7 @@ class _ToolInvocation:
             output=output,
             started_at=started_at,
             completed_at=utc_now(),
-            source_refs=list(output.get("source_refs") or []),
+            source_refs=_parse_tool_refs(output),
         )
 
     def _notify_hook(self, result: CoreToolResult) -> None:
@@ -513,7 +552,7 @@ class CoreToolRegistry:
         *,
         resource_lease_root: Path | None = None,
         resource_lease_store: ResourceLeaseStore | None = None,
-        settings: Any | None = None,
+        settings: Settings | None = None,
     ) -> None:
         self._tools: dict[str, _RegisteredTool] = {}
         self._semaphores: dict[str, Semaphore] = {}
@@ -528,7 +567,7 @@ class CoreToolRegistry:
     def register(
         self,
         definition: ToolDefinition,
-        handler: Callable[[dict[str, Any], CoreToolContext], dict[str, Any]],
+        handler: _ToolHandler,
     ) -> None:
         name = definition.name.strip()
         if not name:
@@ -540,14 +579,19 @@ class CoreToolRegistry:
             }
         )
         with self._lock:
-            if name in self._tools:
-                raise ValueError(f"duplicate core tool: {name}")
+            self._require_new_name(name, "core tool")
             self._tools[name] = _RegisteredTool(
                 definition=normalized,
                 handler=handler,
             )
             if normalized.max_concurrency is not None:
                 self._semaphores[name] = Semaphore(normalized.max_concurrency)
+
+    def _require_new_name(self, name: str, category: str) -> None:
+        # Extensions must reject duplicates before loading code. Registration
+        # checks again while holding the lock to serialize concurrent writers.
+        if name in self._tools:
+            raise ValueError(f"duplicate {category}: {name}")
 
     def definitions(self) -> list[ToolDefinition]:
         with self._lock:
@@ -563,7 +607,7 @@ class CoreToolRegistry:
         self,
         *,
         tool_name: str,
-        arguments: dict[str, Any] | None,
+        arguments: dict[str, object] | None,
         context: CoreToolContext,
         graph_revision: int | None = None,
         node_id: str | None = None,
@@ -593,10 +637,10 @@ class CoreToolRegistry:
         *,
         tool_name: str,
         definition: ToolDefinition,
-        payload: dict[str, Any],
+        payload: dict[str, object],
         context: CoreToolContext,
         call: CoreToolCall,
-    ) -> dict[str, Any]:
+    ) -> dict[str, object]:
         registered = self._tools[tool_name]
         for attempt in range(definition.max_retries + 1):
             try:
@@ -647,7 +691,7 @@ class CoreToolRegistry:
         *,
         context: CoreToolContext,
         tool_name: str,
-        arguments: dict[str, Any],
+        arguments: dict[str, object],
         graph_revision: int | None,
         node_id: str | None,
     ) -> str:
@@ -678,7 +722,7 @@ class CoreToolRegistry:
         *,
         context: CoreToolContext,
         tool_name: str,
-        arguments: dict[str, Any],
+        arguments: dict[str, object],
         graph_revision: int | None,
         node_id: str | None,
         approval_id: str,
@@ -713,7 +757,7 @@ class CoreToolRegistry:
         call: CoreToolCall,
         definition: ToolDefinition | None = None,
         result: CoreToolResult | None = None,
-        extra: dict[str, Any] | None = None,
+        extra: dict[str, object] | None = None,
     ) -> None:
         payload: dict[str, object] = {
             "event_type": event_type,
@@ -775,13 +819,13 @@ class CoreToolRegistry:
         *,
         tool_name: str,
         definition: ToolDefinition,
-        payload: dict[str, Any],
+        payload: dict[str, object],
         context: CoreToolContext,
     ) -> _ResourceLease | None:
         fields = [str(field).strip() for field in definition.resource_key_fields if str(field).strip()]
         if not fields:
             return None
-        values: dict[str, Any] = {}
+        values: dict[str, object] = {}
         for field in fields:
             if field in payload:
                 values[field] = payload[field]
@@ -860,12 +904,12 @@ class CoreToolRegistry:
         self,
         context: CoreToolContext,
         tool_name: str,
-    ) -> dict[str, Any] | None:
+    ) -> dict[str, object] | None:
         path = self._idempotency_path(context, tool_name)
         if path is None:
             return None
         payload = read_json(path)
-        return dict(payload.get("output") or {}) if isinstance(payload, dict) else None
+        return _parse_tool_mapping(payload.get("output")) if isinstance(payload, dict) else None
 
     def _save_idempotency_receipt(
         self,
@@ -887,7 +931,7 @@ class CoreToolRegistry:
 
 def build_core_tool_registry(
     *,
-    settings: Any | None = None,
+    settings: Settings | None = None,
     resource_lease_store: ResourceLeaseStore | None = None,
     resource_lease_root: Path | None = None,
 ) -> CoreToolRegistry:
@@ -902,19 +946,16 @@ def build_core_tool_registry(
     return registry
 
 
-def register_domain_pack_tools(registry: CoreToolRegistry, pack_registry) -> CoreToolRegistry:
+def register_domain_pack_tools(
+    registry: CoreToolRegistry, pack_registry: _PackTools,
+) -> CoreToolRegistry:
     """Adapt installed Pack Tool contracts into the shared Registry."""
     for manifest in pack_registry.list():
         for pack_tool in pack_registry.tool_definitions(domain_id=manifest.domain_id):
             name = str(pack_tool.name).strip()
             if not name:
                 continue
-            try:
-                registry.definition(name)
-            except CoreToolError:
-                pass
-            else:
-                raise ValueError(f"duplicate Tool Registry name: {name}")
+            registry._require_new_name(name, "Tool Registry name")
             implementation = str(pack_tool.implementation or "").strip()
             if not implementation:
                 raise ValueError(f"Pack tool has no implementation: {manifest.domain_id}:{name}")
@@ -950,8 +991,8 @@ def register_domain_pack_tools(registry: CoreToolRegistry, pack_registry) -> Cor
 def register_mcp_tools(
     registry: CoreToolRegistry,
     *,
-    settings=None,
-    source_registry=None,
+    settings: Settings | None = None,
+    source_registry: McpSourceRegistry | None = None,
 ) -> CoreToolRegistry:
     """Register explicitly configured MCP tools in the canonical Tool Registry."""
     from research_system.adapters.vendors.mcp_source_registry import McpSourceRegistry
@@ -961,16 +1002,19 @@ def register_mcp_tools(
     for server in sources.list_all():
         for mcp_tool in server.tools:
             tool_name = f"mcp.{server.id}.{mcp_tool.name}"
-            try:
-                registry.definition(tool_name)
-            except CoreToolError:
-                pass
-            else:
-                raise ValueError(f"duplicate MCP Tool Registry name: {tool_name}")
-            side_effect = "read_only" if mcp_tool.read_only else "write_external"
+            registry._require_new_name(tool_name, "MCP Tool Registry name")
+            side_effect: Literal["read_only", "write_external"] = (
+                "read_only" if mcp_tool.read_only else "write_external"
+            )
             permission = f"mcp:server:{server.id}"
 
-            def handler(arguments, context, *, source=server, name=mcp_tool.name):
+            def handler(
+                arguments: dict[str, object],
+                context: CoreToolContext,
+                *,
+                source: McpServerSource = server,
+                name: str = mcp_tool.name,
+            ) -> dict[str, object]:
                 output = invoke_mcp_tool(
                     server_source=source,
                     tool_name=name,
@@ -978,8 +1022,8 @@ def register_mcp_tools(
                     timeout_seconds=source.timeout_seconds,
                     cancellation=context.cancellation,
                 )
-                payload = dict(output or {})
-                refs = list(payload.get("source_refs") or [])
+                payload = dict(output)
+                refs = _parse_tool_refs(payload)
                 refs.append(
                     {
                         "type": "mcp_tool",
@@ -1010,7 +1054,22 @@ def register_mcp_tools(
     return registry
 
 
-def inspect_artifacts(arguments: dict[str, Any], context: CoreToolContext) -> dict[str, Any]:
+def _parse_limit(value: Any, default: int, maximum: int) -> int:
+    # JSON Schema allows integer-valued floats. Slice bounds require int.
+    return min(max(int(value or default), 1), maximum)
+
+
+def _parse_tool_mapping(value: Any) -> dict[str, object]:
+    # Direct extension calls may supply the same key/value pairs as dict().
+    return dict(value or {})
+
+
+def _parse_tool_refs(output: Mapping[str, Any]) -> list[dict[str, object]]:
+    # Keep a separate list so attaching MCP provenance cannot mutate the provider's response.
+    return list(output.get("source_refs") or [])
+
+
+def inspect_artifacts(arguments: dict[str, object], context: CoreToolContext) -> dict[str, object]:
     board = context.artifact_board
     if board is None:
         return {"artifacts": []}
@@ -1023,38 +1082,40 @@ def inspect_artifacts(arguments: dict[str, Any], context: CoreToolContext) -> di
         artifact_type=str(arguments.get("artifact_type") or "").strip() or None,
         status="active",
     )
-    limit = min(max(int(arguments.get("limit") or 20), 1), 100)
+    limit = _parse_limit(arguments.get("limit"), 20, 100)
     return {"artifacts": [item.model_dump(mode="json") for item in artifacts[-limit:]]}
 
 
-def query_memory(arguments: dict[str, Any], context: CoreToolContext) -> dict[str, Any]:
+def query_memory(arguments: dict[str, object], context: CoreToolContext) -> dict[str, object]:
     if context.memory_store is None:
         return {"memories": []}
+    query = str(arguments.get("query") or "").strip() or None
+    layer = str(arguments.get("layer") or "").strip() or None
     records = context.memory_store.list(
-        layer=str(arguments.get("layer") or "").strip() or None,
+        layer=cast(MemoryLayer | None, layer),
         domain_id=str(arguments.get("domain_id") or "").strip() or None,
         status="verified",
         tenant_id=context.tenant_id,
         user_id=context.user_id,
         thread_id=context.thread_id,
-        query=str(arguments.get("query") or "").strip() or None,
+        query=query,
     )
-    limit = min(max(int(arguments.get("limit") or 20), 1), 100)
+    limit = _parse_limit(arguments.get("limit"), 20, 100)
     return {
         "retrieval": {
             "mode": "lexical_ranked",
-            "query": str(arguments.get("query") or "").strip() or None,
+            "query": query,
         },
         "memories": [item.model_dump(mode="json") for item in records[:limit]],
     }
 
 
-def inspect_graph(arguments: dict[str, Any], context: CoreToolContext) -> dict[str, Any]:
+def inspect_graph(arguments: dict[str, object], context: CoreToolContext) -> dict[str, object]:
     graph = context.graph_supplier() if context.graph_supplier is not None else None
     return graph or {"mode": "core", "graph": None}
 
 
-def request_intake(arguments: dict[str, Any], context: CoreToolContext) -> dict[str, Any]:
+def request_intake(arguments: dict[str, object], context: CoreToolContext) -> dict[str, object]:
     resolver = context.request_intake_supplier
     if resolver is None:
         raise CoreToolError("no RequestIntake resolver is registered")
@@ -1066,31 +1127,32 @@ def request_intake(arguments: dict[str, Any], context: CoreToolContext) -> dict[
     request = RequestEnvelope.model_validate(request_payload)
     decision = resolver(
         request,
-        runtime_context=dict(arguments.get("runtime_context") or {}),
+        runtime_context=_parse_tool_mapping(arguments.get("runtime_context")),
     )
     return {"decision": decision.model_dump(mode="json")}
 
 
-def followup_task(arguments: dict[str, Any], context: CoreToolContext) -> dict[str, Any]:
+def followup_task(arguments: dict[str, object], context: CoreToolContext) -> dict[str, object]:
     if context.followup_task_handler is None:
         raise CoreToolError("followup_task is unavailable outside a TurnRunner context")
     request = FollowupTaskRequest.model_validate(arguments)
     return context.followup_task_handler(request).model_dump(mode="json")
 
 
-def run_status(arguments: dict[str, Any], context: CoreToolContext) -> dict[str, Any]:
+def run_status(arguments: dict[str, object], context: CoreToolContext) -> dict[str, object]:
     state = read_json(context.run_root / "main_agent_state.json")
     if state is None:
         state = read_json(context.run_root / "run_state.json") or {
             "run_id": context.run_id,
             "status": "running",
         }
-    return dict(state)
+    # Preserve the JSON object's original keys and dict() errors for malformed files.
+    return dict(cast(Mapping[str, object], state))
 
 
-def read_file(arguments: dict[str, Any], context: CoreToolContext) -> dict[str, Any]:
+def read_file(arguments: dict[str, object], context: CoreToolContext) -> dict[str, object]:
     path = _resolve_workspace_path(str(arguments.get("path") or ""), context)
-    max_chars = min(max(int(arguments.get("max_chars") or 200_000), 1), 1_000_000)
+    max_chars = _parse_limit(arguments.get("max_chars"), 200_000, 1_000_000)
     content = path.read_text(encoding="utf-8")[:max_chars]
     return {
         "path": str(path),
@@ -1100,18 +1162,20 @@ def read_file(arguments: dict[str, Any], context: CoreToolContext) -> dict[str, 
     }
 
 
-def search_files(arguments: dict[str, Any], context: CoreToolContext) -> dict[str, Any]:
+def search_files(arguments: dict[str, object], context: CoreToolContext) -> dict[str, object]:
     query = str(arguments.get("query") or "")
     root = _resolve_workspace_path(str(arguments.get("path") or "."), context)
-    limit = min(max(int(arguments.get("limit") or 50), 1), 100)
-    matches: list[dict[str, Any]] = []
+    limit = _parse_limit(arguments.get("limit"), 50, 100)
+    matches: list[_FileMatch] = []
     candidates = [root] if root.is_file() else root.rglob("*")
     for path in candidates:
         if not path.is_file() or path.stat().st_size > 2_000_000:
             continue
         try:
             lines = path.read_text(encoding="utf-8").splitlines()
-        except (OSError, UnicodeDecodeError):
+        except (OSError, UnicodeDecodeError) as exc:
+            # A disappearing path or a non-text file does not abort the other matches.
+            record_runtime_failure("tools.file_search", exc)
             continue
         for line_number, line in enumerate(lines, start=1):
             if query.lower() in line.lower():
@@ -1121,7 +1185,7 @@ def search_files(arguments: dict[str, Any], context: CoreToolContext) -> dict[st
     return {"matches": matches}
 
 
-def invoke_skill(arguments: dict[str, Any], context: CoreToolContext) -> dict[str, Any]:
+def invoke_skill(arguments: dict[str, object], context: CoreToolContext) -> dict[str, object]:
     skill_name = str(arguments.get("skill_name") or "").strip()
     if not skill_name:
         raise CoreToolError("skill_name is required")
@@ -1130,9 +1194,9 @@ def invoke_skill(arguments: dict[str, Any], context: CoreToolContext) -> dict[st
         raise CoreToolError(
             "未注册 Core Skill runtime；请安装或显式注入受治理的 Skill"
         )
-    result = runtime.run(skill_name, **dict(arguments.get("arguments") or {}))
+    result = runtime.run(skill_name, **_parse_tool_mapping(arguments.get("arguments")))
     return {
-        "result": dict(result or {}),
+        "result": _parse_tool_mapping(result),
         "source_refs": [{"type": "skill", "id": skill_name}],
     }
 
@@ -1153,8 +1217,8 @@ def _resolve_workspace_path(raw_path: str, context: CoreToolContext) -> Path:
     return resolved
 
 
-def redact_arguments(arguments: dict[str, Any]) -> dict[str, Any]:
-    redacted: dict[str, Any] = {}
+def redact_arguments(arguments: dict[str, object]) -> dict[str, object]:
+    redacted: dict[str, object] = {}
     for key, value in arguments.items():
         if re.search(r"token|secret|password|api[_-]?key", str(key), re.IGNORECASE):
             redacted[key] = "<redacted>"
@@ -1186,7 +1250,7 @@ def redact_arguments(arguments: dict[str, Any]) -> dict[str, Any]:
     return redacted
 
 
-def _redact_event_value(value: Any) -> Any:
+def _redact_event_value(value: object) -> object:
     if isinstance(value, dict):
         return {
             str(key): (
@@ -1201,7 +1265,7 @@ def _redact_event_value(value: Any) -> Any:
     return value
 
 
-def _truncate_event_strings(value: Any) -> Any:
+def _truncate_event_strings(value: object) -> object:
     if isinstance(value, dict):
         return {str(key): _truncate_event_strings(item) for key, item in value.items()}
     if isinstance(value, list):
