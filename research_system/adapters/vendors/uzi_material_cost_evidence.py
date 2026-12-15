@@ -11,12 +11,19 @@ import time
 from collections import OrderedDict
 from copy import deepcopy
 from datetime import date, datetime, timedelta
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import ROUND_HALF_UP, Decimal, DecimalException
 from io import BytesIO
 from threading import Lock
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
+from pypdf.errors import DependencyError, PyPdfError
+
+from research_system.adapters.tushare.queries import QUERY_ERRORS
+from research_system.adapters.vendors.provider_execution import (
+    RESPONSE_ERRORS,
+    record_source_failure,
+)
 from research_system.common.numbers import parse_decimal_amount
 
 _COST_SHARE_PARSE_CACHE_MAXSIZE = 256
@@ -98,7 +105,8 @@ def _eligible_document(row, code, target):
         attachment_date = date.fromisoformat(path.group(1))
         year = int(report.group(1)); half = report.group(2) == "半年度"
         period_end = date(year, 6, 30) if half else date(year, 12, 31)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError) as exc:
+        record_source_failure("materials.report_date", exc)
         return None
     if published != attachment_date or not period_end <= published <= target:
         return None
@@ -118,7 +126,8 @@ def _clients(settings, deadline, trace):
             try:
                 yield source, create_tushare_client(token, endpoint=endpoint,
                     timeout=min(6, deadline-time.monotonic()), source_id=source)
-            except Exception as exc:
+            except QUERY_ERRORS as exc:
+                record_source_failure("materials.client", exc)
                 trace.append({"provider_id": source, "status": "provider_unavailable",
                               "error_type": type(exc).__name__})
 
@@ -134,7 +143,8 @@ def _query(client, source, api, trace, deadline, *, fields, **params):
         trace.append({"provider_id": source + "." + api, "source_id": source, "interface": api,
                       "status": "available" if rows else "no_data", "count": len(rows), "params": params})
         return rows
-    except Exception as exc:
+    except (*QUERY_ERRORS, AttributeError) as exc:
+        record_source_failure("materials.query", exc)
         trace.append({"provider_id": source + "." + api, "source_id": source, "interface": api,
                       "status": "provider_unavailable", "error_type": type(exc).__name__})
         return []
@@ -201,7 +211,8 @@ def collect_cost_share(symbol, target, *, settings, deadline, notice_search=None
                 try:
                     if datetime.fromisoformat(stamp).date() > target:
                         continue
-                except ValueError:
+                except ValueError as exc:
+                    record_source_failure("materials.publication_date", exc)
                     continue
             ann = str(row.get("ann_date") or "")
             if re.fullmatch(r"\d{8}", ann):
@@ -315,7 +326,8 @@ def collect_cost_share(symbol, target, *, settings, deadline, notice_search=None
                           "period_end": row["period_end"], "url": row["url"]})
             return {"cost_share": f"材料费占营业成本约{value}%（{row['period_label']}）",
                     "cost_share_details": details}, evidence, trace
-        except Exception as exc:
+        except (*RESPONSE_ERRORS, DecimalException, PyPdfError, DependencyError) as exc:
+            record_source_failure("materials.table", exc)
             trace.append({"provider_id": "cninfo.material_cost_table", "status": "provider_unavailable",
                           "url": row["url"], "error_type": type(exc).__name__})
     return None, evidence, trace
@@ -344,7 +356,8 @@ def complete_materials_result(result, symbol, *, as_of_date=None, settings=None,
                 "status": "timeout", "reason": "request_deadline_exhausted"}]
         else:
             acquired, documents, trace = (collect or collect_cost_share)(symbol, target, settings=settings, deadline=end)
-    except Exception as exc:
+    except (*RESPONSE_ERRORS, DecimalException) as exc:
+        record_source_failure("materials.evidence", exc)
         acquired, documents, trace = None, [], [{"provider_id": POLICY_VERSION,
             "status": "provider_unavailable", "error_type": type(exc).__name__}]
     updated = deepcopy(result); data = updated["data"]

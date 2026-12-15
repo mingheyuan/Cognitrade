@@ -8,6 +8,9 @@ import json
 import time
 from zoneinfo import ZoneInfo
 
+from research_system.adapters.vendors.provider_execution import RESPONSE_ERRORS, record_source_failure
+from bs4 import ParserRejectedMarkup
+
 from .uzi_inventory_policy import POLICY_VERSION, _day, _product, normalize_futures_inventory_result
 
 # Public product IDs; the returned product code, exchange and unit are checked
@@ -100,7 +103,8 @@ def complete_futures_inventory_result(result, *, as_of_date=None, deadline=None,
               now+remaining-0.2 if remaining is not None else float("inf"))
     try:
         detail, attempt = (collect or collect_99qh_receipts)(contract, target, deadline=end)
-    except Exception as exc:
+    except (*RESPONSE_ERRORS, ParserRejectedMarkup) as exc:
+        record_source_failure("inventory.receipts", exc)
         detail, attempt = None, {"source_id": "99qh", "provider_id": "99qh.inventory",
             "status": "timeout" if isinstance(exc, TimeoutError) else "provider_unavailable",
             "error_type": type(exc).__name__}

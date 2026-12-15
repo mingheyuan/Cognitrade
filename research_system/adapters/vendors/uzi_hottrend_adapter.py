@@ -1,9 +1,15 @@
 from __future__ import annotations
 
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 from urllib.parse import quote
 
 import requests
+
+from research_system.adapters.vendors.provider_execution import (
+    RESPONSE_ERRORS,
+    record_source_failure,
+)
 
 
 class UziHotTrendAdapter:
@@ -29,7 +35,8 @@ class UziHotTrendAdapter:
                 matches = [row for row in rows if any(keyword in str(row.get("title") or "") for keyword in keywords)]
                 mentions[platform] = matches
                 trace.append({"source_id": platform, "status": "available", "count": len(matches)})
-            except Exception as exc:
+            except RESPONSE_ERRORS as exc:
+                record_source_failure("hottrend", exc)
                 mentions[platform] = []
                 trace.append({"source_id": platform, "status": "provider_unavailable", "error_type": exc.__class__.__name__})
         return {

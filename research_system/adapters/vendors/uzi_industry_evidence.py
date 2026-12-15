@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 import json
+import logging
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -10,13 +11,26 @@ from copy import deepcopy
 from datetime import date, datetime, timedelta
 from functools import lru_cache
 from io import BytesIO
+from itertools import count
 from pathlib import Path
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
+from bs4 import ParserRejectedMarkup
+from pypdf.errors import DependencyError, PyPdfError
+
+from research_system.adapters.vendors.provider_execution import (
+    RESPONSE_ERRORS,
+    record_source_failure,
+)
+
 from .uzi_web_search_adapter import UziWebSearchAdapter
 
 FIELDS = ("growth", "tam", "penetration")
+_LOGGER = logging.getLogger(__name__)
+_FAILURES = count(1)
+
+
 POLICY_VERSION = "industry-search-first-v3-cninfo-fallback"
 _DOMAINS = ("semi.org", "semi.org.cn", "cninfo.com.cn", "stats.gov.cn", "miit.gov.cn",
             "cs.com.cn", "cnstock.com", "stcn.com", "nbd.com.cn")
@@ -105,7 +119,8 @@ def _trusted(url):
         host = (parsed.hostname or "").lower()
         return parsed.scheme in {"http", "https"} and parsed.port in (None, 80, 443) and any(
             host == domain or host.endswith("." + domain) for domain in _DOMAINS)
-    except ValueError:
+    except ValueError as exc:
+        record_source_failure("industry.url", exc)
         return False
 
 
@@ -118,8 +133,8 @@ def _published(row):
         if match:
             try:
                 return date(*map(int, match.groups()))
-            except ValueError:
-                pass
+            except ValueError as exc:
+                record_source_failure("industry.publication_date", exc)
     return None
 
 
@@ -210,7 +225,8 @@ def _publisher_date(soup):
     for tag in soup.find_all("script", type="application/ld+json"):
         try:
             payload = json.loads(tag.string or tag.get_text())
-        except (ValueError, TypeError):
+        except (ValueError, TypeError) as exc:
+            record_source_failure("industry.metadata", exc)
             continue
         nodes = payload if isinstance(payload, list) else [payload]
         nodes += payload.get("@graph", []) if isinstance(payload, dict) else []
@@ -308,7 +324,8 @@ def _read_candidates(rows, industry, target, *, fields, deadline, read, max_docu
                     if field not in extracted or (candidate["metric_period"] or 0) >= (extracted[field]["metric_period"] or 0):
                         extracted[field] = candidate
                         scopes[field] = "document_text"
-            except Exception as exc:
+            except (*RESPONSE_ERRORS, ParserRejectedMarkup, PyPdfError, DependencyError) as exc:
+                record_source_failure("industry.material", exc)
                 trace.append({"provider_id": "industry_material", "url": row["url"],
                               "status": "provider_unavailable", "error_type": type(exc).__name__})
                 if not published or not extracted:
@@ -394,7 +411,8 @@ def collect_materials(industry, target, *, deadline, search=None, read=None, not
                              max_results=4, timeout_seconds=max(0, min(8, search_deadline-time.monotonic())))
             return payload.get("results") or [], {"provider_id": "industry_material_search", "field": field,
                 "query": query_text, "status": "available" if payload.get("results") else "no_results", "count": payload.get("result_count", 0)}
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - each concurrent DDGS task can receive arbitrary engine errors through the worker queue
+            _LOGGER.error("industry.search failed type=%s count=%d", type(exc).__name__, next(_FAILURES))
             return [], {"provider_id": "industry_material_search", "field": field,
                 "query": query_text, "status": "provider_unavailable", "error_type": type(exc).__name__}
     pool = ThreadPoolExecutor(max_workers=3)
@@ -418,7 +436,8 @@ def collect_materials(industry, target, *, deadline, search=None, read=None, not
             additions, documents, entries = _read_candidates(payload.get("results") or [], industry, target,
                 fields=unresolved, deadline=deadline, read=read)
             values.update(additions); materials.extend(documents); trace.extend(entries)
-        except Exception as exc:
+        except RESPONSE_ERRORS as exc:
+            record_source_failure("industry.cninfo", exc)
             trace.append({"provider_id": "cninfo_announcement_fulltext", "fields": unresolved,
                           "status": "provider_unavailable", "error_type": type(exc).__name__})
     return values, materials, trace
@@ -443,7 +462,8 @@ def complete_industry_result(result, *, as_of_date=None, deadline=None, collect=
             values, materials, trace = (collect or collect_materials)(industry, target, deadline=end)
         else:
             trace = [{"provider_id": "industry_material_search", "status": "timeout", "reason": "request_deadline_exhausted"}]
-    except Exception as exc:
+    except RESPONSE_ERRORS as exc:
+        record_source_failure("industry.evidence", exc)
         trace = [{"provider_id": "industry_material_search", "status": "provider_unavailable", "error_type": type(exc).__name__}]
     updated = deepcopy(result); data = updated["data"]
     sources = updated.setdefault("field_sources", {})

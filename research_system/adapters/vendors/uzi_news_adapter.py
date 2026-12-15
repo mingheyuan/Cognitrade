@@ -2,9 +2,15 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 import requests
+
+from research_system.adapters.vendors.provider_execution import (
+    RESPONSE_ERRORS,
+    record_source_failure,
+)
 
 
 class UziNewsAdapter:
@@ -31,7 +37,8 @@ class UziNewsAdapter:
                     rows = filtered or rows if source_id == "em_stock_ann" else filtered
                 sources[source_id] = rows
                 trace.append({"source_id": source_id, "status": "available" if rows else "no_data", "count": len(rows)})
-            except Exception as exc:
+            except RESPONSE_ERRORS as exc:
+                record_source_failure("direct_news", exc)
                 sources[source_id] = []
                 trace.append({"source_id": source_id, "status": "provider_unavailable", "error_type": exc.__class__.__name__})
         if not any(sources.values()):

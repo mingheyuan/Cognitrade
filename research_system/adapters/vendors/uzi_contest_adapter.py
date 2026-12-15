@@ -1,13 +1,22 @@
 from __future__ import annotations
 
+import logging
 import re
+from itertools import count
 from typing import Any
 
 import requests
 
 from research_system.adapters.vendors.akshare_utils import normalize_value
+from research_system.adapters.vendors.provider_execution import (
+    RESPONSE_ERRORS,
+    record_source_failure,
+)
 from research_system.common.numbers import parse_python_float
 from research_system.runtime.platform.settings import Settings
+
+_LOGGER = logging.getLogger(__name__)
+_FAILURES = count(1)
 
 
 class UziContestAdapter:
@@ -40,7 +49,8 @@ class UziContestAdapter:
                 trace.append({"source_id": "xueqiu_f10", "status": "available" if xueqiu else "no_data", "count": len(xueqiu)})
                 if not xueqiu:
                     xueqiu_gap = "xueqiu_contests_empty"
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - isolate the optional HTTP and Playwright source from the public sources
+                _LOGGER.error("contest.xueqiu failed type=%s count=%d", type(exc).__name__, next(_FAILURES))
                 trace.append({"source_id": "xueqiu_f10", "status": "provider_unavailable", "error_type": exc.__class__.__name__})
                 xueqiu_gap = "sensitive_source_request_failed:xueqiu"
 
@@ -55,7 +65,8 @@ class UziContestAdapter:
                 rows = loader()
                 public[source_id] = rows
                 trace.append({"source_id": source_id, "status": "available" if rows else "no_data", "count": len(rows)})
-            except Exception as exc:
+            except RESPONSE_ERRORS as exc:
+                record_source_failure("contest.public", exc)
                 public[source_id] = []
                 trace.append({"source_id": source_id, "status": "provider_unavailable", "error_type": exc.__class__.__name__})
 

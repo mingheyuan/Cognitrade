@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+import logging
+from itertools import count
 from time import monotonic
 from typing import Any
 from urllib.parse import quote, urlparse
 
+from research_system.adapters.vendors.provider_execution import record_source_failure
 from research_system.runtime.platform.settings import Settings
+
+_LOGGER = logging.getLogger(__name__)
+_FAILURES = count(1)
 
 
 class UziBrowserAdapter:
@@ -76,7 +82,8 @@ class UziBrowserAdapter:
                         "status": "available" if excerpt and not blocked else "no_data",
                     }
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - isolate an optional Playwright source and preserve the original SDK error type
+                _LOGGER.error("browser.page failed type=%s count=%d", type(exc).__name__, next(_FAILURES))
                 trace.append({"source_id": canonical_source_id, "strategy_id": source_id, "status": "provider_unavailable", "error_type": exc.__class__.__name__})
         return {"evidence": evidence, "source_trace": trace}
 
@@ -144,6 +151,7 @@ class UziBrowserAdapter:
             raise ValueError("native browser URL does not match its authorized source")
         if timeout_seconds <= 0:
             raise TimeoutError("browser request deadline exceeded")
+        from playwright.sync_api import Error as PlaywrightError
         from playwright.sync_api import sync_playwright
 
         deadline = monotonic() + min(15, timeout_seconds)
@@ -168,8 +176,8 @@ class UziBrowserAdapter:
                 if wait_for:
                     try:
                         page.wait_for_selector(wait_for, timeout=min(5000, milliseconds()))
-                    except Exception:
-                        milliseconds()
+                    except (PlaywrightError, TimeoutError) as exc:
+                        record_source_failure("browser.selector", exc)
                 milliseconds()
                 return page.content()
             finally:
