@@ -471,7 +471,9 @@ def _core(dimension: str, ticker: str, token: str, endpoint: str | None, timeout
         return dict(facts.get("financial_data") or {})
     if dimension == "2_kline":
         from research_system.adapters.vendors.tushare_market_adapter import TuShareMarketAdapter
-        from domain_packs.finance_ashare.tools.snapshots.pit import parse_historical_facts
+        from research_system.runtime.domain_packs.finance import finance
+
+        parse_historical_facts = finance.dimensions.parse_historical_facts
         history = TuShareMarketAdapter(token, **kwargs).get_market_snapshot(
             symbol=ticker, start_date=(target - timedelta(days=550)).strftime("%Y%m%d"),
             end_date=target.strftime("%Y%m%d"), adjust="qfq")
@@ -519,8 +521,11 @@ def collect_preferred_dimension(
     ):
         # One corrected source chain for native/full runs, scoped collection
         # and historical backfill; never reintroduce native all-market rows.
-        from domain_packs.finance_ashare.skills.capital_flow_snapshot.skill import CapitalFlowSnapshotSkill
+        from research_system.runtime.domain_packs.finance import finance
+
         from .provider_registry import VendorProviderRegistry
+
+        CapitalFlowSnapshotSkill = finance.dimensions.capital_flow
         target = date.fromisoformat(str(as_of_date)[:10]) if isinstance(as_of_date, str) else as_of_date
         snapshot = CapitalFlowSnapshotSkill(VendorProviderRegistry(settings)).run(
             query="资金流", symbol=ticker, as_of_date=target,
@@ -539,8 +544,10 @@ def collect_preferred_dimension(
         # Route all LHB observations through the same corrected source chain.
         # Returning a failure envelope prevents the old sell-only native leaf
         # from reintroducing seat-count semantics after all sources fail.
-        from domain_packs.finance_ashare.skills.lhb_snapshot.skill import LHBSnapshotSkill
         from research_system.adapters.vendors.provider_registry import VendorProviderRegistry
+        from research_system.runtime.domain_packs.finance import finance
+
+        LHBSnapshotSkill = finance.dimensions.lhb
         target = date.fromisoformat(str(as_of_date)[:10]) if isinstance(as_of_date, str) else as_of_date
         snapshot = LHBSnapshotSkill(VendorProviderRegistry(settings)).run(
             query="龙虎榜", symbol=ticker, as_of_date=target, dependencies=dependencies,

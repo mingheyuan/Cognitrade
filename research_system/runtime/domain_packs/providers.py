@@ -272,7 +272,58 @@ class SourcePolicy(Protocol):
     def source_policy_cache_key(self) -> str | None: ...
 
 
+class CapitalFlowSnapshot(Protocol):
+    def run(
+        self, *, query: str, symbol: str | None = ..., as_of_date: date | None = ...,
+        cutoff_at: datetime | None = ...,
+    ) -> dict[str, object]: ...
+
+
+class LhbSnapshot(Protocol):
+    def run(
+        self, *, query: str, symbol: str | None = ..., as_of_date: date | None = ...,
+        cutoff_at: datetime | None = ...,
+        dependencies: dict[str, dict[str, object]] | None = ...,
+    ) -> dict[str, object]: ...
+
+
+class HistoricalMaterialCheck(Protocol):
+    def __call__(self, row: dict[str, object], *, as_of_date: date) -> bool: ...
+
+
+MaterialContracts = tuple[tuple[str, str], ...]
+SeatMatcher = Callable[[list[dict[str, object]]], dict[str, list[dict[str, object]]]]
+HistoricalProjection = Callable[[str, Mapping[str, object]], dict[str, object]]
+CapitalFlowFactory = Callable[["VendorProviderRegistry"], CapitalFlowSnapshot]
+LhbFactory = Callable[["VendorProviderRegistry"], LhbSnapshot]
+
+
+class DimensionSkills(Protocol):
+    @property
+    def match_youzi_seats(self) -> SeatMatcher: ...
+
+    @property
+    def industry_materials(self) -> Mapping[str, MaterialContracts]: ...
+
+    @property
+    def material_contracts(self) -> Callable[[str], MaterialContracts]: ...
+
+    @property
+    def historical_material_row_safe(self) -> HistoricalMaterialCheck: ...
+
+    @property
+    def parse_historical_facts(self) -> HistoricalProjection: ...
+
+    @property
+    def capital_flow(self) -> CapitalFlowFactory: ...
+
+    @property
+    def lhb(self) -> LhbFactory: ...
+
+
 class FinanceProvider(Protocol):
+    dimensions: DimensionSkills
+
     @property
     def native_sources(self) -> NativeSources: ...
 

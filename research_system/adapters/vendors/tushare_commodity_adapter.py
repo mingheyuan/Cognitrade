@@ -63,22 +63,22 @@ def _industry(q, code, dependencies, historical):
 def _materials(industry, dependencies, target, historical):
     # Reuse the host's existing UZI industry mapping. This is a derived
     # industry exposure, not a claim about a company's disclosed cost share.
-    from domain_packs.finance_ashare.skills.uzi_source_snapshot.skill import (
-        UZI_INDUSTRY_MATERIALS,
-        UziSourceSnapshotSkill,
-    )
+    from research_system.runtime.domain_packs.finance import finance
+
+    dimensions = finance.dimensions
+    industry_materials = dimensions.industry_materials
     material = _safe_dependency(dependencies, ("8_materials", "materials"), target, historical)
     rows = material.get("materials_detail") or []
     if historical:
-        allowed = {code for _, code in UziSourceSnapshotSkill._material_contracts(str(material.get("industry_resolved") or ""))}
+        allowed = {code for _, code in dimensions.material_contracts(str(material.get("industry_resolved") or ""))}
         rows = [r for r in rows if isinstance(r, dict) and r.get("code") in allowed
-                and UziSourceSnapshotSkill._historical_material_row_safe(r, as_of_date=target)]
+                and dimensions.historical_material_row_safe(r, as_of_date=target)]
     candidates = [(r.get("name"), r.get("code")) for r in rows if isinstance(r, dict)]
     if candidates:
         return candidates[:3]
-    candidates = UZI_INDUSTRY_MATERIALS.get(industry)
+    candidates = industry_materials.get(industry)
     if candidates is None and industry:
-        candidates = next((value for key, value in UZI_INDUSTRY_MATERIALS.items()
+        candidates = next((value for key, value in industry_materials.items()
                            if key in industry or industry in key), ())
     return list(candidates or ())[:3]
 

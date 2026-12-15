@@ -1,11 +1,19 @@
 """Bind the A-share implementation to the runtime's finance interfaces."""
 
+from collections.abc import Callable, Mapping
+
 from research_system.runtime.domain_packs.providers import (
+    CapitalFlowFactory,
+    DimensionSkills,
     DraftRecovery,
     FinanceProvider,
     FundMaster,
     FundSnapshots,
+    HistoricalMaterialCheck,
+    HistoricalProjection,
     HoldingReports,
+    LhbFactory,
+    MaterialContracts,
     NativeRuntime,
     NativeSources,
     Postfetch,
@@ -13,13 +21,60 @@ from research_system.runtime.domain_packs.providers import (
     ReportRecovery,
     ReportRenderer,
     SearchBudget,
+    SeatMatcher,
     SecurityMaster,
     SnapshotCollector,
     SourcePolicy,
 )
 
 
+class AShareDimensions(DimensionSkills):
+    @property
+    def match_youzi_seats(self) -> SeatMatcher:
+        from .subagents.uzi_panel_context import match_youzi_seats
+
+        return match_youzi_seats
+
+    @property
+    def industry_materials(self) -> Mapping[str, MaterialContracts]:
+        from .skills.uzi_source_snapshot.skill import UZI_INDUSTRY_MATERIALS
+
+        return UZI_INDUSTRY_MATERIALS
+
+    @property
+    def material_contracts(self) -> Callable[[str], MaterialContracts]:
+        from .skills.uzi_source_snapshot.skill import UziSourceSnapshotSkill
+
+        return UziSourceSnapshotSkill._material_contracts
+
+    @property
+    def historical_material_row_safe(self) -> HistoricalMaterialCheck:
+        from .skills.uzi_source_snapshot.skill import UziSourceSnapshotSkill
+
+        return UziSourceSnapshotSkill._historical_material_row_safe
+
+    @property
+    def parse_historical_facts(self) -> HistoricalProjection:
+        from .tools.snapshots.pit import parse_historical_facts
+
+        return parse_historical_facts
+
+    @property
+    def capital_flow(self) -> CapitalFlowFactory:
+        from .skills.capital_flow_snapshot.skill import CapitalFlowSnapshotSkill
+
+        return CapitalFlowSnapshotSkill
+
+    @property
+    def lhb(self) -> LhbFactory:
+        from .skills.lhb_snapshot.skill import LHBSnapshotSkill
+
+        return LHBSnapshotSkill
+
+
 class AShareServices(FinanceProvider):
+    dimensions: DimensionSkills = AShareDimensions()
+
     @property
     def native_sources(self) -> NativeSources:
         from . import native_sources
