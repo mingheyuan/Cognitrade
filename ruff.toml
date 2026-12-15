@@ -199,7 +199,6 @@ max-statements = 60
 "research_system/schemas/turn_runtime.py" = ["RUF022", "UP017"]
 "research_system/services/memory/layers.py" = ["C901", "I001", "PLR0912", "UP017"]
 "research_system/strategies/backtesting/adapters.py" = ["I001", "UP037"]
-"research_system/strategies/backtesting/frozen_market_series.py" = ["C901", "PLR0912", "PLR0915"]
 "research_system/strategies/backtesting/hikyuu_signal_engine.py" = ["C901"]
 "research_system/strategies/backtesting/hikyuu_signal_runner.py" = ["I001"]
 "research_system/strategies/backtesting/market_data_gateway.py" = ["UP035"]
