@@ -5,8 +5,9 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from research_system.common.numbers import parse_finite_float_with_flags
 
@@ -15,6 +16,7 @@ from .quality import (
     UNAVAILABLE_QUALITY_STATUSES,
     apply_dimension_quality_contract,
     missing_dimension_value,
+    parse_raw_result,
 )
 
 if TYPE_CHECKING:
@@ -642,3 +644,92 @@ def parse_point_in_time_snapshot(
         }
     )
     return apply_dimension_quality_contract(prepared)
+
+
+def _parse_dependency(
+    snapshot: Mapping[str, Any],
+    as_of_date: date | None,
+    dimension: Literal["0_basic", "8_materials"],
+) -> dict[str, object] | None:
+    raw = parse_raw_result(snapshot)
+    if raw is None or as_of_date is None:
+        return raw
+    context = snapshot.get("historical_reconstruction")
+    if (
+        context
+        and context.get("safe") is True
+        and context.get("requested_as_of_date") == as_of_date.isoformat()
+    ):
+        raw["_pit_context"] = (
+            dict(context) if dimension == "0_basic" else deepcopy(context)
+        )
+    return raw
+
+
+@dataclass(frozen=True)
+class SnapshotDependencies:
+    """Resolve provider tickers once, before any downstream skill uses the basic data."""
+
+    basic: Mapping[str, dict[str, object]]
+    tickers: Mapping[str, str]
+    fixed: bool
+    materials: Mapping[str, dict[str, object]] | None
+    as_of_date: date | None
+
+    @classmethod
+    def from_snapshots(
+        cls,
+        market: Mapping[str, dict[str, object]],
+        fixed_basic: Mapping[str, dict[str, object]] | None,
+        fixed_materials: Mapping[str, dict[str, object]] | None,
+        as_of_date: date | None,
+    ) -> SnapshotDependencies:
+        basic = {
+            symbol: raw
+            for symbol, row in market.items()
+            if (raw := _parse_dependency(row, as_of_date, "0_basic")) is not None
+        }
+        if fixed_basic is not None:
+            basic.update(deepcopy(dict(fixed_basic)))
+        tickers = {
+            symbol: str(raw.get("ticker") or symbol).strip() or symbol
+            for symbol, raw in basic.items()
+        }
+        return cls(basic, tickers, fixed_basic is not None, fixed_materials, as_of_date)
+
+    def invocation_symbol(self, symbol: str) -> str:
+        return self.tickers.get(symbol, symbol)
+
+    def for_symbol(self, symbol: str) -> dict[str, dict[str, object]] | None:
+        raw = self.basic.get(symbol)
+        if raw is None:
+            return None
+        # Concurrent dimensions must not mutate the same caller-bound revision.
+        return {"0_basic": deepcopy(raw) if self.fixed else raw}
+
+    def for_futures(
+        self,
+        symbol: str,
+        snapshot: dict[str, object] | None,
+        *,
+        native: bool,
+    ) -> dict[str, dict[str, object]] | None:
+        """None means a required fixed input is missing. A live call may have no dependencies."""
+        inputs = self.for_symbol(symbol)
+        if inputs is None:
+            inputs = {}
+        if snapshot is not None:
+            if native:
+                raw = _parse_dependency(snapshot, self.as_of_date, "8_materials")
+                if raw is not None:
+                    inputs["8_materials"] = raw
+            else:
+                inputs["materials"] = snapshot
+        elif self.materials is not None and symbol in self.materials:
+            inputs["8_materials"] = deepcopy(self.materials[symbol])
+            return inputs
+        if self.fixed:
+            materials = inputs.get("8_materials")
+            if materials is None or not isinstance(materials.get("data"), Mapping):
+                return None
+        return inputs

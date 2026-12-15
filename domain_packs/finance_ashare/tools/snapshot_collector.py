@@ -4,7 +4,7 @@ import importlib
 import inspect
 import os
 from collections.abc import Callable, Iterable, Mapping
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import contextmanager
 from copy import deepcopy
@@ -70,6 +70,7 @@ from domain_packs.finance_ashare.tools.snapshots.pit import (
     historical_capability_gap_snapshot,
     parse_financial_facts,
     parse_historical_facts,
+    SnapshotDependencies,
 )
 from domain_packs.finance_ashare.tools.snapshots.quality import (
     summarize_collection_quality,
@@ -78,7 +79,6 @@ from domain_packs.finance_ashare.tools.snapshots.quality import (
     normalize_snapshot_quality as _normalize_snapshot_quality,
     parse_dimension_observations,
     parse_pipeline_quality,
-    parse_raw_result,
 )
 from domain_packs.finance_ashare.tools.snapshots.recovery import (
     RecoveryStages,
@@ -766,40 +766,23 @@ def _collect_snapshots(
                 )
             store_result(index, symbol, snapshot_type, result)
         pending_tasks = [task for task in pending_tasks if task[2] != "market"]
-        basic_by_symbol = {
-            symbol: {
-                **raw,
-                **({"_pit_context": dict(results[index]["historical_reconstruction"])}
-                   if as_of_date is not None
-                   and (results[index].get("historical_reconstruction") or {}).get("safe") is True
-                   and (results[index].get("historical_reconstruction") or {}).get("requested_as_of_date") == as_of_date.isoformat()
-                   else {}),
-            }
-            for index, symbol, snapshot_type in tasks
-            if snapshot_type == "market"
-            and index in results
-            and (raw := parse_raw_result(results[index])) is not None
-        }
-        basic_by_symbol.update(deepcopy(dict(fixed_basic_by_symbol or {})))
-
-        def dependency_basic(symbol: str) -> dict[str, Any]:
-            raw = basic_by_symbol[symbol]
-            # One fixed revision may feed several concurrent dimensions. A
-            # native consumer cannot mutate another consumer's fixed input.
-            return deepcopy(raw) if fixed_basic_by_symbol is not None else raw
+        inputs = SnapshotDependencies.from_snapshots(
+            market={
+                symbol: results[index]
+                for index, symbol, kind in tasks
+                if kind == "market" and index in results
+            },
+            fixed_basic=fixed_basic_by_symbol, fixed_materials=fixed_materials_by_symbol, as_of_date=as_of_date,
+        )
 
         def timeout_result(task: SnapshotTask, seconds: float) -> dict[str, object]:
-            dependencies = {"0_basic": dependency_basic(task.symbol)} if task.symbol in basic_by_symbol else None
+            dependencies = inputs.for_symbol(task.symbol)
             return _fetcher_timeout_snapshot(
                 query=query, symbol=task.symbol, snapshot_type=task.kind, timeout_seconds=seconds,
                 provider_registry=providers, dependencies=dependencies,
                 as_of_date=as_of_date, cutoff_at=cutoff_at,
             )
 
-        invocation_symbol_by_symbol = {
-            symbol: str(raw.get("ticker") or symbol).strip() or symbol
-            for symbol, raw in basic_by_symbol.items()
-        }
         cached_material_by_symbol = {
             symbol: results[index]
             for index, symbol, snapshot_type in tasks
@@ -821,12 +804,8 @@ def _collect_snapshots(
             if _UZI_FETCHER_BY_SNAPSHOT_TYPE.get(task[2]) in _UZI_MINI_RACER_FETCHERS
         ]
         for index, symbol, snapshot_type in serial_tasks:
-            dependencies = (
-                {"0_basic": dependency_basic(symbol)}
-                if symbol in basic_by_symbol
-                else None
-            )
-            invocation_symbol = invocation_symbol_by_symbol.get(symbol, symbol)
+            dependencies = inputs.for_symbol(symbol)
+            invocation_symbol = inputs.invocation_symbol(symbol)
             emit_progress(phase="collecting", snapshot_type=snapshot_type)
             if snapshot_type == "capital_flow" and as_of_date is None:
                 # A scoped retry is allowed to differ from UZI's full Agent
@@ -882,16 +861,14 @@ def _collect_snapshots(
                 thread_name_prefix="finance-snapshot",
             )
             futures: dict[Any, SnapshotTask] = {}
-            material_futures: dict[str, Any] = {}
+            material_futures: dict[str, Future[dict[str, object]]] = {}
             futures_tasks = [task for task in wave2_tasks if task[2] == "futures"]
             other_wave2_tasks = [task for task in wave2_tasks if task[2] != "futures"]
 
             for index, symbol, snapshot_type in other_wave2_tasks:
-                dependencies: dict[str, dict[str, Any]] = {}
-                if symbol in basic_by_symbol:
-                    dependencies["0_basic"] = dependency_basic(symbol)
+                dependencies = inputs.for_symbol(symbol)
                 invocation_symbol = (
-                    invocation_symbol_by_symbol.get(symbol, symbol)
+                    inputs.invocation_symbol(symbol)
                     if _uses_uzi_fetcher(snapshot_type)
                     else symbol
                 )
@@ -906,7 +883,7 @@ def _collect_snapshots(
                         symbol=invocation_symbol,
                         snapshot_type=snapshot_type,
                         provider_registry=providers,
-                        dependencies=dependencies or None,
+                        dependencies=dependencies,
                         research_profile=research_profile,
                         # LHB and governance have their own bounded source
                         # chains. Use their full per-fetcher allowance here;
@@ -923,7 +900,7 @@ def _collect_snapshots(
                         invocation_symbol,
                         snapshot_type,
                         providers,
-                        dependencies or None,
+                        dependencies,
                         research_profile,
                         *((as_of_date, cutoff_at) if as_of_date is not None else ()),
                     )
@@ -934,35 +911,14 @@ def _collect_snapshots(
             def run_futures_task(
                 symbol: str,
                 invocation_symbol: str,
-                material_future: Any | None,
-            ) -> dict[str, Any]:
-                dependencies: dict[str, dict[str, Any]] = {}
-                if symbol in basic_by_symbol:
-                    dependencies["0_basic"] = dependency_basic(symbol)
-                material_snapshot = None
-                if material_future is not None:
-                    material_snapshot = material_future.result()
-                elif symbol in cached_material_by_symbol:
-                    material_snapshot = cached_material_by_symbol[symbol]
-                if isinstance(material_snapshot, dict):
-                    if _uses_uzi_fetcher("futures"):
-                        material_raw = parse_raw_result(material_snapshot)
-                        if material_raw is not None:
-                            dependencies["8_materials"] = {
-                                **material_raw,
-                                **({"_pit_context": deepcopy(material_snapshot["historical_reconstruction"])}
-                                   if as_of_date is not None
-                                   and (material_snapshot.get("historical_reconstruction") or {}).get("safe") is True
-                                   and material_snapshot["historical_reconstruction"].get("requested_as_of_date") == as_of_date.isoformat()
-                                   else {}),
-                            }
-                    else:
-                        dependencies["materials"] = material_snapshot
-                elif fixed_materials_by_symbol is not None and symbol in fixed_materials_by_symbol:
-                    dependencies["8_materials"] = deepcopy(fixed_materials_by_symbol[symbol])
-                if fixed_basic_by_symbol is not None and not isinstance(
-                    (dependencies.get("8_materials") or {}).get("data"), Mapping
-                ):
+                material_future: Future[dict[str, object]] | None,
+            ) -> dict[str, object]:
+                material = (
+                    material_future.result() if material_future is not None
+                    else cached_material_by_symbol.get(symbol)
+                )
+                dependencies = inputs.for_futures(symbol, material, native=_uses_uzi_fetcher("futures"))
+                if dependencies is None:
                     result = _fetcher_failure_snapshot(query=query, symbol=invocation_symbol,
                         snapshot_type="futures", exc=ValueError("fixed_materials_dependency_missing"))
                     result["dependency_execution"] = {"status": "not_run", "reason_code": "fixed_materials_dependency_missing"}
@@ -981,7 +937,7 @@ def _collect_snapshots(
                 future = submit_budget_context(executor,
                     run_futures_task,
                     symbol,
-                    invocation_symbol_by_symbol.get(symbol, symbol),
+                    inputs.invocation_symbol(symbol),
                     material_futures.get(symbol),
                 )
                 futures[future] = SnapshotTask(index, symbol, snapshot_type)
@@ -1016,12 +972,8 @@ def _collect_snapshots(
             )
             futures = {}
             for index, symbol, snapshot_type in bonus_tasks:
-                dependencies = (
-                    {"0_basic": dependency_basic(symbol)}
-                    if symbol in basic_by_symbol
-                    else None
-                )
-                invocation_symbol = invocation_symbol_by_symbol.get(symbol, symbol)
+                dependencies = inputs.for_symbol(symbol)
+                invocation_symbol = inputs.invocation_symbol(symbol)
                 if as_of_date is not None:
                     future = submit_budget_context(executor,
                         _run_snapshot_skill_with_deadline,
