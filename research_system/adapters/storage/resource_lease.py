@@ -21,7 +21,7 @@ try:  # pragma: no cover - platform-specific import
 except ImportError:  # pragma: no cover - POSIX
     msvcrt = None
 
-from research_system.runtime.core.id_utils import generate_ulid
+from research_system.common.identifiers import generate_ulid
 from research_system.runtime.storage.jsonl import read_json, write_json
 
 # Local leases must still work in installations without the optional Redis driver.

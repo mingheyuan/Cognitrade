@@ -11,8 +11,8 @@ from time import monotonic
 from typing import Protocol, TypedDict
 from urllib.parse import urlsplit
 
+from research_system.common.failures import record_runtime_failure
 from research_system.common.timeutil import parse_publication_time
-from research_system.runtime.event_store import record_runtime_failure
 
 TRUSTED_DOMAINS = (
     "stats.gov.cn",
