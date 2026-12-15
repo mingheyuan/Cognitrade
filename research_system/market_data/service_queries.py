@@ -17,6 +17,9 @@ from research_system.market_data.company_profile_dependencies import (
 from research_system.market_data.contracts import MaterializedBundle
 from research_system.market_data.dimension_contracts import DimensionRegistry
 from research_system.market_data.fund_collection_jobs import FUND_MARKET
+from research_system.market_data.fund_holding_collection import (
+    FundHoldingCollectionCoordinator,
+)
 from research_system.market_data.models import (
     MarketDataBundle,
     MarketDataBundleItem,
@@ -34,6 +37,7 @@ from research_system.market_data.service_inputs import (
     parse_market_scope,
     parse_market_symbol,
 )
+from research_system.market_data.service_job_queries import CollectionJobList
 from research_system.persistence.database import StrategyDatabase
 
 
@@ -300,6 +304,15 @@ class MarketDataQueries:
                     status_code=409,
                 ) from exc
             return _workspace_payload(bundle, materialized)
+
+    def list_collection_jobs(self, **kwargs: Any) -> dict[str, Any]:
+        query = CollectionJobList.from_request(kwargs)
+        with self.database.session() as session:
+            return query.read(
+                session,
+                self.registry,
+                FundHoldingCollectionCoordinator.project_profile_dependency_gaps,
+            )
 
     def list_bundles(
         self,

@@ -16,7 +16,6 @@ from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 
 from research_system.common.timeutil import as_aware_utc, to_iso
-from research_system.contracts.collection_jobs import CollectionJobProgress
 from research_system.market_data import service_inputs
 from research_system.market_data.bundles import (
     BundleIntegrityError,
@@ -52,16 +51,8 @@ from research_system.market_data.instruments import (
     SecurityIdentityError,
     SecurityIdentityResolver,
 )
-from research_system.market_data.job_diagnostics import (
-    fund_gap_dimensions,
-    project_fund_parent_status,
-    summarize_fund_portfolio,
-    summarize_tasks,
-)
 from research_system.market_data.models import (
     MarketDataCollectionJob,
-    MarketDataCollectionTask,
-    MarketDataCollectionTaskResult,
     MarketDataConflict,
     MarketDataSnapshot,
 )
@@ -78,6 +69,7 @@ from research_system.market_data.service_inputs import (
     parse_market_scope,
     parse_market_timestamp,
 )
+from research_system.market_data.service_job_queries import job_contains_symbol
 from research_system.market_data.service_queries import MarketDataQueries
 from research_system.market_data.subscriptions import (
     MarketDataSubscriptionScheduler,
@@ -401,7 +393,7 @@ class MarketDataCenterService(MarketDataQueries):
                 )
             )
             for row in active_rows:
-                if _job_contains_symbol(row, normalized_symbol):
+                if job_contains_symbol(row, normalized_symbol):
                     active_by_date.setdefault(row.start_date, row.id)
 
         submit_fn = getattr(self.fund_collection, "submit", None)
@@ -457,274 +449,6 @@ class MarketDataCenterService(MarketDataQueries):
         }
         primary["trading_dates"] = [day.isoformat() for day in target_dates]
         return primary
-
-    def list_collection_jobs(self, **kwargs: Any) -> dict[str, Any]:
-        tenant_id = str(kwargs["tenant_id"])
-        user_id = str(kwargs["user_id"])
-        page_limit = max(1, min(int(kwargs.get("limit", 50)), 200))
-        page_offset = max(0, int(kwargs.get("offset", 0)))
-        requested_symbol = str(kwargs.get("symbol") or "").strip().upper()
-        asset_family = str(kwargs.get("asset_family") or "").strip().lower()
-        as_of_date = kwargs.get("as_of_date")
-        with self.database.session() as session:
-            filters = [
-                MarketDataCollectionJob.tenant_id == tenant_id,
-                MarketDataCollectionJob.user_id == user_id,
-            ]
-            if kwargs.get("status"):
-                filters.append(MarketDataCollectionJob.status == str(kwargs["status"]))
-            if as_of_date is not None:
-                resolved_date = parse_market_date(as_of_date)
-                filters.extend(
-                    (
-                        MarketDataCollectionJob.start_date <= resolved_date,
-                        MarketDataCollectionJob.end_date >= resolved_date,
-                    )
-                )
-            if asset_family == "fund":
-                filters.extend(
-                    (
-                        MarketDataCollectionJob.job_type == FUND_HOLDING_JOB_TYPE,
-                        MarketDataCollectionJob.parent_job_id.is_(None),
-                    )
-                )
-            elif asset_family == "equity":
-                filters.append(
-                    MarketDataCollectionJob.job_type.in_(EQUITY_COLLECTION_JOB_TYPES)
-                )
-
-            primary_rows = list(
-                session.scalars(
-                    select(MarketDataCollectionJob)
-                    .where(*filters)
-                    .order_by(MarketDataCollectionJob.created_at.desc())
-                )
-            )
-            if requested_symbol:
-                primary_rows = [
-                    row for row in primary_rows if _job_contains_symbol(row, requested_symbol)
-                ]
-            total = len(primary_rows)
-            primary_rows = primary_rows[page_offset : page_offset + page_limit]
-
-            rows = list(primary_rows)
-            if asset_family == "fund" and primary_rows:
-                parent_ids = [row.id for row in primary_rows]
-                rows.extend(
-                    list(
-                        session.scalars(
-                            select(MarketDataCollectionJob)
-                            .where(
-                                MarketDataCollectionJob.tenant_id == tenant_id,
-                                MarketDataCollectionJob.user_id == user_id,
-                                MarketDataCollectionJob.parent_job_id.in_(parent_ids),
-                                MarketDataCollectionJob.job_type.in_(
-                                    EQUITY_COLLECTION_JOB_TYPES
-                                ),
-                            )
-                            .order_by(MarketDataCollectionJob.created_at.desc())
-                        )
-                    )
-                )
-
-            row_ids = [row.id for row in rows]
-            tasks = (
-                list(
-                    session.scalars(
-                        select(MarketDataCollectionTask)
-                        .where(MarketDataCollectionTask.job_id.in_(row_ids))
-                        .order_by(
-                            MarketDataCollectionTask.job_id,
-                            MarketDataCollectionTask.symbol,
-                            MarketDataCollectionTask.dimension,
-                        )
-                    )
-                )
-                if row_ids
-                else []
-            )
-            tasks_by_job: dict[str, list[MarketDataCollectionTask]] = {}
-            for task in tasks:
-                tasks_by_job.setdefault(task.job_id, []).append(task)
-            task_job = {task.id: task.job_id for task in tasks}
-            result_rows = (
-                list(
-                    session.scalars(
-                        select(MarketDataCollectionTaskResult)
-                        .where(
-                            MarketDataCollectionTaskResult.task_id.in_(
-                                list(task_job)
-                            )
-                        )
-                        .order_by(
-                            MarketDataCollectionTaskResult.task_id,
-                            MarketDataCollectionTaskResult.as_of_date,
-                            MarketDataCollectionTaskResult.attempt.desc(),
-                        )
-                    )
-                )
-                if task_job
-                else []
-            )
-            latest_results: dict[
-                tuple[str, date], MarketDataCollectionTaskResult
-            ] = {}
-            for result in result_rows:
-                latest_results.setdefault((result.task_id, result.as_of_date), result)
-            resolution_by_job: dict[str, dict[str, int]] = {}
-            for result in latest_results.values():
-                job_id = task_job.get(result.task_id)
-                if not job_id:
-                    continue
-                bucket = resolution_by_job.setdefault(job_id, {})
-                bucket[result.status] = bucket.get(result.status, 0) + 1
-            children_by_parent: dict[str, list[MarketDataCollectionJob]] = {}
-            for row in rows:
-                if row.parent_job_id:
-                    children_by_parent.setdefault(row.parent_job_id, []).append(row)
-            results_by_task = {result.task_id: result for result in latest_results.values()}
-
-            profile_scope_cache = {}
-            items = [
-                self._collection_job_summary_payload(
-                    row,
-                    tasks=tasks_by_job.get(row.id, []),
-                    resolution_counts=resolution_by_job.get(row.id, {}),
-                    child_rows=children_by_parent.get(row.id, []),
-                    tasks_by_job=tasks_by_job,
-                    results_by_task=results_by_task,
-                    checkpoint_override=(FundHoldingCollectionCoordinator.project_profile_dependency_gaps(
-                        session, row, dict(row.checkpoint_json or {}), registry=self.registry,
-                        scope_cache=profile_scope_cache)
-                        if row.job_type == FUND_HOLDING_JOB_TYPE else None),
-                )
-                for row in rows
-            ]
-        return {
-            "items": items,
-            "total_count": total,
-            "limit": page_limit,
-            "offset": page_offset,
-        }
-
-    def _collection_job_summary_payload(
-        self,
-        job: MarketDataCollectionJob,
-        *,
-        tasks: list[MarketDataCollectionTask],
-        resolution_counts: Mapping[str, int],
-        child_rows: list[MarketDataCollectionJob],
-        tasks_by_job: Mapping[str, list[MarketDataCollectionTask]],
-        results_by_task: Mapping[str, MarketDataCollectionTaskResult] | None = None,
-        checkpoint_override: Mapping[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        checkpoint = dict(checkpoint_override if checkpoint_override is not None else job.checkpoint_json or {})
-        compact_checkpoint = (
-            {
-                "parent_bundle_id": checkpoint.get("parent_bundle_id"),
-                "parent_bundle_hash": checkpoint.get("parent_bundle_hash"),
-                "agent_recovery": checkpoint.get("agent_recovery"),
-            }
-            if job.job_type == FUND_HOLDING_JOB_TYPE
-            else {"agent_recovery": checkpoint.get("agent_recovery")}
-        )
-        task_summary = summarize_tasks(tasks)
-        task_summary["by_error_code"] = []
-        task_summary["by_dimension"] = []
-        child_tasks = [
-            task
-            for child in child_rows
-            for task in tasks_by_job.get(child.id, [])
-        ]
-        strict_missing = (
-            fund_gap_dimensions(checkpoint, child_tasks=child_tasks)
-            if job.job_type == FUND_HOLDING_JOB_TYPE
-            else {}
-        )
-        expanded_holdings = [
-            {
-                **holding,
-                "missing_dimensions": list(
-                    strict_missing.get(
-                        str(holding.get("symbol") or "").upper(), []
-                    )
-                ),
-            }
-            for holding in list(checkpoint.get("holdings") or [])
-        ]
-        payload = {
-            "id": job.id,
-            "job_id": job.id,
-            "job_type": job.job_type,
-            "origin": job.origin,
-            "subscription_id": job.subscription_id,
-            "parent_job_id": job.parent_job_id,
-            "mode": job.mode,
-            "status": (
-                project_fund_parent_status(
-                    status=job.status,
-                    checkpoint=checkpoint,
-                    child_tasks=child_tasks,
-                )
-                if job.job_type == FUND_HOLDING_JOB_TYPE
-                else job.status
-            ),
-            "asset_family": (
-                "fund" if job.job_type == FUND_HOLDING_JOB_TYPE else "equity"
-            ),
-            "top_n": 10 if job.job_type == FUND_HOLDING_JOB_TYPE else None,
-            "symbols": list(job.symbols_json or []),
-            "dimensions": list(job.dimensions_json or []),
-            "start_date": job.start_date.isoformat(),
-            "end_date": job.end_date.isoformat(),
-            "max_concurrency": int(job.max_concurrency),
-            "publish_when_complete": bool(job.publish_when_complete),
-            "scoped_retry_supported": True,
-            "progress": CollectionJobProgress.from_db(job.progress_json).public_payload(),
-            "checkpoint": compact_checkpoint,
-            "agent_recovery": checkpoint.get("agent_recovery"),
-            **_collection_publication_fields(job, checkpoint),
-            **({"company_profile_dependencies": checkpoint["publication"]["company_profile_dependencies"]}
-               if isinstance(checkpoint.get("publication"), Mapping)
-               and isinstance(checkpoint["publication"].get("company_profile_dependencies"), Mapping) else {}),
-            "cancel_requested": bool(job.cancel_requested),
-            "error_summary": job.error_summary,
-            "created_at": to_iso(job.created_at),
-            "started_at": to_iso(job.started_at),
-            "completed_at": to_iso(job.completed_at),
-            "expanded_holdings": (
-                expanded_holdings
-                if job.job_type == FUND_HOLDING_JOB_TYPE
-                else []
-            ),
-            "child_collection_job_ids": (
-                list(checkpoint.get("child_job_ids") or [])
-                if job.job_type == FUND_HOLDING_JOB_TYPE
-                else []
-            ),
-            "task_summary": task_summary,
-            "resolution_summary": {
-                "total": sum(resolution_counts.values()),
-                "strict": int(resolution_counts.get("succeeded", 0)),
-                "degraded": int(resolution_counts.get("degraded", 0)),
-                "skipped": int(resolution_counts.get("skipped", 0)),
-                "failed": int(resolution_counts.get("failed", 0))
-                + int(resolution_counts.get("data_gap", 0)),
-                "by_status": dict(resolution_counts),
-            },
-            # List polling stays compact; GET /collection-jobs/{id} returns tasks.
-            "tasks": [],
-        }
-        if job.job_type == FUND_HOLDING_JOB_TYPE:
-            payload["portfolio_summary"] = summarize_fund_portfolio(
-                checkpoint=checkpoint,
-                child_tasks=child_tasks,
-                child_results=[results_by_task[task.id] for task in child_tasks if task.id in (results_by_task or {})],
-                dimensions_per_holding=len(self.registry.dimension_ids),
-                dimension_ids=self.registry.dimension_ids,
-                top_n=10,
-            )
-        return payload
 
     def get_collection_job(
         self, job_id: str, *, tenant_id: str, user_id: str
@@ -1509,16 +1233,6 @@ class MarketDataCenterService(MarketDataQueries):
         return payload
 
 
-def _job_contains_symbol(job: MarketDataCollectionJob, requested_symbol: str) -> bool:
-    requested = str(requested_symbol or "").strip().upper()
-    requested_base = requested.split(".", 1)[0]
-    for raw_symbol in list(job.symbols_json or []):
-        candidate = str(raw_symbol or "").strip().upper()
-        if candidate == requested or candidate.split(".", 1)[0] == requested_base:
-            return True
-    return False
-
-
 def _conflict_candidate_ids(row: MarketDataConflict) -> set[str]:
     return {
         str(item.get("candidate_id") or "")
@@ -1619,49 +1333,6 @@ def _field_sources(raw: Any, evidence: list[dict[str, Any]]) -> dict[str, Any]:
     if evidence:
         return {"$": [item.get("provider") for item in evidence if item.get("provider")]}
     return {}
-
-
-def _collection_publication_fields(
-    job: MarketDataCollectionJob,
-    checkpoint: Mapping[str, Any],
-) -> dict[str, Any]:
-    publication = dict(checkpoint.get("publication") or {})
-    candidate = checkpoint.get("publication_candidate")
-    recovery = dict(checkpoint.get("agent_recovery") or {})
-    if publication.get("status") == "published":
-        return {
-            "publication_status": "published",
-            "freeze_status": "frozen",
-            "can_confirm_freeze": False,
-            "publication_candidate": candidate,
-        }
-    if recovery.get("status") in {"queued", "running"}:
-        return {
-            "publication_status": "recovering",
-            "freeze_status": "awaiting_recovery",
-            "can_confirm_freeze": False,
-            "publication_candidate": None,
-        }
-    if job.status not in {"succeeded", "partial", "failed", "cancelled"}:
-        return {
-            "publication_status": "collecting",
-            "freeze_status": "collecting",
-            "can_confirm_freeze": False,
-            "publication_candidate": candidate,
-        }
-    if candidate:
-        return {
-            "publication_status": "pending_confirmation",
-            "freeze_status": "ready_degraded" if candidate.get("degraded") else "ready",
-            "can_confirm_freeze": True,
-            "publication_candidate": candidate,
-        }
-    return {
-        "publication_status": "blocked",
-        "freeze_status": "blocked",
-        "can_confirm_freeze": False,
-        "publication_candidate": None,
-    }
 
 
 __all__ = ["MarketDataCenterService", "MarketDataServiceError"]
