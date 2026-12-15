@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import RLock
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 from research_system.runtime.core.artifact_board import ArtifactBoard
 from research_system.runtime.core.main_agent_planner import MainAgentPlanRole
@@ -21,20 +21,34 @@ from research_system.runtime.event_store import (
     record_runtime_failure,
 )
 from research_system.runtime.follow_up import FollowUpRuntime
-from research_system.runtime.hooks import StopHookInput, StopHookOutcome
+from research_system.runtime.hooks import HookRuntime, StopHookInput, StopHookOutcome
 from research_system.runtime.presentation.display import localize_runtime_error
 from research_system.runtime.storage.jsonl import read_json, write_json
 from research_system.runtime.storage.runs.run_store import RunStore
 from research_system.schemas.artifacts import ArtifactProducer, ArtifactRecord
 from research_system.schemas.core_runtime import (
     AgentTurnResponse,
+    CoreToolResult,
     MainAgentRunResult,
     MainAgentState,
     RequestIntakeDecision,
 )
 from research_system.schemas.events import EventEnvelope
 from research_system.schemas.protocol import RequestEnvelope
+from research_system.schemas.state_machine import RunStatus
+from research_system.schemas.tools import ToolDefinition
 from research_system.schemas.turn_runtime import TurnConfig
+
+if TYPE_CHECKING:
+    from research_system.configuration import Settings
+    from research_system.services.memory.layers import LayeredMemoryStore
+
+
+_EventCallback = Callable[[dict[str, Any]], None]
+
+
+class _CompletionProvider(Protocol):
+    def complete(self, *, system_prompt: str, user_prompt: str, temperature: float) -> str: ...
 
 
 def utc_now() -> datetime:
@@ -170,16 +184,270 @@ def _parse_synthesis(raw: object, raise_on_error: bool) -> dict[str, object] | N
     }
 
 
+@dataclass(frozen=True)
+class _RequestRoute:
+    agent: MainAgent
+    root: Path
+    request: RequestEnvelope
+    run_id: str
+    thread_id: str
+    event_callback: _EventCallback | None
+
+    def begin(self) -> None:
+        control_path = self.root / "execution_control.json"
+        if not control_path.exists():
+            write_json(
+                control_path,
+                {
+                    "pause_requested": False,
+                    "cancel_requested": False,
+                    "updated_at": utc_now().isoformat(),
+                },
+            )
+        existing = read_json(self.root / "main_agent_state.json")
+        if isinstance(existing, dict):
+            state = MainAgentState.model_validate(existing).model_copy(
+                update={
+                    "status": "running",
+                    "mode": "core",
+                    "intent": self.request.intent,
+                    "request_kind": "conversation",
+                    "clarification_question": None,
+                    "missing_fields": [],
+                    "error": None,
+                    "updated_at": utc_now(),
+                }
+            )
+        else:
+            state = MainAgentState(
+                run_id=self.run_id,
+                thread_id=self.thread_id,
+                request_id=self.request.request_id,
+                status="running",
+                mode="core",
+                intent=self.request.intent,
+                request_kind="conversation",
+                tool_loop_limit=self.agent._tool_loop_limit(),
+            )
+        self.agent._persist_state(self.root, state)
+        self.agent._emit(
+            self.root,
+            self.event_callback,
+            "main_agent_started",
+            run_id=self.run_id,
+            thread_id=self.thread_id,
+            request_id=self.request.request_id,
+            intent=self.request.intent,
+            mode="core",
+            phase="route",
+            message="Main Agent started evaluating the request.",
+        )
+        self.agent._emit(
+            self.root,
+            self.event_callback,
+            "main_agent_route_started",
+            run_id=self.run_id,
+            thread_id=self.thread_id,
+            request_id=self.request.request_id,
+            actor="main_agent",
+            message="Main Agent is deciding whether to answer, use a Core Tool, or enter Graph Mode.",
+        )
+
+    def publish(self, decision: RequestIntakeDecision) -> None:
+        write_json(
+            self.root / "agent_os_request.json",
+            {
+                "run_id": self.run_id,
+                "thread_id": self.thread_id,
+                "request": self.request.model_dump(mode="json"),
+                "mode": decision.recommended_mode,
+                "request_intake": decision.model_dump(mode="json"),
+                "route_owner": "main_agent",
+            },
+        )
+        self.agent._emit(
+            self.root,
+            self.event_callback,
+            "main_agent_route_decided",
+            run_id=self.run_id,
+            thread_id=self.thread_id,
+            request_id=self.request.request_id,
+            actor="main_agent",
+            mode=decision.recommended_mode,
+            request_kind=decision.request_kind,
+            intent=decision.intent,
+            domain_id=decision.domain_id,
+            confidence=decision.confidence,
+            message=(
+                "Main Agent selected Graph Mode."
+                if decision.request_kind == "domain_task"
+                else "Main Agent selected the Core Agent Loop."
+            ),
+        )
+
+
+@dataclass(frozen=True)
+class _BlockedTurn:
+    agent: MainAgent
+    state: MainAgentState
+    message: str
+    root: Path
+    callback: _EventCallback | None
+
+    def record(
+        self,
+        decision: StopHookOutcome,
+        max_iterations: int,
+        follow_up: FollowUpRuntime | None,
+    ) -> tuple[MainAgentState, bool]:
+        iteration = self.state.hook_iteration + 1
+        fragments = [decision.block_reason or "The stop hook requested more work."]
+        fragments.extend(fragment.text for fragment in decision.continuation_fragments)
+        reason = "; ".join(item for item in fragments if str(item).strip()).strip()
+        operation = f"stop-hook:{self.state.run_id}:{iteration}"
+        continuation = {
+            "source": "stop_hook",
+            "operation_id": operation,
+            "reason": reason,
+            "hook_iteration": iteration,
+        }
+        blocked = iteration > max_iterations
+        if blocked:
+            state = self.state.model_copy(
+                update={
+                    "status": "gated",
+                    "stop_hook_active": True,
+                    "hook_iteration": iteration,
+                    "continuation": continuation,
+                    "assistant_message": self.message,
+                    "error": "StopHook 继续执行次数已达到上限。",
+                    "updated_at": utc_now(),
+                }
+            )
+        else:
+            if follow_up is not None:
+                follow_up.set_stop_hook_state(
+                    active=True, iteration=iteration, continuation=continuation
+                )
+                follow_up.enqueue(
+                    source="hook",
+                    kind="hook_prompt",
+                    text=reason,
+                    operation_id=str(continuation["operation_id"]),
+                )
+            state = self.state.model_copy(
+                update={
+                    "status": "running",
+                    "stop_hook_active": True,
+                    "hook_iteration": iteration,
+                    "follow_up_count": self.state.follow_up_count + 1,
+                    "continuation": continuation,
+                    "transcript": self.agent._trim_transcript(
+                        [
+                            *self.state.transcript,
+                            {"role": "assistant", "content": self.message},
+                        ]
+                    ),
+                    "updated_at": utc_now(),
+                }
+            )
+        self.agent._persist_state(self.root, state)
+        self.agent._emit(
+            self.root,
+            self.callback,
+            "stop_hook_limit_exceeded" if blocked else "stop_hook_blocked",
+            run_id=state.run_id,
+            thread_id=state.thread_id,
+            request_id=state.request_id,
+            turn_id=self.agent._event_turn_ids.get(state.run_id),
+            mode=state.mode,
+            hook_iteration=iteration,
+            **(
+                {"max_stop_continuations": max_iterations}
+                if blocked
+                else {"reason": reason}
+            ),
+        )
+        return state, not blocked
+
+
+def _answer_with_tools(
+    tools: CoreToolRegistry,
+    query: str,
+    normalized: str,
+    context: CoreToolContext,
+    tool_results: list[CoreToolResult],
+) -> str | None:
+    if "run status" in normalized or "运行状态" in query or "任务状态" in query:
+        result = tools.invoke(
+            tool_name="core.run.status",
+            arguments={},
+            context=context,
+        )
+        tool_results.append(result)
+        if result.status == "completed":
+            return f"当前 Agent OS 运行状态：{result.output.get('status', 'unknown')}。"
+    file_match = re.search(
+        r"(?:read file|读取文件)\s+(.+)$", query, flags=re.IGNORECASE
+    )
+    if file_match:
+        result = tools.invoke(
+            tool_name="core.file.read",
+            arguments={"path": file_match.group(1).strip()},
+            context=context,
+        )
+        tool_results.append(result)
+        if result.status == "completed":
+            return str(result.output.get("content") or "")
+        return localize_runtime_error(
+            result.error, fallback="无法读取文件，请稍后重试。"
+        )
+    search_match = re.search(
+        r"(?:search files|搜索文件)\s+(.+)$", query, flags=re.IGNORECASE
+    )
+    if search_match:
+        result = tools.invoke(
+            tool_name="core.file.search",
+            arguments={"query": search_match.group(1).strip()},
+            context=context,
+        )
+        tool_results.append(result)
+        if result.status == "completed":
+            matches = result.output.get("matches") or []
+            return f"找到 {len(matches)} 个匹配项：{matches}"
+        return localize_runtime_error(
+            result.error, fallback="无法搜索文件，请稍后重试。"
+        )
+    skill_match = re.search(
+        r"(?:invoke skill|调用 skill|调用技能)\s+([A-Za-z0-9_.-]+)",
+        query,
+        flags=re.IGNORECASE,
+    )
+    if skill_match:
+        result = tools.invoke(
+            tool_name="core.skill.invoke",
+            arguments={"skill_name": skill_match.group(1)},
+            context=context,
+        )
+        tool_results.append(result)
+        if result.status == "completed":
+            return f"Skill {skill_match.group(1)} 已完成：{result.output.get('result')}"
+        return localize_runtime_error(
+            result.error, fallback="无法调用 Skill，请稍后重试。"
+        )
+    return None
+
+
 class MainAgent:
     """The single user-facing Agent OS agent for Core Agent Loop execution."""
 
     def __init__(
         self,
         *,
-        settings,
+        settings: Settings,
         run_store: RunStore,
-        memory_store,
-        llm_provider=None,
+        memory_store: LayeredMemoryStore | None,
+        llm_provider: _CompletionProvider | None = None,
         tool_registry: CoreToolRegistry | None = None,
     ) -> None:
         self.settings = settings
@@ -197,8 +465,8 @@ class MainAgent:
         run_id: str,
         thread_id: str,
         intake_resolver: Callable[..., RequestIntakeDecision],
-        runtime_context: dict[str, Any] | None = None,
-        event_callback: Callable[[dict[str, Any]], None] | None = None,
+        runtime_context: dict[str, object] | None = None,
+        event_callback: _EventCallback | None = None,
     ) -> RequestIntakeDecision:
         """Let the Main Agent own the first route decision for every request.
 
@@ -209,64 +477,8 @@ class MainAgent:
         paths = self.run_store.load_run_paths(run_id)
         board = ArtifactBoard(paths.artifact_board)
         board.bind_thread(thread_id)
-        control_path = paths.root / "execution_control.json"
-        if not control_path.exists():
-            write_json(
-                control_path,
-                {
-                    "pause_requested": False,
-                    "cancel_requested": False,
-                    "updated_at": utc_now().isoformat(),
-                },
-            )
-        existing = read_json(paths.root / "main_agent_state.json")
-        if isinstance(existing, dict):
-            state = MainAgentState.model_validate(existing).model_copy(
-                update={
-                    "status": "running",
-                    "mode": "core",
-                    "intent": request.intent,
-                    "request_kind": "conversation",
-                    "clarification_question": None,
-                    "missing_fields": [],
-                    "error": None,
-                    "updated_at": utc_now(),
-                }
-            )
-        else:
-            state = MainAgentState(
-                run_id=run_id,
-                thread_id=thread_id,
-                request_id=request.request_id,
-                status="running",
-                mode="core",
-                intent=request.intent,
-                request_kind="conversation",
-                tool_loop_limit=self._tool_loop_limit(),
-            )
-        self._persist_state(paths.root, state)
-        self._emit(
-            paths.root,
-            event_callback,
-            "main_agent_started",
-            run_id=run_id,
-            thread_id=thread_id,
-            request_id=request.request_id,
-            intent=request.intent,
-            mode="core",
-            phase="route",
-            message="Main Agent started evaluating the request.",
-        )
-        self._emit(
-            paths.root,
-            event_callback,
-            "main_agent_route_started",
-            run_id=run_id,
-            thread_id=thread_id,
-            request_id=request.request_id,
-            actor="main_agent",
-            message="Main Agent is deciding whether to answer, use a Core Tool, or enter Graph Mode.",
-        )
+        route = _RequestRoute(self, paths.root, request, run_id, thread_id, event_callback)
+        route.begin()
         context = CoreToolContext(
             run_id=run_id,
             thread_id=thread_id,
@@ -286,7 +498,7 @@ class MainAgent:
             tool_name="core.request.intake",
             arguments={
                 "request": request.model_dump(mode="json"),
-                "runtime_context": runtime_context or {},
+                "runtime_context": runtime_context if runtime_context is not None else {},
             },
             context=context,
         )
@@ -309,39 +521,10 @@ class MainAgent:
             request=request,
             decision=decision,
         )
-        write_json(
-            paths.root / "agent_os_request.json",
-            {
-                "run_id": run_id,
-                "thread_id": thread_id,
-                "request": request.model_dump(mode="json"),
-                "mode": decision.recommended_mode,
-                "request_intake": decision.model_dump(mode="json"),
-                "route_owner": "main_agent",
-            },
-        )
-        self._emit(
-            paths.root,
-            event_callback,
-            "main_agent_route_decided",
-            run_id=run_id,
-            thread_id=thread_id,
-            request_id=request.request_id,
-            actor="main_agent",
-            mode=decision.recommended_mode,
-            request_kind=decision.request_kind,
-            intent=decision.intent,
-            domain_id=decision.domain_id,
-            confidence=decision.confidence,
-            message=(
-                "Main Agent selected Graph Mode."
-                if decision.request_kind == "domain_task"
-                else "Main Agent selected the Core Agent Loop."
-            ),
-        )
+        route.publish(decision)
         return decision
 
-    def observe_graph_progress(self, facts: dict[str, Any]) -> dict[str, str] | None:
+    def observe_graph_progress(self, facts: dict[str, object]) -> dict[str, str] | None:
         """Ask the Main Agent for a short Chinese status update from runtime facts."""
         provider = self.llm_provider
         if provider is None or not bool(getattr(provider, "available", False)):
@@ -420,13 +603,13 @@ class MainAgent:
         self,
         *,
         request: str,
-        report: dict[str, Any],
-        artifacts: list[dict[str, Any]] | None = None,
+        report: dict[str, object],
+        artifacts: list[dict[str, object]] | None = None,
         timeout_seconds: float | None = None,
         max_retries: int | None = None,
         max_continuation_attempts: int | None = None,
         raise_on_error: bool = False,
-    ) -> dict[str, Any] | None:
+    ) -> dict[str, object] | None:
         """Create a user-facing Chinese synthesis without changing source facts."""
         provider = self.llm_provider
         if provider is None or not bool(getattr(provider, "available", False)):
@@ -443,7 +626,7 @@ class MainAgent:
             ensure_ascii=False,
             default=str,
         )[:48_000]
-        completion_kwargs: dict[str, Any] = {
+        completion_kwargs: dict[str, object] = {
             "system_prompt": (
                 "你是 Cognitrade Agent OS 的 Main Agent，负责交付研究结果。"
                 "请根据提供的结构化证据、方法论输出、风险和数据缺口，独立组织一段中文结论。"
@@ -556,11 +739,11 @@ class MainAgent:
         *,
         root: Path,
         state: MainAgentState,
-        status: str,
+        status: RunStatus,
         request: RequestEnvelope,
         decision: RequestIntakeDecision,
-        tool_results: list,
-        event_callback: Callable[[dict[str, Any]], None] | None,
+        tool_results: list[CoreToolResult],
+        event_callback: _EventCallback | None,
     ) -> MainAgentRunResult:
         state = state.model_copy(
             update={
@@ -605,11 +788,11 @@ class MainAgent:
         message: str,
         state: MainAgentState,
         root: Path,
-        hook_runtime,
+        hook_runtime: HookRuntime | None,
         follow_up_runtime: FollowUpRuntime | None,
         turn_config: TurnConfig | None,
-        event_callback: Callable[[dict[str, Any]], None] | None,
-        stop_target: str = "stop",
+        event_callback: _EventCallback | None,
+        stop_target: Literal["stop", "subagent_stop"] = "stop",
         parent_turn_id: str | None = None,
         agent_id: str | None = None,
         agent_type: str | None = None,
@@ -647,107 +830,25 @@ class MainAgent:
         if not decision.should_block:
             return state.model_copy(update={"stop_hook_active": False}), False
 
-        iteration = state.hook_iteration + 1
-        continuation_text = "; ".join(
-            item
-            for item in [
-                decision.block_reason or "The stop hook requested more work.",
-                *[fragment.text for fragment in decision.continuation_fragments],
-            ]
-            if str(item).strip()
-        ).strip()
-        continuation = {
-            "source": "stop_hook",
-            "operation_id": f"stop-hook:{state.run_id}:{iteration}",
-            "reason": continuation_text,
-            "hook_iteration": iteration,
-        }
-        max_iterations = turn_config.hook_config.policy.max_stop_continuations
-        if iteration > max_iterations:
-            state = state.model_copy(
-                update={
-                    "status": "gated",
-                    "stop_hook_active": True,
-                    "hook_iteration": iteration,
-                    "continuation": continuation,
-                    "assistant_message": message,
-                    "error": "StopHook 继续执行次数已达到上限。",
-                    "updated_at": utc_now(),
-                }
-            )
-            self._persist_state(root, state)
-            self._emit(
-                root,
-                event_callback,
-                "stop_hook_limit_exceeded",
-                run_id=state.run_id,
-                thread_id=state.thread_id,
-                request_id=state.request_id,
-                turn_id=self._event_turn_ids.get(state.run_id),
-                mode=state.mode,
-                hook_iteration=iteration,
-                max_stop_continuations=max_iterations,
-            )
-            return state, False
-
-        if follow_up_runtime is not None:
-            follow_up_runtime.set_stop_hook_state(
-                active=True,
-                iteration=iteration,
-                continuation=continuation,
-            )
-            follow_up_runtime.enqueue(
-                source="hook",
-                kind="hook_prompt",
-                text=continuation_text,
-                operation_id=str(continuation["operation_id"]),
-            )
-        state = state.model_copy(
-            update={
-                "status": "running",
-                "stop_hook_active": True,
-                "hook_iteration": iteration,
-                "follow_up_count": state.follow_up_count + 1,
-                "continuation": continuation,
-                "transcript": self._trim_transcript(
-                    [
-                        *list(state.transcript),
-                        {
-                            "role": "assistant",
-                            "content": message,
-                        },
-                    ]
-                ),
-                "updated_at": utc_now(),
-            }
+        blocked = _BlockedTurn(self, state, message, root, event_callback)
+        return blocked.record(
+            decision,
+            turn_config.hook_config.policy.max_stop_continuations,
+            follow_up_runtime,
         )
-        self._persist_state(root, state)
-        self._emit(
-            root,
-            event_callback,
-            "stop_hook_blocked",
-            run_id=state.run_id,
-            thread_id=state.thread_id,
-            request_id=state.request_id,
-            turn_id=self._event_turn_ids.get(state.run_id),
-            mode=state.mode,
-            hook_iteration=iteration,
-            reason=continuation_text,
-        )
-        return state, True
 
     @staticmethod
     def _provider_tool_turn(
         *,
-        provider,
-        request,
-        decision,
-        transcript,
-        native_turn,
-        definitions,
+        provider: object,
+        request: RequestEnvelope,
+        decision: RequestIntakeDecision,
+        transcript: list[dict[str, object]],
+        native_turn: Callable[..., object],
+        definitions: Iterable[ToolDefinition],
     ) -> AgentTurnResponse:
         del decision
-        definitions = [
+        schemas = [
             {
                 "name": item.name,
                 "description": item.description,
@@ -768,10 +869,11 @@ class MainAgent:
                 ),
                 user_prompt=request.user_query,
                 messages=list(transcript),
-                tools=definitions,
+                tools=schemas,
                 temperature=0.2,
             )
         except TypeError:
+            # Existing providers with the shorter call signature omit the messages argument.
             raw = native_turn(
                 system_prompt=(
                     "You are the single Main Agent of Cognitrade Agent OS. "
@@ -781,7 +883,7 @@ class MainAgent:
                     "Keep it short and operational; never include hidden reasoning."
                 ),
                 user_prompt=request.user_query,
-                tools=definitions,
+                tools=schemas,
                 temperature=0.2,
             )
         if isinstance(raw, AgentTurnResponse):
@@ -803,17 +905,17 @@ class MainAgent:
         return current[:500], next_action[:500]
 
     @staticmethod
-    def _trim_tool_output(output: dict[str, Any]) -> dict[str, Any]:
+    def _trim_tool_output(output: dict[str, object]) -> dict[str, object]:
         encoded = repr(output)
         if len(encoded) <= 20_000:
             return dict(output)
         return {"summary": encoded[:20_000], "truncated": True}
 
     @staticmethod
-    def _tool_output_summary(result) -> str:
+    def _tool_output_summary(result: CoreToolResult) -> str:
         if result.status != "completed":
             return str(result.error or result.status)
-        output = result.output if isinstance(result.output, dict) else {}
+        output = result.output
         for key in ("message", "summary", "content", "result"):
             value = output.get(key)
             if isinstance(value, str) and value.strip():
@@ -821,18 +923,19 @@ class MainAgent:
         try:
             encoded = json.dumps(output, ensure_ascii=False, default=str)
         except TypeError:
+            # A non-JSON key in a tool payload still has a printable representation.
             encoded = repr(output)
         return encoded[:2_000]
 
     @staticmethod
-    def _trim_transcript(transcript: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _trim_transcript(transcript: list[dict[str, object]]) -> list[dict[str, object]]:
         rows = transcript[-100:]
         return [dict(row) for row in rows]
 
     def _emit_loop_progress(
         self,
         root: Path,
-        callback,
+        callback: _EventCallback | None,
         *,
         state: MainAgentState,
         turn: int,
@@ -891,7 +994,7 @@ class MainAgent:
         request: RequestEnvelope,
         decision: RequestIntakeDecision,
         context: CoreToolContext,
-        tool_results: list,
+        tool_results: list[CoreToolResult],
     ) -> str:
         query = request.user_query.strip()
         normalized = re.sub(r"\s+", " ", query).lower()
@@ -909,53 +1012,9 @@ class MainAgent:
                 "我可以进行普通对话、读取和检查受权限控制的运行数据、调用 Core Tool，"
                 "并在需要时调度 DomainPack Subagent 组成动态研究图。"
             )
-        if "run status" in normalized or "运行状态" in query or "任务状态" in query:
-            result = self.tools.invoke(
-                tool_name="core.run.status",
-                arguments={},
-                context=context,
-            )
-            tool_results.append(result)
-            if result.status == "completed":
-                return f"当前 Agent OS 运行状态：{result.output.get('status', 'unknown')}。"
-        file_match = re.search(r"(?:read file|读取文件)\s+(.+)$", query, flags=re.IGNORECASE)
-        if file_match:
-            result = self.tools.invoke(
-                tool_name="core.file.read",
-                arguments={"path": file_match.group(1).strip()},
-                context=context,
-            )
-            tool_results.append(result)
-            if result.status == "completed":
-                return str(result.output.get("content") or "")
-            return localize_runtime_error(result.error, fallback="无法读取文件，请稍后重试。")
-        search_match = re.search(r"(?:search files|搜索文件)\s+(.+)$", query, flags=re.IGNORECASE)
-        if search_match:
-            result = self.tools.invoke(
-                tool_name="core.file.search",
-                arguments={"query": search_match.group(1).strip()},
-                context=context,
-            )
-            tool_results.append(result)
-            if result.status == "completed":
-                matches = result.output.get("matches") or []
-                return f"找到 {len(matches)} 个匹配项：{matches}"
-            return localize_runtime_error(result.error, fallback="无法搜索文件，请稍后重试。")
-        skill_match = re.search(
-            r"(?:invoke skill|调用 skill|调用技能)\s+([A-Za-z0-9_.-]+)",
-            query,
-            flags=re.IGNORECASE,
-        )
-        if skill_match:
-            result = self.tools.invoke(
-                tool_name="core.skill.invoke",
-                arguments={"skill_name": skill_match.group(1)},
-                context=context,
-            )
-            tool_results.append(result)
-            if result.status == "completed":
-                return f"Skill {skill_match.group(1)} 已完成：{result.output.get('result')}"
-            return localize_runtime_error(result.error, fallback="无法调用 Skill，请稍后重试。")
+        tool_answer = _answer_with_tools(self.tools, query, normalized, context, tool_results)
+        if tool_answer is not None:
+            return tool_answer
         if self._is_context_recall(query):
             context_answer = self._context_recall_answer(request)
             if context_answer:
@@ -1008,9 +1067,7 @@ class MainAgent:
     def _context_recall_answer(request: RequestEnvelope) -> str | None:
         subject = ""
         summary = ""
-        for item in reversed(list(request.conversation_context)):
-            if not isinstance(item, dict):
-                continue
+        for item in reversed(request.conversation_context):
             content = str(item.get("content") or item.get("summary") or "").strip()
             if not content:
                 continue
@@ -1046,7 +1103,7 @@ class MainAgent:
         run_id: str,
         thread_id: str,
         message: str,
-        tool_results: list,
+        tool_results: list[CoreToolResult],
     ) -> ArtifactRecord:
         return ArtifactRecord(
             artifact_type="assistant_message",
@@ -1078,19 +1135,26 @@ class MainAgent:
     def _persist_state(root: Path, state: MainAgentState) -> None:
         write_json(root / "main_agent_state.json", state.model_dump(mode="json"))
 
-    def _emit(self, root: Path, callback, event_type: str, **payload: Any) -> None:
+    def _emit(
+        self,
+        root: Path,
+        callback: _EventCallback | None,
+        event_type: str,
+        **payload: Any,
+    ) -> None:
         event_payload = dict(payload)
-        request_payload = read_json(root / "request.json")
+        saved = read_json(root / "request.json")
+        request_payload = saved if isinstance(saved, dict) else {}
         event_payload.setdefault("run_id", "unknown")
         event_payload.setdefault("thread_id", "unknown")
         event_payload.setdefault("request_id", "unknown")
         event_payload.setdefault(
             "user_id",
-            request_payload.get("user_id") if isinstance(request_payload, dict) else None,
+            request_payload.get("user_id"),
         )
         event_payload.setdefault(
             "tenant_id",
-            request_payload.get("tenant_id") if isinstance(request_payload, dict) else None,
+            request_payload.get("tenant_id"),
         )
         event_payload.setdefault("graph_revision", None)
         event_payload.setdefault("actor", "main_agent")
