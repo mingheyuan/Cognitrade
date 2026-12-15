@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
+from research_system.contracts.collection_jobs import CollectionJobProgress, CollectionJobRequest
 from research_system.market_data.bundles import (
     BundleIntegrityError,
     BundleMaterializer,
@@ -428,9 +429,8 @@ class FundHoldingCollectionCoordinator:
                 "idempotency_key 已被其他类型采集任务使用",
                 status_code=409,
             )
-        if canonical_hash(dict(existing.request_json or {})) != canonical_hash(
-            dict(request)
-        ):
+        stored = CollectionJobRequest.from_db(existing.request_json)
+        if canonical_hash(stored.public_payload()) != canonical_hash(dict(request)):
             raise CollectionJobError(
                 "collection_idempotency_conflict",
                 "idempotency_key 已绑定其他基金采集请求",
@@ -2182,9 +2182,9 @@ class FundHoldingCollectionCoordinator:
                 return {}
             checkpoint = dict(job.checkpoint_json or {})
             holdings = list(checkpoint.get("holdings") or [])
-            request = dict(job.request_json or {})
+            request = CollectionJobRequest.from_db(job.request_json)
             dimensions = list(
-                request.get("equity_dimensions")
+                request.equity_dimensions
                 or self.equity_collection.registry.dimension_ids
             )
             as_of_date = job.start_date
@@ -2430,7 +2430,7 @@ class FundHoldingCollectionCoordinator:
             task.lease_owner = worker_id
             task.lease_until = lease_until
             task.updated_at = now
-            request = dict(job.request_json or {})
+            request = CollectionJobRequest.from_db(job.request_json)
             return {
                 "job_id": job.id,
                 "task_id": task.id,
@@ -2441,14 +2441,14 @@ class FundHoldingCollectionCoordinator:
                 "actor_id": job.requested_by,
                 "origin": job.origin,
                 "subscription_id": job.subscription_id,
-                "fund_code": str(request.get("fund_code") or task.symbol),
+                "fund_code": request.fund_code or task.symbol,
                 "as_of_date": task.start_date,
                 "mode": job.mode,
                 "max_concurrency": job.max_concurrency,
                 "publish_when_complete": bool(job.publish_when_complete),
-                "investment_cycle": str(request.get("investment_cycle") or "long_term"),
+                "investment_cycle": request.investment_cycle or "long_term",
                 "equity_dimensions": list(
-                    request.get("equity_dimensions")
+                    request.equity_dimensions
                     or self.equity_collection.registry.dimension_ids
                 ),
                 "retry_scope_by_symbol": {
@@ -4333,7 +4333,7 @@ class FundHoldingCollectionCoordinator:
                 min(int(job.max_concurrency), MAX_COLLECTION_CONCURRENCY),
             ),
             "publish_when_complete": job.publish_when_complete,
-            "progress": dict(job.progress_json or {}),
+            "progress": CollectionJobProgress.from_db(job.progress_json).public_payload(),
             "portfolio_summary": portfolio_summary,
             "checkpoint": checkpoint,
             "agent_recovery": checkpoint.get("agent_recovery"),

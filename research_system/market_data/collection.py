@@ -20,6 +20,11 @@ from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 
 from domain_packs.finance_ashare.tools.snapshot_collector import collect_snapshots
+from research_system.contracts.collection_jobs import (
+    ArchiveProgress,
+    CollectionJobProgress,
+    CollectionJobRequest,
+)
 from research_system.market_data.agent_recovery import (
     DraftAgentRecoveryError,
     recover_collection_job_draft,
@@ -2351,9 +2356,12 @@ class MarketDataCollectionCoordinator:
                 return {}
             job = session.get(MarketDataCollectionJob, job_id)
             # A claimed explicit Agent-recovery action is its own opt-in.
-            if job is None or not (recovery or (job.request_json or {}).get("include_research_archive")):
+            if job is None:
                 return {}
-            targeted_documents = bool((job.request_json or {}).get("research_document_requests"))
+            request = CollectionJobRequest.from_db(job.request_json)
+            if not (recovery or request.include_research_archive):
+                return {}
+            targeted_documents = bool(request.research_document_requests)
             symbol_count = len(list(job.symbols_json or [])) or 1
         pipeline_started_at = iso(datetime.now(timezone.utc))
         # Archive, evidence-backed revision and auxiliary acquisition share the
@@ -3254,12 +3262,11 @@ class MarketDataCollectionCoordinator:
                 final_status = CollectionStatus.PARTIAL.value
             else:
                 final_status = CollectionStatus.FAILED.value
-            archive_progress = (job.progress_json or {}).get("research_archive")
+            archive_progress = self._set_job_progress(job, tasks)
             if (
                 final_status == CollectionStatus.SUCCEEDED.value
-                and isinstance(archive_progress, dict)
-                and archive_progress.get("deadline_exceeded") is True
-                and int(archive_progress.get("failed") or 0) > 0
+                and archive_progress is not None
+                and archive_progress.failed_at_deadline
             ):
                 final_status = CollectionStatus.PARTIAL.value
                 if not job.error_summary:
@@ -3268,7 +3275,6 @@ class MarketDataCollectionCoordinator:
                 job.publish_when_complete and not was_cancelled
             )
             job.status = final_status
-            self._set_job_progress(job, tasks)
             job.lease_owner = None
             job.lease_until = None
             job.updated_at = now
@@ -3586,29 +3592,20 @@ class MarketDataCollectionCoordinator:
     def _set_job_progress(
         job: MarketDataCollectionJob,
         tasks: list[MarketDataCollectionTask],
-    ) -> None:
-        counts = defaultdict(int)
+    ) -> ArchiveProgress | None:
+        counts: dict[str, int] = defaultdict(int)
         for task in tasks:
             counts[task.status] += 1
         finished = [
             task.id for task in tasks if task.status in TERMINAL_COLLECTION_STATUSES
         ]
-        progress = {
-            "completed": len(finished),
-            "total": len(tasks),
-            "by_status": dict(counts),
-        }
-        provider_progress = dict(job.progress_json or {}).get("provider")
-        if isinstance(provider_progress, Mapping):
-            progress["provider"] = dict(provider_progress)
-        for stage_name in ("native_postfetch", "research_archive", "research_enrichment", "company_profile_dependency_rebuild", "native_quant_auxiliary"):
-            research_progress = dict(job.progress_json or {}).get(stage_name)
-            if isinstance(research_progress, Mapping):
-                progress[stage_name] = dict(research_progress)
-        job.progress_json = progress
+        progress = CollectionJobProgress.from_db(job.progress_json)
+        settled = progress.equity_settlement(completed=len(finished), total=len(tasks), by_status=dict(counts))
+        job.progress_json = settled.public_payload()
         checkpoint = dict(job.checkpoint_json or {})
         checkpoint["finished_task_ids"] = finished
         job.checkpoint_json = checkpoint
+        return settled.research_archive
 
     def _job_concurrency(self, job_id: str) -> int:
         with self.database.session() as session:
@@ -4155,7 +4152,7 @@ class MarketDataCollectionCoordinator:
                 min(int(job.max_concurrency), MAX_COLLECTION_CONCURRENCY),
             ),
             "publish_when_complete": job.publish_when_complete,
-            "progress": dict(job.progress_json or {}),
+            "progress": CollectionJobProgress.from_db(job.progress_json).public_payload(),
             "checkpoint": checkpoint,
             "agent_recovery": checkpoint.get("agent_recovery"),
             "research_archive": checkpoint.get("research_archive"),
@@ -4232,25 +4229,6 @@ class MarketDataCollectionCoordinator:
         return datetime.now(timezone.utc).astimezone(ZoneInfo(exchange_timezone)).date()
 
     @staticmethod
-    def _request_fingerprint(request: Mapping[str, Any]) -> str:
-        normalized = dict(request)
-        normalized["symbols"] = sorted(
-            {
-                str(symbol or "").strip().upper()
-                for symbol in list(request.get("symbols") or [])
-                if str(symbol or "").strip()
-            }
-        )
-        normalized["dimensions"] = sorted(
-            {
-                str(dimension or "").strip()
-                for dimension in list(request.get("dimensions") or [])
-                if str(dimension or "").strip()
-            }
-        )
-        return canonical_hash(normalized)
-
-    @staticmethod
     def _find_idempotent_job(
         session,
         *,
@@ -4278,9 +4256,9 @@ class MarketDataCollectionCoordinator:
                 "idempotency_key 已被其他类型采集任务使用",
                 status_code=409,
             )
-        if self._request_fingerprint(
-            dict(job.request_json or {})
-        ) != self._request_fingerprint(request):
+        stored = CollectionJobRequest.from_db(job.request_json)
+        proposed = CollectionJobRequest.model_validate(request)
+        if canonical_hash(stored.equity_identity()) != canonical_hash(proposed.equity_identity()):
             raise CollectionJobError(
                 "collection_idempotency_conflict",
                 "idempotency_key 已绑定其他股票采集请求",
