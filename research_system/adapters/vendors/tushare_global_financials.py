@@ -61,7 +61,7 @@ def merge_annual_facts(primary, secondary, *, provider):
 def collect_preferred_global_financials(symbol, years=6, *, settings=None, as_of_date=None, trace=None, deadline=None):
     from research_system.runtime.platform.settings import Settings
 
-    from .tushare_dimension_router import _Queries, _visible
+    from .tushare_dimension_router import DimensionQueries, select_visible_rows
     from .tushare_foreign_equity_adapter import (
         _annual,
         _currency,
@@ -85,7 +85,7 @@ def collect_preferred_global_financials(symbol, years=6, *, settings=None, as_of
         q = None
         try:
             client = create_tushare_client(token, endpoint=endpoint, timeout=settings.tushare_request_timeout_seconds, source_id=provider)
-            q = _Queries(client, target)
+            q = DimensionQueries(client, target)
             if deadline is not None:
                 q.deadline = min(q.deadline, float(deadline))
             tables = []
@@ -93,7 +93,7 @@ def collect_preferred_global_financials(symbol, years=6, *, settings=None, as_of
                 for api, mapping in (("income", {"revenue": "revenue", "n_income": "net_income", "operate_profit": "operating_income"}),
                     ("balancesheet", {"total_hldr_eqy_exc_min_int": "equity"}),
                     ("cashflow", {"n_cashflow_act": "operating_cash_flow", "c_pay_acq_const_fiolta": "capital_expenditure"})):
-                    rows = _visible(q.rows(api, ts_code=normalized, start_date=start, end_date=target.strftime("%Y%m%d"), optional=True), target, "end_date", published=True)
+                    rows = select_visible_rows(q.rows(api, ts_code=normalized, start_date=start, end_date=target.strftime("%Y%m%d"), optional=True), target, "end_date", published=True)
                     rows = [r for r in rows if r.get("ts_code") == normalized and str(r.get("end_date")).endswith("1231")
                             and str(r.get("report_type") or "1") in {"1", "4"}]
                     tables.append((api, mapping, rows, "CNY"))

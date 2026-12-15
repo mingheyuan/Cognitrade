@@ -7,19 +7,19 @@ from research_system.common.timeutil import parse_date_prefix_iso
 
 
 def enrich_kline(q, ticker, data):
-    from .tushare_dimension_router import _compact_date, _visible
+    from .tushare_dimension_router import compact_date, select_visible_rows
     rows = q.rows("cyq_perf", ts_code=ticker, start_date=(q.target - timedelta(days=60)).strftime("%Y%m%d"),
                   end_date=q.target.strftime("%Y%m%d"), optional=True)
     start = (q.target - timedelta(days=60)).strftime("%Y%m%d")
-    rows = [r for r in _visible(rows, q.target, "trade_date")
-            if _compact_date(r["trade_date"]) >= start
+    rows = [r for r in select_visible_rows(rows, q.target, "trade_date")
+            if compact_date(r["trade_date"]) >= start
             and any(to_float(r.get(field)) is not None for field in ("winner_rate", "cost_50pct", "cost_15pct", "cost_85pct", "cost_5pct", "cost_95pct"))]
     if getattr(q, "cutoff_at", None):
         cutoff = datetime.fromisoformat(str(q.cutoff_at).replace("Z", "+00:00"))
         cutoff = cutoff if cutoff.tzinfo else cutoff.replace(tzinfo=ZoneInfo("Asia/Shanghai"))
-        rows = [r for r in rows if datetime.combine(datetime.strptime(_compact_date(r["trade_date"]), "%Y%m%d").date(),
+        rows = [r for r in rows if datetime.combine(datetime.strptime(compact_date(r["trade_date"]), "%Y%m%d").date(),
                     time(19), ZoneInfo("Asia/Shanghai")) <= cutoff]
-    rows = sorted(rows, key=lambda r: _compact_date(r["trade_date"]))[-30:]
+    rows = sorted(rows, key=lambda r: compact_date(r["trade_date"]))[-30:]
     if not rows:
         return data
     history = []

@@ -119,20 +119,20 @@ def test_normal_and_preferred_dimension_share_disclosure_and_trend_logic():
     with patch.object(router, "enrich_capital_flow", create=True):
         # The router imports the actual enrichment function locally; no network
         # is needed because this fake answers the extra APIs with empty lists.
-        result = router._capital_flow(q, CODE)
+        result = router.collect_capital_flow(q, CODE)
     assert [r["trade_date"] for r in result["margin_recent"]] == ["20260922", "20260923"]
     assert result["margin_trend_details"]["change_pct"] == -10
 
 
 def test_all_failed_capital_queries_do_not_make_diagnostics_an_observation():
     q = Queries(PermissionError("permission denied"))
-    assert router._capital_flow(q, CODE) == {}
+    assert router.collect_capital_flow(q, CODE) == {}
 
 
 def test_lower_source_trend_cannot_be_joined_to_preferred_single_observation():
     primary = margin.collect_margin(Queries([row("20260923", 100)]), CODE)
     secondary = margin.collect_margin(Queries([row("20260922", 100), row("20260923", 200)]), CODE)
-    for merged in [router._merge_first(primary, secondary),
+    for merged in [router.merge_dimension_fields(primary, secondary),
                    merge_preferred_fields(primary, secondary, "official", {})]:
         assert len(merged["margin_recent"]) == 1
         assert "margin_trend" not in merged
@@ -150,6 +150,6 @@ def test_native_wrong_market_slice_and_placeholder_do_not_fill_preferred_margin_
 def test_official_observation_replaces_failed_proxy_coverage_as_one_group():
     primary = margin.collect_margin(Queries(PermissionError()), CODE)
     secondary = margin.collect_margin(Queries([row("20260922", 100), row("20260923", 200)]), CODE)
-    result = router._merge_first(primary, secondary)
+    result = router.merge_dimension_fields(primary, secondary)
     assert result["margin_coverage"]["status"] == "available"
     assert result["margin_trend_details"]["change_pct"] == 100

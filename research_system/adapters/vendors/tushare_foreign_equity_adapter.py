@@ -355,7 +355,7 @@ def load_foreign_snapshot(*, settings, source_id, symbol, snapshot_type, target_
                           historical, cutoff_at=None, history_days=30):
     """Host skill entry point; one credential/client/budget per preferred source."""
     from .tushare_client import create_tushare_client
-    from .tushare_dimension_router import _Queries
+    from .tushare_dimension_router import DimensionQueries
 
     route = classify_foreign_ticker(symbol)
     if route is None:
@@ -365,7 +365,7 @@ def load_foreign_snapshot(*, settings, source_id, symbol, snapshot_type, target_
     client = create_tushare_client(settings.tushare_proxy_token if proxy else settings.tushare_token,
                                   endpoint=settings.tushare_proxy_url if proxy else None,
                                   timeout=settings.tushare_request_timeout_seconds, source_id=source_id)
-    q = _Queries(client, target_date)
+    q = DimensionQueries(client, target_date)
     q.cutoff_at = cutoff_at
     if snapshot_type == "market":
         kline = collect_foreign_dimension("2_kline", q, code, market, historical)

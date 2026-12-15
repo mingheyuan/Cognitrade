@@ -15,10 +15,10 @@ from research_system.common.timeutil import parse_date_prefix_iso
 def _helpers():
     # Imported only while the router is executing, avoiding a module cycle.
     from research_system.adapters.vendors.tushare_dimension_router import (
-        _compact_date,
-        _visible,
+        compact_date,
+        select_visible_rows,
     )
-    return _compact_date, parse_date_prefix_iso, to_float, _visible
+    return compact_date, parse_date_prefix_iso, to_float, select_visible_rows
 
 
 def _published(rows, target):

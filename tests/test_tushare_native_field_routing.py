@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import pytest
 
-from research_system.adapters.vendors.tushare_dimension_router import _merge_first, has_data
+from research_system.adapters.vendors.tushare_dimension_router import merge_dimension_fields, has_data
 from research_system.adapters.vendors.provider_execution import merge_preferred_fields
 from domain_packs.finance_ashare.native_sources import merge_native_missing
 from domain_packs.finance_ashare.tools.snapshots.pit import parse_historical_facts
@@ -16,7 +16,7 @@ def test_native_empty_sentinels_allow_official_and_other_sources_to_fill(empty):
     first, second = {"value": empty, "zero": 0, "flag": False}, {"value": 42, "zero": 9, "flag": True}
     expected = {"value": 42, "zero": 0, "flag": False}
     assert not has_data(empty)
-    assert _merge_first(first, second) == expected
+    assert merge_dimension_fields(first, second) == expected
     sources = {}
     assert merge_preferred_fields(first, second, "official", sources) == expected
     assert sources == {"value": "official"}

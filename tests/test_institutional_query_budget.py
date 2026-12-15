@@ -41,7 +41,7 @@ def clock(monkeypatch):
 
 def test_reserved_phase_survives_expired_core_budget_and_restores_request_timeout(clock):
     client = Client(lambda *_: [])
-    q = router._Queries(client, date(2026, 9, 24))
+    q = router.DimensionQueries(client, date(2026, 9, 24))
     clock[0] = 121.9
     q.rows("core")
     assert client.calls[-1][2] == pytest.approx(0.1)
@@ -56,7 +56,7 @@ def test_reserved_phase_survives_expired_core_budget_and_restores_request_timeou
 
 
 def test_reservation_never_extends_outer_deadline_and_reserves_return_time(clock):
-    q = router._Queries(Client(lambda *_: []), date(2026, 9, 24))
+    q = router.DimensionQueries(Client(lambda *_: []), date(2026, 9, 24))
     with outer.uzi_request_timeout_scope(total_timeout_seconds=4):
         with budget.institutional_query_budget(q) as meta:
             assert q.deadline == 103
@@ -72,7 +72,7 @@ def test_reservation_never_extends_outer_deadline_and_reserves_return_time(clock
 def test_interface_failures_are_not_empty_data_or_budget_exhaustion(error, clock):
     def fail(*_):
         raise error
-    q = router._Queries(Client(fail), date(2026, 9, 24))
+    q = router.DimensionQueries(Client(fail), date(2026, 9, 24))
     with budget.institutional_query_budget(q):
         _, info = budget.read_fund_period(q, CODE, "20260630")
     assert info["status"] == "interface_failed"
@@ -87,7 +87,7 @@ def test_partial_paginated_quarter_is_discarded_and_later_queries_not_sent(clock
             return [{"row": i} for i in range(1000)]
         clock[0] = 146
         raise requests.ReadTimeout("secret-url")
-    q = router._Queries(Client(response), date(2026, 9, 24))
+    q = router.DimensionQueries(Client(response), date(2026, 9, 24))
     with budget.institutional_query_budget(q):
         rows, first = budget.read_fund_period(q, CODE, "20260630")
         _, second = budget.read_fund_period(q, CODE, "20260331")
@@ -110,7 +110,7 @@ def test_empty_response_and_no_visible_disclosure_have_distinct_states():
             return [{"symbol": CODE, "ts_code": "A.OF", "end_date": "20260331",
                      "ann_date": "20260420", "stk_float_ratio": 0}]
         return []
-    q = router._Queries(Client(response), date(2026, 9, 24))
+    q = router.DimensionQueries(Client(response), date(2026, 9, 24))
     result = enrich_capital_flow(q, CODE, {})
     queries = result["capital_flow_coverage"]["institutional_history"]["period_queries"]
     assert [r["status"] for r in queries[:3]] == ["no_cutoff_visible_data", "observed", "query_success_empty"]
@@ -143,10 +143,10 @@ def test_successful_fallback_replaces_the_whole_failed_observation():
                "institutional_fund_holdings": [{"partial": True}]}
     lower = {"institutional_history": {"fund": [2]}, "institutional_fund_holdings": [{"complete": True}],
              "capital_flow_coverage": {"institutional_history": {"policy": budget.POLICY, "status": "observed"}}}
-    result = router._merge_first(primary, lower)
+    result = router.merge_dimension_fields(primary, lower)
     assert result == lower
     # Unsupported native zero arrays must not augment a fund-only series.
-    assert router._merge_first(result, {"institutional_history": {"qfii": [0]}}) == lower
+    assert router.merge_dimension_fields(result, {"institutional_history": {"qfii": [0]}}) == lower
 
 
 @pytest.mark.parametrize("as_of", [None, date(2026, 9, 24)])

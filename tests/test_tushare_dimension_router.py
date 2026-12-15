@@ -187,7 +187,7 @@ class TuShareDimensionRouterTests(unittest.TestCase):
         current = {**common, "quarter": "2026Q4", "eps": 10, "pe": 20}
         client = _Client({"report_rc": [current, dict(current), {**common, "quarter": "2027Q4", "eps": 11, "pe": 30},
                                           {**current, "report_date": "20261001", "eps": 999}]})
-        data = router._research(router._Queries(client, date(2026, 9, 24)), "002371.SZ")
+        data = router._research(router.DimensionQueries(client, date(2026, 9, 24)), "002371.SZ")
         self.assertEqual(data["report_count"], 1)
         self.assertEqual(data["rating_distribution"], {"买入": 1})
         self.assertEqual(data["consensus_eps_2026"], 10)
@@ -198,7 +198,7 @@ class TuShareDimensionRouterTests(unittest.TestCase):
             "stk_holdertrade": [{"ann_date": "20260530", "change_vol": 100}],
             "pledge_detail": [{"ann_date": "20261001", "pledge_amount": 100}],
         })
-        data = router._governance(router._Queries(client, date(2026, 9, 24)), "002371.SZ", True)
+        data = router.collect_governance(router.DimensionQueries(client, date(2026, 9, 24)), "002371.SZ", True)
         self.assertEqual(data["ownership_changes"][0]["change_vol"], 100)
         self.assertNotIn("pledges", data)
         self.assertNotIn("controller", data)
@@ -207,18 +207,18 @@ class TuShareDimensionRouterTests(unittest.TestCase):
     def test_incomplete_pagination_is_not_reported_as_complete(self):
         client = _Client({"report_rc": [{"report_date": "20260918"}] * 1000})
         with self.assertRaisesRegex(ValueError, "pagination repeated"):
-            router._Queries(client, date(2026, 9, 24)).rows("report_rc", paginate=True)
+            router.DimensionQueries(client, date(2026, 9, 24)).rows("report_rc", paginate=True)
 
     def test_capital_flow_converts_main_moneyflow_amount_from_wan_to_yuan(self):
         client = _Client({"moneyflow_dc": [{"trade_date": "20260924", "net_amount": 12.5}]})
-        data = router._capital_flow(router._Queries(client, date(2026, 9, 24)), "002371.SZ")
+        data = router.collect_capital_flow(router.DimensionQueries(client, date(2026, 9, 24)), "002371.SZ")
         self.assertEqual(data["main_fund_flow_20d"][0]["主力净流入"], 125000)
         self.assertEqual(data["money_flow"][0]["amount_unit"], "CNY")
 
     def test_capital_flow_fallback_derives_large_orders_not_total_net_flow(self):
         client = _Client({"moneyflow": [{"trade_date": "20260924", "net_mf_amount": 999,
             "buy_lg_amount": 10, "buy_elg_amount": 20, "sell_lg_amount": 5, "sell_elg_amount": 6}]})
-        data = router._capital_flow(router._Queries(client, date(2026, 9, 24)), "002371.SZ")
+        data = router.collect_capital_flow(router.DimensionQueries(client, date(2026, 9, 24)), "002371.SZ")
         self.assertEqual(data["main_fund_flow_20d"][0]["主力净流入"], 190000)
         self.assertNotEqual(data["main_fund_flow_20d"][0]["主力净流入"], 999 * 10000)
 
@@ -226,7 +226,7 @@ class TuShareDimensionRouterTests(unittest.TestCase):
         client = _Client({"daily_basic": [{"trade_date": "20260924", "close": 10}],
             "fina_indicator": [{"end_date": "20260630", "ann_date": "20260826", "eps": 4.6},
                                {"end_date": "20260930", "ann_date": "20261031", "eps": 9}]})
-        data = router._basic(router._Queries(client, date(2026, 9, 24)), "002371.SZ", True)
+        data = router._basic(router.DimensionQueries(client, date(2026, 9, 24)), "002371.SZ", True)
         self.assertEqual(data["eps"], 4.6)
 
     def test_historical_basic_retains_profile_fields_through_native_projection(self):

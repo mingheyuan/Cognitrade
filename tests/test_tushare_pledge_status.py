@@ -3,7 +3,7 @@ from datetime import date
 import unittest
 
 from research_system.adapters.vendors.controller_pledge import derive_controller_pledge
-from research_system.adapters.vendors.tushare_dimension_router import _Queries, _governance
+from research_system.adapters.vendors.tushare_dimension_router import DimensionQueries, collect_governance
 from research_system.adapters.vendors.tushare_pledge_status import enrich_pledge_status
 
 
@@ -48,7 +48,7 @@ class Client:
 def run(client, cutoff=date(2026, 9, 24), detail_status="success"):
     data = derive_controller_pledge([dict(ts_code=TICKER, act_name="北京电子控股有限责任公司")],
                                    [], ticker=TICKER, cutoff=cutoff)
-    return enrich_pledge_status(_Queries(client, cutoff), TICKER, data,
+    return enrich_pledge_status(DimensionQueries(client, cutoff), TICKER, data,
                                detail_query_status=detail_status)
 
 
@@ -60,7 +60,7 @@ class PledgeStatusAcquisitionTests(unittest.TestCase):
                     raise TimeoutError("identity unavailable")
                 return Frame([])
         for historical in (False, True):
-            result = _governance(_Queries(IdentityFailure(), date(2026, 9, 24)), TICKER, historical)
+            result = collect_governance(DimensionQueries(IdentityFailure(), date(2026, 9, 24)), TICKER, historical)
             self.assertNotIn("pledge", result)
             coverage = result["controller_pledge_coverage"]
             self.assertEqual(coverage["reason"], "controller_identity_query_failed")
@@ -118,7 +118,7 @@ class PledgeStatusAcquisitionTests(unittest.TestCase):
             [dict(ts_code=TICKER, holder_name="甲", ann_date="20260901", start_date="20260901",
                   holding_amount=100, pledged_amount=25)], ticker=TICKER, cutoff=date(2026, 9, 24))
         client = Client()
-        result = enrich_pledge_status(_Queries(client, date(2026, 9, 24)), TICKER, data,
+        result = enrich_pledge_status(DimensionQueries(client, date(2026, 9, 24)), TICKER, data,
                                       detail_query_status="success")
         self.assertEqual(result["pledge"][0]["pledge_ratio"], 25)
         self.assertEqual(client.calls, [])
@@ -128,7 +128,7 @@ class PledgeStatusAcquisitionTests(unittest.TestCase):
             [dict(ts_code=TICKER, holder_name="甲", ann_date="20260923", start_date="20260923",
                   pledged_amount=100)], ticker=TICKER, cutoff=date(2026, 9, 24))
         client = Client()
-        result = enrich_pledge_status(_Queries(client, date(2026, 9, 24)), TICKER, data,
+        result = enrich_pledge_status(DimensionQueries(client, date(2026, 9, 24)), TICKER, data,
                                       detail_query_status="success")
         self.assertNotIn("pledge", result)
         self.assertEqual(client.calls, [])

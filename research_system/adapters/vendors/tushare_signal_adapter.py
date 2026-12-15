@@ -34,8 +34,11 @@ class TuShareCapitalFlowAdapter:
     ) -> dict[str, Any]:
         pro = create_tushare_client(self.token, endpoint=self.endpoint, timeout=self.timeout, source_id=self.source_id)
         target = as_of_date or datetime.now(ZoneInfo("Asia/Shanghai")).date()
-        from research_system.adapters.vendors.tushare_dimension_router import _Queries, _capital_flow
-        queries = _Queries(pro, target)
+        from research_system.adapters.vendors.tushare_dimension_router import (
+            DimensionQueries,
+            collect_capital_flow,
+        )
+        queries = DimensionQueries(pro, target)
         if query_budget_seconds is not None:
             from time import monotonic
             queries.deadline = min(queries.deadline, monotonic() + query_budget_seconds)
@@ -43,7 +46,7 @@ class TuShareCapitalFlowAdapter:
         from .institutional_query_budget import INSTITUTIONAL_BUDGETS
         queries.institutional_budget_seconds = (institutional_budget_seconds if institutional_budget_seconds is not None
             else INSTITUTIONAL_BUDGETS.get(self.source_id, 45.0))
-        data = _capital_flow(queries, tushare_code(symbol))
+        data = collect_capital_flow(queries, tushare_code(symbol))
         if not data:
             return {"availability": "no_data", "capital_flow_coverage": {
                 "institutional_history": getattr(queries, "institutional_coverage", {})}}
@@ -75,7 +78,7 @@ def _lhb_disk_cache_dir() -> Path | None:
 
 def collect_lhb(q, code: str) -> dict[str, Any]:
     """Use the documented daily LHB interfaces, with verifiable window coverage."""
-    from .tushare_dimension_router import _compact_date
+    from .tushare_dimension_router import compact_date
 
     # Thirty calendar dates, including the requested as-of date.
     start = q.target - timedelta(days=29)
@@ -93,10 +96,10 @@ def collect_lhb(q, code: str) -> dict[str, Any]:
         calendar, calendar_ok = fetch_lhb_rows(
             q, "trade_cal", exchange=exchange, start_date=first, end_date=end,
         )
-    calendar = [r for r in calendar if _compact_date(r.get("cal_date")) in expected
+    calendar = [r for r in calendar if compact_date(r.get("cal_date")) in expected
                 and str(r.get("is_open")) in ("0", "1", "0.0", "1.0")]
-    calendar_complete = calendar_ok and {_compact_date(r["cal_date"]) for r in calendar} == expected
-    dates = sorted({_compact_date(r["cal_date"]) for r in calendar
+    calendar_complete = calendar_ok and {compact_date(r["cal_date"]) for r in calendar} == expected
+    dates = sorted({compact_date(r["cal_date"]) for r in calendar
                     if str(r["is_open"]) in ("1", "1.0")}, reverse=True)
     today_compact = date.today().strftime("%Y%m%d")
     statistics, raw_seats, completed, seat_completed = [], [], [], []
@@ -116,19 +119,19 @@ def collect_lhb(q, code: str) -> dict[str, Any]:
             continue
         completed.append(day)
         rows = [{**r, "trade_date": day} for r in rows if r.get("ts_code") == code
-                and _compact_date(r.get("trade_date")) == day]
+                and compact_date(r.get("trade_date")) == day]
         statistics.extend(rows)
         if rows:
             seats, seats_ok = fetch_lhb_rows(q, "top_inst", retries=1 if use_market_cache else 0, ts_code=code, trade_date=day)
             if seats_ok and len(seats) < 10000:
                 seat_completed.append(day)
                 raw_seats.extend(r for r in seats if r.get("ts_code") == code
-                                 and _compact_date(r.get("trade_date")) == day)
+                                 and compact_date(r.get("trade_date")) == day)
     hot, hot_ok = fetch_lhb_rows(q, "hm_detail", ts_code=code, start_date=first, end_date=end)
     # The documented response cap is 2,000. Saturation does not prove coverage.
     hot_complete = hot_ok and len(hot) < 2000
     hot = [r for r in hot if r.get("ts_code") == code
-           and first <= _compact_date(r.get("trade_date")) <= end]
+           and first <= compact_date(r.get("trade_date")) <= end]
     daily_complete = calendar_complete and set(completed) == set(dates)
     # Today can still be unpublished if today is an active trading day.
     # On weekends/holidays the latest open trading day is strictly before today.
@@ -145,7 +148,7 @@ def collect_lhb(q, code: str) -> dict[str, Any]:
         name = str(row.get("exalter") or "").strip()
         if not name:
             continue
-        day = _compact_date(row["trade_date"])
+        day = compact_date(row["trade_date"])
         buy, sell = to_float(row.get("buy")), to_float(row.get("sell"))
         value = {**row, "营业部名称": name, "上榜日": parse_date_prefix_iso(day),
                  "source_interface": "top_inst", "amount_unit": "CNY"}
@@ -158,7 +161,7 @@ def collect_lhb(q, code: str) -> dict[str, Any]:
         seats.append(value)
     seats.sort(key=lambda r: r["上榜日"], reverse=True)
     listing_dates = {str(r["trade_date"]) for r in statistics}
-    both_sides = all({r["side"] for r in seats if _compact_date(r["上榜日"]) == day} == {"0", "1"}
+    both_sides = all({r["side"] for r in seats if compact_date(r["上榜日"]) == day} == {"0", "1"}
                      for day in listing_dates)
     seats_complete = verified_empty or (set(seat_completed) == listing_dates and both_sides and bool(seats))
     classification = classify_lhb(seats, complete=daily_complete and seats_complete)
@@ -231,9 +234,9 @@ class TuShareLHBAdapter:
         self.source_id = source_id
 
     def get_lhb_snapshot(self, *, symbol: str, as_of_date: date | None = None) -> dict[str, Any]:
-        from .tushare_dimension_router import _Queries
+        from .tushare_dimension_router import DimensionQueries
         pro = create_tushare_client(self.token, endpoint=self.endpoint, timeout=self.timeout, source_id=self.source_id)
-        queries = _Queries(pro, as_of_date or date.today())
+        queries = DimensionQueries(pro, as_of_date or date.today())
         if hasattr(queries, "deadline"):
             # 20 daily top_list + trade_cal + hm_detail calls need >22s under multi-stock load.
             queries.deadline = max(queries.deadline, time.monotonic() + 55.0)

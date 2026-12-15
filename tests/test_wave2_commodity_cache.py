@@ -10,7 +10,7 @@ import pandas as pd
 from research_system.adapters.vendors import tushare_commodity_adapter as commodity
 from research_system.adapters.vendors import uzi_material_cost_evidence as cost_ev
 from research_system.adapters.vendors.tushare_dimension_router import (
-    _Queries,
+    DimensionQueries,
     collect_preferred_dimension,
 )
 from research_system.runtime.platform.settings import Settings
@@ -84,7 +84,7 @@ def test_commodity_cache_isolates_8_materials_550d_vs_9_futures_140d_and_replays
         }
     }
 
-    q1 = _Queries(client, target)
+    q1 = DimensionQueries(client, target)
     mat_1 = commodity.collect_commodity_dimension(
         "8_materials", q1, "688012.SH", dependencies=deps, historical=True
     )
@@ -93,7 +93,7 @@ def test_commodity_cache_isolates_8_materials_550d_vs_9_futures_140d_and_replays
     assert len(fut_calls_after_first) == 4  # FG.ZCE + CU.SHF (daily + mapping)
 
     # Identical (source_id, ts_code, 550d window) on another stock MUST hit cache & replay q2.queries/interfaces
-    q2 = _Queries(client, target)
+    q2 = DimensionQueries(client, target)
     mat_2 = commodity.collect_commodity_dimension(
         "8_materials", q2, "688256.SH", dependencies=deps, historical=True
     )
@@ -103,7 +103,7 @@ def test_commodity_cache_isolates_8_materials_550d_vs_9_futures_140d_and_replays
     assert any(row.get("api") == "fut_daily" and row.get("query_window") for row in q2.queries)
 
     # 9_futures (140d window) MUST NOT collide with 8_materials (550d window)!
-    q3 = _Queries(client, target)
+    q3 = DimensionQueries(client, target)
     fut_3 = commodity.collect_commodity_dimension(
         "9_futures", q3, "688012.SH", dependencies=deps, historical=True
     )
@@ -121,7 +121,7 @@ def test_commodity_cache_respects_lru_maxsize_and_ttl(monkeypatch):
     monkeypatch.setattr(commodity, "monotonic", lambda: now[0])
 
     client = _FakeCommodityClient("tushare_proxy")
-    q = _Queries(client, date(2026, 11, 9))
+    q = DimensionQueries(client, date(2026, 11, 9))
 
     for code in ("CU.SHF", "FG.ZCE", "AU.SHF"):
         commodity._cached_commodity_rows(

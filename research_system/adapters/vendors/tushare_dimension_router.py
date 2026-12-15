@@ -53,7 +53,7 @@ def has_data(value: Any) -> bool:
     )
 
 
-def _merge_first(primary: dict, secondary: dict) -> dict:
+def merge_dimension_fields(primary: dict, secondary: dict) -> dict:
     from .provider_execution import observation_conflicts
     if observation_conflicts(primary, secondary):
         return dict(primary)
@@ -68,7 +68,7 @@ def _merge_first(primary: dict, secondary: dict) -> dict:
     result = dict(primary)
     for key, value in secondary.items():
         if isinstance(result.get(key), dict) and isinstance(value, dict):
-            result[key] = _merge_first(result[key], value)
+            result[key] = merge_dimension_fields(result[key], value)
         elif not has_data(result.get(key)) and has_data(value):
             result[key] = value
     return result
@@ -83,26 +83,26 @@ def _paths(data: dict, prefix: str = ""):
             yield path
 
 
-def _compact_date(value) -> str:
+def compact_date(value) -> str:
     return str(value or "").replace("-", "")[:8]
 
 
-def _visible(rows: list[dict], cutoff: date, date_field: str, *, published=False) -> list[dict]:
+def select_visible_rows(rows: list[dict], cutoff: date, date_field: str, *, published=False) -> list[dict]:
     end = cutoff.strftime("%Y%m%d")
     result = []
     for row in rows:
-        point = _compact_date(row.get(date_field))
+        point = compact_date(row.get(date_field))
         if len(point) != 8 or point > end:
             continue
         if published:
-            announced = max(_compact_date(row.get("f_ann_date")), _compact_date(row.get("ann_date")))
+            announced = max(compact_date(row.get("f_ann_date")), compact_date(row.get("ann_date")))
             if len(announced) != 8 or announced > end:
                 continue
         result.append(row)
     return result
 
 
-class _Queries:
+class DimensionQueries:
     def __init__(self, client, target: date):
         self.client = client
         self.target = target
@@ -168,7 +168,7 @@ class _Queries:
             raise exc
 
 
-def _industry(q: _Queries, ticker: str) -> dict:
+def collect_industry(q: DimensionQueries, ticker: str) -> dict:
     # The API defaults to current members only. A historical date can belong
     # to an earlier classification, so query both generations before applying
     # the membership interval.
@@ -178,12 +178,12 @@ def _industry(q: _Queries, ticker: str) -> dict:
     boundary = q.target.strftime("%Y%m%d")
     candidates = [row for row in members
                   if str(row.get("ts_code")) == ticker
-                  and _compact_date(row.get("in_date"))
-                  and _compact_date(row.get("in_date")) <= boundary
-                  and (not row.get("out_date") or _compact_date(row.get("out_date")) > boundary)]
+                  and compact_date(row.get("in_date"))
+                  and compact_date(row.get("in_date")) <= boundary
+                  and (not row.get("out_date") or compact_date(row.get("out_date")) > boundary)]
     if not candidates:
         return {}
-    row = max(candidates, key=lambda value: _compact_date(value.get("in_date")))
+    row = max(candidates, key=lambda value: compact_date(value.get("in_date")))
     industry_code = row.get("l3_code") or row.get("l2_code") or row.get("l1_code")
     data = {"industry": row.get("l3_name") or row.get("l2_name") or row.get("l1_name"),
             "industry_code": industry_code, "classification_version": "SW2021",
@@ -198,9 +198,9 @@ def _industry(q: _Queries, ticker: str) -> dict:
         valuations = q.rows("sw_daily", ts_code=industry_code,
                             start_date=(q.target - timedelta(days=10)).strftime("%Y%m%d"),
                             end_date=boundary, optional=True)
-        valuations = [value for value in _visible(valuations, q.target, "trade_date")
+        valuations = [value for value in select_visible_rows(valuations, q.target, "trade_date")
                       if value.get("ts_code") == industry_code
-                      and _compact_date(value.get("trade_date")) >=
+                      and compact_date(value.get("trade_date")) >=
                           (q.target - timedelta(days=10)).strftime("%Y%m%d")]
         if valuations:
             latest = max(valuations, key=lambda value: value["trade_date"])
@@ -217,12 +217,12 @@ def _industry(q: _Queries, ticker: str) -> dict:
     return data
 
 
-def _basic(q: _Queries, ticker: str, historical: bool) -> dict:
+def _basic(q: DimensionQueries, ticker: str, historical: bool) -> dict:
     from .tushare_numeric_enrichment import enrich_basic
     rows = q.rows("daily_basic", ts_code=ticker,
                   start_date=(q.target - timedelta(days=15)).strftime("%Y%m%d"),
                   end_date=q.target.strftime("%Y%m%d"), optional=True)
-    rows = _visible(rows, q.target, "trade_date")
+    rows = select_visible_rows(rows, q.target, "trade_date")
     latest = max(rows, key=lambda row: row["trade_date"]) if rows else {}
     data = {"code": ticker.split(".", 1)[0], "price": to_float(latest.get("close")),
             "pe_ttm": to_float(latest.get("pe_ttm")), "pb": to_float(latest.get("pb")),
@@ -242,17 +242,17 @@ def _basic(q: _Queries, ticker: str, historical: bool) -> dict:
     if historical:
         names = q.rows("namechange", ts_code=ticker, optional=True)
         bound = q.target.strftime("%Y%m%d")
-        names = [r for r in names if _compact_date(r.get("start_date")) <= bound
-                 and (not r.get("end_date") or _compact_date(r["end_date"]) >= bound)
-                 and r.get("ann_date") and _compact_date(r["ann_date"]) <= bound]
+        names = [r for r in names if compact_date(r.get("start_date")) <= bound
+                 and (not r.get("end_date") or compact_date(r["end_date"]) >= bound)
+                 and r.get("ann_date") and compact_date(r["ann_date"]) <= bound]
         if names:
             data["name"] = max(names, key=lambda r: r.get("start_date", "")).get("name")
-    industry = _industry(q, ticker)
+    industry = collect_industry(q, ticker)
     if industry:
         data.update({key: industry[key] for key in ("industry", "classification_version", "industry_code")})
     indicators = q.rows("fina_indicator", ts_code=ticker, start_date=f"{q.target.year - 2}0101", end_date=q.target.strftime("%Y%m%d"),
                         fields="ts_code,ann_date,end_date,eps,bps", optional=True)
-    indicators = _visible(indicators, q.target, "end_date", published=True)
+    indicators = select_visible_rows(indicators, q.target, "end_date", published=True)
     if indicators:
         latest_indicator = max(indicators, key=lambda row: (str(row.get("end_date")), str(row.get("ann_date"))))
         data["eps"] = to_float(latest_indicator.get("eps"))
@@ -263,12 +263,12 @@ def _basic(q: _Queries, ticker: str, historical: bool) -> dict:
     return data if any(has_data(data.get(k)) for k in ("name", "price", "industry", "pe_ttm", "pb", "eps", "listed_date", "full_name", "actual_controller")) else {}
 
 
-def _valuation(q: _Queries, ticker: str) -> dict:
+def _valuation(q: DimensionQueries, ticker: str) -> dict:
     from .tushare_numeric_enrichment import enrich_valuation
     start = q.target - timedelta(days=1826)
-    rows = _visible(q.rows("daily_basic", ts_code=ticker, start_date=start.strftime("%Y%m%d"),
+    rows = select_visible_rows(q.rows("daily_basic", ts_code=ticker, start_date=start.strftime("%Y%m%d"),
                            end_date=q.target.strftime("%Y%m%d"), paginate=True, optional=True), q.target, "trade_date")
-    rows = [row for row in rows if _compact_date(row.get("trade_date")) >= start.strftime("%Y%m%d")]
+    rows = [row for row in rows if compact_date(row.get("trade_date")) >= start.strftime("%Y%m%d")]
     rows = sorted({row["trade_date"]: row for row in rows}.values(), key=lambda row: row["trade_date"])
     # An unavailable PE/PB history must not suppress independently available
     # industry valuations or the income input for native DCF.
@@ -279,7 +279,7 @@ def _valuation(q: _Queries, ticker: str) -> dict:
         values = [r[key] for r in history if r[key] is not None and r[key] > 0]
         return round(sum(value < current for value in values) / len(values) * 100, 4) if values and current is not None else None
     pe_q, pb_q = percentile("pe_ttm", pe), percentile("pb", pb)
-    industry = _industry(q, ticker)
+    industry = collect_industry(q, ticker)
     data = {"pe": pe, "pb": pb, "pe_ttm": pe, "pe_basis": "TTM", "history": history,
             "pe_history": [r["pe_ttm"] for r in history if r["pe_ttm"] is not None and r["pe_ttm"] > 0],
             "pe_quantile": pe_q, "pb_quantile": pb_q, "percentiles": {"pe": pe_q, "pb": pb_q},
@@ -289,12 +289,12 @@ def _valuation(q: _Queries, ticker: str) -> dict:
     return enrich_valuation(q, ticker, data)
 
 
-def _research(q: _Queries, ticker: str) -> dict:
+def _research(q: DimensionQueries, ticker: str) -> dict:
     start = q.target - timedelta(days=365)
-    rows = _visible(q.rows("report_rc", ts_code=ticker,
+    rows = select_visible_rows(q.rows("report_rc", ts_code=ticker,
                            start_date=start.strftime("%Y%m%d"),
                            end_date=q.target.strftime("%Y%m%d"), paginate=True, optional=True), q.target, "report_date")
-    rows = [row for row in rows if _compact_date(row.get("report_date")) >= start.strftime("%Y%m%d")]
+    rows = [row for row in rows if compact_date(row.get("report_date")) >= start.strftime("%Y%m%d")]
     if not rows:
         from .tushare_numeric_enrichment import enrich_research
         return enrich_research(q, ticker, {})
@@ -329,7 +329,7 @@ def _research(q: _Queries, ticker: str) -> dict:
     return enrich_research(q, ticker, data)
 
 
-def _governance(q: _Queries, ticker: str, historical: bool) -> dict:
+def collect_governance(q: DimensionQueries, ticker: str, historical: bool) -> dict:
     from .controller_pledge import derive_controller_pledge
 
     # Shareholder disclosures supply personal ratios. Company statistics may
@@ -353,10 +353,10 @@ def _governance(q: _Queries, ticker: str, historical: bool) -> dict:
         coverage["failed_queries"] = sorted(set(coverage.get("failed_queries", [])) | {"stock_basic"})
     start = (q.target - timedelta(days=365)).strftime("%Y%m%d")
     before_trades = len(q.errors)
-    raw_trades = _visible(q.rows("stk_holdertrade", ts_code=ticker, start_date=start,
+    raw_trades = select_visible_rows(q.rows("stk_holdertrade", ts_code=ticker, start_date=start,
                                  end_date=q.target.strftime("%Y%m%d"), paginate=True, optional=True), q.target, "ann_date")
     trades_status = "failed" if len(q.errors) > before_trades else "success"
-    raw_trades = [row for row in raw_trades if _compact_date(row.get("ann_date")) >= start]
+    raw_trades = [row for row in raw_trades if compact_date(row.get("ann_date")) >= start]
     raw_trades = list({repr(sorted(row.items())): row for row in raw_trades}.values())
     executive_trades = [
         row for row in raw_trades
@@ -389,14 +389,14 @@ def _governance(q: _Queries, ticker: str, historical: bool) -> dict:
     return enrich_governance(q, ticker, historical, data)
 
 
-def _fund_holders(q: _Queries, ticker: str, historical: bool = False) -> dict:
+def collect_fund_holders(q: DimensionQueries, ticker: str, historical: bool = False) -> dict:
     bound = q.target.strftime("%Y%m%d")
     quarters = sorted((f"{year}{suffix}" for year in range(q.target.year - 1, q.target.year + 1)
                        for suffix in ("0331", "0630", "0930", "1231") if f"{year}{suffix}" <= bound), reverse=True)
     holdings = []
     for quarter in quarters[:3]:
         rows = q.rows("fund_portfolio", symbol=ticker, period=quarter, paginate=True)
-        holdings = [row for row in _visible(rows, q.target, "end_date", published=True)
+        holdings = [row for row in select_visible_rows(rows, q.target, "end_date", published=True)
                     if str(row.get("symbol")) == ticker]
         if holdings:
             break
@@ -417,7 +417,7 @@ def _fund_holders(q: _Queries, ticker: str, historical: bool = False) -> dict:
     return enrich_fund_holders(q, ticker, data, historical=historical)
 
 
-def _capital_flow(q: _Queries, ticker: str) -> dict:
+def collect_capital_flow(q: DimensionQueries, ticker: str) -> dict:
     from .tushare_margin import collect_margin
     margin_data = collect_margin(q, ticker)
     start = (q.target - timedelta(days=60)).strftime("%Y%m%d")
@@ -428,8 +428,8 @@ def _capital_flow(q: _Queries, ticker: str) -> dict:
         rows = q.rows("moneyflow", ts_code=ticker, start_date=start, end_date=end, optional=True)
         flow_source = "moneyflow.large_and_extra_large_net_amount"
     flows = []
-    for row in _visible(rows, q.target, "trade_date"):
-        if _compact_date(row.get("trade_date")) < start:
+    for row in select_visible_rows(rows, q.target, "trade_date"):
+        if compact_date(row.get("trade_date")) < start:
             continue
         if flow_source.startswith("moneyflow_dc"):
             main_amount = scaled_float(row.get("net_amount"), 10000)
@@ -603,7 +603,7 @@ def collect_preferred_dimension(
         try:
             client = create_tushare_client(token, endpoint=endpoint,
                                           timeout=settings.tushare_request_timeout_seconds, source_id=source)
-            query = _Queries(client, target)
+            query = DimensionQueries(client, target)
             query.cutoff_at = (dependencies or {}).get("_tushare_cutoff_at")
             if dimension == "11_governance":
                 # Complete weekly-statistic pagination/date discovery needs a
@@ -640,13 +640,13 @@ def collect_preferred_dimension(
             elif dimension == "6_research":
                 data = _research(query, code)
             elif dimension == "7_industry":
-                data = _industry(query, code)
+                data = collect_industry(query, code)
             elif dimension == "11_governance":
-                data = _governance(query, code, historical)
+                data = collect_governance(query, code, historical)
             elif dimension in {"fund_holders", "6_fund_holders"}:
-                data = _fund_holders(query, code, historical=historical)
+                data = collect_fund_holders(query, code, historical=historical)
             elif dimension == "12_capital_flow":
-                data = _capital_flow(query, code)
+                data = collect_capital_flow(query, code)
             elif dimension in {"3_macro", "4_peers", "5_chain", "14_moat", "similar_stocks"}:
                 from .tushare_context_adapter import collect_context_dimension
                 data = collect_context_dimension(dimension, query, code, dependencies=dependencies, historical=historical)
@@ -749,7 +749,7 @@ def collect_preferred_dimension(
                     if path.split(".")[0] in group:
                         del field_sources[path]
             before = set(_paths(merged))
-            merged = _merge_first(merged, data)
+            merged = merge_dimension_fields(merged, data)
             if (
                 dimension == "11_governance"
                 and (merged.get("insider_trades_coverage") or {}).get("query_status") == "success"
@@ -815,4 +815,15 @@ def collect_preferred_dimension(
                           "coverage_note": "Preferred sources acquired; native sources may enrich remaining fields"}}
 
 
-__all__ = ["collect_preferred_dimension", "SUPPORTED_DIMENSIONS"]
+__all__ = [
+    "SUPPORTED_DIMENSIONS",
+    "DimensionQueries",
+    "collect_capital_flow",
+    "collect_fund_holders",
+    "collect_governance",
+    "collect_industry",
+    "collect_preferred_dimension",
+    "compact_date",
+    "merge_dimension_fields",
+    "select_visible_rows",
+]

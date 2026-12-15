@@ -8,7 +8,7 @@ from __future__ import annotations
 from datetime import date
 
 from research_system.adapters.vendors.tushare_capital_enrichment import enrich_capital_flow
-from research_system.adapters.vendors.tushare_dimension_router import _governance
+from research_system.adapters.vendors.tushare_dimension_router import collect_governance
 from research_system.adapters.vendors.trap_signals_policy import normalize_trap_result
 from research_system.market_data.native_field_contracts import (
     native_allowed_empty_fields,
@@ -47,7 +47,7 @@ def test_governance_insider_trades_filters_only_executive_type_g():
             ],
         },
     )
-    data = _governance(q, "002371.SZ", historical=True)
+    data = collect_governance(q, "002371.SZ", historical=True)
     assert len(data["ownership_changes"]) == 2
     assert data["insider_trades_1y"] == []
     cov = data["insider_trades_coverage"]
@@ -74,7 +74,7 @@ def test_governance_insider_trades_retains_type_g_and_computes_net_direction():
             ],
         },
     )
-    data = _governance(q, "000811.SZ", historical=True)
+    data = collect_governance(q, "000811.SZ", historical=True)
     assert len(data["insider_trades_1y"]) == 1
     assert data["insider_trades_1y"][0]["holder_name"] == "孙秀欣"
     assert data["insider_trades_coverage"]["net_direction"] == "net_sell"

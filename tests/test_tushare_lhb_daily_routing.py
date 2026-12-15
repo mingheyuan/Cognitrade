@@ -133,7 +133,7 @@ def test_buy_and_sell_inputs_keep_both_lists_and_anonymous_institutions():
 def test_adapter_entrypoint_uses_daily_collection_and_chosen_client():
     q = Queries()
     with patch("research_system.adapters.vendors.tushare_signal_adapter.create_tushare_client") as create, \
-         patch("research_system.adapters.vendors.tushare_dimension_router._Queries", return_value=q) as query:
+         patch("research_system.adapters.vendors.tushare_dimension_router.DimensionQueries", return_value=q) as query:
         data = TuShareLHBAdapter("test-token", endpoint="https://example.invalid", source_id="tushare_proxy").get_lhb_snapshot(symbol=CODE, as_of_date=TARGET)
     assert data["observation_status"] == "verified_empty"
     assert create.call_args.kwargs["source_id"] == "tushare_proxy"
@@ -144,7 +144,7 @@ def test_adapter_partial_window_raises_for_both_native_and_skill_fallback():
     q = Queries({"top_list": lambda p: listed(p) if p["trade_date"] == "20260924" else TimeoutError(),
                  "top_inst": [seat()]})
     with patch("research_system.adapters.vendors.tushare_signal_adapter.create_tushare_client"), \
-         patch("research_system.adapters.vendors.tushare_dimension_router._Queries", return_value=q):
+         patch("research_system.adapters.vendors.tushare_dimension_router.DimensionQueries", return_value=q):
         with pytest.raises(ValueError, match="coverage is incomplete"):
             TuShareLHBAdapter("test-token").get_lhb_snapshot(symbol=CODE, as_of_date=TARGET)
 

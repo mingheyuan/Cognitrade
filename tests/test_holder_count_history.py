@@ -109,7 +109,7 @@ def test_empty_and_failed_are_distinct_and_neither_fills_a_numeric_zero(source, 
 def test_lower_source_cannot_mix_history_and_signal_and_native_wrong_label_is_blocked():
     primary = holders.collect_holder_history(Queries([row("20260918", 70)]), CODE)
     secondary = holders.collect_holder_history(Queries(quarterly()), CODE)
-    for merged in [router._merge_first(primary, secondary),
+    for merged in [router.merge_dimension_fields(primary, secondary),
                    merge_preferred_fields(primary, secondary, "official", {})]:
         assert len(merged["holder_count_history"]) == 1
         assert merged["holder_count_quarterly"] == []
@@ -124,7 +124,7 @@ def test_lower_source_cannot_mix_history_and_signal_and_native_wrong_label_is_bl
 def test_empty_proxy_falls_back_to_official_as_one_observation():
     primary = holders.collect_holder_history(Queries([]), CODE)
     secondary = holders.collect_holder_history(Queries(quarterly()), CODE)
-    for merged in [router._merge_first(primary, secondary),
+    for merged in [router.merge_dimension_fields(primary, secondary),
                    merge_preferred_fields(primary, secondary, "official", {})]:
         assert merged["holder_count_coverage"]["status"] == "available"
         assert merged["holders_trend"] == "连续3个季度下降"

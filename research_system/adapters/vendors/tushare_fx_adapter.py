@@ -97,8 +97,9 @@ def collect_preferred_fx_rates(source_currency, base_currency="USD", years=6, *,
     alias (especially CNH→CNY) is used. A failed page invalidates that year and
     lets the next direction/provider try it; successful other years survive.
     """
-    from .tushare_dimension_router import _Queries
     from research_system.runtime.platform.settings import Settings
+
+    from .tushare_dimension_router import DimensionQueries
 
     source, base = currencies(source_currency, base_currency)
     start, end = fx_window(years, as_of_date)
@@ -120,7 +121,7 @@ def collect_preferred_fx_rates(source_currency, base_currency="USD", years=6, *,
         try:
             client = create_tushare_client(token, endpoint=endpoint,
                 timeout=settings.tushare_request_timeout_seconds, source_id=provider)
-            query = _Queries(client, end)
+            query = DimensionQueries(client, end)
             if deadline is not None:
                 query.deadline = min(query.deadline, float(deadline))
         except QUERY_ERRORS as exc:

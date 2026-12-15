@@ -181,7 +181,9 @@ def test_nav_requires_accum_nav_and_both_visible_dates(monkeypatch):
 
 
 def test_current_name_count_keeps_holding_announcement_and_period_cutoff(monkeypatch):
-    from research_system.adapters.vendors.tushare_dimension_router import _fund_holders
+    from research_system.adapters.vendors.tushare_dimension_router import (
+        collect_fund_holders,
+    )
 
     monkeypatch.setenv("UZI_FUND_STATS_TOP", "0")
     common = {"symbol": "002371.SZ", "end_date": "20260630", "ann_date": "20260720", "mkv": 100}
@@ -194,7 +196,7 @@ def test_current_name_count_keeps_holding_announcement_and_period_cutoff(monkeyp
     ]
     q = Queries({"fund_portfolio": rows,
                  "fund_basic": [{"ts_code": row["ts_code"], "name": "主动精选"} for row in rows]})
-    result = _fund_holders(q, "002371.SZ", historical=True)
+    result = collect_fund_holders(q, "002371.SZ", historical=True)
     assert result["total_funds_holding"] == result["active_funds_count"] == 2
     assert {row["ts_code"] for row in result["fund_managers"]} == {"000001.OF", "000005.OF"}
     assert result["fund_classification"]["unmatched_name_count"] == 0
@@ -253,8 +255,12 @@ def test_fewer_than_ten_nav_points_stays_lite(monkeypatch):
 
 
 def test_keyed_details_fill_nav_after_priority_merge_without_scope_or_order_change(monkeypatch):
-    from research_system.adapters.vendors.tushare_dimension_router import _merge_first
-    from research_system.adapters.vendors.tushare_fund_holders_enrichment import finalize_fund_holders
+    from research_system.adapters.vendors.tushare_dimension_router import (
+        merge_dimension_fields,
+    )
+    from research_system.adapters.vendors.tushare_fund_holders_enrichment import (
+        finalize_fund_holders,
+    )
 
     monkeypatch.setenv("UZI_FUND_STATS_TOP", "1")
     data, basic = holdings()
@@ -262,7 +268,7 @@ def test_keyed_details_fill_nav_after_priority_merge_without_scope_or_order_chan
     secondary = enrich_fund_holders(Queries({"fund_basic": basic, "fund_nav": lambda p: nav(p["ts_code"])}), "002371.SZ", data)
     primary_order = [row["fund_code"] for row in primary["fund_managers"]]
     secondary["fund_details_by_code"]["999999.OF"] = {"fund_code": "999999", "return_5y": 999}
-    merged = _merge_first(primary, secondary)
+    merged = merge_dimension_fields(primary, secondary)
     before = deepcopy(merged)
     result = finalize_fund_holders(merged)
     assert merged == before

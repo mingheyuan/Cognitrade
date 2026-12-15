@@ -67,9 +67,11 @@ class TuShareFundamentalAdapter:
         # Optional enrichment uses only the time remaining in this source's
         # budget. It must not add a third full timeout batch to the six core
         # financial requests or discard statements already acquired.
-        from research_system.adapters.vendors.tushare_dimension_router import _Queries
+        from research_system.adapters.vendors.tushare_dimension_router import (
+            DimensionQueries,
+        )
 
-        q = _Queries(pro, target)
+        q = DimensionQueries(pro, target)
         q.deadline = min(q.deadline, enrichment_deadline)
         rows["dividends"] = visible_dividends(q.rows("dividend", optional=True, ts_code=ts_code,
             fields="ts_code,end_date,ann_date,div_proc,cash_div_tax,imp_ann_date,ex_date", limit=1000), target)

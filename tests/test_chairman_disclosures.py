@@ -149,7 +149,7 @@ def test_slow_tushare_sources_leave_full_disclosure_review_budget(monkeypatch, h
         @staticmethod
         def now(_tz): return datetime(2026, 9, 24)
     monkeypatch.setattr(router, "datetime", Clock)
-    monkeypatch.setattr(router, "_governance", governance)
+    monkeypatch.setattr(router, "collect_governance", governance)
     monkeypatch.setattr(chairman, "get_catalog", catalog)
     monkeypatch.setattr(chairman, "read_document", lambda row, **kw: next(d for d in docs if d["id"] == row["id"]))
     # This same collector budget is used by current and historical skills.
@@ -191,7 +191,7 @@ def test_source_order_and_atomic_official_observation(monkeypatch, historical):
         return ({"chairman_terms":[{"name":"old proxy"}],"chairman_coverage":{"source":"proxy"}}
                 if q.client.source=="tushare_proxy" else
                 {"chairman_turnover":[{"from":"A","to":"B"}],"chairman_terms":[{"name":"B"}],"chairman_coverage":{"source":"official"}})
-    monkeypatch.setattr(router,"_governance",governance)
+    monkeypatch.setattr(router,"collect_governance",governance)
     monkeypatch.setattr(chairman,"get_catalog",lambda *a,**k: pytest.fail("CNInfo should not override TuShare success"))
     result=router.collect_preferred_dimension("11_governance",TICKER,settings=settings(),as_of_date=TARGET if historical else None)
     assert calls==["tushare_proxy","tushare"]
@@ -208,7 +208,7 @@ def test_cninfo_between_tushare_and_native_and_failure_continues(monkeypatch,his
         def governance(q,*_):
             calls.append(q.client.source)
             return {"chairman_terms":[{"name":"old"}],"chairman_coverage":{"complete_history_claimed":False}}
-        monkeypatch.setattr(router,"_governance",governance)
+        monkeypatch.setattr(router,"collect_governance",governance)
         class Clock:
             @staticmethod
             def now(_tz): return datetime(2026,9,24)

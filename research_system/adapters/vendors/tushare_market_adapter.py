@@ -173,9 +173,11 @@ class TuShareMarketAdapter:
         }
         # Reuse the same source-specific client and the remaining source
         # budget. Runtime import avoids the router/adapter import cycle.
-        from research_system.adapters.vendors.tushare_dimension_router import _Queries
+        from research_system.adapters.vendors.tushare_dimension_router import (
+            DimensionQueries,
+        )
 
-        q = _Queries(pro, target)
+        q = DimensionQueries(pro, target)
         q.deadline = min(q.deadline, enrichment_deadline)
         seed = {**overview, "_tushare_daily_basic": valuation, "_tushare_stock_basic": basic, "_tushare_indicator_rows": indicators,
                 "observed_at": parse_market_date_text(bar_date) if bar_date else overview["valuation_date"]}

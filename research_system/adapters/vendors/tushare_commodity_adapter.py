@@ -41,7 +41,7 @@ def _safe_dependency(dependencies, names, target, historical):
 
 
 def _industry(q, code, dependencies, historical):
-    from .tushare_dimension_router import _compact_date
+    from .tushare_dimension_router import compact_date
 
     basic = _safe_dependency(dependencies, ("0_basic", "basic", "market"), q.target, historical)
     industry = basic.get("industry") or (basic.get("market_overview") or {}).get("industry")
@@ -51,12 +51,12 @@ def _industry(q, code, dependencies, historical):
     for current in ("Y", "N"):
         rows.extend(q.rows("index_member_all", ts_code=code, is_new=current, optional=True))
     cutoff = q.target.strftime("%Y%m%d")
-    visible = [r for r in rows if r.get("ts_code") == code and _compact_date(r.get("in_date"))
-               and _compact_date(r["in_date"]) <= cutoff
-               and (not r.get("out_date") or _compact_date(r["out_date"]) > cutoff)]
+    visible = [r for r in rows if r.get("ts_code") == code and compact_date(r.get("in_date"))
+               and compact_date(r["in_date"]) <= cutoff
+               and (not r.get("out_date") or compact_date(r["out_date"]) > cutoff)]
     if not visible:
         return ""
-    row = max(visible, key=lambda r: _compact_date(r["in_date"]))
+    row = max(visible, key=lambda r: compact_date(r["in_date"]))
     return row.get("l2_name") or row.get("l3_name") or row.get("l1_name") or ""
 
 
@@ -224,7 +224,7 @@ def _cached_commodity_rows(
 
 def fetch_weekly_inventory(q, product, exchange):
     """SHFE's reported inventory is not the separate warehouse-receipt API."""
-    from .tushare_dimension_router import _compact_date
+    from .tushare_dimension_router import compact_date
 
     # Official fut_inv_weekly documentation only covers SHFE disclosures.
     if exchange != "SHF":
@@ -236,11 +236,11 @@ def fetch_weekly_inventory(q, product, exchange):
         return {}
     rows = [r for r in rows if str(r.get("ts_code", "")).upper() == product
             and str(r.get("exchange", "")).upper() in ("SHFE", "SHF")
-            and start <= _compact_date(r.get("trade_date")) <= end]
+            and start <= compact_date(r.get("trade_date")) <= end]
     if not rows:
         return {}
-    latest = max(_compact_date(r["trade_date"]) for r in rows)
-    rows = [r for r in rows if _compact_date(r["trade_date"]) == latest]
+    latest = max(compact_date(r["trade_date"]) for r in rows)
+    rows = [r for r in rows if compact_date(r["trade_date"]) == latest]
     # Preserve the original table for the shared subtotal validator. It must
     # not sum warehouse rows, regional subtotals and the grand total together.
     result = {"inventory_detail": {"trade_date": parse_date_prefix_iso(latest), "ts_code": product,
@@ -258,7 +258,7 @@ def fetch_weekly_inventory(q, product, exchange):
 
 
 def collect_commodity_dimension(dimension, q, code, dependencies=None, historical=False, *, _coverage_out=None):
-    from .tushare_dimension_router import _visible
+    from .tushare_dimension_router import select_visible_rows
 
     industry = _industry(q, code, dependencies, historical)
     candidates = _materials(industry, dependencies, q.target, historical)
@@ -278,7 +278,7 @@ def collect_commodity_dimension(dimension, q, code, dependencies=None, historica
         start = (q.target - timedelta(days=days)).strftime("%Y%m%d")
         end = q.target.strftime("%Y%m%d")
         rows = _cached_commodity_rows(q, "fut_daily", ts_code=continuous, start_date=start, end_date=end, optional=True, paginate=True)
-        rows = [r for r in _visible(rows, q.target, "trade_date")
+        rows = [r for r in select_visible_rows(rows, q.target, "trade_date")
                 if r.get("ts_code") == continuous and to_float(r.get("close")) is not None and to_float(r["close"]) > 0]
         rows = sorted({r["trade_date"]: r for r in rows}.values(), key=lambda r: r["trade_date"])
         rows = rows[-(250 if dimension == "8_materials" else 60):]
@@ -296,7 +296,7 @@ def collect_commodity_dimension(dimension, q, code, dependencies=None, historica
         has_interval = dimension != "9_futures" or len({r["date"] for r in series}) >= 2
         trend = (closes[-1] / closes[0] - 1) * 100 if has_interval else None
         mapping = _cached_commodity_rows(q, "fut_mapping", ts_code=continuous, start_date=start, end_date=end, optional=True)
-        mapping = [r for r in _visible(mapping, q.target, "trade_date") if r.get("ts_code") == continuous]
+        mapping = [r for r in select_visible_rows(mapping, q.target, "trade_date") if r.get("ts_code") == continuous]
         mappings[continuous] = {"continuous_contract": continuous, "native_code": native_code,
                                 "mapping_basis": "uzi_industry_materials", "origin_type": "derived"}
         if mapping:
@@ -341,14 +341,14 @@ def collect_commodity_dimension(dimension, q, code, dependencies=None, historica
 
 def collect_trap_inputs(q, code, dependencies=None, historical=False):
     """Supply facts to the original eight-signal scan without inventing verdicts."""
-    from .tushare_dimension_router import _visible
+    from .tushare_dimension_router import select_visible_rows
 
     rows = q.rows("daily", ts_code=code, start_date=(q.target-timedelta(days=45)).strftime("%Y%m%d"),
                   end_date=q.target.strftime("%Y%m%d"), optional=True)
-    rows = [r for r in _visible(rows, q.target, "trade_date") if r.get("ts_code") == code]
+    rows = [r for r in select_visible_rows(rows, q.target, "trade_date") if r.get("ts_code") == code]
     financial = q.rows("fina_indicator", ts_code=code, start_date=f"{q.target.year-1}0101",
                        end_date=q.target.strftime("%Y%m%d"), optional=True)
-    financial = [r for r in _visible(financial, q.target, "end_date", published=True) if r.get("ts_code") == code]
+    financial = [r for r in select_visible_rows(financial, q.target, "end_date", published=True) if r.get("ts_code") == code]
     inputs = {}
     if rows:
         inputs["price_history"] = sorted(rows, key=lambda r: r["trade_date"])
