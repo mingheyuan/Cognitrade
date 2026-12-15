@@ -8,6 +8,7 @@ from sqlalchemy import select
 
 from research_system.common import hashing
 from research_system.contracts.execution_plan import ExecutionPlan
+from research_system.contracts.report_sources import HoldingReportSource
 from research_system.strategies.contracts import (
     BacktestMode,
     SignalState,
@@ -25,6 +26,7 @@ from research_system.strategies.factors import (
 )
 from research_system.strategies.models import (
     DailyReportNode,
+    DailyReportSet,
     FactorSnapshot,
     Strategy,
     StrategyAssignment,
@@ -399,24 +401,26 @@ class SignalEngineService:
                                   for node in nodes if node.node_type == "holding_uzi"],
             }
         fund_node = next((node for node in nodes if node.node_type == "fund_report"), None)
-        holding_nodes = [node for node in nodes if node.node_type == "holding_uzi"]
-        fund_payload = dict(fund_node.source_json) if fund_node is not None else {}
-        holdings = [self._holding_input(node) for node in holding_nodes]
+        holding_nodes = [
+            (node, HoldingReportSource.from_db(node.source_json))
+            for node in nodes if node.node_type == "holding_uzi"
+        ]
+        fund = HoldingReportSource.from_db(fund_node.source_json) if fund_node is not None else None
+        holdings = [self._holding_input(node, source) for node, source in holding_nodes]
         expected_count = max(1, int(report_set.max_top_n))
-        disclosure_age_days = _integer(fund_payload.get("disclosure_age_days"))
-        is_lookthrough = bool(
-            fund_payload.get("is_fund_of_funds")
-            or fund_payload.get("holding_source") == "target_etf_lookthrough"
+        disclosure_age_days = _integer(fund.disclosure_age_days) if fund is not None else None
+        is_lookthrough = fund is not None and bool(
+            fund.is_fund_of_funds or fund.holding_source == "target_etf_lookthrough"
         )
         composite = composite_fund_score(
-            fund_payload=fund_payload,
+            fund_payload=fund.public_payload() if fund is not None else {},
             holdings=holdings,
             expected_count=expected_count,
             disclosure_age_days=disclosure_age_days,
             is_lookthrough=is_lookthrough,
             document=document,
         )
-        hard_reasons = self._hard_reasons(report_set, fund_node, fund_payload)
+        hard_reasons = self._hard_reasons(report_set, fund_node, fund)
         coverage = min(float(report_set.coverage), composite.coverage)
         confidence = min(composite.confidence, coverage)
         fund_state, reasons = decide_signal_state(
@@ -430,12 +434,13 @@ class SignalEngineService:
         stock_signals = [
             self._stock_calculation(
                 node,
+                source=source,
                 document=document,
                 report_set=report_set,
                 disclosure_age_days=disclosure_age_days,
                 parent_hard_reasons=hard_reasons,
             )
-            for node in holding_nodes[: document.report_inputs.top_n]
+            for node, source in holding_nodes[: document.report_inputs.top_n]
         ]
         holding_factor_summary = summarize_uzi_factor_collection(holdings[: document.report_inputs.top_n])
         return {
@@ -457,31 +462,34 @@ class SignalEngineService:
         }
 
     @staticmethod
-    def _hard_reasons(report_set, fund_node, fund_payload: dict[str, Any]) -> list[str]:
+    def _hard_reasons(
+        report_set: DailyReportSet, fund_node: DailyReportNode | None, fund: HoldingReportSource | None,
+    ) -> list[str]:
         gaps = {str(value) for value in (report_set.data_gaps_json or [])}
         if fund_node is None:
             gaps.add("fund_report_missing")
         else:
             gaps.update(str(value) for value in (fund_node.data_gaps_json or []))
-        if fund_payload.get("report_allowed") is False:
-            gaps.add("report_not_allowed")
-        if _integer(fund_payload.get("critical_count"), default=0) > 0:
-            gaps.add("critical_issues_present")
+        if fund is not None:
+            if fund.report_allowed is False:
+                gaps.add("report_not_allowed")
+            critical = _integer(fund.critical_count)
+            if critical is not None and critical > 0:
+                gaps.add("critical_issues_present")
         if report_set.status == "blocked":
             gaps.add("daily_report_blocked")
         return sorted(gap for gap in gaps if gap in _HARD_GAPS or gap == "daily_report_blocked")
 
     @staticmethod
-    def _holding_input(node: DailyReportNode) -> dict[str, Any]:
-        source = dict(node.source_json or {})
+    def _holding_input(node: DailyReportNode, source: HoldingReportSource) -> dict[str, Any]:
         return {
-            **source,
+            **source.public_payload(),
             "subject_code": node.subject_code,
             "status": node.status,
             "confidence": node.confidence,
             "fund_weight_pct": node.disclosed_weight_pct,
             "effective_weight_pct": node.effective_weight_pct,
-            "supported": source.get("supported", True),
+            "supported": source.supported,
             "source": source,
         }
 
@@ -489,21 +497,22 @@ class SignalEngineService:
     def _stock_calculation(
         node: DailyReportNode,
         *,
+        source: HoldingReportSource,
         document: StrategyDocumentV1,
-        report_set,
+        report_set: DailyReportSet,
         disclosure_age_days: int | None,
         parent_hard_reasons: list[str],
     ) -> dict[str, Any]:
-        source = dict(node.source_json or {})
-        score = extract_uzi_score({**source, "source": source})
+        score = extract_uzi_score({"source": source})
         hard: list[str] = []
         if node.status not in {"completed", "available", "final"}:
             hard.append("holding_uzi_incomplete")
         if score is None:
             hard.append("uzi_overall_score_missing")
-        if source.get("report_allowed") is False:
+        if source.report_allowed is False:
             hard.append("report_not_allowed")
-        if _integer(source.get("critical_count"), default=0) > 0:
+        critical = _integer(source.critical_count)
+        if critical is not None and critical > 0:
             hard.append("critical_issues_present")
         confidence = min(float(node.confidence or 0.0), 1.0 if score is not None else 0.0)
         state, reasons = decide_signal_state(
@@ -732,7 +741,7 @@ class SignalEngineService:
                 raise StrategyDomainError("daily_report_set_not_found", "未找到日报版本", status_code=404)
             nodes = self.repository.list_report_nodes(session, report_set.id)
             holding_nodes = [
-                self._holding_input(node)
+                self._holding_input(node, HoldingReportSource.from_db(node.source_json))
                 for node in nodes
                 if node.node_type == "holding_uzi"
             ]

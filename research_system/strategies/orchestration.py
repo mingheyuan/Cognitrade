@@ -24,6 +24,7 @@ from research_system.contracts.report_jobs import (
     ReportJobProgress,
     ReportJobRequest,
 )
+from research_system.contracts.report_sources import HoldingReportSource
 from research_system.market_data.report_inputs import bundle_hashes_for_symbols
 from research_system.runtime.core.artifact_board import ArtifactBoard
 from research_system.runtime.core.id_utils import generate_ulid
@@ -750,7 +751,7 @@ class ReportOrchestrationService:
                     DailyReportNode.node_type == "holding_uzi",
                 )))
                 for node in nodes:
-                    plan = report_repair_plan(dict(node.source_json or {}), symbol=node.subject_code,
+                    plan = report_repair_plan(node.source_json, symbol=node.subject_code,
                                               as_of=report.as_of_date,
                                               today=datetime.now(ZoneInfo("Asia/Shanghai")).date())
                     if plan["recovery"]["kind"] != "complete":
@@ -1181,7 +1182,7 @@ class ReportOrchestrationService:
                     content_hash=hashing.content_hash(fund_payload),
                     confidence=1.0 if not initial_gaps else 0.0,
                     data_gaps_json=list(initial_gaps),
-                    source_json=fund_payload,
+                    source_json=HoldingReportSource.model_validate(fund_payload).to_db(),
                 )
             )
             self._record_evidence(session, assignment.fund_code, source_artifact_id, fund_payload)
@@ -1325,14 +1326,14 @@ class ReportOrchestrationService:
                         content_hash=content_hash,
                         confidence=confidence,
                         data_gaps_json=gaps,
-                        source_json={
+                        source_json=HoldingReportSource.model_validate({
                             **persisted_source,
                             "supported": bool(item.get("supported")),
                             "canonical_reused": bool(item.get("canonical_reused")),
                             "canonical_artifact_id": artifact_id,
                             "canonical_content_hash": content_hash,
                             "context_link_artifact_id": context_link.artifact_id,
-                        },
+                        }).to_db(),
                     )
                 )
             session.flush()
@@ -1472,7 +1473,7 @@ class ReportOrchestrationService:
             {
                 node.subject_code
                 for node in nodes
-                if bool((node.source_json or {}).get("supported", True))
+                if HoldingReportSource.from_db(node.source_json).supported
             }
         )
 
@@ -1667,7 +1668,7 @@ class ReportOrchestrationService:
             "content_hash": row.content_hash,
             "confidence": row.confidence,
             "data_gaps": row.data_gaps_json,
-            "source": row.source_json,
+            "source": HoldingReportSource.from_db(row.source_json).public_payload(),
         }
 
     def _recover_stale_leases(self, *, startup: bool = False) -> None:

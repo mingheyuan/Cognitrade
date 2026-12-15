@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 
 from research_system.common import hashing
 from research_system.common.timeutil import optional_timestamp_utc
+from research_system.contracts.report_sources import HoldingReportSource
 from research_system.runtime.event_store import record_runtime_failure
 from research_system.strategies.contracts import JobStatus, StrategyDocumentV1
 from research_system.strategies.factors import extract_uzi_score
@@ -241,13 +242,14 @@ def read_uzi_source(
     report_manifest: dict[str, Any] | None,
 ) -> UziSource:
     if item.get("canonical_reused") and previous is not None:
-        source = dict(previous.source_json)
+        stored = HoldingReportSource.from_db(previous.source_json)
+        source = stored.public_payload()
         symbol = item.get("symbol")
         source["reference_price_evidence"] = verify_price(report_manifest, str(symbol) if symbol else "", source)
         return (
             source,
-            source.get("canonical_artifact_id") or previous.artifact_id,
-            source.get("canonical_content_hash") or previous.content_hash,
+            stored.canonical_artifact_id or previous.artifact_id,
+            stored.canonical_content_hash or previous.content_hash,
             float(previous.confidence or 0.0),
             list(previous.data_gaps_json),
         )
@@ -418,7 +420,7 @@ def adopt_completed_node(
         artifact_id=node.artifact_id,
         content_hash=node.content_hash,
         confidence=node.confidence,
-        source_json=dict(node.source_json),
+        source_json=HoldingReportSource.from_db(node.source_json).public_payload(),
         data_gaps_json=list(node.data_gaps_json),
         completed_at=node.created_at,
     )

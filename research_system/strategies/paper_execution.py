@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
+from research_system.contracts.report_sources import HoldingReportSource
 from research_system.strategies.backtesting.instruments import AssetType, InstrumentResolver
 from research_system.strategies.contracts import (
     BacktestMode,
@@ -382,7 +383,9 @@ class StrategyPaperExecutionService:
                     DailyReportNode.node_type == "fund_report",
                 )
             )
-            fund_payload = dict(fund_node.source_json) if fund_node is not None else {}
+            fund_payload = (
+                HoldingReportSource.from_db(fund_node.source_json).public_payload() if fund_node is not None else {}
+            )
             instrument = InstrumentResolver.resolve_fund(
                 fund_payload,
                 code=binding.fund_code,

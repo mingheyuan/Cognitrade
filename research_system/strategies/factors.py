@@ -359,11 +359,14 @@ def composite_fund_score(
 
 
 def parse_factor_source(payload: dict[str, object]) -> HoldingReportSource | None:
-    source = _record(payload.get("source"))
-    if source:
-        return HoldingReportSource.from_db(source)
-    stored = payload.get("source_json")
-    return HoldingReportSource.from_db(stored) if stored is not None else None
+    match payload.get("source"):
+        case HoldingReportSource() as parsed:
+            return parsed
+        case dict() as source if source:
+            return HoldingReportSource.from_db(source)
+        case _:
+            stored = payload.get("source_json")
+            return HoldingReportSource.from_db(stored) if stored is not None else None
 
 
 def extract_uzi_score(payload: dict[str, Any]) -> float | None:

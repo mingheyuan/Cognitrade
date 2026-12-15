@@ -9,6 +9,7 @@ from datetime import date
 from typing import Any
 
 from research_system.common.numbers import to_float
+from research_system.contracts.report_sources import HoldingReportSource
 from research_system.strategies.contracts import (
     FactorEntryPolicy,
     StrategyDocumentV2,
@@ -46,19 +47,17 @@ def _price(value: Any) -> float | None:
     return price if price is not None and price > 0 else None
 
 
-def native_synthesis(source: dict[str, Any], symbol: str) -> tuple[dict[str, Any], str]:
-    direct = _record(source.get("synthesis"))
-    if direct:
-        return direct, "synthesis"
-    for index, result in enumerate(source.get("results") or []):
-        candidate = _record(_record(result).get("synthesis"))
-        ticker = str(candidate.get("ticker") or _record(result).get("symbol") or "")
-        if candidate and (
-            ticker == symbol or ticker.split(".")[0] == symbol.split(".")[0]
-        ):
-            return candidate, f"results[{index}].synthesis"
-    if "verdict_label" in source and "dashboard" in source:
-        return source, "$"
+def native_synthesis(source: HoldingReportSource, symbol: str) -> tuple[dict[str, object], str]:
+    if source.synthesis:
+        return source.synthesis, "synthesis"
+    for index, result in enumerate(source.results):
+        candidate = result.synthesis
+        if candidate:
+            ticker = candidate.get("ticker") or result.symbol
+            if ticker is not None and str(ticker).partition(".")[0] == symbol.partition(".")[0]:
+                return candidate, f"results[{index}].synthesis"
+    if {"verdict_label", "dashboard"} <= source.model_fields_set:
+        return source.public_payload(), "$"
     return {}, "synthesis"
 
 
@@ -176,7 +175,7 @@ def _reference_price_errors(
 def report_condition_calculation(
     node, report_set, document: StrategyDocumentV2
 ) -> dict[str, Any]:
-    source = _record(node.source_json)
+    source = HoldingReportSource.from_db(node.source_json)
     synthesis, root = native_synthesis(source, node.subject_code)
     battle_plan = _record(_record(synthesis.get("dashboard")).get("battle_plan"))
     verdict_label = str(synthesis.get("verdict_label") or "")
@@ -185,9 +184,9 @@ def report_condition_calculation(
     errors: list[str] = []
     if node.status not in {"completed", "available", "final"}:
         errors.append("holding_report_unavailable")
-    if source.get("report_allowed") is not True:
+    if source.report_allowed is not True:
         errors.append("report_not_allowed")
-    if (to_float(source.get("critical_count")) or 0) > 0:
+    if (to_float(source.critical_count) or 0) > 0:
         errors.append("critical_issues_present")
     gaps = {
         *map(str, node.data_gaps_json or []),
@@ -202,12 +201,9 @@ def report_condition_calculation(
     # A holding context link is not the native analysis artifact.  Production
     # nodes retain its ID separately while content_hash refers to the native
     # content; never pair the context ID with that unrelated hash.
-    canonical_id = source.get("canonical_artifact_id")
-    canonical_hash = source.get("canonical_content_hash")
-    has_canonical = (
-        "canonical_artifact_id" in source or "canonical_content_hash" in source
-    )
-    artifact_id = canonical_id if has_canonical else node.artifact_id
+    canonical_hash = source.canonical_content_hash
+    has_canonical = source.has_canonical_reference
+    artifact_id = source.canonical_artifact_id if has_canonical else node.artifact_id
     content_hash = canonical_hash if has_canonical else node.content_hash
     if not artifact_id or not content_hash:
         errors.append("report_artifact_lineage_missing")
@@ -220,7 +216,9 @@ def report_condition_calculation(
         errors.append("battle_plan_prices_not_executable")
     elif not (prices["stop"] < prices["entry"] < prices["target"]):
         errors.append("battle_plan_price_order_invalid")
-    reference_price_evidence = deepcopy(_record(source.get("reference_price_evidence")))
+    reference_price_evidence = (
+        deepcopy(source.reference_price_evidence) if source.reference_price_evidence is not None else {}
+    )
     price_errors = _reference_price_errors(
         reference_price_evidence,
         symbol=node.subject_code,
@@ -234,7 +232,7 @@ def report_condition_calculation(
     policy = document.report_signal.factor_entry
     native_ok = verdict in NATIVE_VERDICTS and verdict in POSITIVE_VERDICTS
     if policy is not None and policy.mode != "native_verdict":
-        factor_eval = _evaluate_factor_entry(source, policy)
+        factor_eval = _evaluate_factor_entry(source.public_payload(), policy)
         if policy.mode == "factor_all":
             permitted_by_rule = factor_eval["passed"]
         else:
@@ -255,7 +253,7 @@ def report_condition_calculation(
         "source_node_id": node.id,
         "source_artifact_id": artifact_id,
         "source_content_hash": content_hash,
-        "context_link_artifact_id": source.get("context_link_artifact_id"),
+        "context_link_artifact_id": source.context_link_artifact_id,
         "source_field": f"{root}.dashboard.battle_plan",
         "report_as_of": report_set.as_of_date.isoformat(),
         "native_verdict": verdict,
