@@ -216,7 +216,7 @@ def create_tushare_client(
     )
 
 
-def market_cache_source(client: OfficialClient) -> str:
+def market_cache_source(client: object) -> str:
     """Keep the original market cache partition for an injected SDK client."""
     if isinstance(client, _TushareClient):
         source = client.source_id

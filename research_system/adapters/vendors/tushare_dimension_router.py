@@ -16,6 +16,8 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from research_system.adapters.tushare import observations
+from research_system.adapters.tushare.capital_flow import collect_capital_flow
+from research_system.adapters.tushare.ownership import collect_fund_holders, collect_governance
 from research_system.adapters.tushare.observations import (
     compact_date,
     merge_dimension_fields,
@@ -210,140 +212,6 @@ def _research(q: DimensionQueries, ticker: str) -> dict:
     data["_tushare_report_rows"] = rows
     from ..tushare.research import enrich_research
     return enrich_research(q, ticker, data)
-
-
-def collect_governance(q: DimensionQueries, ticker: str, historical: bool) -> dict:
-    from .controller_pledge import derive_controller_pledge
-
-    # Shareholder disclosures supply personal ratios. Company statistics may
-    # separately prove/infer a no-outstanding status, never a personal ratio.
-    before_basic = len(q.errors)
-    basic = q.rows("stock_basic", ts_code=ticker,
-                   fields="ts_code,name,act_name,act_ent_type", optional=True)
-    basic_status = "failed" if len(q.errors) > before_basic else "success"
-    before_detail = len(q.errors)
-    details = q.rows("pledge_detail", ts_code=ticker,
-                     end_date=q.target.strftime("%Y%m%d"), optional=True, paginate=True)
-    detail_status = "failed" if len(q.errors) > before_detail else "success"
-    data = derive_controller_pledge(basic, details, ticker=ticker, cutoff=q.target)
-    from research_system.adapters.tushare.pledge import enrich_pledge_status
-    data = enrich_pledge_status(q, ticker, data, detail_query_status=detail_status)
-    coverage = data["controller_pledge_coverage"]
-    coverage["basic_query_status"] = basic_status
-    if basic_status == "failed" and not data.get("pledge"):
-        coverage.update(status="missing", status_category="query_failed",
-                        reason="controller_identity_query_failed")
-        coverage["failed_queries"] = sorted(set(coverage.get("failed_queries", [])) | {"stock_basic"})
-    start = (q.target - timedelta(days=365)).strftime("%Y%m%d")
-    before_trades = len(q.errors)
-    raw_trades = select_visible_rows(q.rows("stk_holdertrade", ts_code=ticker, start_date=start,
-                                 end_date=q.target.strftime("%Y%m%d"), paginate=True, optional=True), q.target, "ann_date")
-    trades_status = "failed" if len(q.errors) > before_trades else "success"
-    raw_trades = [row for row in raw_trades if compact_date(row.get("ann_date")) >= start]
-    raw_trades = list({repr(sorted(row.items())): row for row in raw_trades}.values())
-    executive_trades = [
-        row for row in raw_trades
-        if str(row.get("holder_type") or "").strip().upper() == "G"
-    ]
-    in_vol = sum(to_float(row.get("change_vol")) or 0.0 for row in executive_trades if str(row.get("in_de") or "").upper() == "IN")
-    de_vol = sum(to_float(row.get("change_vol")) or 0.0 for row in executive_trades if str(row.get("in_de") or "").upper() == "DE")
-    net_direction = (
-        "net_buy" if in_vol > de_vol else "net_sell" if de_vol > in_vol else "neutral"
-    ) if executive_trades else "no_executive_trades"
-    data.update(
-        ownership_changes=raw_trades,
-        insider_trades_1y=executive_trades,
-        insider_trades_coverage={
-            "policy": "executive_holder_type_g_v1",
-            "source_interface": "stk_holdertrade",
-            "filter": "holder_type == 'G'",
-            "start": parse_date_prefix_iso(start),
-            "end": q.target.isoformat(),
-            "query_status": trades_status,
-            "total_holder_trades_count": len(raw_trades),
-            "executive_trades_count": len(executive_trades),
-            "non_executive_excluded_count": len(raw_trades) - len(executive_trades),
-            "executive_in_vol": in_vol,
-            "executive_de_vol": de_vol,
-            "net_direction": net_direction,
-        },
-    )
-    from ..tushare.research import enrich_governance
-    return enrich_governance(q, ticker, historical, data)
-
-
-def collect_fund_holders(q: DimensionQueries, ticker: str, historical: bool = False) -> dict:
-    bound = q.target.strftime("%Y%m%d")
-    quarters = sorted((f"{year}{suffix}" for year in range(q.target.year - 1, q.target.year + 1)
-                       for suffix in ("0331", "0630", "0930", "1231") if f"{year}{suffix}" <= bound), reverse=True)
-    holdings = []
-    for quarter in quarters[:3]:
-        rows = q.rows("fund_portfolio", symbol=ticker, period=quarter, paginate=True)
-        holdings = [row for row in select_visible_rows(rows, q.target, "end_date", published=True)
-                    if str(row.get("symbol")) == ticker]
-        if holdings:
-            break
-    if not holdings:
-        return {}
-    period = max(str(row["end_date"]) for row in holdings)
-    holdings = [row for row in holdings if str(row["end_date"]) == period]
-    holdings = list({str(row.get("ts_code")): row for row in sorted(holdings, key=lambda row: str(row.get("ann_date") or ""))}.values())
-    # Raw holdings include passive funds. Do not label them an active Top100 or
-    # fabricate manager/NAV statistics without those independent source queries.
-    funds = [{"fund_code": str(row.get("ts_code") or ""), "holding_value": to_float(row.get("mkv")),
-              "holding_amount": to_float(row.get("amount")), "position_pct": to_float(row.get("stk_mkv_ratio")),
-              "reporting_period": parse_date_prefix_iso(row.get("end_date")), "ann_date": parse_date_prefix_iso(row.get("ann_date"))} for row in holdings]
-    data = {"reporting_period": parse_date_prefix_iso(period), "total_funds_holding": len(funds), "funds": funds,
-            "holdings_scope": "all reported funds, active/passive classification not established",
-            "fund_portfolio_raw": holdings}
-    from ..tushare.fund_holders import enrich_fund_holders
-    return enrich_fund_holders(q, ticker, data, historical=historical)
-
-
-def collect_capital_flow(q: DimensionQueries, ticker: str) -> dict:
-    from research_system.adapters.tushare.margin import collect_margin
-    margin_data = collect_margin(q, ticker)
-    start = (q.target - timedelta(days=60)).strftime("%Y%m%d")
-    end = q.target.strftime("%Y%m%d")
-    rows = q.rows("moneyflow_dc", ts_code=ticker, start_date=start, end_date=end, optional=True)
-    flow_source = "moneyflow_dc.net_amount"
-    if not rows:
-        rows = q.rows("moneyflow", ts_code=ticker, start_date=start, end_date=end, optional=True)
-        flow_source = "moneyflow.large_and_extra_large_net_amount"
-    flows = []
-    for row in select_visible_rows(rows, q.target, "trade_date"):
-        if compact_date(row.get("trade_date")) < start:
-            continue
-        if flow_source.startswith("moneyflow_dc"):
-            main_amount = scaled_float(row.get("net_amount"), 10000)
-        else:
-            components = [to_float(row.get(field)) for field in ("buy_lg_amount", "buy_elg_amount", "sell_lg_amount", "sell_elg_amount")]
-            main_amount = ((components[0] + components[1] - components[2] - components[3]) * 10000
-                           if all(value is not None for value in components) else None)
-        if main_amount is not None:
-            flows.append({"日期": parse_date_prefix_iso(row["trade_date"]), "date": parse_date_prefix_iso(row["trade_date"]),
-                          "主力净流入": main_amount, "main_net_inflow": main_amount,
-                          "amount_unit": "CNY", "source_metric": flow_source})
-    flows = sorted({row["date"]: row for row in flows}.values(), key=lambda row: row["date"])[-20:]
-    data = margin_data
-    if flows:
-        data.update(money_flow=flows, main_fund_flow_20d=flows, recent_flows=flows,
-                    latest_flow=flows[-1], main_20d=f"{sum(row['主力净流入'] for row in flows) / 1e8:+.2f}亿")
-    from .holder_count_history import collect_holder_history
-    holder_data = collect_holder_history(q, ticker)
-    provenance = {**data.get("_field_provenance", {}), **holder_data.pop("_field_provenance", {})}
-    data.update(holder_data)
-    data["_field_provenance"] = provenance
-    if data:
-        data["query_window"] = {"start": parse_date_prefix_iso(start), "end": q.target.isoformat()}
-    from research_system.adapters.tushare.capital_enrichment import enrich_capital_flow
-    enriched = enrich_capital_flow(q, ticker, data)
-    diagnostics = {"margin_coverage", "holder_count_coverage", "capital_flow_coverage", "query_window", "_field_provenance"}
-    # Failure diagnostics alone must not select an endpoint as an available source.
-    from .main_fund_flow import normalize_main_fund_flow
-    return normalize_main_fund_flow(enriched, as_of_date=q.target) if any(
-        has_data(value) for key, value in enriched.items() if key not in diagnostics
-    ) else {}
 
 
 def _core(dimension: str, ticker: str, token: str, endpoint: str | None, timeout: float, source_id: str, target: date) -> dict:

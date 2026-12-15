@@ -14,7 +14,7 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import Literal, Protocol, TypedDict, cast
 
-from research_system.adapters.tushare.client import OfficialClient, market_cache_source
+from research_system.adapters.tushare.client import market_cache_source
 from research_system.adapters.tushare.row_cache import MarketRows, fetch_market_rows
 from research_system.adapters.vendors.controller_pledge import (
     apply_pledge_status,
@@ -91,7 +91,7 @@ class EvidenceQuery(PledgeQuery, Protocol):
     def target(self) -> date: ...
 
     @property
-    def client(self) -> OfficialClient: ...
+    def client(self) -> object: ...
 
 
 class _PledgeInputs(TypedDict):
