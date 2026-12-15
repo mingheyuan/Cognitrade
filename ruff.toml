@@ -162,7 +162,6 @@ max-statements = 60
 "research_system/runtime/execution/core/execution_graph.py" = ["C901", "PLR0912", "UP035"]
 "research_system/runtime/execution/core/graph_runner.py" = ["C901", "I001", "PLR0912", "PLR0915", "PYI041", "SIM105", "TRY300", "UP017", "UP035", "UP037"]
 "research_system/runtime/follow_up.py" = ["I001", "UP017", "UP035"]
-"research_system/runtime/graph_delivery.py" = ["C901", "I001", "PLR0912", "PLR0915"]
 "research_system/runtime/hooks.py" = ["C901", "UP017", "UP035", "UP037"]
 "research_system/runtime/intake/pack_intake.py" = ["C901"]
 "research_system/runtime/intake/request_intake.py" = ["I001", "TRY300"]
