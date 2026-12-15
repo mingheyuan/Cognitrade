@@ -50,6 +50,7 @@ from research_system.strategies.factors import (
     extract_uzi_score,
     point_in_time_available,
 )
+from research_system.strategies.jobs.scheduler import ReportScheduler
 from research_system.strategies.jobs.store import ReportJobStore
 from research_system.strategies.models import (
     CanonicalUziAnalysis,
@@ -63,7 +64,7 @@ from research_system.strategies.models import (
 )
 from research_system.strategies.repository import StrategyRepository
 from research_system.strategies.service import OwnerScope
-from research_system.strategies.trading_calendar import is_trading_day, trading_dates
+from research_system.strategies.trading_calendar import trading_dates
 
 from research_system.common.numbers import first_float
 from research_system.common.timeutil import optional_timestamp_utc, parse_optional_date
@@ -542,6 +543,7 @@ class ReportOrchestrationService:
         self._active_jobs: set[str] = set()
         self._closed = False
         self._scheduler_stop = Event()
+        self.scheduler = ReportScheduler(database, self._scheduler_stop)
         self._scheduler_thread: Thread | None = None
         self._recover_stale_leases(startup=True)
         if start_scheduler:
@@ -947,52 +949,7 @@ class ReportOrchestrationService:
             return self._report_payload(session, row, detail=True)
 
     def run_due_schedules(self, *, now: datetime | None = None) -> list[str]:
-        timezone = ZoneInfo("Asia/Shanghai")
-        current = now or datetime.now(UTC)
-        if current.tzinfo is None:
-            current = current.replace(tzinfo=timezone)
-        else:
-            current = current.astimezone(timezone)
-        today = current.date()
-        if not self._is_trading_day(today):
-            return []
-        created: list[str] = []
-        with self.database.session() as session:
-            assignments = list(
-                session.scalars(
-                    select(StrategyAssignment).where(
-                        StrategyAssignment.enabled.is_(True),
-                        StrategyAssignment.paused.is_(False),
-                    )
-                )
-            )
-            due: list[tuple[OwnerScope, str]] = []
-            for assignment in assignments:
-                schedule = dict(assignment.schedule_json or {})
-                if not schedule.get("enabled"):
-                    continue
-                local_time = str(schedule.get("local_time") or "16:30")
-                if current.strftime("%H:%M") < local_time:
-                    continue
-                due.append(
-                    (
-                        OwnerScope(assignment.tenant_id, assignment.user_id, "strategy_scheduler"),
-                        assignment.id,
-                    )
-                )
-        for scope, assignment_id in due:
-            try:
-                payload = self.create_job(
-                    scope,
-                    assignment_id=assignment_id,
-                    start_date=today,
-                    end_date=today,
-                    manual=False,
-                )
-                created.append(str(payload["id"]))
-            except StrategyDomainError:
-                continue
-        return created
+        return self.scheduler.run_due_schedules(now, self.create_job)
 
     def _submit(self, job_id: str, attempt_id: str) -> None:
         if self._closed:
@@ -2784,22 +2741,13 @@ class ReportOrchestrationService:
             self._submit(job_id, attempt_id)
 
     def _schedule_loop(self) -> None:
-        while not self._scheduler_stop.wait(30.0):
-            try:
-                self._recover_stale_leases()
-                self.run_due_schedules()
-            except Exception as exc:  # noqa: BLE001 - Keep the background scheduler alive after a failed tick.
-                record_runtime_failure("reports.schedule", exc)
+        self.scheduler.run_loop(self._recover_stale_leases, self.run_due_schedules)
 
     @staticmethod
     def _trading_dates(start: date, end: date) -> list[date]:
         if end < start:
             raise StrategyDomainError("invalid_date_range", "结束日期不能早于开始日期")
         return trading_dates(start, end)
-
-    @staticmethod
-    def _is_trading_day(value: date) -> bool:
-        return is_trading_day(value)
 
     @staticmethod
     def _pin_hash(document: StrategyDocumentV1) -> str:
