@@ -9,10 +9,7 @@ from sqlalchemy import Engine, create_engine, event, inspect
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
-# Import the market-data models for their shared Base metadata registration.
-# Keeping one metadata graph makes create_schema and Alembic behave identically.
-from research_system.market_data import models as _market_data_models  # noqa: F401
-from research_system.strategies.models import Base
+from research_system.persistence import Base
 
 REQUIRED_STRATEGY_TABLES = frozenset(
     table.name for table in Base.metadata.sorted_tables
