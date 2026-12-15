@@ -1462,7 +1462,7 @@ def test_agent_completion_rereads_durable_cross_process_cancellation(harness) ->
         checkpoint["publication"] = {"status": "blocked"}
         row.checkpoint_json = checkpoint
 
-    original_state = coordinator._portfolio_state_after_agent_recovery
+    original_state = coordinator.recovery.portfolio_state
 
     def cancel_before_final_commit(job_id):
         state = original_state(job_id)
@@ -1476,11 +1476,11 @@ def test_agent_completion_rereads_durable_cross_process_cancellation(harness) ->
         return state
 
     with patch.object(
-        coordinator,
-        "_portfolio_state_after_agent_recovery",
+        coordinator.recovery,
+        "portfolio_state",
         side_effect=cancel_before_final_commit,
     ):
-        coordinator._run_agent_recovery(
+        coordinator.recovery.run_recovery(
             parent["id"],
             "tenant",
             "user",

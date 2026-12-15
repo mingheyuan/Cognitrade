@@ -16,7 +16,8 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from research_system.contracts.collection_jobs import CollectionJobProgress, CollectionJobRequest
 from research_system.market_data import fund_collection_jobs, fund_collection_leases, fund_collection_publication
-from research_system.market_data.collection_publication import parse_freeze_time
+from research_system.market_data.fund_collection_recovery import FundCollectionRecovery
+from research_system.market_data.fund_collection_results import upsert_fund_result
 from research_system.market_data.bundles import (
     BundleIntegrityError,
     BundleMaterializer,
@@ -114,10 +115,6 @@ class _FundExpansionLeaseLost(RuntimeError):
     """Stop a reclaimed ordinary fund worker without stale writes."""
 
 
-class _FundAgentRecoveryLeaseLost(RuntimeError):
-    """Stop an obsolete recovery worker without mutating durable state."""
-
-
 class _CancellationView:
     def __init__(self, *events: Event) -> None:
         self._events = events
@@ -192,6 +189,10 @@ class FundHoldingCollectionCoordinator:
         self._lock = RLock()
         self.publication = fund_collection_publication.FundCollectionPublication(
             database, registry, self.equity_collection, self._lock, self._collection_time,
+        )
+        self.recovery = FundCollectionRecovery(
+            database, self.equity_collection, self.publication, self._collection_time, self._local_today,
+            self._missing_equity_dimensions, self._resume_equity_agent_children,
         )
 
     def create_job(
@@ -379,7 +380,7 @@ class FundHoldingCollectionCoordinator:
             cancellation = self._cancellations.setdefault(job_id, Event())
             cancellation.clear()
             future = self._executor.submit(
-                self._run_agent_recovery,
+                self.recovery.run_recovery,
                 job_id,
                 tenant_id,
                 user_id,
@@ -511,464 +512,6 @@ class FundHoldingCollectionCoordinator:
         self._executor.shutdown(wait=False, cancel_futures=False)
         if self._owns_equity_collection:
             self.equity_collection.close()
-
-    def _run_agent_recovery(
-        self,
-        job_id: str,
-        tenant_id: str,
-        user_id: str,
-        actor_id: str,
-        child_ids: list[str],
-        cancellation: Event,
-    ) -> None:
-        started_at = self._collection_time()
-        worker_id = f"fund-holding-agent:{generate_ulid()}"
-        lease = fund_collection_leases.FundRecoveryLease(
-            self.database, self._collection_time, job_id, worker_id, cancellation,
-            started_at + fund_collection_leases.LEASE_DURATION,
-        )
-        child_summaries: list[dict[str, Any]] = []
-        if cancellation.is_set():
-            return
-        try:
-            with self.database.session() as session:
-                job = fund_collection_jobs.lock_fund_job(session, job_id)
-                if job is None:
-                    return
-                checkpoint = dict(job.checkpoint_json or {})
-                recovery = dict(checkpoint.get("agent_recovery") or {})
-                if recovery.get("status") != "queued":
-                    return
-                child_summaries = [
-                    dict(item)
-                    for item in list(recovery.get("children") or [])
-                    if isinstance(item, Mapping)
-                    and str(item.get("job_id") or "").strip()
-                ]
-                resumed = bool(recovery.get("resumed_at"))
-                recovery_started_at = parse_freeze_time(
-                    recovery.get("started_at"),
-                    fallback=started_at,
-                )
-                recovery.update(
-                    {
-                        "status": "running",
-                        "started_at": iso(recovery_started_at),
-                        "attempt": (
-                            max(int(recovery.get("attempt") or 0), 1)
-                            if resumed
-                            else int(recovery.get("attempt") or 0) + 1
-                        ),
-                        "lease_owner": worker_id,
-                        "lease_until": iso(lease.until),
-                        "children": child_summaries,
-                        "message": "正在逐只补采前十大持仓的 UZI 数据缺口",
-                    }
-                )
-                checkpoint["agent_recovery"] = recovery
-                job.checkpoint_json = checkpoint
-                job.updated_at = started_at
-            completed_child_ids = {
-                str(item.get("job_id") or "") for item in child_summaries
-            }
-            for child_id in child_ids:
-                if child_id in completed_child_ids:
-                    continue
-                if lease.cancel_requested():
-                    lease.cancel()
-                    return
-                if not lease.maintain():
-                    raise _FundAgentRecoveryLeaseLost()
-                try:
-                    child = self.equity_collection.get_job(
-                        child_id,
-                        tenant_id=tenant_id,
-                        user_id=user_id,
-                    )
-                    if not (
-                        resumed
-                        and self._child_recovery_completed_in_wave(
-                            child,
-                            started_at=recovery_started_at,
-                        )
-                    ):
-                        self.equity_collection.start_agent_recovery(
-                            child_id,
-                            tenant_id=tenant_id,
-                            user_id=user_id,
-                            actor_id=actor_id,
-                        )
-                        child = self._wait_for_child_agent_recovery(
-                            child_id,
-                            tenant_id=tenant_id,
-                            user_id=user_id,
-                            lease=lease,
-                        )
-                    child_summaries.append(
-                        self._child_agent_recovery_summary(child_id, child)
-                    )
-                except _FundAgentRecoveryLeaseLost:
-                    raise
-                except Exception as exc:  # noqa: BLE001 - isolate one holding and redact details
-                    record_runtime_failure("fund.recover_holding", exc)
-                    child_summaries.append(
-                        {
-                            "job_id": child_id,
-                            "status": "failed",
-                            "attempted": 0,
-                            "succeeded": 0,
-                            "failed": 1,
-                            "error_code": exc.__class__.__name__,
-                        }
-                    )
-                completed_child_ids.add(child_id)
-                if not lease.persist_children(child_summaries):
-                    lease.cancel()
-                    return
-            if lease.cancel_requested():
-                lease.cancel()
-                return
-            if not lease.maintain():
-                raise _FundAgentRecoveryLeaseLost()
-            completed_at = self._collection_time()
-            portfolio_state = self._portfolio_state_after_agent_recovery(job_id)
-            failure_count = sum(
-                max(
-                    int(row.get("failed") or 0),
-                    0 if row.get("status") == "succeeded" else 1,
-                )
-                for row in child_summaries
-            )
-            with self.database.session() as session:
-                job = fund_collection_jobs.lock_fund_job(session, job_id)
-                if job is None:
-                    return
-                checkpoint = dict(job.checkpoint_json or {})
-                previous = dict(checkpoint.get("agent_recovery") or {})
-                if (
-                    previous.get("status") not in {"running", "cancelling"}
-                    or previous.get("lease_owner") != worker_id
-                    or fund_collection_leases.lease_expired(
-                        fund_collection_leases.parse_recovery_deadline(previous.get("lease_until")),
-                        now=completed_at,
-                    )
-                ):
-                    # The lease was reclaimed after this process completed its
-                    # child work.  The new owner is solely responsible for the
-                    # durable terminal transition.
-                    return
-                if job.cancel_requested or previous.get("status") == "cancelling":
-                    cancellation.set()
-                    checkpoint.pop("publication_candidate", None)
-                    checkpoint["agent_recovery"] = {
-                        **previous,
-                        "status": "cancelled",
-                        "lease_owner": None,
-                        "lease_until": None,
-                        "completed_at": iso(completed_at),
-                        "children": child_summaries,
-                        "message": (
-                            "组合 Agent 缺口补采已取消；已落库 Snapshot 保持不变"
-                        ),
-                    }
-                    checkpoint["publication"] = {
-                        "status": "blocked",
-                        "error_code": "agent_recovery_cancelled",
-                        "error_message": (
-                            "组合补采已取消，可重新启动补采或重新采集后再冻结"
-                        ),
-                        "updated_at": iso(completed_at),
-                    }
-                    job.checkpoint_json = checkpoint
-                    job.updated_at = completed_at
-                    return
-                checkpoint.pop("publication_candidate", None)
-                checkpoint["agent_recovery"] = {
-                    "status": (
-                        "cancelled"
-                        if cancellation.is_set()
-                        else "partial"
-                        if failure_count
-                        else "succeeded"
-                    ),
-                    "requested_at": previous.get("requested_at"),
-                    "requested_by": previous.get("requested_by"),
-                    "attempt": int(previous.get("attempt") or 1),
-                    "started_at": iso(started_at),
-                    "completed_at": iso(completed_at),
-                    "lease_owner": None,
-                    "lease_until": None,
-                    "attempted": sum(
-                        int(row.get("attempted") or 0) for row in child_summaries
-                    ),
-                    "succeeded": sum(
-                        int(row.get("succeeded") or 0) for row in child_summaries
-                    ),
-                    "failed": failure_count,
-                    "child_count": len(child_summaries),
-                    "children": child_summaries,
-                    "message": (
-                        "Agent 补采已取消"
-                        if cancellation.is_set()
-                        else "前十大持仓 Agent 补采完成，请核对组合冻结候选"
-                    ),
-                }
-                holdings = list(portfolio_state.get("holdings") or [])
-                remaining = dict(portfolio_state.get("remaining") or {})
-                completed_count = int(portfolio_state.get("completed_count") or 0)
-                portfolio_complete = bool(portfolio_state.get("complete"))
-                if holdings:
-                    checkpoint["holdings"] = [
-                        {
-                            **holding,
-                            "missing_dimensions": list(
-                                remaining.get(str(holding.get("symbol") or ""), [])
-                            ),
-                        }
-                        for holding in holdings
-                    ]
-                    checkpoint["child_missing_by_symbol"] = {
-                        symbol: dimensions
-                        for symbol, dimensions in remaining.items()
-                        if dimensions
-                    }
-                    checkpoint["child_complete_count"] = completed_count
-                    checkpoint["child_total_count"] = len(holdings)
-                checkpoint["publication"] = {
-                    "status": "blocked",
-                    "error_code": "publication_candidate_recomputing",
-                    "error_message": "正在根据补采结果重新计算组合冻结候选",
-                    "updated_at": iso(completed_at),
-                }
-                job.checkpoint_json = checkpoint
-                # Child jobs may have appended newer recovered snapshots.  The
-                # parent proposal must evaluate the whole portfolio at the end
-                # of this recovery wave rather than at the original run cutoff.
-                job.completed_at = completed_at
-                job.updated_at = completed_at
-                if holdings:
-                    final_status = (
-                        CollectionStatus.SUCCEEDED.value
-                        if portfolio_complete
-                        else CollectionStatus.PARTIAL.value
-                    )
-                    job.status = final_status
-                    job.progress_json = CollectionJobProgress(
-                        completed=1,
-                        total=1,
-                        by_status={final_status: 1},
-                        child_complete=completed_count,
-                        child_total=len(holdings),
-                    ).to_db()
-                    job.error_summary = (
-                        None
-                        if portfolio_complete
-                        else "fund_child_collection_incomplete"
-                    )
-                    task = fund_collection_jobs.parent_task(session, job.id)
-                    task.status = final_status
-                    task.retryable = bool(
-                        not portfolio_complete
-                        and job.start_date == self._local_today()
-                        and task.attempt_count < task.max_attempts
-                    )
-                    task.last_error_code = (
-                        None
-                        if portfolio_complete
-                        else "fund_child_collection_incomplete"
-                    )
-                    task.last_error_message = (
-                        None
-                        if portfolio_complete
-                        else "一个或多个持仓股票仍缺少报告所需行情维度"
-                    )
-                    task.next_retry_at = None
-                    task.updated_at = completed_at
-                    task.completed_at = completed_at
-                    parent_snapshot_id = str(
-                        checkpoint.get("parent_snapshot_id")
-                        or dict(task.checkpoint_json or {}).get("parent_snapshot_id")
-                        or ""
-                    )
-                    self._upsert_result(
-                        session,
-                        task=task,
-                        as_of_date=job.start_date,
-                        attempt=max(int(task.attempt_count), 1),
-                        status="succeeded" if portfolio_complete else "partial",
-                        provider_status=(
-                            "fund_and_children_ready_after_agent"
-                            if portfolio_complete
-                            else "fund_ready_child_gaps_after_agent"
-                        ),
-                        snapshot_id=parent_snapshot_id or None,
-                        metrics={
-                            "child_complete_count": completed_count,
-                            "child_total_count": len(holdings),
-                            "agent_recovery": True,
-                        },
-                        error_code=task.last_error_code,
-                        error_message=task.last_error_message,
-                        retryable=task.retryable,
-                        started_at=job.started_at,
-                        completed_at=completed_at,
-                    )
-                if not cancellation.is_set():
-                    self.publication.recompute_candidate(session, job)
-        except _FundAgentRecoveryLeaseLost:
-            # A newer process reclaimed the expired lease.  This obsolete
-            # worker must exit silently and, crucially, must not overwrite the
-            # new owner's checkpoint or terminal status.
-            return
-        except Exception as exc:  # noqa: BLE001 - parent worker boundary
-            record_runtime_failure("fund.recovery_worker", exc)
-            if lease.cancel_requested():
-                lease.cancel()
-                return
-            now = self._collection_time()
-            with self.database.session() as session:
-                job = fund_collection_jobs.lock_fund_job(session, job_id)
-                if job is None:
-                    return
-                checkpoint = dict(job.checkpoint_json or {})
-                previous = dict(checkpoint.get("agent_recovery") or {})
-                if (
-                    previous.get("status") != "running"
-                    or previous.get("lease_owner") != worker_id
-                    or fund_collection_leases.lease_expired(
-                        fund_collection_leases.parse_recovery_deadline(previous.get("lease_until")),
-                        now=now,
-                    )
-                ):
-                    return
-                checkpoint.pop("publication_candidate", None)
-                checkpoint["agent_recovery"] = {
-                    **previous,
-                    "status": "failed",
-                    "lease_owner": None,
-                    "lease_until": None,
-                    "completed_at": iso(now),
-                    "failed": max(int(previous.get("failed") or 0), 1),
-                    "error_code": exc.__class__.__name__,
-                    "message": "组合 Agent 补采未完成，可稍后重试",
-                }
-                job.checkpoint_json = checkpoint
-                job.updated_at = now
-
-    @staticmethod
-    def _child_agent_recovery_summary(
-        child_id: str,
-        child: Mapping[str, Any],
-    ) -> dict[str, Any]:
-        recovery = dict(child.get("agent_recovery") or {})
-        return {
-            "job_id": child_id,
-            "symbol": next(iter(child.get("symbols") or []), None),
-            "status": recovery.get("status") or "unknown",
-            "attempted": int(recovery.get("attempted") or 0),
-            "succeeded": int(recovery.get("succeeded") or 0),
-            "failed": int(recovery.get("failed") or 0),
-            "completed_at": recovery.get("completed_at"),
-        }
-
-    def _child_recovery_completed_in_wave(
-        self,
-        child: Mapping[str, Any],
-        *,
-        started_at: datetime,
-    ) -> bool:
-        recovery = dict(child.get("agent_recovery") or {})
-        if recovery.get("status") in {"queued", "running", "cancelling", None}:
-            return False
-        completed_at = recovery.get("completed_at")
-        if not completed_at:
-            return False
-        return parse_freeze_time(completed_at, fallback=None) >= started_at
-
-    def _wait_for_child_agent_recovery(
-        self,
-        job_id: str,
-        *,
-        tenant_id: str,
-        user_id: str,
-        lease: fund_collection_leases.FundRecoveryLease,
-        timeout_seconds: float = 7_200,
-    ) -> dict[str, Any]:
-        """Wait on durable child state instead of a process-local Future."""
-
-        deadline = monotonic() + max(float(timeout_seconds), 1.0)
-        renew_at = monotonic() + min(
-            fund_collection_leases.RENEW_INTERVAL_SECONDS,
-            max(
-                (lease.until - self._collection_time()).total_seconds(),
-                0.0,
-            ),
-        )
-        while True:
-            if monotonic() >= renew_at:
-                if not lease.maintain():
-                    raise _FundAgentRecoveryLeaseLost()
-                remaining = max(
-                    (lease.until - self._collection_time()).total_seconds(),
-                    0.0,
-                )
-                renew_at = monotonic() + min(
-                    fund_collection_leases.RENEW_INTERVAL_SECONDS,
-                    remaining,
-                )
-            child = self.equity_collection.get_job(
-                job_id, tenant_id=tenant_id, user_id=user_id
-            )
-            status = str(
-                dict(child.get("agent_recovery") or {}).get("status") or ""
-            ).lower()
-            if status not in {"queued", "running", "cancelling"}:
-                return child
-            recovery = dict(child.get("agent_recovery") or {})
-            if status == "cancelling" or (
-                status == "running"
-                and fund_collection_leases.lease_expired(
-                    fund_collection_leases.parse_recovery_deadline(recovery.get("lease_until")),
-                    now=self._collection_time(),
-                )
-            ):
-                self._resume_equity_agent_children([job_id])
-            if lease.cancellation.wait(0.25):
-                return child
-            if monotonic() >= deadline:
-                raise TimeoutError("child agent recovery durable wait timed out")
-
-    def _portfolio_state_after_agent_recovery(self, job_id: str) -> dict[str, Any]:
-        """Recompute the parent fund gate from current persisted child snapshots."""
-
-        with self.database.session() as session:
-            job = session.get(MarketDataCollectionJob, job_id)
-            if job is None or job.job_type != FUND_HOLDING_JOB_TYPE:
-                return {}
-            checkpoint = dict(job.checkpoint_json or {})
-            holdings = list(checkpoint.get("holdings") or [])
-            request = CollectionJobRequest.from_db(job.request_json)
-            dimensions = list(
-                request.equity_dimensions
-                or self.equity_collection.registry.dimension_ids
-            )
-            as_of_date = job.start_date
-        remaining = {
-            str(holding.get("symbol") or ""): self._missing_equity_dimensions(
-                str(holding.get("symbol") or ""),
-                as_of_date,
-                dimensions,
-            )
-            for holding in holdings
-            if str(holding.get("symbol") or "")
-        }
-        completed_count = sum(not dimensions for dimensions in remaining.values())
-        return {
-            "holdings": holdings,
-            "remaining": remaining,
-            "completed_count": completed_count,
-            "complete": len(holdings) == 10 and completed_count == 10,
-        }
 
     @trace_collection
     def _run_job(self, job_id: str, cancellation: Event) -> None:
@@ -2208,7 +1751,7 @@ class FundHoldingCollectionCoordinator:
             job.lease_until = None
             job.updated_at = now
             job.completed_at = now
-            self._upsert_result(
+            upsert_fund_result(
                 session,
                 task=task,
                 as_of_date=claimed["as_of_date"],
@@ -2302,7 +1845,7 @@ class FundHoldingCollectionCoordinator:
             job.lease_until = None
             job.updated_at = now
             job.completed_at = now
-            self._upsert_result(
+            upsert_fund_result(
                 session,
                 task=task,
                 as_of_date=task.start_date,
@@ -2532,48 +2075,6 @@ class FundHoldingCollectionCoordinator:
             job.updated_at = now
             task.updated_at = now
             return True
-
-    @staticmethod
-    def _upsert_result(
-        session,
-        *,
-        task: MarketDataCollectionTask,
-        as_of_date: date,
-        attempt: int,
-        status: str,
-        provider_status: str,
-        snapshot_id: str | None,
-        metrics: dict[str, Any],
-        error_code: str | None,
-        error_message: str | None,
-        retryable: bool,
-        started_at: datetime | None,
-        completed_at: datetime,
-    ) -> None:
-        result = session.scalar(
-            select(MarketDataCollectionTaskResult).where(
-                MarketDataCollectionTaskResult.task_id == task.id,
-                MarketDataCollectionTaskResult.as_of_date == as_of_date,
-                MarketDataCollectionTaskResult.attempt == attempt,
-            )
-        )
-        if result is None:
-            result = MarketDataCollectionTaskResult(
-                task_id=task.id,
-                as_of_date=as_of_date,
-                attempt=attempt,
-                status=status,
-            )
-            session.add(result)
-        result.status = status
-        result.provider_status = provider_status
-        result.snapshot_id = snapshot_id
-        result.metrics_json = metrics
-        result.error_code = error_code
-        result.error_message = error_message
-        result.retryable = retryable
-        result.started_at = started_at
-        result.completed_at = completed_at
 
     @staticmethod
     def project_profile_dependency_gaps(session, job, checkpoint, *, registry, scope_cache=None):
