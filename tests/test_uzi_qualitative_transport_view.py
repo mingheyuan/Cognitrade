@@ -79,7 +79,7 @@ def test_realistic_transport_does_not_exhaust_qualitative_budget_or_cut_document
 def test_different_native_root_versions_are_retained_not_first_value_wins():
     rows = transport_rows()
     rows[1]["facts"]["_uzi_top_level_fields"]["similar_stocks"]["value"] = []
-    _, context, _ = q._fixed_report_inputs(rows, {})
+    _, context, _ = q.fixed_report_inputs(rows, {})
     transports = context["shared_native_transport"]
     assert len(transports) == 3
     values = [item["similar_stocks"]["value"] for item in transports.values() if "similar_stocks" in item]
@@ -106,7 +106,7 @@ def test_provider_native_nested_fields_are_not_recursively_stripped():
     native["_market_data_audit"] = {"normalized_payload": {"actual_native_value": 42}}
     native["_uzi_top_level_fields"] = {"actual_native_value": 43}
     before = deepcopy(rows)
-    _, context, _ = q._fixed_report_inputs(rows, {})
+    _, context, _ = q.fixed_report_inputs(rows, {})
     assert context["snapshots"][0]["facts"]["_uzi_raw_result"]["data"] == native
     assert rows == before
 

@@ -215,9 +215,9 @@ def test_data_center_prompt_separates_research_from_explicit_revision_targets(co
 def test_shared_native_prompt_keeps_report_contract_without_revision_permission():
     kwargs = {"group_label": "B · Industry-Events", "dimensions": ("7_industry", "15_events"),
               "evidence_bundle": {"7_industry": {}, "15_events": {}}}
-    report = enrichment._group_user_prompt(**kwargs)
-    assert report == enrichment._group_user_prompt(**kwargs, workflow="report")
-    assert enrichment._group_user_prompt(**kwargs, workflow="data_center") == report.replace(
+    report = enrichment.build_group_user_prompt(**kwargs)
+    assert report == enrichment.build_group_user_prompt(**kwargs, workflow="report")
+    assert enrichment.build_group_user_prompt(**kwargs, workflow="data_center") == report.replace(
         "\n必须且只能返回维度", "\nresearch.dimensions 必须且只能返回维度", 1,
     )
     assert "company_profile_proposals" not in report

@@ -12,8 +12,8 @@ from domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive import (
     QualitativeDimension,
     QualitativeEvidence,
     QualitativeGroupResult,
-    _dimension_context,
     apply_qualitative_deep_dive,
+    build_dimension_context,
 )
 
 _GROUP_DIMENSIONS = {
@@ -26,7 +26,7 @@ _GROUP_DIMENSIONS = {
 def test_historical_qualitative_evidence_requires_frozen_archive_content() -> None:
     rows = make_qualitative_rows()
     rows[0]["query_manifest"] = {"pit_mode": "historical_reconstruction"}
-    assert _dimension_context(rows, "3_macro")["allowed_urls"] == []
+    assert build_dimension_context(rows, "3_macro")["allowed_urls"] == []
     rows[0]["source_refs"] = [
         {
             "type": "market_data_evidence", "source_kind": "research_document",
@@ -36,11 +36,11 @@ def test_historical_qualitative_evidence_requires_frozen_archive_content() -> No
         }
         for index in (1, 2)
     ]
-    context = _dimension_context(rows, "3_macro")
+    context = build_dimension_context(rows, "3_macro")
     assert context["allowed_urls"] == ["https://archive.example/macro/1", "https://archive.example/macro/2"]
     assert all(record["finding"].startswith("冻结归档正文证据") for record in context["evidence_records"])
     # Unchanged manifests do not lose same-day evidence merely as time passes.
-    assert len(_dimension_context(rows, "13_policy")["allowed_urls"]) == 2
+    assert len(build_dimension_context(rows, "13_policy")["allowed_urls"]) == 2
 
 
 def test_current_qualitative_rejects_bare_links_but_accepts_native_pdf_evidence() -> None:
@@ -48,7 +48,7 @@ def test_current_qualitative_rejects_bare_links_but_accepts_native_pdf_evidence(
         {"url": "https://example.test/bare"},
         {"pdf": "https://example.test/frozen.pdf", "finding": "已经采集并冻结的宏观研究事实"},
     ]}}]
-    assert _dimension_context(rows, "3_macro")["allowed_urls"] == ["https://example.test/frozen.pdf"]
+    assert build_dimension_context(rows, "3_macro")["allowed_urls"] == ["https://example.test/frozen.pdf"]
 
 
 def test_same_frozen_document_preserves_two_distinct_evidence_records() -> None:
@@ -56,7 +56,7 @@ def test_same_frozen_document_preserves_two_distinct_evidence_records() -> None:
         {"url": "https://example.test/frozen", "finding": "冻结文档中的利率事实"},
         {"url": "https://example.test/frozen", "finding": "冻结文档中的汇率事实"},
     ]}}]
-    context = _dimension_context(rows, "3_macro")
+    context = build_dimension_context(rows, "3_macro")
     assert context["allowed_urls"] == ["https://example.test/frozen"]
     assert len(context["evidence_records"]) == 2
 
@@ -520,7 +520,7 @@ class UziQualitativeDeepDiveTests(unittest.TestCase):
             QualitativeDimension,
             QualitativeEvidence,
             QualitativeGroupResult,
-            _validate_group,
+            validate_group,
         )
         from domain_packs.finance_ashare.subagents.uzi_llm_support import (
             UziQualitativeValidationError,
@@ -553,13 +553,15 @@ class UziQualitativeDeepDiveTests(unittest.TestCase):
             "13_policy": {"allowed_urls": ["https://valid.test/policy"]},
         }
         with self.assertRaises(UziQualitativeValidationError) as ctx:
-            _validate_group(group, ("3_macro", "13_policy"), bundle)
+            validate_group(group, ("3_macro", "13_policy"), bundle)
         self.assertEqual(ctx.exception.code, "qualitative_ungrounded_url")
         self.assertIn("https://wrong.test/hallucinated", ctx.exception.detail or "")
         self.assertIn("https://valid.test/policy", ctx.exception.detail or "")
 
     def test_compact_frozen_reader_hints_prioritizes_catalog_and_inlines_short_docs(self) -> None:
-        from domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive import _compact_frozen_reader_hints
+        from domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive import (
+            compact_frozen_reader_hints,
+        )
         from research_system.runtime.providers.frozen_documents import FrozenDocuments
 
         corpus = FrozenDocuments(
@@ -571,7 +573,7 @@ class UziQualitativeDeepDiveTests(unittest.TestCase):
             ],
             input_hash="h1",
         )
-        hints = _compact_frozen_reader_hints(
+        hints = compact_frozen_reader_hints(
             corpus,
             {"3_macro": {"allowed_urls": ["https://valid.test/macro"]}},
         )

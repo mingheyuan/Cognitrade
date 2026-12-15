@@ -4,12 +4,18 @@ from copy import deepcopy
 
 import pytest
 
-from domain_packs.finance_ashare.subagents.uzi_392_analysis import compact_analysis_value, leaf_paths, path_value
+from domain_packs.finance_ashare.subagents.uzi_392_analysis import (
+    compact_analysis_value,
+    leaf_paths,
+    path_value,
+)
 from domain_packs.finance_ashare.subagents.uzi_agent_roleplay import (
     build_prompt_features,
     compact_mapping,
 )
-from domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive import _compact as qualitative_compact
+from domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive import (
+    compact_qualitative_value as qualitative_compact,
+)
 
 
 def actual_raw_shapes():

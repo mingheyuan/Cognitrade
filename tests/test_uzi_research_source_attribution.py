@@ -59,7 +59,7 @@ class CapturingProvider:
         label = group_line.split("：", 1)[1]
         with self.lock:
             self.calls.append({"label": label, "system_prompt": system_prompt, "user_prompt": user_prompt})
-        dimensions = dict(qualitative._GROUPS)[label]
+        dimensions = dict(qualitative.QUALITATIVE_GROUPS)[label]
         research = {"agent_reviewed": True, "group_label": label, "dimensions": []}
         for dimension in dimensions:
             evidence = [{
@@ -107,7 +107,7 @@ def run_report(provider, rows, *, repair=False):
     return qualitative.apply_qualitative_deep_dive(
         {"symbol": "688041.SH", "results": [], "risk_flags": []},
         snapshot_rows=rows, llm_provider=provider, research_profile="medium",
-        repair_feedback=[f"{label}:qualitative_ungrounded_url" for label, _ in qualitative._GROUPS] if repair else None,
+        repair_feedback=[f"{label}:qualitative_ungrounded_url" for label, _ in qualitative.QUALITATIVE_GROUPS] if repair else None,
     )
 
 
@@ -174,7 +174,7 @@ def test_all_report_groups_receive_shared_policy_without_changing_frozen_inputs(
     result = run_report(provider, rows, repair=repair)
 
     assert result["qualitative_agent_execution"]["status"] == "completed", result
-    assert {call["label"] for call in provider.calls} == {label for label, _ in qualitative._GROUPS}
+    assert {call["label"] for call in provider.calls} == {label for label, _ in qualitative.QUALITATIVE_GROUPS}
     for call in provider.calls:
         assert_shared_policy(call["system_prompt"])
         assert ("UZI_REPAIR_FEEDBACK=" in call["user_prompt"]) is repair
@@ -191,7 +191,7 @@ def test_all_report_groups_receive_shared_policy_without_changing_frozen_inputs(
     assert result["qualitative_agent_execution"]["unknown_evidence_count"] == 12
 
 
-@pytest.mark.parametrize("label,dimensions", qualitative._GROUPS)
+@pytest.mark.parametrize("label,dimensions", qualitative.QUALITATIVE_GROUPS)
 @pytest.mark.parametrize("disclose_gap", [False, True], ids=["unknown-producer", "missing-fact"])
 def test_dc_uses_same_policy_and_keeps_raw_source_full_text_and_unknown_modes(label, dimensions, disclose_gap):
     raw = {"linked_contract": "无直接关联品种", "note": "综合 行业与期货市场无强相关品种"}
@@ -245,7 +245,7 @@ def test_url_less_disclosure_still_fails_only_existing_final_report_citation_che
     assert len(provider.calls) == 3  # No added input gate.
     assert result["qualitative_agent_execution"]["status"] == "incomplete"
     errors = result["qualitative_agent_execution"]["errors"]
-    for _label, dimensions in qualitative._GROUPS:
+    for _label, dimensions in qualitative.QUALITATIVE_GROUPS:
         assert f"{dimensions[1]}:grounded_citations_below_two_after_analysis:1" in errors
 
 

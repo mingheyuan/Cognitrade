@@ -29,8 +29,8 @@ def offline(monkeypatch):
 def inputs():
     rows = fixed_rows(historical=True)
     doc = attach_shared_document(rows)
-    scoped, _, documents = q._fixed_report_inputs(rows, {})
-    bundle = {key: q._dimension_context(scoped, key, stock_documents=documents)
+    scoped, _, documents = q.fixed_report_inputs(rows, {})
+    bundle = {key: q.build_dimension_context(scoped, key, stock_documents=documents)
               for key in q._DIMENSION_TYPES}
     return rows, doc, bundle, citation_validation_context(bundle, documents)
 
@@ -69,7 +69,7 @@ def test_codex_group_parse_receives_binding_context_before_required_field_check(
     result = q._evaluate_group(provider, system_prompt="fixed", group_label="A · Macro-Policy",
         dimensions=("3_macro", "13_policy"), evidence_bundle=bundle, user_prompt="fixed",
         validation_context=context)
-    q._validate_group(result, ("3_macro", "13_policy"), bundle)
+    q.validate_group(result, ("3_macro", "13_policy"), bundle)
     assert all(e.retrieved_at == doc["observed_at"] for dim in result.dimensions for e in dim.evidence)
 
 

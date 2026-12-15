@@ -270,7 +270,7 @@ def create_research_job(database, *, cancelled=False, dimensions=("7_industry",)
 
 def _three_group_job(source):
     database, snapshot_id, _ = source
-    dimensions = tuple(key for _, keys in enrichment._GROUPS for key in keys)
+    dimensions = tuple(key for _, keys in enrichment.QUALITATIVE_GROUPS for key in keys)
     with database.session() as session:
         repo = MarketDataRepository(session)
         evidence = enrichment._evidence_inputs(repo, snapshot_id)
@@ -422,7 +422,7 @@ def test_parallel_scopes_from_separate_jobs_share_existing_physical_limit(monkey
                 with lock:
                     active -= 1
 
-    monkeypatch.setattr(enrichment, "_validate_group", lambda *a: None)
+    monkeypatch.setattr(enrichment, "validate_group", lambda *a: None)
     requested = set(enrichment.FACT_FIELDS)
     inputs = {key: {"documents": [{"inline_content": "已归档原文", "url": url}], "allowed_urls": [url]} for key in requested}
 

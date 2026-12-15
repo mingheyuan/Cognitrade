@@ -15,7 +15,7 @@ from research_system.runtime.providers.errors import StructuredOutputError
 
 
 SECRET = "private-answer-Settings-api-key-request-context"
-GROUPS = dict(qualitative._GROUPS)
+GROUPS = dict(qualitative.QUALITATIVE_GROUPS)
 STAGE = "qualitative_C · Cost-Transmission"
 CODES = (
     "qualitative_dimension_membership_mismatch",
@@ -80,7 +80,7 @@ def rejected_group(case, *, dimension_index=0):
 
 def group_failure(case, *, dimension_index=0):
     with pytest.raises(ValueError) as caught:
-        qualitative._validate_group(
+        qualitative.validate_group(
             rejected_group(case, dimension_index=dimension_index),
             GROUPS["C · Cost-Transmission"],
             evidence_bundle(),
@@ -205,7 +205,7 @@ def test_group_acceptance_policy_is_unchanged(variant):
         })
     group = qualitative.QualitativeGroupResult.model_validate(payload)
     before = group.model_dump()
-    assert qualitative._validate_group(group, GROUPS["C · Cost-Transmission"], evidence_bundle()) is None
+    assert qualitative.validate_group(group, GROUPS["C · Cost-Transmission"], evidence_bundle()) is None
     assert group.model_dump() == before
 
 

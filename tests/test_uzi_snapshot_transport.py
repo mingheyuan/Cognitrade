@@ -8,7 +8,7 @@ import pytest
 
 from domain_packs.finance_ashare.subagents import runtime
 from domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive import (
-    _dimension_context,
+    build_dimension_context,
 )
 from research_system.market_data.report_inputs import (
     ReportInputError,
@@ -73,7 +73,7 @@ def test_archived_documents_reach_qualitative_prompt(snapshot_type, dimension):
     }
     original = deepcopy(snapshot)
     content = runtime.snapshot_artifact_content(snapshot)
-    actual = _dimension_context([content], dimension)
+    actual = build_dimension_context([content], dimension)
     assert actual["allowed_urls"] == [ref["url"] for ref in original["source_refs"]]
     assert [ref["finding"] for ref in actual["evidence_records"]] == [ref["content"] for ref in original["source_refs"]]
     assert [ref["content_hash"] for ref in actual["evidence_records"]] == [ref["content_hash"] for ref in original["source_refs"]]

@@ -144,9 +144,13 @@ def test_publication_projection_separates_release_date_and_visible_bound_without
 
 
 def test_observed_only_source_reaches_bundle_and_native_research_context(tmp_path, monkeypatch):
-    from domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive import _dimension_context
+    from domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive import (
+        build_dimension_context,
+    )
     from research_system.market_data.bundles import BundleMaterializer, BundlePublisher
-    from research_system.market_data.dimension_contracts import DEFAULT_DIMENSION_REGISTRY
+    from research_system.market_data.dimension_contracts import (
+        DEFAULT_DIMENSION_REGISTRY,
+    )
     from research_system.market_data.ingestion import SnapshotIngestionService
     from research_system.market_data.repository import MarketDataRepository
     from research_system.strategies.database import StrategyDatabase
@@ -174,7 +178,7 @@ def test_observed_only_source_reaches_bundle_and_native_research_context(tmp_pat
             assert ref["published_at"] is ref["publisher_published_at"] is None
             assert ref["visible_by"] == CUTOFF.isoformat()
             assert ref["url"] in research_cited_urls(material)
-            context = _dimension_context([material], "8_materials")
+            context = build_dimension_context([material], "8_materials")
             assert context["allowed_urls"] == [ref["url"]]
             prompt_ref = context["snapshots"][0]["source_refs"][0]
             assert prompt_ref["published_at"] is None

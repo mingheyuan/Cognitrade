@@ -143,7 +143,7 @@ class ShortTextProvider:
         label = user_prompt.splitlines()[0].split("：", 1)[1]
         self.calls.append((system_prompt, user_prompt))
         payload = {"agent_reviewed": True, "group_label": label, "dimensions": []}
-        dimensions = dict(qualitative._GROUPS)[label]
+        dimensions = dict(qualitative.QUALITATIVE_GROUPS)[label]
         for key in dimensions:
             row = dimension(key, short=True)
             if self.disclose:

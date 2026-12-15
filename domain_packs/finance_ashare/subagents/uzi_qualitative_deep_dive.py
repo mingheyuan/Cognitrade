@@ -78,12 +78,12 @@ _DIMENSION_TYPES: dict[str, tuple[str, ...]] = {
     "8_materials": ("materials",),
     "9_futures": ("futures",),
 }
-_COMPANY_CONTEXT_TYPES = {
+COMPANY_CONTEXT_TYPES = {
     "market", "fundamental", "financial", "peers", "chain", "research",
     "valuation", "governance", "moat",
     *(kind for kinds in _DIMENSION_TYPES.values() for kind in kinds),
 }
-_GROUPS: tuple[tuple[str, tuple[str, str]], ...] = (
+QUALITATIVE_GROUPS: tuple[tuple[str, tuple[str, str]], ...] = (
     ("A · Macro-Policy", ("3_macro", "13_policy")),
     ("B · Industry-Events", ("7_industry", "15_events")),
     ("C · Cost-Transmission", ("8_materials", "9_futures")),
@@ -238,11 +238,11 @@ def apply_qualitative_deep_dive(
     result = deepcopy(deep_analysis)
     provider_available = llm_provider is not None and bool(getattr(llm_provider, "available", True))
     use_reader = getattr(llm_provider, "supports_frozen_reading", False) is True
-    scoped_rows, company_context, stock_documents = _fixed_report_inputs(
+    scoped_rows, company_context, stock_documents = fixed_report_inputs(
         snapshot_rows, deep_analysis, bounded_view=not use_reader,
     )
     evidence_bundle = {
-        dimension: _dimension_context(scoped_rows, dimension, stock_documents=stock_documents,
+        dimension: build_dimension_context(scoped_rows, dimension, stock_documents=stock_documents,
                                       include_prompt_snapshots=not use_reader)
         for dimension in _DIMENSION_TYPES
     }
@@ -264,7 +264,7 @@ def apply_qualitative_deep_dive(
         evidence=prompts.TEMPLATES["research_reader"].format(
             instructions=READER_INSTRUCTIONS,
             identity=json.dumps(corpus.identity, sort_keys=True),
-            hints=_compact_frozen_reader_hints(corpus, evidence_bundle),
+            hints=compact_frozen_reader_hints(corpus, evidence_bundle),
         )
         if corpus is not None
         else prompts.TEMPLATES["research_inline"].format(
@@ -303,7 +303,7 @@ def apply_qualitative_deep_dive(
         dim: _telemetry_digest(evidence_bundle.get(dim))
         for dim in ("3_macro", "13_policy", "7_industry", "15_events", "8_materials", "9_futures")
     }
-    for label, dimensions in _GROUPS:
+    for label, dimensions in QUALITATIVE_GROUPS:
         prior = [row for row in previous_failures or [] if row.get("stage") == f"qualitative_{label}"]
         blocked = next((row for row in prior if row.get("kind") in {*EXHAUSTED_MODEL_FAILURES, "source_gap"}), None)
         if blocked:
@@ -313,13 +313,13 @@ def apply_qualitative_deep_dive(
             reason = "collect_data:new_manifest_required" if blocked["kind"] == "source_gap" else "stage_budget_already_exhausted"
             errors.append(f"{label}:{blocked['kind']}:{reason}")
             continue
-        canonical_user_prompt = _group_user_prompt(
+        canonical_user_prompt = build_group_user_prompt(
             group_label=label,
             dimensions=dimensions,
             evidence_bundle=evidence_bundle,
             shared_evidence=True,
         )
-        user_prompt = _group_user_prompt(
+        user_prompt = build_group_user_prompt(
             group_label=label,
             dimensions=dimensions,
             evidence_bundle=evidence_bundle,
@@ -328,8 +328,8 @@ def apply_qualitative_deep_dive(
         )
         # Validate every planned request before dispatching the parallel wave.
         # Do not silently truncate an archive to fit, including during repair.
-        _check_qualitative_prompt_budget(system_prompt, canonical_user_prompt)
-        _check_qualitative_prompt_budget(system_prompt, user_prompt)
+        check_qualitative_prompt_budget(system_prompt, canonical_user_prompt)
+        check_qualitative_prompt_budget(system_prompt, user_prompt)
         cache_path = _qualitative_stage_cache_path(
             llm_provider,
             group_label=label,
@@ -358,7 +358,7 @@ def apply_qualitative_deep_dive(
             ))
             continue
         try:
-            _validate_group(cached, dimensions, evidence_bundle)
+            validate_group(cached, dimensions, evidence_bundle)
             if not _group_citations_complete(cached):
                 raise ValueError("cached qualitative output has incomplete citations")
         except ValueError as exc:  # A cached group must pass membership and citation validation before reuse.
@@ -441,7 +441,7 @@ def apply_qualitative_deep_dive(
                     read_audits[label] = group._frozen_read_audit
                 from research_system.market_data.research_requests import pending_source_requests
                 pending_evidence.extend(pending_source_requests(group, evidence_bundle))
-                _validate_group(group, expected_dimensions, evidence_bundle)
+                validate_group(group, expected_dimensions, evidence_bundle)
                 completed.append(group)
                 binding_audits[label] = group._citation_binding_audit
                 # Honest unknowns are valid partial output, not a successful
@@ -513,7 +513,7 @@ def apply_qualitative_deep_dive(
         elif grounded_count < 2:
             errors.append(f"{dimension}:grounded_citations_below_two_after_analysis:{grounded_count}")
         if grounded_count < 2 and evidence_bundle[dimension]["allowed_urls"]:
-            label = next(label for label, members in _GROUPS if dimension in members)
+            label = next(label for label, members in QUALITATIVE_GROUPS if dimension in members)
             failure_records.append({
                 "stage": f"qualitative_{label}",
                 "kind": "agent_content_invalid",
@@ -579,7 +579,7 @@ def apply_qualitative_deep_dive(
     return result
 
 
-def _check_qualitative_prompt_budget(system_prompt: str, user_prompt: str) -> None:
+def check_qualitative_prompt_budget(system_prompt: str, user_prompt: str) -> None:
     if len(system_prompt) + len(user_prompt) > DEFAULT_PROMPT_VIEW_MAX_CHARACTERS:
         raise UziInputBudgetExceeded(
             "input_budget_exceeded: qualitative request exceeds "
@@ -599,12 +599,12 @@ def _evaluate_group(
     frozen_corpus=None,
     validation_context: dict | None = None,
 ) -> QualitativeGroupResult:
-    user_prompt = user_prompt or _group_user_prompt(
+    user_prompt = user_prompt or build_group_user_prompt(
         group_label=group_label,
         dimensions=dimensions,
         evidence_bundle=evidence_bundle,
     )
-    _check_qualitative_prompt_budget(system_prompt, user_prompt)
+    check_qualitative_prompt_budget(system_prompt, user_prompt)
     started_at = monotonic()
     _LOGGER.info(
         "UZI qualitative stage started: group=%s dimensions=%s prompt_chars=%d",
@@ -652,7 +652,7 @@ def _evaluate_group(
     return result
 
 
-def _compact_frozen_reader_hints(
+def compact_frozen_reader_hints(
     corpus: FrozenDocuments,
     evidence_bundle: dict[str, dict[str, Any]],
     *,
@@ -671,7 +671,7 @@ def _compact_frozen_reader_hints(
     )
 
 
-def _group_user_prompt(
+def build_group_user_prompt(
     *,
     group_label: str,
     dimensions: tuple[str, str],
@@ -887,7 +887,7 @@ def _notify_qualitative_rejection(
     })
 
 
-def _fixed_report_inputs(
+def fixed_report_inputs(
     rows: list[dict[str, Any]], deep_analysis: dict[str, Any], *, bounded_view: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], list[dict[str, Any]]]:
     """Read-only view of this stock's already materialized inputs, never fetch.
@@ -924,7 +924,7 @@ def _fixed_report_inputs(
             preserve_sequences_at=frozenset({"company_context.snapshots"}),
         ) if bounded_view else context_rows,
         "prompt_view": {"version": PROMPT_EVIDENCE_VIEW_VERSION, "truncations": truncations,
-                        "fact_snapshot_types": sorted(_COMPANY_CONTEXT_TYPES),
+                        "fact_snapshot_types": sorted(COMPANY_CONTEXT_TYPES),
                         "omission_semantics": "__uzi_prompt_omitted__ is a view omission, not missing source data or a factual claim"},
     }
     # Keep the original rows in fixed_input_hash. A new manifest may retain
@@ -968,7 +968,7 @@ def project_company_snapshots(prompt_rows: list[dict[str, object]]) -> list[dict
             "snapshot_date", "data_period", "published_at", "observed_at", "effective_at",
             "quality_status", "availability_status", "query_manifest", "materialized_transport_view",
         ) if key in row}
-        if row.get("snapshot_type") in _COMPANY_CONTEXT_TYPES:
+        if row.get("snapshot_type") in COMPANY_CONTEXT_TYPES:
             item["facts"] = row.get("facts")
         else:
             item["facts_view_status"] = "outside_company_background_view_not_missing"
@@ -1205,7 +1205,7 @@ def _archived_document_records(
     return records
 
 
-def _dimension_context(
+def build_dimension_context(
     rows: list[dict[str, Any]], dimension: str, *, stock_documents: list[dict[str, Any]] | None = None,
     include_prompt_snapshots: bool = True,
 ) -> dict[str, Any]:
@@ -1240,8 +1240,8 @@ def _dimension_context(
             "snapshot_date": row.get("snapshot_date"),
             "data_period": row.get("data_period"),
             "quality_status": row.get("quality_status"),
-            "facts": _compact(row.get("facts"), path=f"snapshots[{index}].facts", truncations=view_truncations),
-            "source_refs": _compact(row.get("source_refs"), path=f"snapshots[{index}].source_refs", truncations=view_truncations),
+            "facts": compact_qualitative_value(row.get("facts"), path=f"snapshots[{index}].facts", truncations=view_truncations),
+            "source_refs": compact_qualitative_value(row.get("source_refs"), path=f"snapshots[{index}].source_refs", truncations=view_truncations),
             **({"materialized_transport_view": row["materialized_transport_view"]}
                if "materialized_transport_view" in row else {}),
         }
@@ -1294,7 +1294,7 @@ def _extract_evidence_records(value: Any, *, recursive: bool = True) -> list[dic
     return records
 
 
-def _compact(value: Any, *, depth: int = 0, path: str = "",
+def compact_qualitative_value(value: Any, *, depth: int = 0, path: str = "",
              truncations: list[dict[str, Any]] | None = None) -> Any:
     from domain_packs.finance_ashare.subagents.uzi_input_views import (
         compact_evidence_view,
@@ -1308,7 +1308,7 @@ def _group_citations_complete(group: QualitativeGroupResult) -> bool:
     return all(sum(e.url is not None for e in dim.evidence) >= 2 for dim in group.dimensions)
 
 
-def _validate_group(
+def validate_group(
     group: QualitativeGroupResult,
     expected_dimensions: tuple[str, str],
     evidence_bundle: dict[str, dict[str, Any]],
@@ -1351,7 +1351,7 @@ def _with_frozen_input_failures(
 ) -> list[dict[str, Any]]:
     """Diagnose failed execution after the Agent call; never relax URL checks."""
     records = [dict(row) for row in failures]
-    for label, dimensions in _GROUPS:
+    for label, dimensions in QUALITATIVE_GROUPS:
         stage = f"qualitative_{label}"
         if any(not evidence_bundle[dimension]["allowed_urls"] for dimension in dimensions) and not any(
             row.get("stage") == stage and row.get("kind") == "source_gap" for row in records
@@ -1402,9 +1402,18 @@ def _qualitative_gap(
 
 
 __all__ = [
+    "COMPANY_CONTEXT_TYPES",
+    "QUALITATIVE_GROUPS",
     "QualitativeAssociation",
     "QualitativeDimension",
     "QualitativeEvidence",
     "QualitativeGroupResult",
     "apply_qualitative_deep_dive",
+    "build_dimension_context",
+    "build_group_user_prompt",
+    "check_qualitative_prompt_budget",
+    "compact_frozen_reader_hints",
+    "compact_qualitative_value",
+    "fixed_report_inputs",
+    "validate_group",
 ]

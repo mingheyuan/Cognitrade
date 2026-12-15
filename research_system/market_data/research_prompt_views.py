@@ -4,10 +4,11 @@ from copy import deepcopy
 from hashlib import sha256
 
 from domain_packs.finance_ashare.subagents.uzi_input_views import compact_evidence_view
-from domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive import _COMPANY_CONTEXT_TYPES
+from domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive import (
+    COMPANY_CONTEXT_TYPES,
+)
 from research_system.market_data.contracts import canonical_hash, canonical_json
 from research_system.market_data.historical import capability_for_dimension
-
 
 RESEARCH_PROMPT_TRANSPORT_VERSION = "uzi-dc-research-transport-v1"
 
@@ -91,7 +92,7 @@ def background_view(context, *, enrichment_version):
     """
     view = deepcopy(context)
     for dimension, row in view.get("dimensions", {}).items():
-        if capability_for_dimension(dimension).snapshot_type not in _COMPANY_CONTEXT_TYPES:
+        if capability_for_dimension(dimension).snapshot_type not in COMPANY_CONTEXT_TYPES:
             row.pop("data", None)
             row["facts_view_status"] = "outside_company_background_view_not_missing"
     truncations = []
@@ -102,7 +103,7 @@ def background_view(context, *, enrichment_version):
     view["prompt_view"] = {
         "version": RESEARCH_PROMPT_TRANSPORT_VERSION, "enrichment_version": enrichment_version,
         "read_only": True, "fixed_input_hash": canonical_hash(context), "truncations": truncations,
-        "fact_snapshot_types": sorted(_COMPANY_CONTEXT_TYPES),
+        "fact_snapshot_types": sorted(COMPANY_CONTEXT_TYPES),
         "omission_semantics": "__uzi_indexed_sequence__ retains original length and index-keyed samples; absent indexes are outside the view, not missing source facts",
         "lossless_transport": "__uzi_keyed_table__ preserves dictionary keys; __uzi_row_table__ preserves list order. Restore each row from common_values and columns zipped with row values. __uzi_same_value_reference__ is an RFC6901 pointer from this context root to the identical represented value, not shared provenance",
     }

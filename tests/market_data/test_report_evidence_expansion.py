@@ -38,7 +38,7 @@ def test_unbound_lead_is_not_accepted_as_evidence_but_has_a_collectable_plan():
     assert len(leads) == 1 and leads[0]["url"] == URL
     assert "finding" not in leads[0] and len(leads[0]["finding_hash"]) == 64
     with pytest.raises(ValueError, match="qualitative_ungrounded_url"):
-        q._validate_group(group, ("3_macro", "13_policy"), evidence_bundle())
+        q.validate_group(group, ("3_macro", "13_policy"), evidence_bundle())
     content = {"report_allowed": False, "results": [{"qualitative_execution": {"pending_evidence": leads}}]}
     assert native_recovery(content)["kind"] == "evidence_pending"
     plan = report_repair_plan(content, symbol="600519", as_of=AS_OF, today=date(2026, 9, 15))
@@ -50,8 +50,8 @@ def test_unbound_lead_is_not_accepted_as_evidence_but_has_a_collectable_plan():
 
 def test_actual_group_failure_preserves_pending_lead_in_execution_not_native_evidence(monkeypatch):
     bundle = evidence_bundle()
-    monkeypatch.setattr(q, "_fixed_report_inputs", lambda *args, **kwargs: ([], {}, []))
-    monkeypatch.setattr(q, "_dimension_context", lambda rows, dimension, **kwargs: bundle[dimension])
+    monkeypatch.setattr(q, "fixed_report_inputs", lambda *args, **kwargs: ([], {}, []))
+    monkeypatch.setattr(q, "build_dimension_context", lambda rows, dimension, **kwargs: bundle[dimension])
     monkeypatch.setattr(q, "_qualitative_stage_cache_path", lambda *args, **kwargs: None)
     def evaluate(provider, **kwargs):
         payload = group_payload(kwargs["group_label"])

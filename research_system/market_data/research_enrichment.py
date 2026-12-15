@@ -39,13 +39,13 @@ from domain_packs.finance_ashare.subagents.uzi_llm_support import (
     parse_uzi_structured,
 )
 from domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive import (
-    _GROUPS,
     DEFAULT_PROMPT_VIEW_MAX_CHARACTERS,
+    QUALITATIVE_GROUPS,
     QUALITATIVE_SOURCE_ATTRIBUTION_RULES,
     QualitativeGroupResult,
-    _check_qualitative_prompt_budget,
-    _group_user_prompt,
-    _validate_group,
+    build_group_user_prompt,
+    check_qualitative_prompt_budget,
+    validate_group,
 )
 from research_system.common.timeutil import as_aware_utc
 from research_system.contracts.collection_jobs import CollectionJobProgress
@@ -634,7 +634,7 @@ def _build_enrichment_user_prompt(*, context, profile_scope, dimensions, group_l
         prompt_context = reference_matching_raw(prompt_context, inputs["_read_only_context"])
     prompt = (
         "DATA_CENTER_TASK_SCOPE=" + canonical_json(_research_task_scope(context, profile_scope)) + "\n"
-        + _group_user_prompt(group_label=group_label, dimensions=dimensions,
+        + build_group_user_prompt(group_label=group_label, dimensions=dimensions,
                              evidence_bundle=prompt_context, workflow="data_center")
     )
     if inputs.get("_read_only_context"):
@@ -846,7 +846,7 @@ def request_fact_proposals(provider, *, group_label, dimensions, inputs, deadlin
                 system_prompt=system_prompt,
                 max_characters=DEFAULT_PROMPT_VIEW_MAX_CHARACTERS,
             )
-        _check_qualitative_prompt_budget(system_prompt, prompt)
+        check_qualitative_prompt_budget(system_prompt, prompt)
         parsed = parse_uzi_structured(
             provider, schema=schema, system_prompt=system_prompt,
             user_prompt=prompt, research_profile=profile,
@@ -854,7 +854,7 @@ def request_fact_proposals(provider, *, group_label, dimensions, inputs, deadlin
             deadline_at=deadline_at, temperature=0.1,
         )
         parsed = schema.model_validate(parsed)
-        _validate_group(parsed.research, dimensions, research_context)
+        validate_group(parsed.research, dimensions, research_context)
         if reason := _stop_reason(deadline_at, cancellation):
             return {"status": reason, "proposals": []}
         rejection_diagnostics = []
@@ -933,9 +933,9 @@ def _scope_group_results(provider, *, requested, inputs, deadline_at, cancellati
     physical-request limiter. They create neither another LLM budget nor a
     second scope in flight. The owner consumes results and persists revisions.
     """
-    with ThreadPoolExecutor(max_workers=len(_GROUPS), thread_name_prefix="uzi-research-facts") as pool:
+    with ThreadPoolExecutor(max_workers=len(QUALITATIVE_GROUPS), thread_name_prefix="uzi-research-facts") as pool:
         pending, skipped = {}, []
-        for label, dimensions in _GROUPS:
+        for label, dimensions in QUALITATIVE_GROUPS:
             if not set(dimensions) & requested:
                 continue
             if reason := _stop_reason(deadline_at, cancellation):
@@ -1043,7 +1043,7 @@ def run_research_enrichment(database, *, job_id, registry, provider, deadline_at
             # questions. Read the partner's existing PIT-safe evidence only;
             # selected_ids below remains the sole revision authority.
             research_requested = requested | ({"7_industry"} if "0_basic" in requested else set())
-            research_dimensions = {key for _, keys in _GROUPS if research_requested.intersection(keys) for key in keys}
+            research_dimensions = {key for _, keys in QUALITATIVE_GROUPS if research_requested.intersection(keys) for key in keys}
             for dimension in sorted(research_dimensions):
                 snapshot = snapshots.get(dimension)
                 if snapshot is None:

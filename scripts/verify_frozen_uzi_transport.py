@@ -15,9 +15,15 @@ from domain_packs.finance_ashare.subagents.runtime import (
     snapshot_artifact_content,
 )
 from domain_packs.finance_ashare.subagents.uzi_392_native_methods import build_uzi_raw
-from domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive import _dimension_context
+from domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive import (
+    build_dimension_context,
+)
 from domain_packs.finance_ashare.subagents.uzi_recovery import content_hash
-from research_system.market_data.report_inputs import ReportInputError, slots_for_manifest, validate_bundle_only_input
+from research_system.market_data.report_inputs import (
+    ReportInputError,
+    slots_for_manifest,
+    validate_bundle_only_input,
+)
 from research_system.strategies.runtime_pins import deployed_prompt_hash
 
 
@@ -54,8 +60,8 @@ def audit(manifest: dict, *, expected_hash: str) -> dict:
         assert content_hash(build_uzi_raw(actual, symbol)) == native_hash, "native raw changed"
         dimensions = {}
         for dimension in ("3_macro", "13_policy", "7_industry", "15_events", "8_materials", "9_futures"):
-            before = _dimension_context(rows, dimension)
-            after = _dimension_context(actual, dimension)
+            before = build_dimension_context(rows, dimension)
+            after = build_dimension_context(actual, dimension)
             assert before["evidence_records"] == after["evidence_records"], f"{symbol}/{dimension} evidence changed"
             assert before["allowed_urls"] == after["allowed_urls"], f"{symbol}/{dimension} URLs changed"
             dimensions[dimension] = {

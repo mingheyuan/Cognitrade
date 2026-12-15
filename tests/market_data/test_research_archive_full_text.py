@@ -138,8 +138,10 @@ def test_new_revision_materializes_verified_full_text_old_bundle_stays_inline_wi
         assert any(r.get("text_extraction", {}).get("text_content_hash") == new.metadata["text_extraction"]["text_content_hash"] for r in new_refs)
         assert "text_extractions" in revised.query_manifest_json["research_archive"]
         assert BundleMaterializer(repo).materialize(before.id).source_refs == old_result.source_refs
-        from domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive import _fixed_report_inputs
-        _, _, docs = _fixed_report_inputs(new_result.snapshots, {"symbol": "600519.SH"})
+        from domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive import (
+            fixed_report_inputs,
+        )
+        _, _, docs = fixed_report_inputs(new_result.snapshots, {"symbol": "600519.SH"})
         assert any(row["finding"] == full for row in docs)
         from research_system.market_data.research_collection import persist_research_documents
         from research_system.market_data.dimension_contracts import DEFAULT_DIMENSION_REGISTRY
@@ -220,9 +222,14 @@ def test_extraction_checks_cancellation_and_deadline_after_page(boundary):
 
 
 def test_full_text_storage_does_not_raise_existing_model_prompt_budget():
-    from domain_packs.finance_ashare.subagents.uzi_input_views import DEFAULT_PROMPT_VIEW_MAX_CHARACTERS, UziInputBudgetExceeded
-    from domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive import _check_qualitative_prompt_budget
+    from domain_packs.finance_ashare.subagents.uzi_input_views import (
+        DEFAULT_PROMPT_VIEW_MAX_CHARACTERS,
+        UziInputBudgetExceeded,
+    )
+    from domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive import (
+        check_qualitative_prompt_budget,
+    )
 
     assert DEFAULT_PROMPT_VIEW_MAX_CHARACTERS == 500_000
     with pytest.raises(UziInputBudgetExceeded):
-        _check_qualitative_prompt_budget("正文" * 250_000, "x")
+        check_qualitative_prompt_budget("正文" * 250_000, "x")

@@ -42,7 +42,7 @@ def test_missing_document_time_is_not_filled_from_today_url_or_snapshot(missing)
     rows = fixed_rows()
     doc = attach_shared_document(rows)
     doc.pop(missing)
-    _, _, documents = q._fixed_report_inputs(rows, {})
+    _, _, documents = q.fixed_report_inputs(rows, {})
     item = next(item for item in documents if item["url"] == doc["url"])
     assert missing in item and item[missing] is None
 
@@ -54,7 +54,7 @@ def test_equal_document_bodies_preserve_all_fixed_source_bindings():
     later.update(id="another-fixed-evidence", observed_at="2026-09-08T09:55:00+00:00")
     rows[1]["source_refs"].append(later)
     before = deepcopy(rows)
-    _, _, documents = q._fixed_report_inputs(rows, {})
+    _, _, documents = q.fixed_report_inputs(rows, {})
     same = [item for item in documents if item["url"] == doc["url"]]
     assert len(same) == 1
     bindings = same[0]["archive_bindings"]
