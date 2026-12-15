@@ -210,10 +210,8 @@ class UziSourceSnapshotSkill:
             settings is None or not (settings.tushare_proxy_token or settings.tushare_token)
         )):
             return self._collect(query=query, symbol=symbol, dependencies=dependencies, as_of_date=as_of_date)
-        from domain_packs.finance_ashare.tools.snapshots import (
+        from domain_packs.finance_ashare.snapshot_facts import (
             UZI_FETCHER_BY_SNAPSHOT_TYPE,
-        )
-        from domain_packs.finance_ashare.tools.snapshots.pit import (
             parse_historical_facts,
         )
         from domain_packs.finance_ashare.vendor.uzi_3_9_2.source_priority import (

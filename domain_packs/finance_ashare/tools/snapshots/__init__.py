@@ -1,26 +1,5 @@
 """Collection, projection and reuse of A-share snapshots."""
 
-UZI_FETCHER_BY_SNAPSHOT_TYPE = {
-    "market": "0_basic",
-    "fundamental": "1_financials",
-    "kline": "2_kline",
-    "macro": "3_macro",
-    "peers": "4_peers",
-    "chain": "5_chain",
-    "research": "6_research",
-    "industry": "7_industry",
-    "materials": "8_materials",
-    "futures": "9_futures",
-    "valuation": "10_valuation",
-    "governance": "11_governance",
-    "capital_flow": "12_capital_flow",
-    "policy": "13_policy",
-    "moat": "14_moat",
-    "events": "15_events",
-    "lhb": "16_lhb",
-    "sentiment": "17_sentiment",
-    "trap": "18_trap",
-    "contests": "19_contests",
-    "fund_holders": "6_fund_holders",
-    "similar_stocks": "similar_stocks",
-}
+from domain_packs.finance_ashare.snapshot_facts import UZI_FETCHER_BY_SNAPSHOT_TYPE
+
+__all__ = ["UZI_FETCHER_BY_SNAPSHOT_TYPE"]

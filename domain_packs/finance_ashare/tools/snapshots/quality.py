@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
+from domain_packs.finance_ashare import snapshot_facts
 from research_system.common.numbers import parse_python_float
 
 from . import UZI_FETCHER_BY_SNAPSHOT_TYPE
@@ -96,38 +97,7 @@ def parse_snapshot_quality(snapshot: Mapping[str, object]) -> str:
     return "degraded" if snapshot.get("degraded") else "available"
 
 
-def missing_dimension_value(value: object) -> bool:
-    """Return whether a provider value carries no usable observation.
-
-    Zero is deliberately not treated as missing here: a verified zero can be
-    a valid percentage, balance or event count.  Callers that require a
-    positive metric (for example price or PE) apply that rule separately.
-    """
-
-    if value is None:
-        return True
-    if isinstance(value, float) and not math.isfinite(value):
-        return True
-    if isinstance(value, str):
-        normalized = value.strip().lower()
-        return normalized in {
-            "",
-            "-",
-            "--",
-            "—",
-            "n/a",
-            "na",
-            "none",
-            "null",
-            "nan",
-            "暂无",
-            "暂无数据",
-            "无数据",
-        }
-    if isinstance(value, (list, tuple, set, frozenset, dict)):
-        return not value
-    return False
-
+missing_dimension_value = snapshot_facts.missing_dimension_value
 
 _QUALITY_STATUS = {"full": "available", "partial": "degraded", "missing": "data_gap"}
 _TRANSPORT_FAILURES = {
