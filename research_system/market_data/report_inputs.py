@@ -19,9 +19,9 @@ from threading import RLock
 from typing import Any, Protocol, runtime_checkable
 from zoneinfo import ZoneInfo
 
+from research_system.common.symbols import SIX_DIGIT_CODE
 from research_system.common.timeutil import as_aware_utc, parse_report_date
 from research_system.market_data.commodity_pit import commodity_empty_query_errors, commodity_fact_date_errors
-from research_system.market_data.contracts import is_supported_uzi_contract_version
 from research_system.market_data.evidence_bindings import freeze_evidence_bindings
 from research_system.market_data.native_projection import (
     LEGACY_PROJECTION_VERSION,
@@ -34,6 +34,15 @@ from research_system.market_data.quant_auxiliary import (
     load_quant_auxiliary_recording,
     raw_quant_inputs,
     raw_quant_inputs_from_bundle,
+)
+from research_system.market_data.report_manifests import (
+    ReportInputError,
+    bundle_hashes_for_symbols,
+    normalize_manifest,
+    report_symbol_key,
+    slots_for_manifest,
+    unique_report_symbols,
+    validate_bundle_only_input,
 )
 from research_system.market_data.research_readiness import report_input_readiness
 from research_system.schemas.protocol import RequestEnvelope
@@ -74,10 +83,6 @@ _PROFILE_REQUIRED_INTENTS = frozenset(
     {"stock_check", "stock_compare", "uzi_analyze_stock", "uzi_portfolio_batch"}
 )
 
-_HEX_64 = re.compile(r"^[0-9a-f]{64}$")
-_CODE = re.compile(r"(?<!\d)(\d{6})(?!\d)")
-_PASSING_STATUSES = frozenset({"available", "verified_empty"})
-
 
 def _materialize_quant_auxiliary(repository, item, *, bundle, projection_version, freeze):
     """Keep only the binding in the hashed context; recording is artifact input.
@@ -106,14 +111,6 @@ def _materialize_quant_auxiliary(repository, item, *, bundle, projection_version
     item["native_quant_auxiliary_recording"] = load_quant_auxiliary_recording(
         repository, binding=binding, raw=raw, cutoff_at=as_aware_utc(bundle.cutoff_at),
     )
-
-
-class ReportInputError(ValueError):
-    """A formal report cannot obtain a complete immutable input manifest."""
-
-    def __init__(self, code: str, message: str) -> None:
-        super().__init__(message)
-        self.code = code
 
 
 @runtime_checkable
@@ -268,7 +265,7 @@ class DatabaseReportInputGateway:
         )
         from research_system.market_data.repository import MarketDataRepository
 
-        normalized_code = _symbol_key(fund_code)
+        normalized_code = report_symbol_key(fund_code)
         if not re.fullmatch(r"\d{6}", normalized_code):
             raise ReportInputError(
                 "fund_code_invalid",
@@ -311,7 +308,7 @@ class DatabaseReportInputGateway:
                 bundle.market != "CN_FUND"
                 or bundle.contract_version != FUND_HOLDINGS_CONTRACT_VERSION
                 or bundle.as_of_date != as_of_date
-                or _symbol_key(bundle.symbol) != normalized_code
+                or report_symbol_key(bundle.symbol) != normalized_code
             ):
                 raise ReportInputError(
                     "fund_holding_bundle_scope_mismatch",
@@ -391,7 +388,7 @@ class DatabaseReportInputGateway:
             manifest_hash=manifest_hash,
             tenant_id=tenant_id,
             user_id=user_id,
-            symbols=_unique_symbols(symbols),
+            symbols=unique_report_symbols(symbols),
         )
 
     def _load_frozen_report_manifest(
@@ -467,7 +464,7 @@ class DatabaseReportInputGateway:
                     "report_manifest_empty",
                     "数据库中的报告 manifest 没有 Bundle",
                 )
-            requested = {_symbol_key(symbol) for symbol in symbols or []}
+            requested = {report_symbol_key(symbol) for symbol in symbols or []}
             stored_rows: list[tuple[Any, Any, dict[str, Any]]] = []
             for item in stored_items:
                 bundle = repository.get_bundle(item.bundle_id)
@@ -545,10 +542,10 @@ class DatabaseReportInputGateway:
             selected_rows = [
                 (item, bundle, row)
                 for item, bundle, row in stored_rows
-                if not requested or _symbol_key(item.symbol) in requested
+                if not requested or report_symbol_key(item.symbol) in requested
             ]
             if requested and requested != {
-                _symbol_key(item.symbol) for item, _, _ in selected_rows
+                report_symbol_key(item.symbol) for item, _, _ in selected_rows
             }:
                 raise ReportInputError(
                     "report_manifest_item_missing",
@@ -737,7 +734,7 @@ class DatabaseReportInputGateway:
             manifest_id=manifest_id, manifest_hash=manifest_hash,
             tenant_id=tenant_id, user_id=user_id, symbols=None, reference_only=True,
         )
-        trusted = normalize_manifest(trusted, expected_symbols=_unique_symbols(expected_symbols))
+        trusted = normalize_manifest(trusted, expected_symbols=unique_report_symbols(expected_symbols))
         _validate_fund_report_manifest(trusted, fund_code=fund_code)
         return trusted
 
@@ -759,8 +756,8 @@ class DatabaseReportInputGateway:
                 manifest_id=manifest_id, manifest_hash=manifest_hash,
                 tenant_id=tenant_id, user_id=user_id,
             )
-            selected = {_symbol_key(symbol) for symbol in _unique_symbols(symbols)}
-            members = {_symbol_key(row["symbol"]) for row in original["items"]}
+            selected = {report_symbol_key(symbol) for symbol in unique_report_symbols(symbols)}
+            members = {report_symbol_key(row["symbol"]) for row in original["items"]}
             if not selected or not selected.issubset(members):
                 raise ReportInputError("report_revision_scope_invalid", "输入修订必须指定原报告中的股票")
             pins = dict(original["workflow_pins"])
@@ -826,7 +823,7 @@ class DatabaseReportInputGateway:
         workflow_pins["runtime_actual"] = actual_runtime
         if mismatches:
             workflow_pins["runtime_pin_mismatches"] = mismatches
-        normalized_symbols = _unique_symbols(symbols)
+        normalized_symbols = unique_report_symbols(symbols)
         current_time = as_aware_utc(self.clock())
         requested_evaluation_at = _optional_context_datetime(
             context.get("requested_evaluation_at"),
@@ -843,9 +840,9 @@ class DatabaseReportInputGateway:
             frozen_items: list[dict[str, Any]] = []
             evaluation_times: list[datetime] = []
             for ordinal, symbol in enumerate(normalized_symbols):
-                if _base_manifest is not None and _symbol_key(symbol) not in (_refresh_symbols or set()):
+                if _base_manifest is not None and report_symbol_key(symbol) not in (_refresh_symbols or set()):
                     preserved = deepcopy(next(row for row in _base_manifest["items"]
-                                              if _symbol_key(row["symbol"]) == _symbol_key(symbol)))
+                                              if report_symbol_key(row["symbol"]) == report_symbol_key(symbol)))
                     preserved["ordinal"] = ordinal
                     frozen_items.append(preserved)
                     evaluation_times.append(as_aware_utc(datetime.fromisoformat(preserved["bundle"]["cutoff_at"])))
@@ -1460,7 +1457,7 @@ class ReportInputService:
         workflow_pins: Mapping[str, Any] | None = None,
         context: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        normalized_symbols = _unique_symbols(symbols)
+        normalized_symbols = unique_report_symbols(symbols)
         if not normalized_symbols:
             raise ReportInputError("report_symbols_missing", "正式报告缺少标的，无法冻结 Bundle")
         resolved_date = parse_report_date(as_of_date)
@@ -1507,7 +1504,7 @@ class ReportInputService:
         the database gateway always takes the strict fail-closed branch.
         """
 
-        expected = _unique_symbols(expected_symbols)
+        expected = unique_report_symbols(expected_symbols)
         freezer = getattr(self.gateway, "freeze_fund_report_manifest", None)
         if not callable(freezer):
             return self.freeze_symbols(
@@ -1549,7 +1546,7 @@ class ReportInputService:
     ) -> dict[str, Any]:
         """Reload and verify a previously frozen fund portfolio manifest."""
 
-        expected = _unique_symbols(expected_symbols)
+        expected = unique_report_symbols(expected_symbols)
         loader = getattr(self.gateway, "load_frozen_report_manifest", None)
         if not self.has_fund_report_lineage or not callable(loader):
             # Compatibility boundary for old injected gateways.  Production's
@@ -1573,7 +1570,7 @@ class ReportInputService:
         expected_symbols: Iterable[str], tenant_id: str | None, user_id: str | None,
     ) -> dict[str, Any]:
         validator = getattr(self.gateway, "validate_fund_report_manifest_reference", None)
-        expected = _unique_symbols(expected_symbols)
+        expected = unique_report_symbols(expected_symbols)
         if not callable(validator):
             return self.load_fund_report_manifest(manifest, fund_code=fund_code,
                 expected_symbols=expected, tenant_id=tenant_id, user_id=user_id)
@@ -1602,467 +1599,8 @@ class ReportInputService:
             if isinstance(holding, Mapping):
                 symbols.append(str(holding.get("ticker") or holding.get("symbol") or ""))
         if not any(value.strip() for value in symbols):
-            symbols.extend(_CODE.findall(str(request.user_query or "")))
-        return _unique_symbols(symbols)
-
-
-def normalize_manifest(
-    payload: Mapping[str, Any],
-    *,
-    expected_symbols: Sequence[str] | None = None,
-) -> dict[str, Any]:
-    """Normalise the gateway result without weakening its strict contract."""
-
-    manifest = dict(payload or {})
-    manifest_id = str(manifest.get("manifest_id") or manifest.get("id") or "").strip()
-    manifest_hash = str(manifest.get("manifest_hash") or "").strip().lower()
-    contract_version = str(manifest.get("contract_version") or "").strip()
-    status = str(manifest.get("status") or "").strip().lower()
-    if not manifest_id:
-        raise ReportInputError("report_manifest_not_persisted", "报告输入 manifest 未持久化")
-    if not _HEX_64.fullmatch(manifest_hash):
-        raise ReportInputError("report_manifest_hash_invalid", "报告输入 manifest hash 无效")
-    if not contract_version:
-        raise ReportInputError("report_manifest_contract_missing", "报告输入 manifest 缺少契约版本")
-    if status != "frozen":
-        raise ReportInputError(
-            "report_manifest_not_frozen",
-            f"报告输入 manifest 状态不可用：{status or 'unknown'}",
-        )
-    try:
-        as_of = parse_report_date(manifest.get("as_of_date"))
-    except (TypeError, ValueError) as exc:
-        raise ReportInputError("report_manifest_as_of_invalid", "报告输入 manifest 缺少有效日期") from exc
-    items = [dict(row) for row in manifest.get("items") or [] if isinstance(row, Mapping)]
-    if not items:
-        raise ReportInputError("report_manifest_empty", "报告输入 manifest 没有 Bundle")
-    by_symbol: dict[str, dict[str, Any]] = {}
-    for item in items:
-        symbol = str(item.get("symbol") or "").strip()
-        if not symbol:
-            raise ReportInputError("report_manifest_symbol_missing", "报告输入 manifest 存在无标的 Bundle")
-        key = _symbol_key(symbol)
-        if key in by_symbol:
-            raise ReportInputError("report_manifest_symbol_duplicate", f"报告输入 manifest 重复标的：{symbol}")
-        bundle = dict(item.get("bundle") or {})
-        bundle.setdefault("bundle_id", item.get("bundle_id"))
-        bundle.setdefault("symbol", symbol)
-        item["bundle"] = bundle
-        item["bundle_id"] = str(bundle.get("bundle_id") or "").strip()
-        item["symbol"] = symbol
-        item.setdefault("contract_version", contract_version)
-        item["snapshots"] = [
-            dict(row) for row in item.get("snapshots") or [] if isinstance(row, Mapping)
-        ]
-        item["source_refs"] = [
-            dict(row) for row in item.get("source_refs") or [] if isinstance(row, Mapping)
-        ]
-        by_symbol[key] = item
-    if expected_symbols:
-        expected = {_symbol_key(symbol) for symbol in expected_symbols}
-        actual = set(by_symbol)
-        if expected != actual:
-            missing = sorted(expected - actual)
-            extra = sorted(actual - expected)
-            raise ReportInputError(
-                "report_manifest_symbol_mismatch",
-                f"报告输入标的不一致，缺少={missing}，额外={extra}",
-            )
-    manifest.update(
-        {
-            "manifest_id": manifest_id,
-            "manifest_hash": manifest_hash,
-            "contract_version": contract_version,
-            "status": status,
-            "as_of_date": as_of.isoformat(),
-            "kind": "single" if len(items) == 1 else "portfolio",
-            "items": items,
-        }
-    )
-    return manifest
-
-
-def slots_for_manifest(
-    manifest: Mapping[str, Any],
-    *,
-    symbols: Iterable[str] | None = None,
-) -> dict[str, Any]:
-    """Project a frozen manifest to immutable Agent OS request slots."""
-
-    selected = {_symbol_key(value) for value in symbols or []}
-    items = [
-        dict(row)
-        for row in manifest.get("items") or []
-        if isinstance(row, Mapping)
-        and (not selected or _symbol_key(str(row.get("symbol") or "")) in selected)
-    ]
-    if not items:
-        raise ReportInputError("report_manifest_item_missing", "冻结 manifest 中没有所选标的")
-    snapshots = [dict(snapshot) for item in items for snapshot in item.get("snapshots") or []]
-    source_refs = _unique_refs(
-        [
-            *(ref for item in items for ref in item.get("source_refs") or []),
-            *[
-                {
-                    "type": "market_data_bundle",
-                    "id": str(item.get("bundle_id") or ""),
-                    "locator": str(manifest.get("manifest_id") or ""),
-                }
-                for item in items
-            ],
-        ]
-    )
-    bundles = [dict(item.get("bundle") or {}) for item in items]
-    bundle_slot: dict[str, Any]
-    if len(bundles) == 1:
-        bundle_slot = bundles[0]
-        bundle_slot["report_manifest_id"] = manifest.get("manifest_id")
-        bundle_slot["report_manifest_hash"] = manifest.get("manifest_hash")
-    else:
-        bundle_slot = {
-            "kind": "portfolio",
-            "manifest_id": manifest.get("manifest_id"),
-            "manifest_hash": manifest.get("manifest_hash"),
-            "as_of_date": manifest.get("as_of_date"),
-            "bundles": bundles,
-        }
-    projected_manifest = dict(manifest)
-    # The top-level slots own the materialized rows. Keep the dimension
-    # count on each projected item even when only the snapshots supplied it.
-    for item, bundle in zip(items, bundles, strict=True):
-        count = (
-            item.get("expected_dimension_count")
-            or bundle.get("expected_dimension_count")
-            or len(bundle.get("items") or [])
-            or len(item.get("snapshots") or [])
-        )
-        if count:
-            item["expected_dimension_count"] = count
-        item.pop("snapshots", None)
-        item.pop("source_refs", None)
-    projected_manifest["items"] = items
-    if manifest.get("dependencies"):
-        projected_manifest["dependencies"] = [
-            {key: value for key, value in row.items() if key not in {"snapshots", "source_refs"}}
-            for row in manifest["dependencies"]
-        ]
-    projected_manifest["kind"] = "single" if len(items) == 1 else "portfolio"
-    if selected and len(items) != len(manifest["items"]):
-        projected_manifest["parent_manifest_hash"] = manifest.get("manifest_hash")
-    return {
-        "snapshots": snapshots,
-        "market_data_bundle": bundle_slot,
-        "report_data_manifest": projected_manifest,
-        "source_refs": source_refs,
-    }
-
-
-def bundle_hashes_for_symbols(
-    manifest: Mapping[str, Any] | None,
-    symbols: Iterable[str],
-) -> dict[str, str]:
-    """Return request-symbol -> immutable per-security Bundle hash."""
-
-    if not isinstance(manifest, Mapping):
-        return {}
-    items = {
-        _symbol_key(str(item.get("symbol") or "")): item
-        for item in manifest.get("items") or []
-        if isinstance(item, Mapping)
-    }
-    resolved: dict[str, str] = {}
-    for symbol in _unique_symbols(symbols):
-        item = items.get(_symbol_key(symbol))
-        if item is None:
-            continue
-        bundle = item.get("bundle") if isinstance(item.get("bundle"), Mapping) else {}
-        value = str(
-            item.get("bundle_manifest_hash")
-            or bundle.get("manifest_hash")
-            or ""
-        ).strip().lower()
-        if _HEX_64.fullmatch(value):
-            resolved[symbol] = value
-    return resolved
-
-
-def validate_bundle_only_input(
-    *,
-    snapshots: Sequence[Mapping[str, Any]],
-    manifest: Mapping[str, Any] | None,
-    bundle: Mapping[str, Any] | None,
-    symbols: Iterable[str] | None = None,
-) -> None:
-    """Strictly validate supplied Bundle rows without contacting providers."""
-
-    if not isinstance(manifest, Mapping):
-        raise ReportInputError("report_manifest_missing", "bundle_only 缺少冻结的报告 manifest")
-    normalized = normalize_manifest(manifest, expected_symbols=_unique_symbols(symbols or []))
-    manifest_hash = str(normalized["manifest_hash"])
-    if isinstance(bundle, Mapping):
-        advertised = str(
-            bundle.get("report_manifest_hash")
-            or (bundle.get("manifest_hash") if bundle.get("kind") == "portfolio" else "")
-            or ""
-        ).strip().lower()
-        if advertised and advertised != manifest_hash:
-            raise ReportInputError("report_manifest_hash_mismatch", "Bundle 与报告 manifest hash 不一致")
-    all_rows = [dict(row) for row in snapshots if isinstance(row, Mapping)]
-    if not all_rows:
-        raise ReportInputError("bundle_snapshots_missing", "bundle_only 没有物化快照")
-    expected_total = 0
-    for item in normalized["items"]:
-        _validate_manifest_item(item, all_rows)
-        bundle_payload = dict(item.get("bundle") or {})
-        expected_total += _positive_int(
-            bundle_payload.get("expected_dimension_count")
-            or item.get("expected_dimension_count")
-            or len(bundle_payload.get("items") or [])
-            or len(item.get("snapshots") or [])
-        )
-    if len(all_rows) != expected_total:
-        raise ReportInputError(
-            "bundle_snapshot_total_mismatch",
-            f"bundle_only 应有 {expected_total} 条快照，实际 {len(all_rows)} 条",
-        )
-
-
-def _validate_manifest_item(item: Mapping[str, Any], all_rows: Sequence[Mapping[str, Any]]) -> None:
-    symbol = str(item.get("symbol") or "").strip()
-    bundle = dict(item.get("bundle") or {})
-    bundle_id = str(bundle.get("bundle_id") or item.get("bundle_id") or "").strip()
-    if not bundle_id:
-        raise ReportInputError("bundle_id_missing", f"{symbol} 缺少 bundle_id")
-    status = str(bundle.get("status") or "").strip().lower()
-    if status != "published":
-        raise ReportInputError("bundle_not_published", f"{symbol} Bundle 未发布：{status}")
-    if (
-        bundle.get("report_ready") is not True
-        and bundle.get("report_generatable") is not True
-    ):
-        raise ReportInputError(
-            "bundle_not_report_ready",
-            f"{symbol} Bundle 已过期或结构不完整，无法作为 UZI Agent 输入",
-        )
-    degraded_bundle = bool(
-        bundle.get("report_ready") is not True
-        and bundle.get("report_generatable") is True
-        and bundle.get("quality") == "degraded"
-    )
-    bundle_contract = str(bundle.get("contract_version") or "").strip()
-    if not bundle_contract or bundle_contract != str(item.get("contract_version") or "").strip():
-        raise ReportInputError("bundle_contract_mismatch", f"{symbol} Bundle 契约与报告 manifest 不一致")
-    uses_uzi_gate = is_supported_uzi_contract_version(bundle_contract)
-    # UZI's data-integrity output is recovery input, not the final publication
-    # gate.  A structurally complete Bundle may contain explicit provider gaps;
-    # the native full Agent workflow repairs them and only final self_review
-    # criticals can block HTML/PDF assembly.
-    expected_count = _positive_int(
-        bundle.get("expected_dimension_count")
-        or item.get("expected_dimension_count")
-        or len(bundle.get("items") or [])
-        or len(item.get("snapshots") or [])
-    )
-    expected_items = [
-        dict(row) for row in bundle.get("items") or [] if isinstance(row, Mapping)
-    ]
-    if not expected_items:
-        raise ReportInputError("bundle_manifest_items_missing", f"{symbol} Bundle manifest 缺少维度引用")
-    _verify_bundle_manifest(bundle, expected_items, symbol=symbol)
-    # The top-level ``slots.snapshots`` is what the analysis node will actually
-    # consume, so validation must never be satisfied by the manifest's embedded
-    # audit copy when those supplied rows have been altered.
-    item_rows = [
-        dict(row)
-        for row in all_rows
-        if _symbol_key(_snapshot_symbol(row)) == _symbol_key(symbol)
-    ]
-    if len(item_rows) != expected_count:
-        raise ReportInputError(
-            "bundle_dimension_count_mismatch",
-            f"{symbol} Bundle 应有 {expected_count} 槽，实际 {len(item_rows)} 槽",
-        )
-    actual_by_dimension: dict[str, dict[str, Any]] = {}
-    for row in item_rows:
-        row_symbol = _snapshot_symbol(row)
-        if row_symbol and _symbol_key(row_symbol) != _symbol_key(symbol):
-            raise ReportInputError("bundle_snapshot_symbol_mismatch", f"{symbol} Bundle 混入 {row_symbol} 快照")
-        dimension = _snapshot_dimension(row)
-        if not dimension:
-            raise ReportInputError("bundle_snapshot_dimension_missing", f"{symbol} 快照缺少 dimension_id")
-        if dimension in actual_by_dimension:
-            raise ReportInputError("bundle_snapshot_dimension_duplicate", f"{symbol} 重复维度：{dimension}")
-        # A previously frozen envelope may carry the legacy false PIT-safe
-        # stamp. Reject explicit future price facts before any model call;
-        # do not truncate or relabel the immutable historical input.
-        price_errors = commodity_fact_date_errors(
-            row.get("facts") or {}, dimension=dimension,
-            as_of_date=parse_report_date(bundle.get("as_of_date")),
-        )
-        if price_errors:
-            raise ReportInputError(
-                "bundle_snapshot_future_price_fact",
-                f"{symbol}/{dimension} 存在截止日之后的商品价格事实，需重新采集并创建修订 Bundle："
-                + "; ".join(price_errors[:4]),
-            )
-        quality = _snapshot_status(row)
-        query_manifest = (
-            dict(row.get("query_manifest") or {})
-            if isinstance(row.get("query_manifest"), Mapping)
-            else {}
-        )
-        empty_errors = commodity_empty_query_errors(
-            query_manifest, dimension=dimension, as_of_date=parse_report_date(bundle.get("as_of_date")),
-        )
-        if empty_errors:
-            raise ReportInputError(
-                "bundle_snapshot_unproven_empty_result",
-                f"{symbol}/{dimension} 历史空结果没有实际合约查询证明，需补采并创建修订 Bundle",
-            )
-        degradation = (
-            dict(query_manifest.get("degradation") or {})
-            if isinstance(query_manifest.get("degradation"), Mapping)
-            else {}
-        )
-        safe_degradation = bool(
-            degraded_bundle
-            and quality == "data_gap"
-            and degradation.get("safe_for_report") is True
-            and degradation.get("excluded_from_scoring") is True
-        )
-        if (
-            not uses_uzi_gate
-            and quality not in _PASSING_STATUSES
-            and not safe_degradation
-        ):
-            raise ReportInputError(
-                "bundle_snapshot_not_eligible",
-                f"{symbol}/{dimension} 状态 {quality or 'unknown'} 不能用于正式报告",
-            )
-        evidence_grade = str(
-            row.get("evidence_grade")
-            or (row.get("_market_data") or {}).get("evidence_grade")
-            or ""
-        ).strip().upper()
-        if (
-            not uses_uzi_gate
-            and evidence_grade not in {"A", "B"}
-            and not safe_degradation
-        ):
-            raise ReportInputError(
-                "bundle_snapshot_evidence_ineligible",
-                f"{symbol}/{dimension} 证据等级 {evidence_grade} 不能用于正式报告",
-            )
-        row_contract = str(row.get("contract_version") or "").strip()
-        if row_contract != bundle_contract:
-            raise ReportInputError(
-                "bundle_snapshot_contract_mismatch",
-                f"{symbol}/{dimension} 快照契约与 Bundle 不一致",
-            )
-        if (
-            not uses_uzi_gate
-            and not [
-                ref
-                for ref in row.get("source_refs") or []
-                if isinstance(ref, Mapping)
-            ]
-        ):
-            raise ReportInputError(
-                "bundle_snapshot_evidence_missing",
-                f"{symbol}/{dimension} 快照没有可审计证据引用",
-            )
-        actual_by_dimension[dimension] = row
-    if expected_items:
-        expected_by_dimension = {
-            str(row.get("dimension_id") or row.get("snapshot_type") or "").strip(): row
-            for row in expected_items
-        }
-        if "" in expected_by_dimension or set(expected_by_dimension) != set(actual_by_dimension):
-            raise ReportInputError("bundle_dimension_set_mismatch", f"{symbol} Bundle 维度集合与 manifest 不一致")
-        for dimension, expected in expected_by_dimension.items():
-            actual = actual_by_dimension[dimension]
-            expected_hash = str(expected.get("content_hash") or "").strip().lower()
-            actual_hash = str(
-                actual.get("content_hash")
-                or (actual.get("_market_data") or {}).get("content_hash")
-                or ""
-            ).strip().lower()
-            if not _HEX_64.fullmatch(expected_hash) or actual_hash != expected_hash:
-                raise ReportInputError(
-                    "bundle_snapshot_hash_mismatch",
-                    f"{symbol}/{dimension} 快照 hash 与 Bundle manifest 不一致",
-                )
-
-
-def _verify_bundle_manifest(
-    bundle: Mapping[str, Any],
-    items: Sequence[Mapping[str, Any]],
-    *,
-    symbol: str,
-) -> None:
-    from research_system.market_data.bundles import bundle_manifest_hash
-
-    try:
-        cutoff = datetime.fromisoformat(
-            str(bundle.get("cutoff_at") or "").replace("Z", "+00:00")
-        )
-        calculated = bundle_manifest_hash(
-            symbol=str(bundle.get("symbol") or symbol),
-            market=str(bundle.get("market") or ""),
-            as_of_date=parse_report_date(bundle.get("as_of_date")),
-            cutoff_at=as_aware_utc(cutoff),
-            contract_version=str(bundle.get("contract_version") or ""),
-            items=[
-                {
-                    "dimension": row.get("dimension_id") or row.get("dimension"),
-                    "ordinal": row.get("ordinal"),
-                    "snapshot_id": row.get("snapshot_id"),
-                    "content_hash": row.get("content_hash"),
-                    "status": row.get("availability_status") or row.get("status"),
-                    "evidence_grade": row.get("evidence_grade"),
-                }
-                for row in items
-            ],
-        )
-    except (TypeError, ValueError, KeyError) as exc:
-        raise ReportInputError(
-            "bundle_manifest_invalid",
-            f"{symbol} Bundle manifest 元数据无效",
-        ) from exc
-    advertised = str(bundle.get("manifest_hash") or "").strip().lower()
-    if calculated != advertised:
-        raise ReportInputError(
-            "bundle_manifest_hash_mismatch",
-            f"{symbol} Bundle manifest 自校验失败",
-        )
-
-
-def _snapshot_dimension(row: Mapping[str, Any]) -> str:
-    metadata = row.get("_market_data") if isinstance(row.get("_market_data"), Mapping) else {}
-    return str(
-        row.get("dimension_id")
-        or metadata.get("dimension_id")
-        or row.get("snapshot_type")
-        or ""
-    ).strip()
-
-
-def _snapshot_symbol(row: Mapping[str, Any]) -> str:
-    metadata = row.get("_market_data") if isinstance(row.get("_market_data"), Mapping) else {}
-    return str(row.get("symbol") or metadata.get("symbol") or "").strip()
-
-
-def _snapshot_status(row: Mapping[str, Any]) -> str:
-    metadata = row.get("_market_data") if isinstance(row.get("_market_data"), Mapping) else {}
-    facts = row.get("facts") if isinstance(row.get("facts"), Mapping) else {}
-    return str(
-        row.get("availability_status")
-        or metadata.get("availability_status")
-        or row.get("quality_status")
-        or row.get("status")
-        or facts.get("availability")
-        or ""
-    ).strip().lower()
+            symbols.extend(SIX_DIGIT_CODE.findall(str(request.user_query or "")))
+        return unique_report_symbols(symbols)
 
 
 def _dependency_hash_row(item: Mapping[str, Any]) -> dict[str, Any]:
@@ -2111,11 +1649,11 @@ def _validate_fund_report_manifest(
         )
     dependency = dependencies[0]
     context = dict(dependency.get("context") or {})
-    expected_code = _symbol_key(fund_code)
+    expected_code = report_symbol_key(fund_code)
     if (
         str(dependency.get("market") or "").upper() != "CN_FUND"
-        or _symbol_key(str(dependency.get("symbol") or "")) != expected_code
-        or _symbol_key(str(context.get("fund_code") or "")) != expected_code
+        or report_symbol_key(str(dependency.get("symbol") or "")) != expected_code
+        or report_symbol_key(str(context.get("fund_code") or "")) != expected_code
     ):
         raise ReportInputError(
             "fund_report_dependency_scope_mismatch",
@@ -2134,9 +1672,9 @@ def _validate_fund_report_manifest(
             "fund_top_ten_required",
             "基金持仓报告的父披露必须精确选择十只股票",
         )
-    item_symbols = [_symbol_key(str(item.get("symbol") or "")) for item in items]
+    item_symbols = [report_symbol_key(str(item.get("symbol") or "")) for item in items]
     holding_symbols = [
-        _symbol_key(str(symbol)) for symbol in context.get("holding_symbols") or []
+        report_symbol_key(str(symbol)) for symbol in context.get("holding_symbols") or []
     ]
     if item_symbols != holding_symbols:
         raise ReportInputError(
@@ -2153,7 +1691,7 @@ def _validate_fund_report_manifest(
         symbol = str(item.get("symbol") or "")
         expected_weight = holding_weights.get(
             symbol,
-            holding_weights.get(_symbol_key(symbol)),
+            holding_weights.get(report_symbol_key(symbol)),
         )
         try:
             matches = abs(float(item.get("weight")) - float(expected_weight)) <= 1e-8
@@ -2251,8 +1789,8 @@ def _materialize_fund_dependency(repository, bundle):
 def _bind_fund_holdings_to_stock_items(payload, stock_items: list[dict[str, Any]]) -> None:
     expected = list(payload.holdings)
     if len(stock_items) != len(expected) or [
-        _symbol_key(str(item["symbol"])) for item in stock_items
-    ] != [_symbol_key(item.symbol) for item in expected]:
+        report_symbol_key(str(item["symbol"])) for item in stock_items
+    ] != [report_symbol_key(item.symbol) for item in expected]:
         raise ReportInputError(
             "fund_holding_portfolio_mismatch",
             "报告股票组合必须与基金披露中的前十大持仓顺序完全一致",
@@ -2485,7 +2023,7 @@ def _market_for_symbol(
 ) -> str:
     markets = context.get("markets")
     if isinstance(markets, Mapping):
-        for key in (symbol, _symbol_key(symbol)):
+        for key in (symbol, report_symbol_key(symbol)):
             value = markets.get(key)
             if value:
                 return str(value).strip().upper()
@@ -2503,7 +2041,7 @@ def _market_for_symbol(
 def _weight_for_symbol(symbol: str, context: Mapping[str, Any]) -> float | None:
     weights = context.get("weights")
     if isinstance(weights, Mapping):
-        value = weights.get(symbol, weights.get(_symbol_key(symbol)))
+        value = weights.get(symbol, weights.get(report_symbol_key(symbol)))
         if value is not None:
             try:
                 return float(value)
@@ -2513,7 +2051,7 @@ def _weight_for_symbol(symbol: str, context: Mapping[str, Any]) -> float | None:
         if not isinstance(row, Mapping):
             continue
         ticker = str(row.get("ticker") or row.get("symbol") or "")
-        if _symbol_key(ticker) != _symbol_key(symbol):
+        if report_symbol_key(ticker) != report_symbol_key(symbol):
             continue
         value = row.get(
             "weight",
@@ -2529,7 +2067,7 @@ def _weight_for_symbol(symbol: str, context: Mapping[str, Any]) -> float | None:
 def _item_context(symbol: str, context: Mapping[str, Any]) -> dict[str, Any]:
     rows = context.get("item_context")
     if isinstance(rows, Mapping):
-        value = rows.get(symbol, rows.get(_symbol_key(symbol)))
+        value = rows.get(symbol, rows.get(report_symbol_key(symbol)))
         if isinstance(value, Mapping):
             return dict(value)
     return {}
@@ -2561,26 +2099,10 @@ def _workflow_pins(request: RequestEnvelope) -> dict[str, Any]:
     }
 
 
-def _positive_int(value: Any) -> int:
-    try:
-        resolved = int(value)
-    except (TypeError, ValueError) as exc:
-        raise ReportInputError("bundle_dimension_count_invalid", "Bundle 缺少有效维度计数") from exc
-    if resolved <= 0:
-        raise ReportInputError("bundle_dimension_count_invalid", "Bundle 维度计数必须大于 0")
-    return resolved
-
-
-def _symbol_key(value: str) -> str:
-    normalized = str(value or "").strip().upper()
-    match = _CODE.search(normalized)
-    return match.group(1) if match else normalized
-
-
 def _symbol_candidates(symbol: str, market: str) -> list[str]:
     normalized = str(symbol or "").strip().upper()
     rows = [normalized]
-    code = _symbol_key(normalized)
+    code = report_symbol_key(normalized)
     if market == "CN_EQUITY" and re.fullmatch(r"\d{6}", code) and "." not in normalized:
         if code.startswith(("4", "8")):
             suffix = "BJ"
@@ -2590,38 +2112,6 @@ def _symbol_candidates(symbol: str, market: str) -> list[str]:
             suffix = "SZ"
         rows.append(f"{code}.{suffix}")
     return list(dict.fromkeys(rows))
-
-
-def _unique_symbols(values: Iterable[str]) -> list[str]:
-    rows: list[str] = []
-    seen: set[str] = set()
-    for value in values:
-        symbol = str(value or "").strip().upper()
-        if not symbol:
-            continue
-        key = _symbol_key(symbol)
-        if key in seen:
-            continue
-        seen.add(key)
-        rows.append(symbol)
-    return rows
-
-
-def _unique_refs(values: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    seen: set[tuple[str, str, str]] = set()
-    for value in values:
-        row = dict(value)
-        key = (
-            str(row.get("type") or ""),
-            str(row.get("id") or ""),
-            str(row.get("locator") or ""),
-        )
-        if key in seen:
-            continue
-        seen.add(key)
-        rows.append(row)
-    return rows
 
 
 __all__ = [
