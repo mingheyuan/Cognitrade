@@ -18,7 +18,6 @@ from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 
 from domain_packs.finance_ashare.holding_reports import freeze_fund_holdings
@@ -51,6 +50,7 @@ from research_system.strategies.factors import (
     extract_uzi_score,
     point_in_time_available,
 )
+from research_system.strategies.jobs.store import ReportJobStore
 from research_system.strategies.models import (
     CanonicalUziAnalysis,
     DailyReportNode,
@@ -530,6 +530,8 @@ class ReportOrchestrationService:
             historical_backfill_batch_timeout_seconds
         )
         self._worker_id = f"report-worker-{generate_ulid()}"
+        self.jobs = ReportJobStore(database, self.repository, self._worker_id)
+        self._heartbeat = self.jobs.heartbeat
         self._lock = RLock()
         self._canonical_lock = RLock()
         self._executor = ThreadPoolExecutor(
@@ -709,7 +711,7 @@ class ReportOrchestrationService:
                 )
             )
             if existing is not None:
-                return self._job_payload(session, existing)
+                return self.jobs.job_payload(session, existing)
             request = ReportJobRequest(
                 assignment_id=assignment.id,
                 strategy_version_id=version.id,
@@ -756,14 +758,14 @@ class ReportOrchestrationService:
             )
             session.add(attempt)
             session.flush()
-            payload = self._serialize_job(session, job, request, progress)
+            payload = self.jobs.serialize_job(session, job, request, progress)
         self._submit(job.id, attempt.id)
         return payload
 
     def get_job(self, scope: OwnerScope, job_id: str) -> dict[str, Any]:
         with self.database.session() as session:
-            job = self._require_job(session, scope, job_id)
-            return self._job_payload(session, job)
+            job = self.jobs.require_job(session, scope, job_id)
+            return self.jobs.job_payload(session, job)
 
     def list_jobs(
         self,
@@ -783,19 +785,19 @@ class ReportOrchestrationService:
                     .limit(min(max(limit, 1), 200))
                 )
             )
-            return {"jobs": [self._job_payload(session, row) for row in rows]}
+            return {"jobs": [self.jobs.job_payload(session, row) for row in rows]}
 
     def pause(self, scope: OwnerScope, job_id: str) -> dict[str, Any]:
         with self.database.session() as session:
-            job = self._require_job(session, scope, job_id)
+            job = self.jobs.require_job(session, scope, job_id)
             if job.status not in {JobStatus.QUEUED.value, JobStatus.RUNNING.value}:
                 raise StrategyConflict("job_not_pausable", "当前任务状态不能暂停")
             job.pause_requested = True
-            return self._job_payload(session, job)
+            return self.jobs.job_payload(session, job)
 
     def resume(self, scope: OwnerScope, job_id: str) -> dict[str, Any]:
         with self.database.session() as session:
-            job = self._require_job(session, scope, job_id)
+            job = self.jobs.require_job(session, scope, job_id)
             if job.status != JobStatus.PAUSED.value:
                 raise StrategyConflict("job_not_paused", "任务当前不是暂停状态")
             job.pause_requested = False
@@ -804,8 +806,8 @@ class ReportOrchestrationService:
             job.completed_at = None
             request = ReportJobRequest.from_db(job.request_json)
             progress = ReportJobProgress.from_db(job.progress_json)
-            attempt = self._new_attempt(session, job, progress, selected_nodes=[])
-            payload = self._serialize_job(session, job, request, progress)
+            attempt = self.jobs.new_attempt(session, job, progress, selected_nodes=[])
+            payload = self.jobs.serialize_job(session, job, request, progress)
         self._submit(job.id, attempt.id)
         return payload
 
@@ -842,7 +844,7 @@ class ReportOrchestrationService:
         if refresh_inputs and (not confirmed or full_rerun):
             raise StrategyConflict("input_revision_confirmation_required", "输入修订需要明确确认，不能与完整重跑同时请求")
         with self.database.session() as session:
-            job = self._require_job(session, scope, job_id)
+            job = self.jobs.require_job(session, scope, job_id)
             if job.status in {JobStatus.QUEUED.value, JobStatus.RUNNING.value}:
                 raise StrategyConflict("job_still_running", "任务仍在执行，不能同时重试")
             progress = ReportJobProgress.from_db(job.progress_json)
@@ -881,8 +883,8 @@ class ReportOrchestrationService:
             job.status = JobStatus.QUEUED.value
             job.error_summary = None
             job.completed_at = None
-            attempt = self._new_attempt(session, job, progress, selected_nodes=selected)
-            payload = self._serialize_job(session, job, request, progress)
+            attempt = self.jobs.new_attempt(session, job, progress, selected_nodes=selected)
+            payload = self.jobs.serialize_job(session, job, request, progress)
         self._submit(job.id, attempt.id)
         return payload
 
@@ -891,7 +893,7 @@ class ReportOrchestrationService:
         from research_system.market_data.report_repairs import report_repair_plan
 
         with self.database.session() as session:
-            job = self._require_job(session, scope, job_id)
+            job = self.jobs.require_job(session, scope, job_id)
             ids = ReportJobProgress.from_db(job.progress_json).report_set_ids
             reports = list(session.scalars(select(DailyReportSet).where(
                 DailyReportSet.id.in_(ids), DailyReportSet.tenant_id == scope.tenant_id,
@@ -1020,7 +1022,7 @@ class ReportOrchestrationService:
         with self._lock:
             self._active_jobs.add(job_id)
         try:
-            claimed = self._claim_job(job_id, attempt_id)
+            claimed = self.jobs.claim_job(job_id, attempt_id)
             if claimed is None:
                 return
             request, progress = claimed
@@ -1140,7 +1142,7 @@ class ReportOrchestrationService:
                 job.lease_owner = None
                 job.lease_until = None
         except _JobControlRequested as control:
-            self._settle_control_request(job_id, attempt_id, control.status)
+            self.jobs.settle_control_request(job_id, attempt_id, control.status)
         except Exception as exc:  # noqa: BLE001 - The worker must persist the failure and release the job lease.
             record_runtime_failure("reports.job", exc)
             with self.database.session() as session:
@@ -1168,68 +1170,6 @@ class ReportOrchestrationService:
             with self._lock:
                 self._active_jobs.discard(job_id)
 
-    def _claim_job(
-        self,
-        job_id: str,
-        attempt_id: str,
-    ) -> tuple[ReportJobRequest, ReportJobProgress] | None:
-        now = datetime.now(UTC)
-        with self.database.session() as session:
-            query = select(OrchestrationJob).where(OrchestrationJob.id == job_id)
-            if not self.database.is_sqlite:
-                query = query.with_for_update(skip_locked=True)
-            job = session.scalar(query)
-            attempt = session.get(JobAttempt, attempt_id)
-            if job is None or attempt is None:
-                return None
-            lease_until = optional_timestamp_utc(job.lease_until)
-            if (
-                job.lease_owner
-                and job.lease_owner != self._worker_id
-                and lease_until is not None
-                and lease_until > now
-            ):
-                return None
-            if job.status not in {JobStatus.QUEUED.value, JobStatus.RUNNING.value}:
-                return None
-            job.status = JobStatus.RUNNING.value
-            job.lease_owner = self._worker_id
-            job.lease_until = now + timedelta(seconds=60)
-            attempt.status = JobStatus.RUNNING.value
-            return ReportJobRequest.from_db(job.request_json), ReportJobProgress.from_db(job.progress_json)
-
-    def _heartbeat(self, job_id: str) -> str:
-        with self.database.write_session() as session:
-            job = session.get(OrchestrationJob, job_id)
-            if job is None:
-                return JobStatus.CANCELLED.value
-            if job.cancel_requested:
-                return JobStatus.CANCELLED.value
-            if job.pause_requested:
-                return JobStatus.PAUSED.value
-            if job.lease_owner not in {None, self._worker_id}:
-                lease_until = optional_timestamp_utc(job.lease_until)
-                if lease_until is not None and lease_until > datetime.now(UTC):
-                    return JobStatus.CANCELLED.value
-            job.lease_owner = self._worker_id
-            job.lease_until = datetime.now(UTC) + timedelta(seconds=60)
-            return JobStatus.RUNNING.value
-
-    def _settle_control_request(self, job_id: str, attempt_id: str, status: str) -> None:
-        with self.database.session() as session:
-            job = session.get(OrchestrationJob, job_id)
-            attempt = session.get(JobAttempt, attempt_id)
-            if job is not None:
-                job.status = status
-                job.lease_owner = None
-                job.lease_until = None
-                if status == JobStatus.CANCELLED.value:
-                    job.completed_at = datetime.now(UTC)
-            if attempt is not None:
-                attempt.status = status
-                if status in {JobStatus.PAUSED.value, JobStatus.CANCELLED.value}:
-                    attempt.completed_at = datetime.now(UTC)
-
     def _process_date(
         self,
         *,
@@ -1238,7 +1178,7 @@ class ReportOrchestrationService:
         as_of: date,
         previous_batch_id: str | None,
     ) -> dict[str, Any]:
-        scope = self._job_scope(job_id)
+        scope = self.jobs.job_scope(job_id)
         assignment_id = request.assignment_id
         effective_date_policy = request.effective_date_policy
         strategy_version_id = (request.strategy_version_id.strip() or None) if request.strategy_version_id is not None else None
@@ -2761,82 +2701,6 @@ class ReportOrchestrationService:
             )
         return assignment, version, parse_strategy_document(version.document_json)
 
-    def _job_scope(self, job_id: str) -> OwnerScope:
-        with self.database.session() as session:
-            job = session.get(OrchestrationJob, job_id)
-            if job is None:
-                raise StrategyDomainError("report_job_not_found", "日报任务不存在", status_code=404)
-            return OwnerScope(job.tenant_id, job.user_id, "report_job_worker")
-
-    def _require_job(self, session, scope: OwnerScope, job_id: str) -> OrchestrationJob:
-        job = self.repository.get_job(
-            session,
-            job_id,
-            tenant_id=scope.tenant_id,
-            user_id=scope.user_id,
-        )
-        if job is None:
-            raise StrategyDomainError("report_job_not_found", "日报任务不存在", status_code=404)
-        return job
-
-    def _new_attempt(
-        self,
-        session: Session,
-        job: OrchestrationJob,
-        progress: ReportJobProgress,
-        *,
-        selected_nodes: list[str],
-    ) -> JobAttempt:
-        attempts = self.repository.list_attempts(session, job.id)
-        history = progress.retry_history
-        if attempts:
-            previous = attempts[-1]
-            if previous.error_summary == "worker_lease_expired":
-                history.append({"attempt_id": previous.id, "failure_reason_code": "worker_lease_expired"})
-            for error in progress.errors:
-                history.append({
-                    "attempt_id": previous.id, "as_of_date": error.as_of_date,
-                    "failure_reason_code": error.failure_reason_code or error.type,
-                })
-        progress.retry_history = history
-        job.progress_json = progress.to_db()
-        attempt = JobAttempt(
-            job_id=job.id,
-            parent_attempt_id=attempts[-1].id if attempts else None,
-            attempt_number=len(attempts) + 1,
-            selected_nodes_json=selected_nodes,
-            status=JobStatus.QUEUED.value,
-        )
-        session.add(attempt)
-        session.flush()
-        return attempt
-
-    def _job_payload(self, session: Session, row: OrchestrationJob) -> dict[str, object]:
-        return self._serialize_job(
-            session, row,
-            ReportJobRequest.from_db(row.request_json),
-            ReportJobProgress.from_db(row.progress_json),
-        )
-
-    def _serialize_job(
-        self, session: Session, row: OrchestrationJob,
-        request: ReportJobRequest, progress: ReportJobProgress,
-    ) -> dict[str, object]:
-        return {
-            "id": row.id,
-            "job_type": row.job_type,
-            "status": row.status,
-            "request": request.public_payload(),
-            "progress": progress.public_payload(),
-            "pause_requested": row.pause_requested,
-            "cancel_requested": row.cancel_requested,
-            "error_summary": row.error_summary,
-            "attempts": [self._attempt_payload(value) for value in self.repository.list_attempts(session, row.id)],
-            "created_at": row.created_at,
-            "updated_at": row.updated_at,
-            "completed_at": row.completed_at,
-        }
-
     def _report_payload(self, session, row: DailyReportSet, *, detail: bool = False) -> dict[str, Any]:
         payload = {
             "id": row.id,
@@ -2865,20 +2729,6 @@ class ReportOrchestrationService:
                 for node in self.repository.list_report_nodes(session, row.id)
             ]
         return payload
-
-    @staticmethod
-    def _attempt_payload(row: JobAttempt) -> dict[str, Any]:
-        return {
-            "id": row.id,
-            "attempt_number": row.attempt_number,
-            "parent_attempt_id": row.parent_attempt_id,
-            "selected_nodes": row.selected_nodes_json,
-            "status": row.status,
-            "artifact_refs": row.artifact_refs_json,
-            "error_summary": row.error_summary,
-            "started_at": row.started_at,
-            "completed_at": row.completed_at,
-        }
 
     @staticmethod
     def _node_payload(row: DailyReportNode) -> dict[str, Any]:
@@ -2922,7 +2772,7 @@ class ReportOrchestrationService:
                 attempt = (
                     attempts[-1]
                     if attempts and attempts[-1].status == JobStatus.QUEUED.value
-                    else self._new_attempt(
+                    else self.jobs.new_attempt(
                         session, job, ReportJobProgress.from_db(job.progress_json), selected_nodes=[]
                     )
                 )
