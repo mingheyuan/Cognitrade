@@ -8,7 +8,6 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from threading import Event, RLock, Thread
 from typing import Any, Iterable, Literal
-from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
 from sqlalchemy import func, select
@@ -35,7 +34,6 @@ from research_system.strategies.contracts import (
     ReportSetStatus,
     StrategyDocumentV1,
     is_report_conditions,
-    next_weekday,
     parse_strategy_document,
 )
 from research_system.strategies.database import StrategyDatabase
@@ -84,9 +82,12 @@ from research_system.strategies.reports.canonical import (
 from research_system.strategies.reports.canonical import (
     slim_holding_uzi_source as _slim_holding_uzi_source,
 )
+from research_system.strategies.reports.effective_date import (
+    report_effective_date,
+    report_trading_dates,
+)
 from research_system.strategies.repository import StrategyRepository
 from research_system.strategies.service import OwnerScope
-from research_system.strategies.trading_calendar import trading_dates
 
 
 def _job_error(exc: Exception, as_of_date: str | None) -> ReportJobError:
@@ -336,6 +337,7 @@ class ReportOrchestrationService:
     """Persistent daily-report coordinator; threads execute work but never own state."""
 
     _canonical_uzi_key = staticmethod(canonical_uzi_key)
+    _report_effective_date = staticmethod(report_effective_date)
 
     def __init__(
         self,
@@ -408,7 +410,7 @@ class ReportOrchestrationService:
         source_run_id: str | None = None,
         fund_bundle_id: str | None = None,
     ) -> dict[str, Any]:
-        dates = self._trading_dates(start_date, end_date)
+        dates = report_trading_dates(start_date, end_date)
         if fund_bundle_id and start_date != end_date:
             raise StrategyDomainError("fund_bundle_single_date_required", "指定基金 Bundle 仅支持单日任务")
         if len(dates) > 60:
@@ -505,7 +507,7 @@ class ReportOrchestrationService:
     ) -> dict[str, Any]:
         if effective_date_policy not in {"live_cutoff", "backfill_next_trading_day"}:
             raise StrategyDomainError("invalid_effective_date_policy", "不支持的报告生效日期策略")
-        dates = self._trading_dates(start_date, end_date)
+        dates = report_trading_dates(start_date, end_date)
         if fund_bundle_id and start_date != end_date:
             raise StrategyDomainError("fund_bundle_single_date_required", "指定基金 Bundle 仅支持单日任务")
         if not dates:
@@ -1676,12 +1678,6 @@ class ReportOrchestrationService:
         self.scheduler.run_loop(self._recover_stale_leases, self.run_due_schedules)
 
     @staticmethod
-    def _trading_dates(start: date, end: date) -> list[date]:
-        if end < start:
-            raise StrategyDomainError("invalid_date_range", "结束日期不能早于开始日期")
-        return trading_dates(start, end)
-
-    @staticmethod
     def _pin_hash(document: StrategyDocumentV1) -> str:
         return hashing.content_hash(
             {
@@ -1690,43 +1686,6 @@ class ReportOrchestrationService:
                 "top_n": document.report_inputs.top_n,
             }
         )
-
-    @staticmethod
-    def _report_effective_date(
-        *,
-        assignment: StrategyAssignment,
-        version: StrategyVersion,
-        as_of: date,
-        revision: int,
-        effective_date_policy: str = "live_cutoff",
-        now: datetime | None = None,
-    ) -> date:
-        first_effective = next_weekday(as_of)
-        if revision <= 1:
-            return first_effective
-        document = parse_strategy_document(version.document_json)
-        schedule = {
-            **document.schedule_defaults.model_dump(mode="json"),
-            **dict(assignment.schedule_json or {}),
-        }
-        timezone = ZoneInfo(str(schedule.get("timezone") or "Asia/Shanghai"))
-        hour_text, minute_text = str(schedule.get("settlement_cutoff") or "08:30").split(":", 1)
-        cutoff = datetime(
-            first_effective.year,
-            first_effective.month,
-            first_effective.day,
-            int(hour_text),
-            int(minute_text),
-            tzinfo=timezone,
-        )
-        current = now or datetime.now(UTC)
-        if current.tzinfo is None:
-            current = current.replace(tzinfo=timezone)
-        else:
-            current = current.astimezone(timezone)
-        if effective_date_policy == "backfill_next_trading_day" and first_effective < current.date():
-            return first_effective
-        return next_weekday(first_effective) if current >= cutoff else first_effective
 
 
 def _integer(value: Any) -> int | None:
