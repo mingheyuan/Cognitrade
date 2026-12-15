@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping, Sequence
 from copy import deepcopy
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
-from typing import Any
+from typing import Any, Protocol, TypedDict
 
 from research_system.common.timeutil import as_aware_utc
 from research_system.market_data.company_profile_dependencies import (
@@ -12,6 +14,7 @@ from research_system.market_data.contracts import (
     BundleStatus,
     CoverageResult,
     EvidenceGrade,
+    EvidenceInput,
     MaterializedBundle,
     SnapshotStatus,
     canonical_hash,
@@ -22,6 +25,7 @@ from research_system.market_data.contracts import (
 )
 from research_system.market_data.dimension_contracts import (
     DEFAULT_DIMENSION_REGISTRY,
+    DimensionContract,
     DimensionRegistry,
     registry_for_contract_version,
 )
@@ -32,7 +36,13 @@ from research_system.market_data.ingestion import (
     snapshot_content_hash,
     validate_persisted_snapshot_contract,
 )
-from research_system.market_data.models import MarketDataBundle, MarketDataBundleItem
+from research_system.market_data.models import (
+    MarketDataBundle,
+    MarketDataBundleItem,
+    MarketDataEvidence,
+    MarketDataSeriesPoint,
+    MarketDataSnapshot,
+)
 from research_system.market_data.native_projection import (
     PROJECTION_VERSION,
     V2_PROJECTION_VERSION,
@@ -94,24 +104,62 @@ class CompanyProfileDependencyError(BundleIntegrityError):
         super().__init__(f"company profile dependencies {state['status']}; {details}")
 
 
-def require_company_profile_dependencies(selected_snapshots) -> None:
+def require_company_profile_dependencies(
+    selected_snapshots: Mapping[str, MarketDataSnapshot] | Iterable[MarketDataSnapshot],
+) -> None:
     state = check_company_profile_dependencies(selected_snapshots)
     if not state["can_freeze"]:
         raise CompanyProfileDependencyError(state)
 
 
-def native_transport_facts(snapshot, *, evidence, cutoff_at, projection_version=PROJECTION_VERSION):
+_BONUS_VERSIONS = {V5_PROJECTION_VERSION, V6_PROJECTION_VERSION, V7_PROJECTION_VERSION, PROJECTION_VERSION}
+_TRANSPORT_VERSIONS = {V3_PROJECTION_VERSION, V4_PROJECTION_VERSION, *_BONUS_VERSIONS}
+_DOCUMENT_VERSIONS = {V2_PROJECTION_VERSION, *_TRANSPORT_VERSIONS}
+
+
+class _TransportSnapshot(Protocol):
+    @property
+    def query_manifest_json(self) -> Mapping[str, Any]: ...
+
+    @property
+    def payload_json(self) -> Mapping[str, Any]: ...
+
+
+def _parse_transport_metadata(row: object) -> object:
+    if isinstance(row, MarketDataEvidence):
+        metadata: object = row.metadata_json
+    elif isinstance(row, EvidenceInput):
+        metadata = row.metadata
+    else:
+        # External evidence projections can expose either storage field.
+        metadata = getattr(row, "metadata_json", None)
+        if not isinstance(metadata, dict):
+            metadata = getattr(row, "metadata", {})
+    return metadata
+
+
+def _parse_transport_marker(manifest: Mapping[str, Any] | None) -> Mapping[str, Any]:
+    marker: Mapping[str, Any] = (manifest or {}).get("native_symbol_transport") or {}
+    return marker
+
+
+def native_transport_facts(
+    snapshot: _TransportSnapshot, *, evidence: Iterable[MarketDataEvidence | EvidenceInput],
+    cutoff_at: datetime, projection_version: str = PROJECTION_VERSION,
+) -> dict[str, object]:
     """Expose native roots, and only bonus observations fixed before cutoff.
 
     No default None/[] is manufactured for old snapshots or late historical
     reconstruction. The immutable transport proof can follow a later fact
     revision without pretending the revision itself was observed in the past.
     """
-    if projection_version not in {V3_PROJECTION_VERSION, V4_PROJECTION_VERSION, V5_PROJECTION_VERSION, V6_PROJECTION_VERSION, V7_PROJECTION_VERSION, PROJECTION_VERSION}:
+    if projection_version not in _TRANSPORT_VERSIONS:
         return {}
-    result = {"_uzi_bonus_projection": projection_version} if projection_version in {V5_PROJECTION_VERSION, V6_PROJECTION_VERSION, V7_PROJECTION_VERSION, PROJECTION_VERSION} else {}
+    result: dict[str, object] = (
+        {"_uzi_bonus_projection": projection_version} if projection_version in _BONUS_VERSIONS else {}
+    )
     payload = stored_native_payload(snapshot, version=projection_version)
-    marker = (snapshot.query_manifest_json or {}).get("native_symbol_transport") or {}
+    marker = _parse_transport_marker(snapshot.query_manifest_json)
     if marker.get("version") != "native-symbol-transport-v1":
         return result
     transport = {key: deepcopy(payload[key]) for key in ("_uzi_root_fields", "_uzi_top_level_fields") if isinstance(payload.get(key), dict)}
@@ -121,9 +169,7 @@ def native_transport_facts(snapshot, *, evidence, cutoff_at, projection_version=
     result.update({key: value for key, value in transport.items() if key == "_uzi_root_fields"})
     proof = False
     for row in evidence:
-        metadata = getattr(row, "metadata_json", None)
-        if not isinstance(metadata, dict):
-            metadata = getattr(row, "metadata", {})
+        metadata = _parse_transport_metadata(row)
         if (
             row.source_kind == "native_symbol_transport"
             and isinstance(metadata, dict)
@@ -501,6 +547,436 @@ class BundlePublisher:
         }
 
 
+@dataclass(frozen=True)
+class _BundleRead:
+    bundle: MarketDataBundle
+    registry: DimensionRegistry
+    projection_version: str
+    uses_uzi_gate: bool
+    degraded: bool
+
+
+@dataclass(frozen=True)
+class _StoredSlot:
+    snapshot: MarketDataSnapshot
+    series: list[MarketDataSeriesPoint]
+    evidence: list[MarketDataEvidence]
+    payload: dict[str, object]
+    manifest: Mapping[str, Any]
+    strict: bool
+
+
+class _ProjectedSnapshot(TypedDict):
+    snapshot_type: str
+    dimension: str
+    dimension_id: str
+    snapshot_id: str
+    symbol: str
+    query: str
+    snapshot_date: str
+    facts: dict[str, object]
+    availability_status: str
+    quality_status: str
+    evidence_grade: str
+    content_hash: str
+    contract_version: str
+    effective_at: str
+    published_at: str
+    observed_at: str
+    field_sources: dict[str, object]
+    query_manifest: dict[str, object]
+    source_refs: list[dict[str, object]]
+    source: dict[str, object]
+
+
+def _verify_snapshot_identity(
+    bundle: MarketDataBundle,
+    item: MarketDataBundleItem,
+    snapshot: MarketDataSnapshot,
+) -> None:
+    if snapshot.symbol != bundle.symbol:
+        raise BundleIntegrityError(
+            f"bundle item {item.dimension} points at another symbol"
+        )
+    if snapshot.market != bundle.market:
+        raise BundleIntegrityError(
+            f"bundle item {item.dimension} points at another market"
+        )
+    if snapshot.as_of_date != bundle.as_of_date:
+        raise BundleIntegrityError(
+            f"bundle item {item.dimension} points at another as-of date"
+        )
+    if snapshot.exchange_timezone != bundle.exchange_timezone:
+        raise BundleIntegrityError(
+            f"bundle item {item.dimension} uses another exchange timezone"
+        )
+    if snapshot.dimension != item.dimension:
+        raise BundleIntegrityError(
+            f"bundle item {item.dimension} points at another dimension"
+        )
+    if snapshot.contract_version != bundle.contract_version:
+        raise BundleIntegrityError(
+            f"snapshot {snapshot.id} has a different contract version"
+        )
+    if snapshot.content_hash != item.snapshot_content_hash:
+        raise BundleIntegrityError(f"snapshot hash drift detected for {item.dimension}")
+
+
+def _parse_stored_slot(
+    context: _BundleRead,
+    item: MarketDataBundleItem,
+    snapshot: MarketDataSnapshot,
+    evidence: list[MarketDataEvidence],
+    series: list[MarketDataSeriesPoint],
+) -> _StoredSlot:
+    payload = dict(snapshot.payload_json or {})
+    manifest = dict(snapshot.query_manifest_json or {})
+    calculated_snapshot_hash = snapshot_content_hash(
+        symbol=snapshot.symbol,
+        market=snapshot.market,
+        exchange_timezone=snapshot.exchange_timezone,
+        dimension=snapshot.dimension,
+        contract_version=snapshot.contract_version,
+        as_of_date=snapshot.as_of_date,
+        status=snapshot.status,
+        evidence_grade=snapshot.evidence_grade,
+        payload=payload,
+        effective_at=as_aware_utc(snapshot.effective_at),
+        published_at=as_aware_utc(snapshot.published_at),
+        source_version=snapshot.source_version,
+        source_priority=snapshot.source_priority,
+        query_manifest=manifest,
+        field_sources=dict(snapshot.field_sources_json or {}),
+        series_hashes=[point.content_hash for point in series],
+    )
+    if calculated_snapshot_hash != snapshot.content_hash:
+        raise BundleIntegrityError(
+            f"snapshot payload hash verification failed for {item.dimension}"
+        )
+    safe_degradation = (
+        context.degraded
+        and snapshot.status == SnapshotStatus.DATA_GAP.value
+        and is_safe_degradation_manifest(snapshot.query_manifest_json)
+    )
+    return _StoredSlot(
+        snapshot,
+        series,
+        evidence,
+        payload,
+        manifest,
+        not context.uses_uzi_gate and not safe_degradation,
+    )
+
+
+def _verify_slot_status(
+    context: _BundleRead,
+    contract: DimensionContract,
+    item: MarketDataBundleItem,
+    slot: _StoredSlot,
+) -> None:
+    snapshot = slot.snapshot
+    if slot.strict:
+        contract_errors = validate_persisted_snapshot_contract(
+            snapshot,
+            contract=contract,
+            expected_contract_version=context.registry.contract_version,
+        )
+        if contract_errors:
+            raise BundleIntegrityError(
+                f"snapshot {snapshot.id} failed contract validation: "
+                + "; ".join(contract_errors)
+            )
+    if snapshot.status != item.snapshot_status or (
+        slot.strict
+        and snapshot.status
+        not in {
+            SnapshotStatus.AVAILABLE.value,
+            SnapshotStatus.VERIFIED_EMPTY.value,
+        }
+    ):
+        raise BundleIntegrityError(
+            f"snapshot status drift detected for {item.dimension}"
+        )
+    if slot.strict and (
+        snapshot.evidence_grade != item.evidence_grade
+        or snapshot.evidence_grade
+        not in {
+            EvidenceGrade.A.value,
+            EvidenceGrade.B.value,
+        }
+    ):
+        raise BundleIntegrityError(
+            f"snapshot evidence grade is invalid for {item.dimension}"
+        )
+    if snapshot.revoked_at is not None:
+        raise BundleIntegrityError(f"snapshot {snapshot.id} was revoked")
+
+
+def _verify_fund_slot(slot: _StoredSlot, registry: DimensionRegistry) -> None:
+    from research_system.market_data.fund_holdings_contracts import (
+        FUND_HOLDINGS_CONTRACT_VERSION,
+        FundHoldingsSemanticError,
+        validate_persisted_fund_top_holdings,
+    )
+
+    if registry.contract_version == FUND_HOLDINGS_CONTRACT_VERSION:
+        try:
+            validate_persisted_fund_top_holdings(slot.snapshot, evidence=slot.evidence)
+        except FundHoldingsSemanticError as exc:
+            raise BundleIntegrityError(
+                f"snapshot {slot.snapshot.id} failed fund holdings semantic validation: "
+                + "; ".join(exc.errors)
+            ) from exc
+
+
+def _parse_text_bindings(slot: _StoredSlot) -> dict[str, dict[str, object]]:
+    archive = slot.manifest.get("research_archive", {})
+    text_bindings = archive.get("text_extractions", [])
+    if not isinstance(text_bindings, list) or any(
+        not isinstance(binding, dict)
+        or not isinstance(binding.get("evidence_key"), str)
+        or not isinstance(binding.get("binding"), dict)
+        for binding in text_bindings
+    ):
+        raise BundleIntegrityError("research text binding set is invalid")
+    expected_text = {
+        binding["evidence_key"]: binding["binding"] for binding in text_bindings
+    }
+    if len(expected_text) != len(text_bindings) or not set(expected_text).issubset(
+        {proof.evidence_key for proof in slot.evidence}
+    ):
+        raise BundleIntegrityError(
+            "research text binding evidence is missing or duplicated"
+        )
+    return expected_text
+
+
+def _parse_document_reference(
+    ref: dict[str, object],
+    proof: MarketDataEvidence,
+    version: str,
+    expected_text: Mapping[str, dict[str, object]],
+) -> None:
+    from research_system.market_data.research_archive import (
+        research_publication_projection,
+    )
+
+    ref.update(research_publication_projection(proof))
+    if version not in _DOCUMENT_VERSIONS:
+        return
+    # Reports use the frozen excerpt, without dereferencing the source URL.
+    metadata = proof.metadata_json or {}
+    ref.update(
+        {
+            "title": proof.title,
+            "content": proof.inline_content,
+            "content_ref": proof.content_ref,
+            "observed_at": as_aware_utc(proof.observed_at).isoformat(),
+            "evidence_mode": metadata.get("evidence_mode"),
+            "proof_basis": metadata.get("proof_basis"),
+            "source_kind": "research_document",
+        }
+    )
+    if proof.evidence_key in expected_text:
+        from research_system.market_data.research_archive_text import (
+            ResearchTextError,
+            verified_text_projection,
+        )
+
+        try:
+            ref.update(
+                verified_text_projection(proof, expected_text[proof.evidence_key])
+            )
+        except ResearchTextError as exc:
+            raise BundleIntegrityError(exc.code) from None
+
+
+def _source_references(slot: _StoredSlot, version: str) -> list[dict[str, object]]:
+    expected_text = _parse_text_bindings(slot)
+    refs: list[dict[str, object]] = []
+    for proof in slot.evidence:
+        if slot.strict and proof.grade not in {
+            EvidenceGrade.A.value,
+            EvidenceGrade.B.value,
+        }:
+            raise BundleIntegrityError(
+                f"snapshot {slot.snapshot.id} now has grade C evidence"
+            )
+        if (
+            slot.strict
+            and proof.grade == EvidenceGrade.B.value
+            and not proof.immutable_proof
+        ):
+            raise BundleIntegrityError(
+                f"grade B evidence for {slot.snapshot.id} has no immutable proof"
+            )
+        ref: dict[str, object] = {
+            "type": "market_data_evidence",
+            "id": proof.id,
+            "provider": proof.provider,
+            "url": proof.source_url,
+            "content_hash": proof.content_hash,
+            "grade": proof.grade,
+            "published_at": as_aware_utc(proof.published_at).isoformat(),
+        }
+        if proof.source_kind == "research_document":
+            _parse_document_reference(ref, proof, version, expected_text)
+        refs.append(ref)
+    return refs
+
+
+def _parse_native_facts(
+    context: _BundleRead,
+    contract: DimensionContract,
+    slot: _StoredSlot,
+) -> tuple[dict[str, object], str]:
+    snapshot = slot.snapshot
+    projection_version = context.projection_version
+    raw = native_payload(snapshot, version=projection_version)
+    quality = native_quality(snapshot)
+    native_result = project_native_result(snapshot, version=projection_version)
+    audit_payload: dict[str, object] = {
+        "evidence_grade": snapshot.evidence_grade,
+        "validation": dict(snapshot.validation_json or {}),
+        "normalized_payload_hash": snapshot.content_hash,
+    }
+    if contract.dimension == "0_basic":
+        audit_payload["normalized_payload"] = {
+            key: value
+            for key, value in slot.payload.items()
+            if key not in {"_uzi_top_level_fields", "_uzi_raw_result"}
+        }
+    facts: dict[str, object] = {
+        **raw,
+        "availability": quality,
+        "_uzi_raw_result": native_result,
+        "_market_data_audit": audit_payload,
+    }
+    facts.update(
+        native_transport_facts(
+            snapshot,
+            evidence=slot.evidence,
+            cutoff_at=as_aware_utc(context.bundle.cutoff_at),
+            projection_version=projection_version,
+        )
+    )
+    return facts, quality
+
+
+def _project_slot(
+    context: _BundleRead,
+    contract: DimensionContract,
+    slot: _StoredSlot,
+    refs: list[dict[str, object]],
+) -> _ProjectedSnapshot:
+    snapshot = slot.snapshot
+    observe_snapshot(
+        snapshot,
+        registry=context.registry,
+        evidence=slot.evidence,
+        series=slot.series,
+        usage="bundle_materialized",
+    )
+    if context.uses_uzi_gate:
+        facts, quality = _parse_native_facts(context, contract, slot)
+    else:
+        facts, quality = slot.payload, snapshot.status
+    if slot.series:
+        facts["_series_points"] = [
+            {
+                "series_key": point.series_key,
+                "point_at": as_aware_utc(point.point_at).isoformat(),
+                "effective_at": as_aware_utc(point.effective_at).isoformat(),
+                "published_at": as_aware_utc(point.published_at).isoformat(),
+                "value": point.value_json,
+                "content_hash": point.content_hash,
+            }
+            for point in slot.series
+        ]
+    return {
+        "snapshot_type": contract.snapshot_type,
+        "dimension": contract.dimension,
+        "dimension_id": contract.dimension,
+        "snapshot_id": snapshot.id,
+        "symbol": snapshot.symbol,
+        "query": snapshot.symbol,
+        "snapshot_date": context.bundle.as_of_date.isoformat(),
+        "facts": facts,
+        "availability_status": snapshot.status,
+        "quality_status": quality,
+        "evidence_grade": snapshot.evidence_grade,
+        "content_hash": snapshot.content_hash,
+        "contract_version": snapshot.contract_version,
+        "effective_at": as_aware_utc(snapshot.effective_at).isoformat(),
+        "published_at": as_aware_utc(snapshot.published_at).isoformat(),
+        "observed_at": as_aware_utc(snapshot.observed_at).isoformat(),
+        "field_sources": snapshot.field_sources_json,
+        "query_manifest": snapshot.query_manifest_json,
+        "source_refs": refs,
+        "source": {
+            "skill": "market_data_bundle",
+            "vendor": refs[0]["provider"] if refs else "database",
+            "from_cache": False,
+            "source_id": snapshot.id,
+            "dim": contract.dimension,
+        },
+    }
+
+
+def _select_owned_bonus_fields(snapshots: Sequence[_ProjectedSnapshot]) -> None:
+    from research_system.runtime.domain_packs.finance import finance
+
+    bonus_inputs = finance.bonus_inputs
+    BONUS_OWNERS = bonus_inputs.BONUS_OWNERS
+    read_owner_observation = bonus_inputs.read_owner_observation
+
+    for bonus_key, owner_kind in BONUS_OWNERS.items():
+        has_owner_obs = any(
+            read_owner_observation(row, bonus_key) is not None
+            for row in snapshots
+            if row["snapshot_type"] == owner_kind
+        )
+        if not has_owner_obs:
+            continue
+        for row in snapshots:
+            if row["snapshot_type"] == owner_kind:
+                continue
+            facts = row["facts"]
+            spill = facts.get("_uzi_top_level_fields")
+            if isinstance(spill, dict) and bonus_key in spill:
+                trimmed = {k: v for k, v in spill.items() if k != bonus_key}
+                if trimmed:
+                    facts["_uzi_top_level_fields"] = trimmed
+                else:
+                    facts.pop("_uzi_top_level_fields", None)
+
+
+def _verify_manifest(
+    bundle: MarketDataBundle, items: list[MarketDataBundleItem]
+) -> None:
+    manifest_rows = [
+        {
+            "dimension": item.dimension,
+            "ordinal": item.ordinal,
+            "snapshot_id": item.snapshot_id,
+            "content_hash": item.snapshot_content_hash,
+            "status": item.snapshot_status,
+            "evidence_grade": item.evidence_grade,
+        }
+        for item in items
+    ]
+    calculated_hash = bundle_manifest_hash(
+        symbol=bundle.symbol,
+        market=bundle.market,
+        as_of_date=bundle.as_of_date,
+        cutoff_at=as_aware_utc(bundle.cutoff_at),
+        contract_version=bundle.contract_version,
+        items=manifest_rows,
+    )
+    if calculated_hash != bundle.manifest_hash:
+        raise BundleIntegrityError("bundle manifest hash verification failed")
+
+
 class BundleMaterializer:
     def __init__(
         self,
@@ -512,9 +988,46 @@ class BundleMaterializer:
         self.registry = registry
 
     def materialize(
-        self, bundle_id: str, *, projection_version: str = PROJECTION_VERSION,
+        self,
+        bundle_id: str,
+        *,
+        projection_version: str = PROJECTION_VERSION,
         evidence_bindings: list[dict[str, Any]] | None = None,
     ) -> MaterializedBundle:
+        context, items = self._parse_bundle(bundle_id, projection_version)
+        bundle = context.bundle
+        snapshots: list[_ProjectedSnapshot] = []
+        sources: dict[str, dict[str, object]] = {}
+        resolved: dict[str, MarketDataSnapshot] = {}
+        for contract, item in zip(context.registry, items, strict=True):
+            slot = self._read_slot(context, contract, item, evidence_bindings)
+            resolved[contract.dimension] = slot.snapshot
+            refs = _source_references(slot, projection_version)
+            for proof, ref in zip(slot.evidence, refs, strict=True):
+                sources.setdefault(proof.id, ref)
+            snapshots.append(_project_slot(context, contract, slot, refs))
+
+        _verify_manifest(bundle, items)
+        require_company_profile_dependencies(resolved)
+        if context.uses_uzi_gate and projection_version in _BONUS_VERSIONS:
+            _select_owned_bonus_fields(snapshots)
+        return MaterializedBundle.model_validate(
+            {
+                "bundle_id": bundle.id,
+                "symbol": bundle.symbol,
+                "market": bundle.market,
+                "as_of_date": bundle.as_of_date,
+                "cutoff_at": as_aware_utc(bundle.cutoff_at),
+                "contract_version": bundle.contract_version,
+                "manifest_hash": bundle.manifest_hash,
+                "snapshots": snapshots,
+                "source_refs": list(sources.values()),
+            }
+        )
+
+    def _parse_bundle(
+        self, bundle_id: str, version: str
+    ) -> tuple[_BundleRead, list[MarketDataBundleItem]]:
         bundle = self.repository.require_bundle(bundle_id)
         if (
             bundle.status != BundleStatus.PUBLISHED.value
@@ -536,387 +1049,83 @@ class BundleMaterializer:
                 )
             # Read frozen bundles with the rules that were current when they
             # were created. A new native-only registry must not rewrite them.
-            materialization_registry = registry_for_contract_version(bundle.contract_version)
+            materialization_registry = registry_for_contract_version(
+                bundle.contract_version
+            )
         items = self.repository.list_bundle_items(bundle.id)
         if len(items) != len(materialization_registry):
             raise BundleIntegrityError(
                 f"bundle has {len(items)} items; expected {len(materialization_registry)}"
             )
 
-        manifest_rows: list[dict[str, Any]] = []
-        snapshots: list[dict[str, Any]] = []
-        all_source_refs: list[dict[str, Any]] = []
-        seen_evidence: set[str] = set()
-        bundle_coverage = dict(bundle.coverage_json or {})
-        uses_uzi_gate = is_supported_uzi_contract_version(
-            bundle.contract_version
+        coverage = dict(bundle.coverage_json or {})
+        degraded = (
+            coverage.get("report_generatable") is True
+            and coverage.get("quality") == "degraded"
         )
-        degraded_bundle = bool(
-            bundle_coverage.get("report_generatable") is True
-            and bundle_coverage.get("quality") == "degraded"
+        return _BundleRead(
+            bundle,
+            materialization_registry,
+            version,
+            is_supported_uzi_contract_version(bundle.contract_version),
+            degraded,
+        ), items
+
+    def _read_slot(
+        self,
+        context: _BundleRead,
+        contract: DimensionContract,
+        item: MarketDataBundleItem,
+        bindings: Sequence[Mapping[str, Any]] | None,
+    ) -> _StoredSlot:
+        bundle = context.bundle
+        if item.ordinal != contract.ordinal or item.dimension != contract.dimension:
+            raise BundleIntegrityError(
+                "bundle item order does not match the 22-slot contract"
+            )
+        snapshot = self.repository.require_snapshot(item.snapshot_id)
+        _verify_snapshot_identity(bundle, item, snapshot)
+        series = self.repository.list_snapshot_series_points(snapshot.id)
+        try:
+            evidence = (
+                self.repository.list_snapshot_evidence(snapshot.id)
+                if bindings is None
+                else load_bound_evidence(self.repository, snapshot.id, bindings)
+            )
+        except ValueError as exc:
+            raise BundleIntegrityError(str(exc)) from exc
+        pit_errors = snapshot_pit_visibility_errors(
+            self.repository,
+            snapshot,
+            as_aware_utc(bundle.cutoff_at),
+            evidence=evidence,
+            series_points=series,
         )
-        resolved_snapshots: dict[str, Any] = {}
-        for contract, item in zip(materialization_registry, items, strict=True):
-            if item.ordinal != contract.ordinal or item.dimension != contract.dimension:
-                raise BundleIntegrityError(
-                    "bundle item order does not match the 22-slot contract"
-                )
-            snapshot = self.repository.require_snapshot(item.snapshot_id)
-            if snapshot.symbol != bundle.symbol:
-                raise BundleIntegrityError(
-                    f"bundle item {item.dimension} points at another symbol"
-                )
-            if snapshot.market != bundle.market:
-                raise BundleIntegrityError(
-                    f"bundle item {item.dimension} points at another market"
-                )
-            if snapshot.as_of_date != bundle.as_of_date:
-                raise BundleIntegrityError(
-                    f"bundle item {item.dimension} points at another as-of date"
-                )
-            if snapshot.exchange_timezone != bundle.exchange_timezone:
-                raise BundleIntegrityError(
-                    f"bundle item {item.dimension} uses another exchange timezone"
-                )
-            if snapshot.dimension != item.dimension:
-                raise BundleIntegrityError(
-                    f"bundle item {item.dimension} points at another dimension"
-                )
-            if snapshot.contract_version != bundle.contract_version:
-                raise BundleIntegrityError(
-                    f"snapshot {snapshot.id} has a different contract version"
-                )
-            if snapshot.content_hash != item.snapshot_content_hash:
-                raise BundleIntegrityError(
-                    f"snapshot hash drift detected for {item.dimension}"
-                )
-            series = self.repository.list_snapshot_series_points(snapshot.id)
-            try:
-                evidence = (
-                    self.repository.list_snapshot_evidence(snapshot.id)
-                    if evidence_bindings is None
-                    else load_bound_evidence(self.repository, snapshot.id, evidence_bindings)
-                )
-            except ValueError as exc:
-                raise BundleIntegrityError(str(exc)) from exc
-            pit_errors = snapshot_pit_visibility_errors(
-                self.repository,
-                snapshot,
-                as_aware_utc(bundle.cutoff_at),
-                evidence=evidence,
-                series_points=series,
+        if pit_errors:
+            raise BundleIntegrityError(
+                f"snapshot {snapshot.id} crosses the PIT cutoff: "
+                + "; ".join(pit_errors)
             )
-            if pit_errors:
-                raise BundleIntegrityError(
-                    f"snapshot {snapshot.id} crosses the PIT cutoff: "
-                    + "; ".join(pit_errors)
-                )
-            calculated_snapshot_hash = snapshot_content_hash(
-                symbol=snapshot.symbol,
-                market=snapshot.market,
-                exchange_timezone=snapshot.exchange_timezone,
-                dimension=snapshot.dimension,
-                contract_version=snapshot.contract_version,
-                as_of_date=snapshot.as_of_date,
-                status=snapshot.status,
-                evidence_grade=snapshot.evidence_grade,
-                payload=dict(snapshot.payload_json or {}),
-                effective_at=as_aware_utc(snapshot.effective_at),
-                published_at=as_aware_utc(snapshot.published_at),
-                source_version=snapshot.source_version,
-                source_priority=snapshot.source_priority,
-                query_manifest=dict(snapshot.query_manifest_json or {}),
-                field_sources=dict(snapshot.field_sources_json or {}),
-                series_hashes=[point.content_hash for point in series],
-            )
-            if calculated_snapshot_hash != snapshot.content_hash:
-                raise BundleIntegrityError(
-                    f"snapshot payload hash verification failed for {item.dimension}"
-                )
-            resolved_snapshots[contract.dimension] = snapshot
-            safe_degradation = bool(
-                degraded_bundle
-                and snapshot.status == SnapshotStatus.DATA_GAP.value
-                and is_safe_degradation_manifest(snapshot.query_manifest_json)
-            )
-            if not uses_uzi_gate and not safe_degradation:
-                contract_errors = validate_persisted_snapshot_contract(
-                    snapshot,
-                    contract=contract,
-                    expected_contract_version=materialization_registry.contract_version,
-                )
-                if contract_errors:
-                    raise BundleIntegrityError(
-                        f"snapshot {snapshot.id} failed contract validation: "
-                        + "; ".join(contract_errors)
-                    )
-            if snapshot.status != item.snapshot_status or (
-                not uses_uzi_gate
-                and not safe_degradation
-                and snapshot.status not in {
-                    SnapshotStatus.AVAILABLE.value,
-                    SnapshotStatus.VERIFIED_EMPTY.value,
-                }
-            ):
-                raise BundleIntegrityError(
-                    f"snapshot status drift detected for {item.dimension}"
-                )
-            if not uses_uzi_gate and not safe_degradation and (
-                snapshot.evidence_grade != item.evidence_grade
-                or snapshot.evidence_grade
-                not in {
-                    EvidenceGrade.A.value,
-                    EvidenceGrade.B.value,
-                }
-            ):
-                raise BundleIntegrityError(
-                    f"snapshot evidence grade is invalid for {item.dimension}"
-                )
-            if snapshot.revoked_at is not None:
-                raise BundleIntegrityError(f"snapshot {snapshot.id} was revoked")
-            conflicts = self.repository.list_open_conflicts(
-                symbol=bundle.symbol,
-                market=bundle.market,
-                dimension=item.dimension,
-                as_of_date=bundle.as_of_date,
-                snapshot_id=snapshot.id,
-            )
-            if conflicts and not uses_uzi_gate:
-                raise BundleIntegrityError(
-                    f"snapshot {snapshot.id} has an unresolved conflict"
-                )
-
-            if (
-                not uses_uzi_gate
-                and not safe_degradation
-                and len(evidence) < contract.min_evidence_count
-            ):
-                raise BundleIntegrityError(
-                    f"snapshot {snapshot.id} lacks required evidence"
-                )
-            try:
-                from research_system.market_data.fund_holdings_contracts import (
-                    FUND_HOLDINGS_CONTRACT_VERSION,
-                    FundHoldingsSemanticError,
-                    validate_persisted_fund_top_holdings,
-                )
-
-                if (
-                    materialization_registry.contract_version
-                    == FUND_HOLDINGS_CONTRACT_VERSION
-                ):
-                    validate_persisted_fund_top_holdings(snapshot, evidence=evidence)
-            except FundHoldingsSemanticError as exc:
-                raise BundleIntegrityError(
-                    f"snapshot {snapshot.id} failed fund holdings semantic validation: "
-                    + "; ".join(exc.errors)
-                ) from exc
-            refs: list[dict[str, Any]] = []
-            text_bindings = (snapshot.query_manifest_json or {}).get("research_archive", {}).get("text_extractions", [])
-            if not isinstance(text_bindings, list) or any(
-                not isinstance(binding, dict) or not isinstance(binding.get("evidence_key"), str)
-                or not isinstance(binding.get("binding"), dict) for binding in text_bindings
-            ):
-                raise BundleIntegrityError("research text binding set is invalid")
-            expected_text = {binding["evidence_key"]: binding["binding"] for binding in text_bindings}
-            if len(expected_text) != len(text_bindings) or not set(expected_text).issubset({proof.evidence_key for proof in evidence}):
-                raise BundleIntegrityError("research text binding evidence is missing or duplicated")
-            for proof in evidence:
-                if (
-                    not uses_uzi_gate
-                    and not safe_degradation
-                    and proof.grade not in {EvidenceGrade.A.value, EvidenceGrade.B.value}
-                ):
-                    raise BundleIntegrityError(
-                        f"snapshot {snapshot.id} now has grade C evidence"
-                    )
-                if not uses_uzi_gate and not safe_degradation and proof.grade == EvidenceGrade.B.value and not proof.immutable_proof:
-                    raise BundleIntegrityError(
-                        f"grade B evidence for {snapshot.id} has no immutable proof"
-                    )
-                ref = {
-                    "type": "market_data_evidence",
-                    "id": proof.id,
-                    "provider": proof.provider,
-                    "url": proof.source_url,
-                    "content_hash": proof.content_hash,
-                    "grade": proof.grade,
-                    "published_at": as_aware_utc(proof.published_at).isoformat(),
-                }
-                if proof.source_kind == "research_document":
-                    from research_system.market_data.research_archive import (
-                        research_publication_projection,
-                    )
-
-                    ref.update(research_publication_projection(proof))
-                if projection_version in {V2_PROJECTION_VERSION, V3_PROJECTION_VERSION, V4_PROJECTION_VERSION, V5_PROJECTION_VERSION, V6_PROJECTION_VERSION, V7_PROJECTION_VERSION, PROJECTION_VERSION} and proof.source_kind == "research_document":
-                    # The report receives the frozen excerpt, never an external
-                    # URL to dereference during analysis. Raw bytes stay in the
-                    # content-addressed archive for verification and re-extraction.
-                    ref.update({
-                        "title": proof.title,
-                        "content": proof.inline_content,
-                        "content_ref": proof.content_ref,
-                        "observed_at": as_aware_utc(proof.observed_at).isoformat(),
-                        "evidence_mode": (proof.metadata_json or {}).get("evidence_mode"),
-                        "proof_basis": (proof.metadata_json or {}).get("proof_basis"),
-                        "source_kind": "research_document",
-                    })
-                    if proof.evidence_key in expected_text:
-                        from research_system.market_data.research_archive_text import (
-                            ResearchTextError,
-                            verified_text_projection,
-                        )
-
-                        try:
-                            ref.update(verified_text_projection(proof, expected_text[proof.evidence_key]))
-                        except ResearchTextError as exc:
-                            raise BundleIntegrityError(exc.code) from None
-                refs.append(ref)
-                if proof.id not in seen_evidence:
-                    seen_evidence.add(proof.id)
-                    all_source_refs.append(ref)
-
-            observe_snapshot(snapshot, registry=materialization_registry, evidence=evidence,
-                             series=series, usage="bundle_materialized")
-            stored_payload = dict(snapshot.payload_json or {})
-            if uses_uzi_gate:
-                raw = native_payload(snapshot, version=projection_version)
-                quality = native_quality(snapshot)
-                native_result = project_native_result(snapshot, version=projection_version)
-                audit_payload: dict[str, Any] = {
-                    "evidence_grade": snapshot.evidence_grade,
-                    "validation": dict(snapshot.validation_json or {}),
-                    "normalized_payload_hash": snapshot.content_hash,
-                }
-                if contract.dimension == "0_basic":
-                    audit_payload["normalized_payload"] = {
-                        key: value
-                        for key, value in stored_payload.items()
-                        if key not in {"_uzi_top_level_fields", "_uzi_raw_result"}
-                    }
-                facts = {
-                    **raw,
-                    "availability": quality,
-                    "_uzi_raw_result": native_result,
-                    "_market_data_audit": audit_payload,
-                }
-                facts.update(native_transport_facts(
-                    snapshot, evidence=evidence, cutoff_at=as_aware_utc(bundle.cutoff_at),
-                    projection_version=projection_version,
-                ))
-            else:
-                facts = stored_payload
-            if series:
-                facts["_series_points"] = [
-                    {
-                        "series_key": point.series_key,
-                        "point_at": as_aware_utc(point.point_at).isoformat(),
-                        "effective_at": as_aware_utc(point.effective_at).isoformat(),
-                        "published_at": as_aware_utc(point.published_at).isoformat(),
-                        "value": point.value_json,
-                        "content_hash": point.content_hash,
-                    }
-                    for point in series
-                ]
-            snapshots.append(
-                {
-                    "snapshot_type": contract.snapshot_type,
-                    "dimension": contract.dimension,
-                    "dimension_id": contract.dimension,
-                    "snapshot_id": snapshot.id,
-                    "symbol": snapshot.symbol,
-                    "query": snapshot.symbol,
-                    "snapshot_date": bundle.as_of_date.isoformat(),
-                    "facts": facts,
-                    "availability_status": snapshot.status,
-                    "quality_status": (
-                        native_quality(snapshot) if uses_uzi_gate else snapshot.status
-                    ),
-                    "evidence_grade": snapshot.evidence_grade,
-                    "content_hash": snapshot.content_hash,
-                    "contract_version": snapshot.contract_version,
-                    "effective_at": as_aware_utc(snapshot.effective_at).isoformat(),
-                    "published_at": as_aware_utc(snapshot.published_at).isoformat(),
-                    "observed_at": as_aware_utc(snapshot.observed_at).isoformat(),
-                    "field_sources": snapshot.field_sources_json,
-                    "query_manifest": snapshot.query_manifest_json,
-                    "source_refs": refs,
-                    "source": {
-                        "skill": "market_data_bundle",
-                        "vendor": refs[0]["provider"] if refs else "database",
-                        "from_cache": False,
-                        "source_id": snapshot.id,
-                        "dim": contract.dimension,
-                    },
-                }
-            )
-            manifest_rows.append(
-                {
-                    "dimension": item.dimension,
-                    "ordinal": item.ordinal,
-                    "snapshot_id": item.snapshot_id,
-                    "content_hash": item.snapshot_content_hash,
-                    "status": item.snapshot_status,
-                    "evidence_grade": item.evidence_grade,
-                }
-            )
-
-        calculated_hash = bundle_manifest_hash(
+        slot = _parse_stored_slot(context, item, snapshot, evidence, series)
+        _verify_slot_status(context, contract, item, slot)
+        conflicts = self.repository.list_open_conflicts(
             symbol=bundle.symbol,
             market=bundle.market,
+            dimension=item.dimension,
             as_of_date=bundle.as_of_date,
-            cutoff_at=as_aware_utc(bundle.cutoff_at),
-            contract_version=bundle.contract_version,
-            items=manifest_rows,
+            snapshot_id=snapshot.id,
         )
-        if calculated_hash != bundle.manifest_hash:
-            raise BundleIntegrityError("bundle manifest hash verification failed")
-        require_company_profile_dependencies(resolved_snapshots)
-        if uses_uzi_gate and projection_version in {
-            V5_PROJECTION_VERSION,
-            V6_PROJECTION_VERSION,
-            V7_PROJECTION_VERSION,
-            PROJECTION_VERSION,
-        }:
-            from research_system.runtime.domain_packs.finance import finance
+        if conflicts and not context.uses_uzi_gate:
+            raise BundleIntegrityError(
+                f"snapshot {snapshot.id} has an unresolved conflict"
+            )
 
-            bonus_inputs = finance.bonus_inputs
-            BONUS_OWNERS = bonus_inputs.BONUS_OWNERS
-            read_owner_observation = bonus_inputs.read_owner_observation
-
-            for bonus_key, owner_kind in BONUS_OWNERS.items():
-                has_owner_obs = any(
-                    read_owner_observation(row, bonus_key) is not None
-                    for row in snapshots
-                    if row.get("snapshot_type") == owner_kind
-                )
-                if not has_owner_obs:
-                    continue
-                for row in snapshots:
-                    if row.get("snapshot_type") == owner_kind:
-                        continue
-                    facts = row.get("facts")
-                    if not isinstance(facts, dict):
-                        continue
-                    spill = facts.get("_uzi_top_level_fields")
-                    if isinstance(spill, dict) and bonus_key in spill:
-                        trimmed = {k: v for k, v in spill.items() if k != bonus_key}
-                        if trimmed:
-                            facts["_uzi_top_level_fields"] = trimmed
-                        else:
-                            facts.pop("_uzi_top_level_fields", None)
-        return MaterializedBundle(
-            bundle_id=bundle.id,
-            symbol=bundle.symbol,
-            market=bundle.market,
-            as_of_date=bundle.as_of_date,
-            cutoff_at=as_aware_utc(bundle.cutoff_at),
-            contract_version=bundle.contract_version,
-            manifest_hash=bundle.manifest_hash,
-            snapshots=snapshots,
-            source_refs=all_source_refs,
-        )
+        if slot.strict and len(evidence) < contract.min_evidence_count:
+            raise BundleIntegrityError(
+                f"snapshot {snapshot.id} lacks required evidence"
+            )
+        _verify_fund_slot(slot, context.registry)
+        return slot
 
 
 __all__ = [
