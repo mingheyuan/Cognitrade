@@ -351,6 +351,12 @@ class BonusInputs(Protocol):
     ) -> dict[str, BonusSelection]: ...
 
 
+class FeatureBuilder(Protocol):
+    def __call__(
+        self, snapshot_rows: list[dict[str, object]], symbol: str,
+    ) -> dict[str, object]: ...
+
+
 class NativeMethods(Protocol):
     def build_uzi_raw(
         self, snapshot_rows: list[dict[str, object]], symbol: str,
@@ -462,6 +468,9 @@ class FinanceProvider(Protocol):
 
     @property
     def analysis(self) -> UziAnalysisProvider: ...
+
+    @property
+    def build_features(self) -> FeatureBuilder: ...
 
     @property
     def native_methods(self) -> NativeMethods: ...

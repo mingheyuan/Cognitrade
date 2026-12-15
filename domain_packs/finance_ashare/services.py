@@ -10,6 +10,7 @@ from research_system.runtime.domain_packs.providers import (
     CapitalFlowFactory,
     DimensionSkills,
     DraftRecovery,
+    FeatureBuilder,
     FinanceProvider,
     FundMaster,
     FundSnapshots,
@@ -103,6 +104,12 @@ class AShareServices(FinanceProvider):
         from .subagents import uzi_392_analysis
 
         return uzi_392_analysis
+
+    @property
+    def build_features(self) -> FeatureBuilder:
+        from .subagents.uzi_methodology import build_features
+
+        return build_features
 
     @property
     def native_methods(self) -> NativeMethods:

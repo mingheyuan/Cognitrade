@@ -189,7 +189,9 @@ _BROWSER_SOURCES_BY_DIM: dict[str, tuple[str, ...]] = {
 
 
 def assess_integrity(snapshots: list[dict[str, Any]], symbols: Iterable[str]) -> dict[str, Any]:
-    from domain_packs.finance_ashare.subagents.uzi_methodology import build_features
+    from research_system.runtime.domain_packs.finance import finance
+
+    build_features = finance.build_features
 
     reports = []
     for symbol in dict.fromkeys(str(item).strip() for item in symbols if str(item).strip()):
@@ -545,13 +547,12 @@ def _exact_integrity(
     snapshots: list[dict[str, Any]],
     symbols: list[str],
 ) -> dict[str, Any]:
-    from domain_packs.finance_ashare.subagents.uzi_392_native_methods import (
-        build_uzi_raw,
-    )
     from domain_packs.finance_ashare.vendor.uzi_3_9_2.runtime import (
         Uzi392FetcherRuntime,
     )
+    from research_system.runtime.domain_packs.finance import finance
 
+    build_uzi_raw = finance.native_methods.build_uzi_raw
     Uzi392FetcherRuntime(workspace_root=Path(__file__).resolve().parents[3] / "workspace")
     module = importlib.import_module("lib.data_integrity")
     reports = []
