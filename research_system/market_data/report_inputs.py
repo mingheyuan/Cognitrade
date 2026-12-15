@@ -12,16 +12,20 @@ invalid Bundle is a hard preflight failure.
 """
 
 import re
-from copy import deepcopy
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from copy import deepcopy
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from threading import RLock
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 from zoneinfo import ZoneInfo
 
 from research_system.common.symbols import SIX_DIGIT_CODE
 from research_system.common.timeutil import as_aware_utc, parse_report_date
-from research_system.market_data.commodity_pit import commodity_empty_query_errors, commodity_fact_date_errors
+from research_system.market_data.commodity_pit import (
+    commodity_empty_query_errors,
+    commodity_fact_date_errors,
+)
 from research_system.market_data.evidence_bindings import freeze_evidence_bindings
 from research_system.market_data.fund_report_dependencies import (
     dependency_hash_row,
@@ -46,6 +50,13 @@ from research_system.market_data.report_manifests import (
 )
 from research_system.market_data.research_readiness import report_input_readiness
 from research_system.schemas.protocol import RequestEnvelope
+
+if TYPE_CHECKING:
+    from research_system.market_data.bundles import BundleMaterializer
+    from research_system.market_data.models import MarketDataBundle, ReportDataManifest
+    from research_system.market_data.report_manifest_store import ManifestIdentity
+    from research_system.market_data.repository import MarketDataRepository
+
 
 FORMAL_REPORT_INTENTS = frozenset(
     {
@@ -494,41 +505,13 @@ class DatabaseReportInputGateway:
         _base_manifest: Mapping[str, Any] | None = None,
         _refresh_symbols: set[str] | None = None,
     ) -> Mapping[str, Any]:
-        # Delayed imports keep the report boundary independently unit-testable
-        # and avoid a persistence import cycle during shared metadata bootstrap.
         from research_system.market_data.bundles import BundleMaterializer
-        from research_system.market_data.contracts import (
-            CONTRACT_VERSION,
-            LEGACY_UZI_CONTRACT_VERSIONS,
-            canonical_hash,
-        )
-        from research_system.market_data.models import (
-            ReportDataManifest,
-            ReportDataManifestDependency,
-            ReportDataManifestItem,
-        )
-        from research_system.market_data.report_manifest_store import (
-            materialize_quant_auxiliary,
-        )
         from research_system.market_data.repository import MarketDataRepository
+        from research_system.strategies.runtime_pins import deployed_workflow_pins
 
         owner_tenant = str(tenant_id or "local")
         owner_user = str(user_id or "local_development")
-        from research_system.strategies.runtime_pins import deployed_workflow_pins
-
-        actual_runtime = deployed_workflow_pins(self.runtime_settings)
-        supplied_pins = dict(workflow_pins)
-        # Keep explicit identities visible rather than silently relabelling
-        # them. The deployed identities are pinned separately when they differ.
-        mismatches = sorted(key for key, value in actual_runtime.items()
-            if key in supplied_pins and supplied_pins[key] != value)
-        workflow_pins = pin_native_workflow({**actual_runtime, **supplied_pins})
-        # This new nested input contract applies only to newly created
-        # manifests; persisted legacy pins and hashes are never rewritten.
-        workflow_pins["native_quant_auxiliary_version"] = QUANT_AUXILIARY_VERSION
-        workflow_pins["runtime_actual"] = actual_runtime
-        if mismatches:
-            workflow_pins["runtime_pin_mismatches"] = mismatches
+        pinned = pin_report_runtime(deployed_workflow_pins(self.runtime_settings), workflow_pins)
         normalized_symbols = unique_report_symbols(symbols)
         current_time = as_aware_utc(self.clock())
         requested_evaluation_at = _optional_context_datetime(
@@ -542,269 +525,307 @@ class DatabaseReportInputGateway:
             )
         with self.database.session() as session:
             repository = MarketDataRepository(session)
-            materializer = BundleMaterializer(repository)
-            frozen_items: list[dict[str, Any]] = []
-            evaluation_times: list[datetime] = []
-            for ordinal, symbol in enumerate(normalized_symbols):
-                if _base_manifest is not None and report_symbol_key(symbol) not in (_refresh_symbols or set()):
-                    preserved = deepcopy(next(row for row in _base_manifest["items"]
-                                              if report_symbol_key(row["symbol"]) == report_symbol_key(symbol)))
-                    preserved["ordinal"] = ordinal
-                    frozen_items.append(preserved)
-                    evaluation_times.append(as_aware_utc(datetime.fromisoformat(preserved["bundle"]["cutoff_at"])))
-                    continue
-                market = _market_for_symbol(
-                    symbol,
-                    context=context,
-                    default_market=self.default_market,
+            writer = ManifestWriter(
+                repository,
+                BundleMaterializer(repository),
+                self.default_market,
+                as_of_date,
+                current_time,
+                requested_evaluation_at,
+                pinned,
+                context,
+            )
+            return writer.freeze(
+                normalized_symbols, owner_tenant, owner_user, _base_manifest, _refresh_symbols
+            )
+
+
+def pin_report_runtime(actual_runtime: Mapping[str, Any], workflow_pins: Mapping[str, Any]) -> Mapping[str, Any]:
+    supplied_pins = dict(workflow_pins)
+    # Persist the actual runtime independently of the caller’s requested identities.
+    mismatches = sorted(
+        key for key, value in actual_runtime.items() if key in supplied_pins and supplied_pins[key] != value
+    )
+    workflow_pins = pin_native_workflow({**actual_runtime, **supplied_pins})
+    # Legacy pins must remain unchanged when reading an existing manifest.
+    workflow_pins["native_quant_auxiliary_version"] = QUANT_AUXILIARY_VERSION
+    workflow_pins["runtime_actual"] = actual_runtime
+    if mismatches:
+        workflow_pins["runtime_pin_mismatches"] = mismatches
+    return workflow_pins
+
+
+def verify_revision(
+    base_manifest: Mapping[str, Any],
+    frozen_items: Sequence[Mapping[str, Any]],
+    frozen_dependencies: Sequence[Mapping[str, Any]],
+) -> None:
+    if [dependency_hash_row(row) for row in frozen_dependencies] != [
+        dependency_hash_row(row) for row in base_manifest.get("dependencies", [])
+    ]:
+        raise ReportInputError("report_revision_dependency_changed", "股票输入修订不能改变原基金持仓")
+    old_inputs = {row["symbol"]: (row["bundle_manifest_hash"], row["context"]) for row in base_manifest["items"]}
+    if all(old_inputs[row["symbol"]] == (row["bundle_manifest_hash"], row["context"]) for row in frozen_items):
+        raise ReportInputError(
+            "report_revision_inputs_unchanged",
+            "选定股票没有新的已冻结数据或证据；请先在数据中心补采并确认冻结，或使用原输入重试分析",
+        )
+
+
+@dataclass(slots=True)
+class ManifestWriter:
+    repository: MarketDataRepository
+    materializer: BundleMaterializer
+    default_market: str
+    as_of_date: date
+    current_time: datetime
+    requested_evaluation_at: datetime | None
+    pins: Mapping[str, Any]
+    context: Mapping[str, Any]
+
+    def select_bundle(self, symbol: str) -> MarketDataBundle:
+        from research_system.market_data.contracts import (
+            CONTRACT_VERSION,
+            LEGACY_UZI_CONTRACT_VERSIONS,
+        )
+
+        repository = self.repository
+        as_of_date = self.as_of_date
+        current_time = self.current_time
+        requested_evaluation_at = self.requested_evaluation_at
+        context = self.context
+        market = _market_for_symbol(
+            symbol,
+            context=context,
+            default_market=self.default_market,
+        )
+        bundle = None
+        supported_versions = (
+            CONTRACT_VERSION,
+            *sorted(LEGACY_UZI_CONTRACT_VERSIONS),
+        )
+        for contract_version in supported_versions:
+            for candidate in _symbol_candidates(symbol, market):
+                bundle = repository.latest_bundle(
+                    symbol=candidate,
+                    market=market,
+                    as_of_date=as_of_date,
+                    contract_version=contract_version,
                 )
-                bundle = None
-                supported_versions = (
-                    CONTRACT_VERSION,
-                    *sorted(LEGACY_UZI_CONTRACT_VERSIONS),
+                if bundle is not None:
+                    break
+            if bundle is not None:
+                break
+        if bundle is None:
+            raise ReportInputError(
+                "published_bundle_missing",
+                f"{symbol} 在 {as_of_date.isoformat()} 没有已发布的完整 Bundle",
+            )
+        if str(bundle.status or "").lower() != "published" or bundle.invalidated_at is not None:
+            raise ReportInputError(
+                "published_bundle_invalidated",
+                f"{symbol} 在 {as_of_date.isoformat()} 的最新 Bundle 已失效",
+            )
+        if current_time < as_aware_utc(bundle.cutoff_at):
+            raise ReportInputError(
+                "bundle_cutoff_not_reached",
+                f"{symbol} Bundle 的冻结 cutoff 尚未到达，不能提前生成 EOD 报告",
+            )
+        if requested_evaluation_at is not None and as_aware_utc(bundle.cutoff_at) > requested_evaluation_at:
+            raise ReportInputError(
+                "bundle_after_report_evaluation",
+                f"{symbol} Bundle cutoff 晚于请求的 evaluation_at，存在未来数据风险",
+            )
+        return bundle
+
+    def freeze_symbol(self, symbol: str, ordinal: int, bundle: MarketDataBundle) -> Mapping[str, Any]:
+        from research_system.market_data.report_manifest_store import (
+            materialize_quant_auxiliary,
+            parse_bundle_summary,
+        )
+
+        repository = self.repository
+        materializer = self.materializer
+        workflow_pins = self.pins
+        context = self.context
+        bundle_items = repository.list_bundle_items(bundle.id)
+        bindings = freeze_evidence_bindings(repository, (row.snapshot_id for row in bundle_items))
+        materialized = materializer.materialize(
+            bundle.id,
+            projection_version=str(workflow_pins["snapshot_projection_version"]),
+            evidence_bindings=bindings,
+        )
+        if materialized.manifest_hash != bundle.manifest_hash:
+            raise ReportInputError(
+                "bundle_materialization_hash_mismatch",
+                f"{symbol} Bundle 物化 hash 不一致",
+            )
+        bundle_items = repository.list_bundle_items(bundle.id)
+        if len(bundle_items) != int(bundle.expected_dimension_count):
+            raise ReportInputError(
+                "bundle_dimension_count_mismatch",
+                f"{symbol} Bundle item 数量不完整",
+            )
+        item = {
+            "ordinal": ordinal,
+            "symbol": bundle.symbol,
+            "market": bundle.market,
+            "bundle_id": bundle.id,
+            "bundle_manifest_hash": bundle.manifest_hash,
+            "weight": _weight_for_symbol(symbol, context),
+            "context": {**_item_context(symbol, context), "evidence_bindings": bindings},
+            "bundle": parse_bundle_summary(bundle, bundle_items),
+            "snapshots": [dict(row) for row in materialized.snapshots],
+            "source_refs": [dict(row) for row in materialized.source_refs],
+        }
+        materialize_quant_auxiliary(
+            repository,
+            item,
+            bundle=bundle,
+            projection_version=str(workflow_pins["snapshot_projection_version"]),
+            freeze=True,
+        )
+        return item
+
+    def freeze(
+        self,
+        normalized_symbols: Sequence[str],
+        owner_tenant: str,
+        owner_user: str,
+        _base_manifest: Mapping[str, Any] | None,
+        _refresh_symbols: set[str] | None,
+    ) -> Mapping[str, Any]:
+        from research_system.market_data.contracts import CONTRACT_VERSION
+        from research_system.market_data.report_manifest_store import ManifestIdentity
+
+        frozen_items: list[dict[str, Any]] = []
+        evaluation_times: list[datetime] = []
+        for ordinal, symbol in enumerate(normalized_symbols):
+            if _base_manifest is not None and (
+                not _refresh_symbols or report_symbol_key(symbol) not in _refresh_symbols
+            ):
+                preserved = deepcopy(
+                    next(
+                        row
+                        for row in _base_manifest["items"]
+                        if report_symbol_key(row["symbol"]) == report_symbol_key(symbol)
+                    )
                 )
-                for contract_version in supported_versions:
-                    for candidate in _symbol_candidates(symbol, market):
-                        bundle = repository.latest_bundle(
-                            symbol=candidate,
-                            market=market,
-                            as_of_date=as_of_date,
-                            contract_version=contract_version,
-                        )
-                        if bundle is not None:
-                            break
-                    if bundle is not None:
-                        break
-                if bundle is None:
-                    raise ReportInputError(
-                        "published_bundle_missing",
-                        f"{symbol} 在 {as_of_date.isoformat()} 没有已发布的完整 Bundle",
-                    )
-                if str(bundle.status or "").lower() != "published" or bundle.invalidated_at is not None:
-                    raise ReportInputError(
-                        "published_bundle_invalidated",
-                        f"{symbol} 在 {as_of_date.isoformat()} 的最新 Bundle 已失效",
-                    )
-                if current_time < as_aware_utc(bundle.cutoff_at):
-                    raise ReportInputError(
-                        "bundle_cutoff_not_reached",
-                        f"{symbol} Bundle 的冻结 cutoff 尚未到达，不能提前生成 EOD 报告",
-                    )
-                if (
-                    requested_evaluation_at is not None
-                    and as_aware_utc(bundle.cutoff_at) > requested_evaluation_at
-                ):
-                    raise ReportInputError(
-                        "bundle_after_report_evaluation",
-                        f"{symbol} Bundle cutoff 晚于请求的 evaluation_at，存在未来数据风险",
-                    )
-                bundle_items = repository.list_bundle_items(bundle.id)
-                bindings = freeze_evidence_bindings(repository,
-                    (row.snapshot_id for row in bundle_items))
-                materialized = materializer.materialize(
-                    bundle.id,
-                    projection_version=str(workflow_pins["snapshot_projection_version"]),
-                    evidence_bindings=bindings,
-                )
-                if materialized.manifest_hash != bundle.manifest_hash:
-                    raise ReportInputError(
-                        "bundle_materialization_hash_mismatch",
-                        f"{symbol} Bundle 物化 hash 不一致",
-                    )
-                bundle_items = repository.list_bundle_items(bundle.id)
-                if len(bundle_items) != int(bundle.expected_dimension_count):
-                    raise ReportInputError(
-                        "bundle_dimension_count_mismatch",
-                        f"{symbol} Bundle item 数量不完整",
-                    )
+                preserved["ordinal"] = ordinal
+                frozen_items.append(preserved)
+                evaluation_times.append(as_aware_utc(datetime.fromisoformat(preserved["bundle"]["cutoff_at"])))
+            else:
+                bundle = self.select_bundle(symbol)
+                frozen_items.append(dict(self.freeze_symbol(symbol, ordinal, bundle)))
                 evaluation_times.append(as_aware_utc(bundle.cutoff_at))
-                bundle_coverage = dict(bundle.coverage_json or {})
-                frozen_items.append(
-                    {
-                        "ordinal": ordinal,
-                        "symbol": bundle.symbol,
-                        "market": bundle.market,
-                        "bundle_id": bundle.id,
-                        "bundle_manifest_hash": bundle.manifest_hash,
-                        "weight": _weight_for_symbol(symbol, context),
-                        "context": {
-                            **_item_context(symbol, context),
-                            "evidence_bindings": bindings,
-                        },
-                        "bundle": {
-                            "bundle_id": bundle.id,
-                            "symbol": bundle.symbol,
-                            "market": bundle.market,
-                            "as_of_date": bundle.as_of_date.isoformat(),
-                            "cutoff_at": as_aware_utc(bundle.cutoff_at).isoformat(),
-                            "contract_version": bundle.contract_version,
-                            "status": bundle.status,
-                            "report_ready": bool(bundle_coverage.get("report_ready")),
-                            "report_generatable": bool(
-                                bundle_coverage.get("report_generatable")
-                            ),
-                            "quality": bundle_coverage.get("quality") or "strict",
-                            "gate_policy": bundle_coverage.get("gate_policy"),
-                            "uzi_integrity": dict(
-                                bundle_coverage.get("uzi_integrity") or {}
-                            ),
-                            "uzi_integrity_by_profile": dict(
-                                bundle_coverage.get("uzi_integrity_by_profile") or {}
-                            ),
-                            "audit_ready": bool(bundle_coverage.get("audit_ready")),
-                            "degraded_dimension_count": int(
-                                bundle_coverage.get("degraded_dimension_count") or 0
-                            ),
-                            "expected_dimension_count": bundle.expected_dimension_count,
-                            "ready_dimension_count": bundle.ready_dimension_count,
-                            "available_count": bundle.available_count,
-                            "verified_empty_count": bundle.verified_empty_count,
-                            "manifest_hash": bundle.manifest_hash,
-                            "revision": bundle.revision,
-                            "items": [
-                                {
-                                    "dimension_id": row.dimension,
-                                    "ordinal": row.ordinal,
-                                    "snapshot_id": row.snapshot_id,
-                                    "content_hash": row.snapshot_content_hash,
-                                    "availability_status": row.snapshot_status,
-                                    "evidence_grade": row.evidence_grade,
-                                }
-                                for row in bundle_items
-                            ],
-                        },
-                        "snapshots": [dict(row) for row in materialized.snapshots],
-                        "source_refs": [dict(row) for row in materialized.source_refs],
-                    }
+        frozen_dependencies = freeze_manifest_dependencies(
+            repository=self.repository,
+            requested=list(self.context.get("bundle_dependencies") or []),
+            as_of_date=self.as_of_date,
+            requested_evaluation_at=self.requested_evaluation_at,
+            current_time=self.current_time,
+            stock_items=frozen_items,
+        )
+        if _base_manifest is not None:
+            verify_revision(_base_manifest, frozen_items, frozen_dependencies)
+        evaluation_times.extend(
+            as_aware_utc(datetime.fromisoformat(item["cutoff_at"])) for item in frozen_dependencies
+        )
+        evaluation_at = self.requested_evaluation_at or max(evaluation_times)
+        report_kind = str(self.context.get("report_kind") or "").strip() or (
+            "single_stock" if len(frozen_items) == 1 else "portfolio"
+        )
+        identity = ManifestIdentity(CONTRACT_VERSION, report_kind, self.as_of_date, evaluation_at, self.pins)
+        manifest_hash = identity.content_hash(frozen_items, frozen_dependencies)
+        manifest = self.store_manifest(
+            owner_tenant, owner_user, identity, manifest_hash, frozen_items, frozen_dependencies
+        )
+        return {
+            "manifest_id": manifest.id,
+            "manifest_hash": manifest_hash,
+            "kind": "single" if len(frozen_items) == 1 else "portfolio",
+            "report_kind": report_kind,
+            "status": manifest.status,
+            "contract_version": CONTRACT_VERSION,
+            "evaluation_at": evaluation_at.isoformat(),
+            "as_of_date": self.as_of_date.isoformat(),
+            "workflow_pins": dict(self.pins),
+            "items": frozen_items,
+            "input_preflight": report_input_readiness(frozen_items, self.pins),
+            **({"dependencies": frozen_dependencies} if frozen_dependencies else {}),
+        }
+
+    def store_manifest(
+        self,
+        owner_tenant: str,
+        owner_user: str,
+        identity: ManifestIdentity,
+        manifest_hash: str,
+        frozen_items: Sequence[Mapping[str, Any]],
+        frozen_dependencies: Sequence[Mapping[str, Any]],
+    ) -> ReportDataManifest:
+        from research_system.market_data.models import (
+            ReportDataManifest,
+            ReportDataManifestDependency,
+            ReportDataManifestItem,
+        )
+
+        repository = self.repository
+        manifest = repository.find_report_manifest_by_hash(
+            tenant_id=owner_tenant,
+            user_id=owner_user,
+            manifest_hash=manifest_hash,
+        )
+        if manifest is None:
+            manifest = repository.add_report_manifest(
+                ReportDataManifest(
+                    tenant_id=owner_tenant,
+                    user_id=owner_user,
+                    report_kind=identity.report_kind,
+                    status="frozen",
+                    contract_version=identity.contract_version,
+                    evaluation_at=identity.evaluation_at,
+                    as_of_date=identity.as_of_date,
+                    workflow_pins_json=dict(identity.workflow_pins),
+                    input_context_json=dict(self.context),
+                    manifest_hash=manifest_hash,
+                    frozen_by=owner_user,
                 )
-                materialize_quant_auxiliary(
-                    repository, frozen_items[-1], bundle=bundle,
-                    projection_version=str(workflow_pins["snapshot_projection_version"]), freeze=True,
-                )
-            frozen_dependencies = freeze_manifest_dependencies(
-                repository=repository,
-                requested=list(context.get("bundle_dependencies") or []),
-                as_of_date=as_of_date,
-                requested_evaluation_at=requested_evaluation_at,
-                current_time=current_time,
-                stock_items=frozen_items,
             )
-            if _base_manifest is not None:
-                if [dependency_hash_row(row) for row in frozen_dependencies] != [
-                    dependency_hash_row(row) for row in _base_manifest.get("dependencies", [])
-                ]:
-                    raise ReportInputError("report_revision_dependency_changed", "股票输入修订不能改变原基金持仓")
-                old_inputs = {row["symbol"]: (row["bundle_manifest_hash"], row["context"])
-                              for row in _base_manifest["items"]}
-                if all(old_inputs[row["symbol"]] == (row["bundle_manifest_hash"], row["context"])
-                       for row in frozen_items):
-                    raise ReportInputError("report_revision_inputs_unchanged", "选定股票没有新的已冻结数据或证据；请先在数据中心补采并确认冻结，或使用原输入重试分析")
-            evaluation_times.extend(
-                as_aware_utc(datetime.fromisoformat(item["cutoff_at"]))
-                for item in frozen_dependencies
-            )
-            evaluation_at = requested_evaluation_at or max(evaluation_times)
-            report_kind = str(context.get("report_kind") or "").strip() or (
-                "single_stock" if len(frozen_items) == 1 else "portfolio"
-            )
-            hash_payload = {
-                "contract_version": CONTRACT_VERSION,
-                "report_kind": report_kind,
-                "as_of_date": as_of_date.isoformat(),
-                "evaluation_at": evaluation_at.isoformat(),
-                "workflow_pins": dict(workflow_pins),
-                "items": [
-                    {
-                        "ordinal": item["ordinal"],
-                        "symbol": item["symbol"],
-                        "market": item["market"],
-                        "bundle_id": item["bundle_id"],
-                        "bundle_manifest_hash": item["bundle_manifest_hash"],
-                        "weight": item["weight"],
-                        "context": item["context"],
-                    }
-                    for item in frozen_items
-                ],
-            }
-            if frozen_dependencies:
-                # Deliberately omit this key for legacy stock-only manifests so
-                # existing hashes and resumable reports remain compatible.
-                hash_payload["dependencies"] = [
-                    dependency_hash_row(item) for item in frozen_dependencies
-                ]
-            manifest_hash = canonical_hash(hash_payload)
-            manifest = repository.find_report_manifest_by_hash(
-                tenant_id=owner_tenant,
-                user_id=owner_user,
-                manifest_hash=manifest_hash,
-            )
-            if manifest is None:
-                manifest = repository.add_report_manifest(
-                    ReportDataManifest(
-                        tenant_id=owner_tenant,
-                        user_id=owner_user,
-                        report_kind=report_kind,
-                        status="frozen",
-                        contract_version=CONTRACT_VERSION,
-                        evaluation_at=evaluation_at,
-                        as_of_date=as_of_date,
-                        workflow_pins_json=dict(workflow_pins),
-                        input_context_json=dict(context),
-                        manifest_hash=manifest_hash,
-                        frozen_by=owner_user,
+            for item in frozen_items:
+                repository.add_report_manifest_item(
+                    ReportDataManifestItem(
+                        manifest_id=manifest.id,
+                        ordinal=item["ordinal"],
+                        symbol=item["symbol"],
+                        market=item["market"],
+                        bundle_id=item["bundle_id"],
+                        bundle_manifest_hash=item["bundle_manifest_hash"],
+                        weight=item["weight"],
+                        context_json=item["context"],
                     )
                 )
-                for item in frozen_items:
-                    repository.add_report_manifest_item(
-                        ReportDataManifestItem(
-                            manifest_id=manifest.id,
-                            ordinal=item["ordinal"],
-                            symbol=item["symbol"],
-                            market=item["market"],
-                            bundle_id=item["bundle_id"],
-                            bundle_manifest_hash=item["bundle_manifest_hash"],
-                            weight=item["weight"],
-                            context_json=item["context"],
-                        )
+            for item in frozen_dependencies:
+                repository.add_report_manifest_dependency(
+                    ReportDataManifestDependency(
+                        manifest_id=manifest.id,
+                        ordinal=item["ordinal"],
+                        dependency_kind=item["dependency_kind"],
+                        symbol=item["symbol"],
+                        market=item["market"],
+                        bundle_id=item["bundle_id"],
+                        bundle_manifest_hash=item["bundle_manifest_hash"],
+                        snapshot_id=item["snapshot_id"],
+                        snapshot_content_hash=item["snapshot_content_hash"],
+                        context_json=item["context"],
                     )
-                for item in frozen_dependencies:
-                    repository.add_report_manifest_dependency(
-                        ReportDataManifestDependency(
-                            manifest_id=manifest.id,
-                            ordinal=item["ordinal"],
-                            dependency_kind=item["dependency_kind"],
-                            symbol=item["symbol"],
-                            market=item["market"],
-                            bundle_id=item["bundle_id"],
-                            bundle_manifest_hash=item["bundle_manifest_hash"],
-                            snapshot_id=item["snapshot_id"],
-                            snapshot_content_hash=item["snapshot_content_hash"],
-                            context_json=item["context"],
-                        )
-                    )
-            elif str(manifest.status or "").lower() != "frozen" or manifest.invalidated_at is not None:
-                raise ReportInputError(
-                    "report_manifest_invalidated",
-                    "相同输入的历史报告 manifest 已失效，必须先修复数据 Bundle",
                 )
-            return {
-                "manifest_id": manifest.id,
-                "manifest_hash": manifest_hash,
-                "kind": "single" if len(frozen_items) == 1 else "portfolio",
-                "report_kind": report_kind,
-                "status": manifest.status,
-                "contract_version": CONTRACT_VERSION,
-                "evaluation_at": evaluation_at.isoformat(),
-                "as_of_date": as_of_date.isoformat(),
-                "workflow_pins": dict(workflow_pins),
-                "items": frozen_items,
-                "input_preflight": report_input_readiness(frozen_items, workflow_pins),
-                **(
-                    {"dependencies": frozen_dependencies}
-                    if frozen_dependencies
-                    else {}
-                ),
-            }
+        elif str(manifest.status or "").lower() != "frozen" or manifest.invalidated_at is not None:
+            raise ReportInputError(
+                "report_manifest_invalidated",
+                "相同输入的历史报告 manifest 已失效，必须先修复数据 Bundle",
+            )
+        return manifest
 
 
 class ReportInputService:
