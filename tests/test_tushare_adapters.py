@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import pandas as pd
 
-from research_system.adapters.vendors.tushare_fundamental_adapter import TuShareFundamentalAdapter
+from research_system.adapters.tushare.fundamental import TuShareFundamentalAdapter
 from research_system.adapters.tushare.market import TuShareMarketAdapter
 
 
@@ -107,7 +107,7 @@ class TushareAdapterTests(unittest.TestCase):
 
     def test_financial_history_units_and_same_period_cash_ratio(self):
         client = self.financial_client()
-        with patch("research_system.adapters.vendors.tushare_fundamental_adapter.create_tushare_client", return_value=client) as factory:
+        with patch("research_system.adapters.tushare.fundamental.create_tushare_client", return_value=client) as factory:
             result = TuShareFundamentalAdapter("proxy-only", endpoint="https://provider.example", timeout=4, source_id="tushare_proxy").get_fundamental_snapshot(symbol="002371", as_of_date=self.cutoff)
         factory.assert_called_once_with("proxy-only", endpoint="https://provider.example", timeout=4, source_id="tushare_proxy")
         native = result["financial_data"]
@@ -143,15 +143,17 @@ class TushareAdapterTests(unittest.TestCase):
         client = self.financial_client()
         for name in ("fina_indicator", "income", "balancesheet", "cashflow"):
             getattr(client, name).return_value = pd.DataFrame([{"ts_code": "002371.SZ", "ann_date": "20260826", "end_date": "20260630"}])
-        with patch("research_system.adapters.vendors.tushare_fundamental_adapter.create_tushare_client", return_value=client):
-            with self.assertRaisesRegex(ValueError, "no fundamental data"):
-                TuShareFundamentalAdapter("test-only").get_fundamental_snapshot(symbol="002371", as_of_date=self.cutoff)
+        with (
+            patch("research_system.adapters.tushare.fundamental.create_tushare_client", return_value=client),
+            self.assertRaisesRegex(ValueError, "no fundamental data"),
+        ):
+            TuShareFundamentalAdapter("test-only").get_fundamental_snapshot(symbol="002371", as_of_date=self.cutoff)
 
     def test_optional_interface_failure_retains_real_financial_data(self):
         client = self.financial_client()
         client.stock_basic.side_effect = TimeoutError("test timeout")
         client.balancesheet.side_effect = PermissionError("test denied")
-        with patch("research_system.adapters.vendors.tushare_fundamental_adapter.create_tushare_client", return_value=client):
+        with patch("research_system.adapters.tushare.fundamental.create_tushare_client", return_value=client):
             result = TuShareFundamentalAdapter("test-only").get_fundamental_snapshot(symbol="002371", as_of_date=self.cutoff)
         self.assertEqual(result["unavailable_interfaces"], ["basic", "balance"])
         self.assertNotIn("cash", result["financial_health"])

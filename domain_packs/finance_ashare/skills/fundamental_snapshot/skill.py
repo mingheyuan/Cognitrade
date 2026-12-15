@@ -19,7 +19,7 @@ from research_system.adapters.vendors.provider_registry import (
     ProviderSpec,
     VendorProviderRegistry,
 )
-from research_system.adapters.vendors.tushare_fundamental_adapter import (
+from research_system.adapters.tushare.fundamental import (
     TuShareFundamentalAdapter,
 )
 from research_system.adapters.vendors.yfinance_fundamental_adapter import (

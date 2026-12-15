@@ -466,7 +466,9 @@ def collect_capital_flow(q: DimensionQueries, ticker: str) -> dict:
 def _core(dimension: str, ticker: str, token: str, endpoint: str | None, timeout: float, source_id: str, target: date) -> dict:
     kwargs = {"endpoint": endpoint, "timeout": timeout, "source_id": source_id}
     if dimension == "1_financials":
-        from research_system.adapters.vendors.tushare_fundamental_adapter import TuShareFundamentalAdapter
+        from research_system.adapters.tushare.fundamental import (
+            TuShareFundamentalAdapter,
+        )
         facts = TuShareFundamentalAdapter(token, **kwargs).get_fundamental_snapshot(symbol=ticker, as_of_date=target)
         return dict(facts.get("financial_data") or {})
     if dimension == "2_kline":

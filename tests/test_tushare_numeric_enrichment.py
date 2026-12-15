@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 import pandas as pd
 import pytest
 
-from research_system.adapters.vendors.tushare_fundamental_adapter import TuShareFundamentalAdapter
+from research_system.adapters.tushare.fundamental import TuShareFundamentalAdapter
 from research_system.adapters.tushare.market import TuShareMarketAdapter
 from research_system.adapters.vendors.tushare_numeric_enrichment import (
     enrich_basic, enrich_chain, enrich_governance, enrich_peers, enrich_research, enrich_valuation,
@@ -293,7 +293,7 @@ def test_financial_adapter_wires_visible_dividends_and_keeps_statements_on_divid
     client.income.return_value = pd.DataFrame([{**common, "n_income_attr_p": 1e8}])
     client.fina_indicator.return_value = pd.DataFrame([{**common, "netprofit_margin": 20, "assets_turn": .5, "debt_to_assets": 50}])
     client.query.return_value = pd.DataFrame([dividend()])
-    with patch("research_system.adapters.vendors.tushare_fundamental_adapter.create_tushare_client", return_value=client):
+    with patch("research_system.adapters.tushare.fundamental.create_tushare_client", return_value=client):
         adapter = TuShareFundamentalAdapter("test-only")
         result = adapter.get_fundamental_snapshot(symbol=CODE, as_of_date=CUTOFF)
         assert result["financial_data"]["dividend_amounts"] == [3]

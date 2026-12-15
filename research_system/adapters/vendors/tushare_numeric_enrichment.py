@@ -12,7 +12,7 @@ from copy import deepcopy
 from datetime import date, timedelta
 from functools import lru_cache
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, cast
 
 from research_system.adapters.tushare.queries import (
     Rows,
@@ -25,7 +25,7 @@ from research_system.common.timeutil import parse_calendar_iso, parse_calendar_k
 from research_system.contracts.providers import ProviderError
 
 
-def _present(value):
+def _present(value: object) -> bool:
     if value is None:
         return False
     if isinstance(value, str):
@@ -45,11 +45,15 @@ def _rows(q: RowSource, api: str, **params: object) -> Rows:
     return records
 
 
-def _put(data, field, value, *, api, inputs, method=None):
+def _put(
+    data: dict[str, object], field: str, value: object, *, api: str,
+    inputs: list[str], method: str | None = None,
+) -> None:
     if not _present(value) or _present(data.get(field)):
         return
     data[field] = value
-    data.setdefault("_field_provenance", {})[field] = {
+    provenance = cast(dict[str, dict[str, object]], data.setdefault("_field_provenance", {}))
+    provenance[field] = {
         "origin": "derived" if method else "direct",
         "source_interface": api,
         "source_fields": inputs,
@@ -591,10 +595,11 @@ def _enrich_research_documents(q, code, result):
         _put(result, "recent_reports", documents[:10], api="research_report", inputs=["trade_date", "title", "inst_csname", "url", "abstr"])
 
 
-def financial_extra_projection(rows, native):
+def financial_extra_projection(rows: dict[str, Rows], native: dict[str, object]) -> dict[str, object]:
     """Pure same-period native accounting additions; inputs already PIT-filtered."""
     annual = next((r for r in rows.get("indicator", []) if parse_calendar_key(r.get("end_date")).endswith("1231")), {})
-    periods = [str(y) + "1231" for y in native.get("financial_years", [])]
+    years_reported = cast(list[str], native.get("financial_years", []))
+    periods = [str(y) + "1231" for y in years_reported]
     by_period = {parse_calendar_key(r.get("end_date")): r for r in rows.get("indicator", [])}
     for field, source in (("gross_margin_history", "grossprofit_margin"), ("net_margin_history", "netprofit_margin")):
         values = [to_float(by_period.get(period, {}).get(source)) for period in periods]
@@ -608,7 +613,7 @@ def financial_extra_projection(rows, native):
             "roe_quality": "leverage_driven" if multiplier >= 2.5 and margin < 10 else "margin_driven" if margin >= 15 else "balanced"}
         _put(native, "dupont", dupont, api="fina_indicator", inputs=["netprofit_margin", "assets_turn", "debt_to_assets", "end_date"], method="native_annual_dupont_and_quality_heuristic")
     dividends = rows.get("dividends", [])
-    by_year = {}
+    by_year: dict[str, float] = {}
     for row in dividends:
         amount = to_float(row.get("cash_div_tax"))
         # Native UZI groups cash distributions by announcement year, not the
@@ -621,17 +626,18 @@ def financial_extra_projection(rows, native):
         _put(native, "dividend_years", years, api="dividend", inputs=["end_date", "ann_date", "imp_ann_date", "ex_date"], method="implemented_dividend_years")
         _put(native, "dividend_amounts", [round(by_year[y], 2) for y in years], api="dividend", inputs=["cash_div_tax", "ann_date", "imp_ann_date"], method="implemented_pretax_cash_per_share_to_per10_announcement_year_sum")
         _put(native, "dividend_yields", [round(by_year[y] / 20, 2) for y in years], api="dividend", inputs=["cash_div_tax", "ann_date", "imp_ann_date"], method="native_UZI_cash_per10_divided_by_fixed_20_hypothesis_not_measured_yield")
-        if "dividend_yields" in native.get("_field_provenance", {}):
-            native["_field_provenance"]["dividend_yields"]["hypothesis"] = True
+        provenance = cast(dict[str, dict[str, object]], native.get("_field_provenance", {}))
+        if "dividend_yields" in provenance:
+            provenance["dividend_yields"]["hypothesis"] = True
         native["dividend_basis"] = "implemented pretax cash per 10 shares, grouped by native announcement year"
         native["dividend_yields_basis"] = {"method": "native UZI dividend_amounts / 20", "hypothesis": True,
             "measured_yield": False, "limitation": "fixed denominator; not based on observed prices and must not be interpreted as a measured dividend yield"}
     return native
 
 
-def visible_dividends(rows, target):
+def visible_dividends(rows: Rows, target: date) -> Rows:
     cutoff = target.strftime("%Y%m%d")
-    unique = {}
+    unique: dict[tuple[str, str, str], dict[str, object]] = {}
     for row in rows:
         period = parse_calendar_key(row.get("end_date"))
         announced = max(parse_calendar_key(row.get("ann_date")), parse_calendar_key(row.get("imp_ann_date")))

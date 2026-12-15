@@ -11,14 +11,14 @@ from typing import TYPE_CHECKING, Protocol, cast
 
 from research_system.adapters.akshare.mapping import coerce_numeric, normalize_value
 from research_system.adapters.tushare.client import create_tushare_client
+from research_system.adapters.tushare.fundamental import (
+    TuShareFundamentalAdapter,
+)
 from research_system.adapters.tushare.mapping import frame_records
 from research_system.adapters.tushare.queries import (
     QUERY_ERRORS,
     Rows,
     record_query_failure,
-)
-from research_system.adapters.vendors.tushare_fundamental_adapter import (
-    TuShareFundamentalAdapter,
 )
 from research_system.adapters.vendors.tushare_numeric_enrichment import enrich_basic
 from research_system.common.timeutil import (
@@ -223,11 +223,11 @@ class TuShareMarketAdapter:
                     record_query_failure(exc)
                     rows[name] = []
                     unavailable.append(name)
-        visible = TuShareFundamentalAdapter._visible_rows(
+        visible = TuShareFundamentalAdapter.visible_rows(
             rows["valuation"], target, daily=True
         )
-        profiles = TuShareFundamentalAdapter._basic_rows(rows["basic"], as_of_date)
-        indicators = TuShareFundamentalAdapter._visible_rows(rows["indicator"], target)
+        profiles = TuShareFundamentalAdapter.basic_rows(rows["basic"], as_of_date)
+        indicators = TuShareFundamentalAdapter.visible_rows(rows["indicator"], target)
         basic = profiles[0] if profiles else {}
         security_name = (
             basic.get("name")
