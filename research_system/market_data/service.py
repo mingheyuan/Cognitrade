@@ -9,7 +9,6 @@ through an explicit collection job or an explicitly enabled subscription tick.
 from collections.abc import Mapping
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
-from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
 from sqlalchemy import select
@@ -69,6 +68,12 @@ from research_system.market_data.service_inputs import (
     parse_market_scope,
     parse_market_timestamp,
 )
+from research_system.market_data.service_interfaces import (
+    automatic_collection_enabled,
+    collection_concurrency,
+    deferred_fund_submit,
+    fund_local_date,
+)
 from research_system.market_data.service_job_queries import job_contains_symbol
 from research_system.market_data.service_queries import MarketDataQueries
 from research_system.market_data.subscriptions import (
@@ -87,7 +92,6 @@ parse_market_symbol = service_inputs.parse_market_symbol
 FUND_MULTIDAY_MAX_TRADING_DAYS_MISSING_OR_STALE = 20
 FUND_MULTIDAY_MAX_TRADING_DAYS_FORCE_ALL = 5
 FUND_MULTIDAY_MAX_CALENDAR_SPAN_DAYS = 45
-_SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
 
 class MarketDataCenterService(MarketDataQueries):
@@ -125,9 +129,7 @@ class MarketDataCenterService(MarketDataQueries):
         self.subscriptions = MarketDataSubscriptionService(
             database,
             self.collection,
-            automatic_collection_enabled=bool(
-                getattr(settings, "market_data_auto_collection_enabled", False)
-            ),
+            automatic_collection_enabled=automatic_collection_enabled(settings),
             registry=registry,
             markets=("CN_EQUITY", "HK_EQUITY", "US_EQUITY"),
         )
@@ -135,9 +137,7 @@ class MarketDataCenterService(MarketDataQueries):
         self.fund_subscriptions = MarketDataSubscriptionService(
             database,
             self.fund_collection,
-            automatic_collection_enabled=bool(
-                getattr(settings, "market_data_auto_collection_enabled", False)
-            ),
+            automatic_collection_enabled=automatic_collection_enabled(settings),
             registry=self.fund_registry,
             markets=(FUND_MARKET,),
         )
@@ -147,9 +147,7 @@ class MarketDataCenterService(MarketDataQueries):
         self.recovery_scheduler = MarketDataRecoveryScheduler(
             self.collection,
             self.fund_collection,
-            resume_subscription_jobs=bool(
-                getattr(settings, "market_data_auto_collection_enabled", False)
-            ),
+            resume_subscription_jobs=automatic_collection_enabled(settings),
         )
         self.report_gateway = DatabaseReportInputGateway(database, runtime_settings=settings)
 
@@ -224,7 +222,7 @@ class MarketDataCenterService(MarketDataQueries):
             end_date = parse_market_date(request["end_date"])
             requested_concurrency = request.get("max_concurrency")
             concurrency = int(
-                getattr(self.settings, "market_data_collection_concurrency", 5)
+                collection_concurrency(self.settings)
                 if requested_concurrency is None
                 else requested_concurrency
             )
@@ -327,12 +325,7 @@ class MarketDataCenterService(MarketDataQueries):
                 "不支持的采集模式",
                 status_code=422,
             )
-        local_today_fn = getattr(self.fund_collection, "_local_today", None)
-        current_shanghai_date = (
-            local_today_fn()
-            if callable(local_today_fn)
-            else datetime.now(_SHANGHAI_TZ).date()
-        )
+        current_shanghai_date = fund_local_date(self.fund_collection)
         if end_date > current_shanghai_date:
             raise MarketDataServiceError(
                 "collection_future_date",
@@ -396,8 +389,7 @@ class MarketDataCenterService(MarketDataQueries):
                 if job_contains_symbol(row, normalized_symbol):
                     active_by_date.setdefault(row.start_date, row.id)
 
-        submit_fn = getattr(self.fund_collection, "submit", None)
-        supports_deferred_submit = callable(submit_fn)
+        submit_fn = deferred_fund_submit(self.fund_collection)
         ordered_jobs: list[dict[str, Any]] = []
         created_jobs: list[dict[str, Any]] = []
         reused_jobs: list[dict[str, Any]] = []
@@ -425,17 +417,17 @@ class MarketDataCenterService(MarketDataQueries):
                 "max_concurrency": max_concurrency,
                 "publish_when_complete": False,
             }
-            if supports_deferred_submit:
+            if submit_fn is not None:
                 create_kwargs["submit"] = False
             created = self.fund_collection.create_job(**create_kwargs)
             created_jobs.append(created)
             ordered_jobs.append(created)
-            if supports_deferred_submit:
+            if submit_fn is not None:
                 jid = str(created.get("job_id") or created.get("id") or "").strip()
                 if jid:
                     job_ids_to_submit.append(jid)
 
-        if supports_deferred_submit:
+        if submit_fn is not None:
             for jid in job_ids_to_submit:
                 submit_fn(jid)
 
@@ -930,7 +922,7 @@ class MarketDataCenterService(MarketDataQueries):
                 dimensions=request.get("dimensions", "all"),
                 local_time=str(request.get("local_time") or "23:15"),
                 max_concurrency=(
-                    getattr(self.settings, "market_data_collection_concurrency", 5)
+                    collection_concurrency(self.settings)
                     if request.get("max_concurrency") is None
                     else int(request["max_concurrency"])
                 ),
@@ -1107,14 +1099,10 @@ class MarketDataCenterService(MarketDataQueries):
         # Resumes only previously persisted explicit work; it never creates a
         # new job unless both the global switch and a subscription are enabled.
         self.collection.resume_pending(
-            resume_subscription_jobs=bool(
-                getattr(self.settings, "market_data_auto_collection_enabled", False)
-            )
+            resume_subscription_jobs=automatic_collection_enabled(self.settings)
         )
         self.fund_collection.resume_pending(
-            resume_subscription_jobs=bool(
-                getattr(self.settings, "market_data_auto_collection_enabled", False)
-            )
+            resume_subscription_jobs=automatic_collection_enabled(self.settings)
         )
         # A process can die just after renewing a lease. The startup pass must
         # not steal it, so keep scanning and reclaim it after expiry.
