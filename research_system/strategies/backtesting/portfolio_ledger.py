@@ -306,7 +306,7 @@ class _OTCLedger(_TradeBook):
         day: str,
         nav: float,
         bar: Mapping[str, object],
-        fund_signals: list[dict[str, Any]] | None,
+        fund_signals: Sequence[dict[str, object]] | None,
     ) -> None:
         gate = select_latest_signal(fund_signals, day) if fund_signals is not None else None
         if fund_signals is not None and (gate is None or str(gate.get("state")) != "ALLOW_BUY"):
@@ -387,7 +387,7 @@ def run_otc_single_asset(
     instrument: TradableInstrument,
     bars: Sequence[Mapping[str, object]],
     events: Sequence[Mapping[str, object]],
-    fund_signals: list[dict[str, Any]] | None = None,
+    fund_signals: Sequence[dict[str, object]] | None = None,
     adapter: OTCExecutionAdapter,
     initial_cash: float,
     start_date: date,
@@ -422,14 +422,227 @@ def run_otc_single_asset(
     )
 
 
+def _parse_gate(signal: Mapping[str, object] | None) -> str:
+    # The original gate closes to new purchases when coverage is absent.
+    state = signal.get("state") if signal is not None else None
+    return str(state) if state else "BLOCKED"
+
+
+@dataclass
+class _PortfolioDay:
+    day: date
+    report_id: str | None
+    targets: dict[str, float | str]
+    fund: Mapping[str, object] | None
+    fund_state: str
+    triggers: dict[str, dict[str, object]]
+    stocks: dict[str, Mapping[str, object] | None]
+    stock_states: dict[str, str]
+    forced_sell: set[str] = field(init=False, default_factory=set)
+    prices: dict[str, float] = field(init=False, default_factory=dict)
+    desired: dict[str, int] = field(init=False, default_factory=dict)
+    rebalance: bool = field(init=False, default=False)
+
+    @classmethod
+    def from_request(
+        cls,
+        day: date,
+        day_text: str,
+        symbols: Iterable[str],
+        triggers: dict[str, dict[str, object]],
+        reports: Sequence[dict[str, object]],
+        fund_signals: Sequence[dict[str, object]],
+        stock_signals: Mapping[str, Sequence[dict[str, object]]],
+    ) -> _PortfolioDay:
+        report = select_latest_report(reports, day_text)
+        targets: dict[str, float | str] = {}
+        report_id = None
+        if report is not None:
+            weights = report.get("target_weights")
+            if weights:
+                targets = dict(cast(Mapping[str, float | str], weights))
+            report_id = str(report.get("id") or "") or None
+        fund = select_latest_signal(fund_signals, day_text)
+        fund_state = _parse_gate(fund)
+        # Read queued buys first, preserving which invalid signal is reported first.
+        stocks: dict[str, Mapping[str, object] | None] = {}
+        for symbol, event in triggers.items():
+            if event["side"] == "buy":
+                stocks[symbol] = select_latest_signal(stock_signals.get(symbol, ()), day_text)
+        for symbol in symbols:
+            if symbol not in stocks:
+                stocks[symbol] = select_latest_signal(stock_signals.get(symbol, ()), day_text)
+        stock_states = {symbol: _parse_gate(row) for symbol, row in stocks.items()}
+        return cls(day, report_id, targets, fund, fund_state, triggers, stocks, stock_states)
+
+    def trade_event(self, symbol: str, reason: str) -> dict[str, object]:
+        return _portfolio_event(
+            symbol=symbol,
+            technical_event=self.triggers.get(symbol),
+            stock_signal=self.stocks[symbol],
+            fund_signal=self.fund,
+            report_id=self.report_id,
+            reason=reason,
+        )
+
+
+@dataclass
+class _HoldingsLedger(_TradeBook):
+    instruments: Mapping[str, TradableInstrument]
+    adapter: ExchangeExecutionAdapter
+    max_single_stock_pct: float
+    drift_pct_points: float
+    positions: dict[str, int] = field(init=False)
+    last_buy: dict[str, date | None] = field(init=False)
+    active: set[str] = field(init=False, default_factory=set)
+    previous_report_id: str | None = field(init=False, default=None)
+    previous_fund_state: str = field(init=False, default="BLOCKED")
+
+    def __post_init__(self) -> None:
+        self.positions = dict.fromkeys(self.instruments, 0)
+        self.last_buy = dict.fromkeys(self.instruments)
+
+    def apply_signals(self, session: _PortfolioDay) -> None:
+        session.rebalance = (
+            session.report_id != self.previous_report_id
+            or session.fund_state != self.previous_fund_state
+        )
+        for symbol, event in session.triggers.items():
+            if event["side"] == "buy":
+                if session.fund_state == "ALLOW_BUY" and session.stock_states[symbol] == "ALLOW_BUY":
+                    self.active.add(symbol)
+                    session.rebalance = True
+            else:
+                self.active.discard(symbol)
+                session.forced_sell.add(symbol)
+                session.rebalance = True
+        if session.fund_state == "AVOID":
+            session.forced_sell.update(s for s, quantity in self.positions.items() if quantity > 0)
+        session.forced_sell.update(s for s, state in session.stock_states.items() if state == "AVOID")
+
+    def select_targets(self, session: _PortfolioDay) -> None:
+        equity_open = self.cash + sum(
+            quantity * session.prices[symbol]
+            for symbol, quantity in self.positions.items()
+            if symbol in session.prices
+        )
+        for symbol, price in session.prices.items():
+            current = self.positions[symbol]
+            stock_state = session.stock_states[symbol]
+            if symbol in session.forced_sell:
+                desired = 0
+            elif (
+                session.fund_state == "ALLOW_BUY"
+                and stock_state == "ALLOW_BUY"
+                and symbol in self.active
+            ):
+                weight = min(
+                    max(0.0, float(session.targets.get(symbol) or 0.0)),
+                    self.max_single_stock_pct / 100.0,
+                )
+                desired = self.adapter.target_quantity(equity_open * weight, price)
+            else:
+                # WATCH and BLOCKED remove permission to add without forcing a sale.
+                desired = current
+            session.desired[symbol] = desired
+            if equity_open > 0 and current != desired:
+                current_weight = current * price / equity_open
+                desired_weight = desired * price / equity_open
+                if abs(current_weight - desired_weight) * 100 >= self.drift_pct_points:
+                    session.rebalance = True
+
+    def sell_excess(self, session: _PortfolioDay, symbol: str) -> None:
+        current = self.positions[symbol]
+        desired = session.desired[symbol]
+        if desired >= current or not self.adapter.can_sell(
+            last_buy_date=self.last_buy[symbol],
+            trading_date=session.day,
+        ):
+            return
+        quantity = current - desired
+        price = session.prices[symbol]
+        gross = quantity * price
+        fees = self.adapter.fees("sell", gross)
+        self.positions[symbol] = desired
+        self.cash += gross - fees.total
+        reason = (
+            "forced_or_rebalance_exit" if symbol in session.forced_sell else "target_weight_rebalance"
+        )
+        self.record_trade(
+            instrument=self.instruments[symbol],
+            day=session.day,
+            side="sell",
+            price=price,
+            quantity=float(quantity),
+            gross=gross,
+            fees=fees,
+            event=session.trade_event(symbol, reason),
+            order_date=None,
+        )
+
+    def buy_shortfall(self, session: _PortfolioDay, symbol: str) -> None:
+        current = self.positions[symbol]
+        desired = session.desired[symbol]
+        if desired <= current:
+            return
+        price = session.prices[symbol]
+        maximum = (desired - current) * price
+        quantity = self.adapter.affordable_quantity(self.cash, price, maximum_value=maximum)
+        if quantity <= 0:
+            return
+        gross = quantity * price
+        fees = self.adapter.fees("buy", gross)
+        self.positions[symbol] += quantity
+        self.last_buy[symbol] = session.day
+        self.cash -= gross + fees.total
+        self.record_trade(
+            instrument=self.instruments[symbol],
+            day=session.day,
+            side="buy",
+            price=price,
+            quantity=float(quantity),
+            gross=gross,
+            fees=fees,
+            event=session.trade_event(symbol, "technical_entry_or_rebalance"),
+            order_date=None,
+        )
+
+    def execute_session(
+        self, session: _PortfolioDay, day_text: str, quotes: dict[str, Mapping[str, str | float]]
+    ) -> None:
+        self.apply_signals(session)
+        session.prices = {symbol: float(row["open"]) for symbol, row in quotes.items()}
+        self.select_targets(session)
+        if session.rebalance or session.forced_sell:
+            # Every sale settles before any buy may use the proceeds.
+            symbols = sorted(session.desired)
+            for symbol in symbols:
+                self.sell_excess(session, symbol)
+            for symbol in symbols:
+                self.buy_shortfall(session, symbol)
+        close_value = self.cash + sum(
+            self.positions[symbol] * float(row["close"]) for symbol, row in quotes.items()
+        )
+        self.curve.append(
+            {
+                "date": day_text,
+                "equity": round(close_value, 6),
+                "cash": round(self.cash, 6),
+                "market_value": round(close_value - self.cash, 6),
+            }
+        )
+        self.previous_report_id = session.report_id
+        self.previous_fund_state = session.fund_state
+
+
 def run_holdings_portfolio(
     *,
-    instruments: dict[str, TradableInstrument],
-    bars_by_symbol: dict[str, list[dict[str, Any]]],
-    events_by_symbol: dict[str, list[dict[str, Any]]],
-    stock_signals: dict[str, list[dict[str, Any]]],
-    fund_signals: list[dict[str, Any]],
-    report_schedule: list[dict[str, Any]],
+    instruments: Mapping[str, TradableInstrument],
+    bars_by_symbol: Mapping[str, Sequence[Mapping[str, str | float]]],
+    events_by_symbol: Mapping[str, Sequence[Mapping[str, object]]],
+    stock_signals: Mapping[str, Sequence[dict[str, object]]],
+    fund_signals: Sequence[dict[str, object]],
+    report_schedule: Sequence[dict[str, object]],
     adapter: ExchangeExecutionAdapter,
     initial_cash: float,
     start_date: date,
@@ -437,10 +650,9 @@ def run_holdings_portfolio(
     max_single_stock_pct: float,
     drift_pct_points: float,
     fallback_trading_days: Iterable[date] = (),
-) -> dict[str, Any]:
+) -> dict[str, object]:
     bars_index = {
-        symbol: {str(row["date"]): row for row in rows}
-        for symbol, rows in bars_by_symbol.items()
+        symbol: {str(row["date"]): row for row in rows} for symbol, rows in bars_by_symbol.items()
     }
     trading_days = sorted(
         {
@@ -452,9 +664,7 @@ def run_holdings_portfolio(
     )
     if not trading_days and not instruments:
         trading_days = sorted(
-            day.isoformat()
-            for day in fallback_trading_days
-            if start_date <= day <= end_date
+            day.isoformat() for day in fallback_trading_days if start_date <= day <= end_date
         )
     if not trading_days:
         raise StrategyDomainError("market_history_unavailable", "持仓组合在请求区间没有可交易行情")
@@ -462,186 +672,35 @@ def run_holdings_portfolio(
         symbol: {str(row["date"]): dict(row) for row in events}
         for symbol, events in events_by_symbol.items()
     }
-    cash = float(initial_cash)
-    positions = {symbol: 0 for symbol in instruments}
-    last_buy: dict[str, date | None] = {symbol: None for symbol in instruments}
-    technical_active = {symbol: False for symbol in instruments}
-    pending_events: dict[str, dict[str, Any]] = {}
-    trades: list[dict[str, Any]] = []
-    curve: list[dict[str, Any]] = []
-    total_fees = 0.0
-    turnover = 0.0
-    previous_report_id: str | None = None
-    previous_fund_state = "BLOCKED"
+    ledger = _HoldingsLedger(
+        float(initial_cash), instruments, adapter, max_single_stock_pct, drift_pct_points
+    )
+    pending: dict[str, dict[str, object]] = {}
     for day_text in trading_days:
         day = date.fromisoformat(day_text)
-        available_symbols = [symbol for symbol in instruments if day_text in bars_index[symbol]]
-        if instruments and not available_symbols:
-            continue
-        current_report = select_latest_report(report_schedule, day_text)
-        targets = dict((current_report or {}).get("target_weights") or {})
-        report_id = str((current_report or {}).get("id") or "") or None
-        fund_signal = select_latest_signal(fund_signals, day_text)
-        fund_state = str((fund_signal or {}).get("state") or "BLOCKED")
-        report_changed = report_id != previous_report_id
-        fund_changed = fund_state != previous_fund_state
-        forced_sell: set[str] = set()
-        trigger_events: dict[str, dict[str, Any]] = {}
-        rebalance_event = report_changed or fund_changed
-
-        for symbol, event in list(pending_events.items()):
-            trigger_events[symbol] = event
-            if event["side"] == "buy":
-                current_stock = select_latest_signal(stock_signals.get(symbol, []), day_text)
-                if fund_state == "ALLOW_BUY" and str((current_stock or {}).get("state")) == "ALLOW_BUY":
-                    technical_active[symbol] = True
-                    rebalance_event = True
-            else:
-                technical_active[symbol] = False
-                forced_sell.add(symbol)
-                rebalance_event = True
-        pending_events = {}
-
-        current_stock_signals = {
-            symbol: select_latest_signal(stock_signals.get(symbol, []), day_text)
+        quotes = {
+            symbol: bars_index[symbol][day_text]
             for symbol in instruments
+            if day_text in bars_index[symbol]
         }
-        if fund_state == "AVOID":
-            forced_sell.update(symbol for symbol, quantity in positions.items() if quantity > 0)
-        for symbol, signal in current_stock_signals.items():
-            if str((signal or {}).get("state") or "BLOCKED") == "AVOID":
-                forced_sell.add(symbol)
-
-        open_prices = {
-            symbol: float(bars_index[symbol][day_text]["open"])
-            for symbol in available_symbols
+        if instruments and not quotes:
+            continue
+        session = _PortfolioDay.from_request(
+            day, day_text, instruments, pending, report_schedule, fund_signals, stock_signals
+        )
+        ledger.execute_session(session, day_text, quotes)
+        pending = {
+            symbol: event_index[symbol][day_text]
+            for symbol in instruments
+            if symbol in event_index and day_text in event_index[symbol]
         }
-        equity_open = cash + sum(
-            positions[symbol] * open_prices.get(symbol, 0.0) for symbol in positions
-        )
-        desired_quantities: dict[str, int] = {}
-        for symbol, instrument in instruments.items():
-            if symbol not in open_prices:
-                continue
-            current_quantity = positions[symbol]
-            stock_state = str((current_stock_signals[symbol] or {}).get("state") or "BLOCKED")
-            if symbol in forced_sell:
-                desired = 0
-            elif fund_state == "ALLOW_BUY" and stock_state == "ALLOW_BUY" and technical_active[symbol]:
-                target_weight = min(
-                    max(0.0, float(targets.get(symbol) or 0.0)),
-                    max_single_stock_pct / 100.0,
-                )
-                desired = adapter.target_quantity(equity_open * target_weight, open_prices[symbol])
-            else:
-                # WATCH/BLOCKED remove permission to add, but do not manufacture
-                # a data-failure sale. Existing risk/technical exits still apply.
-                desired = current_quantity
-            desired_quantities[symbol] = desired
-            if equity_open > 0 and current_quantity != desired:
-                current_weight = current_quantity * open_prices[symbol] / equity_open
-                desired_weight = desired * open_prices[symbol] / equity_open
-                if abs(current_weight - desired_weight) * 100 >= drift_pct_points:
-                    rebalance_event = True
-
-        if rebalance_event or forced_sell:
-            # Sell before buying so target weights never borrow against unsettled cash.
-            for symbol in sorted(desired_quantities):
-                current = positions[symbol]
-                desired = desired_quantities[symbol]
-                if desired >= current or not adapter.can_sell(last_buy_date=last_buy[symbol], trading_date=day):
-                    continue
-                quantity = current - desired
-                gross = quantity * open_prices[symbol]
-                fees = adapter.fees("sell", gross)
-                positions[symbol] = desired
-                cash += gross - fees.total
-                total_fees += fees.total
-                turnover += gross
-                event = _portfolio_event(
-                    symbol=symbol,
-                    technical_event=trigger_events.get(symbol),
-                    stock_signal=current_stock_signals[symbol],
-                    fund_signal=fund_signal,
-                    report_id=report_id,
-                    reason="forced_or_rebalance_exit" if symbol in forced_sell else "target_weight_rebalance",
-                )
-                trades.append(
-                    trade_payload(
-                        instrument=instruments[symbol],
-                        day=day,
-                        side="sell",
-                        price=open_prices[symbol],
-                        quantity=float(quantity),
-                        gross=gross,
-                        fees=fees.payload(),
-                        cash_after=cash,
-                        event=event,
-                    )
-                )
-            for symbol in sorted(desired_quantities):
-                current = positions[symbol]
-                desired = desired_quantities[symbol]
-                if desired <= current:
-                    continue
-                maximum = (desired - current) * open_prices[symbol]
-                quantity = adapter.affordable_quantity(cash, open_prices[symbol], maximum_value=maximum)
-                if quantity <= 0:
-                    continue
-                gross = quantity * open_prices[symbol]
-                fees = adapter.fees("buy", gross)
-                positions[symbol] += quantity
-                last_buy[symbol] = day
-                cash -= gross + fees.total
-                total_fees += fees.total
-                turnover += gross
-                event = _portfolio_event(
-                    symbol=symbol,
-                    technical_event=trigger_events.get(symbol),
-                    stock_signal=current_stock_signals[symbol],
-                    fund_signal=fund_signal,
-                    report_id=report_id,
-                    reason="technical_entry_or_rebalance",
-                )
-                trades.append(
-                    trade_payload(
-                        instrument=instruments[symbol],
-                        day=day,
-                        side="buy",
-                        price=open_prices[symbol],
-                        quantity=float(quantity),
-                        gross=gross,
-                        fees=fees.payload(),
-                        cash_after=cash,
-                        event=event,
-                    )
-                )
-
-        close_value = cash + sum(
-            positions[symbol] * float(bars_index[symbol][day_text]["close"])
-            for symbol in available_symbols
-        )
-        curve.append(
-            {
-                "date": day_text,
-                "equity": round(close_value, 6),
-                "cash": round(cash, 6),
-                "market_value": round(close_value - cash, 6),
-            }
-        )
-        for symbol in instruments:
-            event = event_index.get(symbol, {}).get(day_text)
-            if event is not None:
-                pending_events[symbol] = event
-        previous_report_id = report_id
-        previous_fund_state = fund_state
     return summarize_ledger(
         initial_cash=initial_cash,
-        curve=curve,
-        trades=trades,
-        total_fees=total_fees,
-        turnover=turnover,
-        positions=positions,
+        curve=ledger.curve,
+        trades=ledger.trades,
+        total_fees=ledger.total_fees,
+        turnover=ledger.turnover,
+        positions=ledger.positions,
         adapter={"model_id": adapter.model_id, "board_lot": adapter.board_lot},
     )
 
@@ -649,29 +708,27 @@ def run_holdings_portfolio(
 def _portfolio_event(
     *,
     symbol: str,
-    technical_event: dict[str, Any] | None,
-    stock_signal: dict[str, Any] | None,
-    fund_signal: dict[str, Any] | None,
+    technical_event: Mapping[str, object] | None,
+    stock_signal: Mapping[str, object] | None,
+    fund_signal: Mapping[str, object] | None,
     report_id: str | None,
     reason: str,
-) -> dict[str, Any]:
-    signal_ids = list(
-        dict.fromkeys(
-            str(value)
-            for value in [
-                (technical_event or {}).get("signal_id"),
-                *((technical_event or {}).get("signal_ids") or []),
-                *((row or {}).get("id") for row in (stock_signal, fund_signal)),
-            ]
-            if value
-        )
-    )
+) -> dict[str, object]:
+    identifiers:list[object]=[]
+    technical_reason=None
+    if technical_event is not None:
+        identifiers.append(technical_event.get("signal_id"))
+        identifiers.extend(_parse_signal_ids(technical_event.get("signal_ids")))
+        technical_reason=technical_event.get("technical_reason")
+    identifiers.extend(row.get("id") for row in (stock_signal,fund_signal) if row is not None)
+    signal_ids=list(dict.fromkeys(str(value) for value in identifiers if value))
+    source=stock_signal.get("source_report_set_id") if stock_signal is not None else None
     return {
-        "technical_reason": (technical_event or {}).get("technical_reason") or reason,
-        "signal_id": signal_ids[0] if signal_ids else None,
-        "signal_ids": signal_ids,
-        "source_report_set_id": report_id or (stock_signal or {}).get("source_report_set_id"),
-        "subject_code": symbol,
+        "technical_reason":technical_reason or reason,
+        "signal_id":signal_ids[0] if signal_ids else None,
+        "signal_ids":signal_ids,
+        "source_report_set_id":report_id or source,
+        "subject_code":symbol,
     }
 
 
@@ -758,19 +815,19 @@ def summarize_ledger(
     }
 
 
-def require_as_of_date(row: dict[str, Any], source: str) -> str:
+def require_as_of_date(row: Mapping[str, object], source: str) -> str:
     value = row.get("as_of_date")
     if not value:
         raise ValueError(f"{source} missing required as_of_date")
     return str(value)
 
 
-def select_latest_signal(rows: list[dict[str, Any]], day: str) -> dict[str, Any] | None:
+def select_latest_signal(rows: Sequence[dict[str, object]], day: str) -> dict[str, object] | None:
     latest = max(
         (row for row in rows if str(row["effective_from"]) <= day),
         key=lambda row: (
             require_as_of_date(row, "signal/report"),
-            int(row.get("revision") or 0),
+            int(cast(int | str, row.get("revision") or 0)),
             str(row["effective_from"]),
         ),
         default=None,
@@ -782,12 +839,12 @@ def select_latest_signal(rows: list[dict[str, Any]], day: str) -> dict[str, Any]
     return latest
 
 
-def select_latest_report(rows: list[dict[str, Any]], day: str) -> dict[str, Any] | None:
+def select_latest_report(rows: Sequence[dict[str, object]], day: str) -> dict[str, object] | None:
     return max(
         (row for row in rows if str(row["effective_date"]) <= day),
         key=lambda row: (
             require_as_of_date(row, "signal/report"),
-            int(row.get("revision") or 0),
+            int(cast(int | str, row.get("revision") or 0)),
             str(row["effective_date"]),
         ),
         default=None,
