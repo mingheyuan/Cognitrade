@@ -1,14 +1,15 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping, MutableMapping
 from datetime import date, datetime
 from typing import Any
 
+from domain_packs.finance_ashare.skills.text_snapshot import NativeTextSnapshot
 from research_system.adapters.vendors.akshare_catalyst_adapter import (
     describe_disclosure_error,
 )
 from research_system.adapters.vendors.akshare_policy_adapter import AkSharePolicyAdapter
-from research_system.adapters.vendors.provider_execution import failure_facts
 from research_system.adapters.vendors.provider_registry import VendorProviderRegistry
 from research_system.adapters.vendors.uzi_news_adapter import UziNewsAdapter
 from research_system.adapters.vendors.uzi_web_search_adapter import UziWebSearchAdapter
@@ -35,14 +36,18 @@ class PolicySnapshotSkill:
         dependencies: dict[str, dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Route source acquisition before the existing bounded fallback."""
-        from domain_packs.finance_ashare.vendor.uzi_3_9_2.source_priority import run_preferred_dimension
+        from domain_packs.finance_ashare.vendor.uzi_3_9_2.source_priority import (
+            run_preferred_dimension,
+        )
 
         arguments = dict(query=query, symbol=symbol, as_of_date=as_of_date, cutoff_at=cutoff_at, dependencies=dependencies, sector=sector, constituents=constituents)
         if not symbol:
             return self._run_native(**arguments)
         preferred_dependencies = dependencies or {}
         if as_of_date is not None:
-            from research_system.market_data.fixed_pit_inputs import fixed_historical_profile
+            from research_system.market_data.fixed_pit_inputs import (
+                fixed_historical_profile,
+            )
 
             basic = fixed_historical_profile(
                 dependencies, symbol=symbol, day=as_of_date, cutoff=cutoff_at,
@@ -104,108 +109,99 @@ class PolicySnapshotSkill:
         cutoff_at: datetime | None = None,
         dependencies: dict[str, dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        snapshot_date = (as_of_date or date.today()).isoformat()
-        theme = str(
-            sector or " ".join(item for item in (symbol, query) if item) or ""
-        ).strip()
-        if as_of_date is not None:
-            basic = (dependencies or {}).get("0_basic") or {}
-            from research_system.market_data.fixed_pit_inputs import (
-                fixed_historical_profile,
-            )
-            fixed = fixed_historical_profile(dependencies, symbol=symbol, day=as_of_date, cutoff=cutoff_at)
-            if fixed is not None:
-                basic = fixed
-            proof = basic.get("_pit_context") or {}
-            proved = proof.get("safe") is True and proof.get("requested_as_of_date") == as_of_date.isoformat()
-            data = (basic.get("data") or {}) if proved else {}
-            # Unknown historical industry stays unknown. The known requested
-            # stock code is still sufficient for a bounded disclosure query.
-            theme = str(sector or data.get("industry") or "").strip()
-            code = str(symbol or "").split(".")[0]
-            constituents = [{"code": code, "name": str(data.get("name") or "")}] if re.fullmatch(r"\d{6}", code) else []
-        provider_chain = (
-            self.provider_registry.get_provider_chain("policy", "cn_sector")
-            if self.provider_registry
-            else []
+        result = NativeTextSnapshot(
+            "policy", self.skill_name, query, symbol, as_of_date
         )
-        provider_trace = [
-            {
-                "provider_id": item.provider_id,
-                "source_id": item.source_id,
-                "status": "configured",
-            }
-            for item in provider_chain
-        ] or [
-            {
-                "provider_id": "akshare_policy",
-                "source_id": "akshare",
-                "status": "configured",
-            }
-        ]
-        if not theme and not (as_of_date is not None and constituents):
-            primary_source = SnapshotSource(
-                skill=self.skill_name,
-                vendor=self.adapter.vendor_name,
-                from_cache=False,
-                provider_id="akshare_policy",
-                source_id="akshare",
-                chain_position=0,
-                dim="policy",
+        if as_of_date is not None:
+            theme, constituents = _parse_historical_scope(
+                sector, symbol, as_of_date, cutoff_at, dependencies
             )
-            return VerifiedSnapshot(
-                snapshot_type="policy",
-                symbol=symbol,
-                query=query,
-                snapshot_date=snapshot_date,
-                facts={**failure_facts("no_data"), "missing_scope": "sector"},
-                source=primary_source,
-                primary_source=primary_source,
-                missing_fields=["sector"],
-                source_trace=provider_trace,
-                degraded=True,
-                degrade_reason="sector_missing",
-            ).model_dump(mode="json")
-        facts: dict[str, Any] = {}
-        trace: list[dict[str, Any]] = []
-        field_sources = {}
+        else:
+            theme = (
+                sector or " ".join(item for item in (symbol, query) if item)
+            ).strip()
+        configured = result.configured_sources(self.provider_registry)
+        if not theme and not (as_of_date is not None and constituents):
+            return result.missing_scope(self.adapter.vendor_name, configured)
         policy_search = None
         if as_of_date is not None and theme:
-            # Keep the four native topics after both TuShare endpoints. Do this
-            # before ancillary company notices can consume the search budget.
-            from research_system.adapters.vendors.uzi_policy_search import collect_policy_search
-            from research_system.runtime.platform.settings import Settings
-            settings = self.provider_registry.settings if self.provider_registry else Settings.from_env()
-            try:
-                policy_search = collect_policy_search(industry=theme, as_of_date=as_of_date,
-                    cutoff_at=cutoff_at, workspace_root=settings.workspace_root)
-                facts.update(policy_search.get("data") or {})
-                trace.extend(policy_search.get("_source_trace") or [])
-                field_sources.update(policy_search.get("field_sources") or {})
-            except (OSError, ValueError, TypeError, LookupError, RuntimeError) as exc:  # Historical search failures must retain the frozen source scope.
-                record_runtime_failure("policy.history", exc)
-                trace.append({"provider_id": "ddgs_policy", "source_id": "ddgs",
-                              "status": "provider_unavailable", "error_type": type(exc).__name__})
+            # Preserve the historical search budget before querying company notices.
+            policy_search = self._collect_topics(result, theme, as_of_date, cutoff_at)
+        self._collect_policy(result, theme, constituents)
+        result.add_search(
+            "official_policy_search",
+            lambda: UziWebSearchAdapter().search(
+                query=f"{theme} 最新政策 监管 原文",
+                dimension="policy",
+                max_results=10,
+            ),
+        )
+        result.add_news(lambda: UziNewsAdapter().get_news(name=theme, limit=20))
+        if policy_search is not None:
+            result.facts["query_window"] = policy_search["data"]["query_window"]
+        available = _parse_policy_availability(result.facts, as_of_date)
+        return result.finish(
+            available=available,
+            high_confidence=bool(result.facts.get("official_policy_search")),
+            theme=theme,
+        )
+
+    def _collect_topics(
+        self,
+        result: NativeTextSnapshot,
+        theme: str,
+        as_of_date: date,
+        cutoff_at: datetime | None,
+    ) -> Mapping[str, Any] | None:
+        from research_system.adapters.vendors.uzi_policy_search import (
+            collect_policy_search,
+        )
+        from research_system.runtime.platform.settings import Settings
+
+        settings = (
+            self.provider_registry.settings
+            if self.provider_registry
+            else Settings.from_env()
+        )
+        search: Mapping[str, Any] | None = None
         try:
-            facts.update(
+            search = collect_policy_search(
+                industry=theme,
+                as_of_date=as_of_date,
+                cutoff_at=cutoff_at,
+                workspace_root=settings.workspace_root,
+            )
+            _parse_policy_search(result, search)
+        except (OSError, ValueError, TypeError, LookupError, RuntimeError) as exc:
+            record_runtime_failure("policy.history", exc)
+            result.trace.append(
+                {
+                    "provider_id": "ddgs_policy",
+                    "source_id": "ddgs",
+                    "status": "provider_unavailable",
+                    "error_type": type(exc).__name__,
+                }
+            )
+        return search
+
+    def _collect_policy(
+        self,
+        result: NativeTextSnapshot,
+        theme: str,
+        constituents: list[dict[str, Any]] | None,
+    ) -> None:
+        try:
+            result.facts.update(
                 self.adapter.get_policy_snapshot(
                     theme=theme,
                     constituents=constituents,
-                    as_of_date=as_of_date,
+                    as_of_date=result.as_of_date,
                 )
             )
-            trace.append(
-                {
-                    "provider_id": "akshare_policy",
-                    "source_id": "em_data",
-                    "status": "no_data" if facts.get("policy_query_status") == "empty" else "provider_unavailable" if facts.get("policy_query_status") == "failed" else "available",
-                    **({"query_window": facts["query_window"]} if facts.get("query_window") else {}),
-                }
-            )
-            trace.extend({"provider_id": "akshare_policy", **row} for row in facts.get("provider_attempts") or [])
-        except (OSError, ValueError, TypeError, LookupError, RuntimeError) as exc:  # A failed policy response cannot erase independent search results.
+            _parse_policy_trace(result.facts, result.trace)
+        except (OSError, ValueError, TypeError, LookupError, RuntimeError) as exc:
             record_runtime_failure("policy.akshare", exc)
-            trace.append(
+            result.trace.append(
                 {
                     "provider_id": "akshare_policy",
                     "source_id": "em_data",
@@ -213,97 +209,85 @@ class PolicySnapshotSkill:
                     **describe_disclosure_error(exc),
                 }
             )
-        try:
-            if as_of_date is not None:
-                # Bounded topic search above owns historical material. The
-                # generic "latest policy" query is only a current-sector path.
-                web = None
-            else:
-                web = UziWebSearchAdapter().search(
-                    query=f"{theme} 最新政策 监管 原文", dimension="policy", max_results=10
-                )
-            if web is not None:
-                facts["official_policy_search"] = web.get("results") or []
-                trace.extend(web.get("source_trace") or [{
-                    "provider_id": "ddgs_policy", "source_id": "ddgs",
-                    "status": "available", "count": web.get("result_count", 0),
-                }])
-        except Exception as exc:  # noqa: BLE001 - Third-party web search is independent of the policy source.
-            record_runtime_failure("policy.search", exc)
-            trace.append(
-                {
-                    "provider_id": "ddgs_policy",
-                    "source_id": "ddgs",
-                    "status": "provider_unavailable",
-                    "error_type": exc.__class__.__name__,
-                }
-            )
-        if as_of_date is not None:
-            trace.append({
-                "provider_id": "uzi_news_policy",
-                "source_id": "uzi_news_http",
-                "status": "not_queried",
-                "reason_code": "unbounded_news",
-                "error_type": None,
-            })
-        else:
-            try:
-                news = UziNewsAdapter().get_news(name=theme, limit=20)
-                facts["news_multi_source"] = news.get("sources") or {}
-                trace.extend(list(news.get("source_trace") or []))
-            except (OSError, ValueError, TypeError, LookupError, RuntimeError) as exc:  # Keep the separate source trace when current data is unavailable.
-                record_runtime_failure("policy.news", exc)
-                trace.append({
-                    "provider_id": "uzi_news_policy",
-                    "source_id": "uzi_news_http",
-                    "status": "provider_unavailable",
-                    "reason_code": None,
-                    "error_type": exc.__class__.__name__,
-                })
-        if policy_search is not None:
-            facts["query_window"] = policy_search["data"]["query_window"]
-        search_available = any(facts.get("snippets", {}).values())
-        available = (bool(search_available or facts.get("policy_signals") or facts.get("regulatory_signals"))
-                     if as_of_date is not None else any(bool(value) for value in facts.values()))
-        if search_available:
-            facts["policy_query_status"] = "available"
-        primary_source = SnapshotSource(
-            skill=self.skill_name,
-            vendor="uzi_policy",
-            from_cache=False,
-            provider_id="uzi_policy_multi",
-            source_id=next(
-                (
-                    str(row.get("source_id"))
-                    for row in trace
-                    if row.get("status") == "available"
-                ),
-                "ddgs",
+
+
+def _parse_policy_search(result: NativeTextSnapshot, search: Mapping[str, Any]) -> None:
+    result.facts.update(search.get("data") or {})
+    result.trace.extend(search.get("_source_trace") or [])
+    result.field_sources.update(search.get("field_sources") or {})
+
+
+def _parse_policy_trace(
+    facts: Mapping[str, Any], trace: list[dict[str, object]]
+) -> None:
+    status = facts.get("policy_query_status")
+    trace.append(
+        {
+            "provider_id": "akshare_policy",
+            "source_id": "em_data",
+            "status": "no_data"
+            if status == "empty"
+            else "provider_unavailable"
+            if status == "failed"
+            else "available",
+            **(
+                {"query_window": facts["query_window"]}
+                if facts.get("query_window")
+                else {}
             ),
-            chain_position=0,
-            dim="policy",
+        }
+    )
+    trace.extend(
+        {"provider_id": "akshare_policy", **row}
+        for row in facts.get("provider_attempts") or []
+    )
+
+
+def _parse_policy_availability(
+    facts: MutableMapping[str, Any], as_of_date: date | None
+) -> bool:
+    search_available = any(facts.get("snippets", {}).values())
+    available = (
+        bool(
+            search_available
+            or facts.get("policy_signals")
+            or facts.get("regulatory_signals")
         )
-        return VerifiedSnapshot(
-            snapshot_type="policy",
-            symbol=symbol,
-            query=query,
-            snapshot_date=snapshot_date,
-            sector=theme,
-            theme=theme,
-            facts={
-                **facts,
-                "availability": "available" if available else "data_gap",
-                "data_gap": [] if available else ["policy_sources_empty"],
-            },
-            source=primary_source,
-            primary_source=primary_source,
-            source_confidence="high"
-            if facts.get("official_policy_search")
-            else "medium"
-            if available
-            else "low",
-            source_trace=trace,
-            field_sources=field_sources,
-            degraded=not available,
-            degrade_reason=None if available else "no_data",
-        ).model_dump(mode="json")
+        if as_of_date is not None
+        else any(bool(value) for value in facts.values())
+    )
+    if search_available:
+        facts["policy_query_status"] = "available"
+    return available
+
+
+def _parse_historical_scope(
+    sector: str | None,
+    symbol: str | None,
+    as_of_date: date,
+    cutoff_at: datetime | None,
+    dependencies: Mapping[str, Mapping[str, Any]] | None,
+) -> tuple[str, list[dict[str, object]]]:
+    from research_system.market_data.fixed_pit_inputs import fixed_historical_profile
+
+    basic = (dependencies or {}).get("0_basic") or {}
+    fixed = fixed_historical_profile(
+        dependencies, symbol=symbol, day=as_of_date, cutoff=cutoff_at
+    )
+    if fixed is not None:
+        basic = fixed
+    proof = basic.get("_pit_context") or {}
+    proved = (
+        proof.get("safe") is True
+        and proof.get("requested_as_of_date") == as_of_date.isoformat()
+    )
+    data = (basic.get("data") or {}) if proved else {}
+    # The stock code alone is sufficient for bounded disclosures, but not for an industry query.
+    theme = str(sector or data.get("industry") or "").strip()
+    code = str(symbol or "").split(".")[0]
+    constituents: list[dict[str, object]] = (
+        [{"code": code, "name": str(data.get("name") or "")}]
+        if re.fullmatch(r"\d{6}", code)
+        else []
+    )
+    return theme, constituents
