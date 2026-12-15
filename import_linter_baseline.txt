@@ -98,17 +98,14 @@ api research_system.api.app -> research_system.strategies.verification
 api research_system.api.chat_service -> research_system.runtime.platform.settings
 api research_system.api.chat_service -> research_system.runtime.presentation.display
 api research_system.api.chat_service -> research_system.schemas.protocol
-api research_system.api.chat_store -> research_system.common.timeutil
 api research_system.api.chat_store -> research_system.runtime.platform.settings
 api research_system.api.chat_store -> research_system.runtime.storage.jsonl
 api research_system.api.config -> research_system.runtime.config.settings_env
 api research_system.api.dependencies -> research_system.runtime.platform.settings
 api research_system.api.errors -> research_system.market_data.report_inputs
 api research_system.api.errors -> research_system.runtime.presentation.display
-api research_system.api.finance_market_data_service -> research_system.common.numbers
 api research_system.api.finance_market_data_service -> research_system.market_data.service
 api research_system.api.finance_market_data_service -> research_system.runtime.event_store
-api research_system.api.fund_holding_report_service -> research_system.common.timeutil
 api research_system.api.fund_holding_report_service -> research_system.market_data.report_inputs
 api research_system.api.fund_holding_report_service -> research_system.market_data.research_readiness
 api research_system.api.fund_holding_report_service -> research_system.runtime.core.artifact_board
@@ -120,8 +117,6 @@ api research_system.api.fund_holding_report_service -> research_system.schemas.a
 api research_system.api.fund_holding_report_service -> research_system.schemas.protocol
 api research_system.api.fund_holding_report_service -> research_system.strategies.runtime_pins
 api research_system.api.fund_holding_report_service -> research_system.strategies.runtime_pins
-api research_system.api.paper_trading_service -> research_system.common.numbers
-api research_system.api.paper_trading_service -> research_system.common.timeutil
 api research_system.api.paper_trading_service -> research_system.runtime.core.id_utils
 api research_system.api.paper_trading_service -> research_system.runtime.event_store
 api research_system.api.paper_trading_service -> research_system.runtime.presentation.display

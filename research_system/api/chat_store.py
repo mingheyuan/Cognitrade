@@ -5,6 +5,7 @@ import re
 import uuid
 from typing import Any
 
+from research_system.common import utc_now_iso
 from research_system.runtime.platform.settings import Settings
 from research_system.runtime.storage.jsonl import (
     append_jsonl,
@@ -12,9 +13,6 @@ from research_system.runtime.storage.jsonl import (
     read_jsonl,
     write_json,
 )
-
-from research_system.common.timeutil import utc_now_iso
-
 
 _CONTEXT_TURN_LIMIT = 6
 _COMPACT_RETAIN_TURNS = 8

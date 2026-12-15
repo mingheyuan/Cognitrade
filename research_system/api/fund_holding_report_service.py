@@ -22,7 +22,7 @@ from domain_packs.finance_ashare.reporting import (
     render_uzi_native_html,
     render_uzi_native_pdf,
 )
-from research_system.common.timeutil import utc_now_iso
+from research_system.common import utc_now_iso
 from research_system.market_data.report_inputs import (
     ReportInputError,
     bundle_hashes_for_symbols,
