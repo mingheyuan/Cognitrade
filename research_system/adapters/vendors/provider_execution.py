@@ -24,6 +24,12 @@ _LOGGER = logging.getLogger(__name__)
 _FAILURES = count(1)
 T = TypeVar("T")
 
+# HTTP libraries use OSError for transport failures. The rest cover
+# unsupported SDK operations, missing dependencies and tabular payload parsing.
+RESPONSE_ERRORS = (
+    OSError, RuntimeError, ImportError, AttributeError, LookupError, TypeError, ValueError, OverflowError,
+)
+
 
 class ProviderTrace(TypedDict):
     provider_id: str
@@ -48,6 +54,15 @@ class SourceFailure(ProviderError):
         reason = classify_provider_exception(exc)
         retryable = reason in {"rate_limited", "provider_unavailable"} and safe_provider_error_type(exc) != "PermissionDenied"
         return cls(reason, retryable, error_type)
+
+
+def record_source_failure(operation: str, exc: Exception) -> None:
+    failure = exc if isinstance(exc, ProviderError) else SourceFailure.from_exception(exc, type(exc).__name__)
+    category = failure.error_type if isinstance(failure, SourceFailure) else type(exc).__name__
+    _LOGGER.warning(
+        "provider.%s failed reason=%s type=%s retryable=%s",
+        operation, failure.reason_code, category, failure.retryable,
+    )
 
 
 def query_provider(operation: str, loader: Callable[[], T]) -> T:

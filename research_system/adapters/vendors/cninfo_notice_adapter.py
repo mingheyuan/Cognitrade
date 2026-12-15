@@ -11,6 +11,11 @@ from zoneinfo import ZoneInfo
 
 import akshare as ak
 
+from research_system.adapters.vendors.provider_execution import (
+    RESPONSE_ERRORS,
+    record_source_failure,
+)
+
 
 class CninfoNoticeAdapter:
     vendor_name = "cninfo"
@@ -94,7 +99,8 @@ class CninfoNoticeAdapter:
                               "catalog_receipt_sha256": receipt})
                 if not rows or len(rows) < page_size or (total and page * page_size >= total):
                     break
-            except Exception as exc:
+            except RESPONSE_ERRORS as exc:
+                record_source_failure("cninfo.fulltext", exc)
                 trace.append({"provider_id": "cninfo_announcement_fulltext", "query": query,
                               "page": page, "status": "provider_unavailable", "error_type": type(exc).__name__})
                 break
@@ -129,9 +135,11 @@ class CninfoNoticeAdapter:
         }
 
     def _normalize_value(self, value: Any) -> Any:
+        # Optional scalar conversion on third-party DataFrame cell types.
         if hasattr(value, "item"):
             try:
                 return value.item()
-            except Exception:
+            except (ValueError, TypeError, OverflowError, IndexError) as exc:
+                record_source_failure("cninfo.cell", exc)
                 return str(value)
         return value

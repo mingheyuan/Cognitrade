@@ -10,6 +10,10 @@ from research_system.adapters.vendors.akshare_utils import (
     coerce_numeric,
     normalize_value,
 )
+from research_system.adapters.vendors.provider_execution import (
+    RESPONSE_ERRORS,
+    record_source_failure,
+)
 
 
 class EFinanceCapitalFlowAdapter:
@@ -27,7 +31,8 @@ class EFinanceCapitalFlowAdapter:
                 provider_symbol,
                 limit=420 if as_of_date is not None else 60,
             )
-        except Exception as exc:
+        except RESPONSE_ERRORS as exc:
+            record_source_failure("efinance.bounded_history", exc)
             bounded_error = exc
             rows = []
         if not rows and as_of_date is None:
@@ -40,7 +45,8 @@ class EFinanceCapitalFlowAdapter:
             try:
                 ef = import_module("efinance")
                 history = ef.stock.get_history_bill(provider_symbol)
-            except Exception:
+            except RESPONSE_ERRORS as exc:
+                record_source_failure("efinance.bill", exc)
                 if bounded_error is not None:
                     raise bounded_error
                 raise
@@ -53,8 +59,7 @@ class EFinanceCapitalFlowAdapter:
             rows = [
                 row
                 for row in rows
-                if self._date_value(row) is not None
-                and self._date_value(row) <= as_of_date
+                if (day := self._date_value(row)) is not None and day <= as_of_date
             ]
         rows.sort(key=self._date_sort_key)
         main_fund_flow_20d = rows[-20:]
@@ -78,13 +83,15 @@ class EFinanceCapitalFlowAdapter:
 
     @classmethod
     def _date_value(cls, row: dict[str, Any]) -> date | None:
-        normalized = cls._date_sort_key(row).replace("/", "-")
-        for fmt in ("%Y-%m-%d", "%Y%m%d"):
-            try:
-                return datetime.strptime(normalized[:10], fmt).date()
-            except ValueError:
-                continue
-        return None
+        normalized = cls._date_sort_key(row).replace("/", "-")[:10]
+        fmt = "%Y-%m-%d" if "-" in normalized else "%Y%m%d"
+        try:
+            day = datetime.strptime(normalized, fmt).date()
+        except ValueError as exc:
+            # A row without a usable date cannot establish point-in-time visibility.
+            record_source_failure("efinance.publication_date", exc)
+            return None
+        return day
 
     @staticmethod
     def _bounded_history_rows(

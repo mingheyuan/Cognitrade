@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import date, datetime
-from typing import Any, Callable
+from typing import Any
 
 import requests
 
 from research_system.adapters.vendors.akshare_utils import coerce_numeric
 from research_system.adapters.vendors.market_router import MarketRouter
+from research_system.adapters.vendors.provider_execution import (
+    RESPONSE_ERRORS,
+    record_source_failure,
+)
 
 
 class DirectHttpMarketAdapter:
@@ -46,7 +51,8 @@ class DirectHttpMarketAdapter:
         for loader in loaders:
             try:
                 bars = self._filter_dates(loader(), start_date, end_date)
-            except Exception as exc:
+            except RESPONSE_ERRORS as exc:
+                record_source_failure("direct_http.history", exc)
                 errors.append(exc.__class__.__name__)
                 continue
             if bars:

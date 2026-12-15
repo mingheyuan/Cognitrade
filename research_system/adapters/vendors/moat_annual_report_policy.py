@@ -8,11 +8,18 @@ unevidenced moat dimensions.
 from __future__ import annotations
 
 import ast
+import re
 from copy import deepcopy
 from functools import lru_cache
 from pathlib import Path
-import re
 from typing import Any
+
+from pypdf.errors import DependencyError, PyPdfError
+
+from research_system.adapters.vendors.provider_execution import (
+    RESPONSE_ERRORS,
+    record_source_failure,
+)
 
 POLICY = "moat-cninfo-annual-report-v1"
 
@@ -181,10 +188,13 @@ def complete_moat_from_annual_report(result: Any, ticker: str, *, as_of_date=Non
     if already_complete:
         return {**result, "data": sanitize_moat_scores(data)}
 
-    from research_system.adapters.vendors.cninfo_annual_report import fetch_latest_annual_report
+    from research_system.adapters.vendors.cninfo_annual_report import (
+        fetch_latest_annual_report,
+    )
     try:
         report = fetch_latest_annual_report(ticker, as_of_date=as_of_date)
-    except Exception as exc:
+    except (*RESPONSE_ERRORS, PyPdfError, DependencyError) as exc:
+        record_source_failure("cninfo.annual", exc)
         return {
             **result,
             "data": sanitize_moat_scores(data),

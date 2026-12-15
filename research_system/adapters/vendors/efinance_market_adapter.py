@@ -8,6 +8,12 @@ from research_system.adapters.vendors.akshare_utils import (
     coerce_numeric,
     normalize_value,
 )
+from research_system.adapters.vendors.provider_execution import (
+    RESPONSE_ERRORS,
+    query_provider,
+    record_source_failure,
+)
+from research_system.contracts.providers import ProviderError
 
 
 class EFinanceMarketAdapter:
@@ -54,7 +60,8 @@ class EFinanceMarketAdapter:
             if history is None or getattr(history, "empty", True):
                 raise ValueError(f"no market data returned for symbol {symbol}")
             bars = [self._normalize_bar(row) for row in history.to_dict("records")]
-        except Exception:
+        except RESPONSE_ERRORS as exc:
+            record_source_failure("efinance.history", exc)
             if end_date != date.today().strftime("%Y%m%d"):
                 raise
             # eFinance history and quote snapshots use different EastMoney
@@ -109,13 +116,13 @@ class EFinanceMarketAdapter:
         base: dict[str, Any] = {}
         if as_of_date is None:
             try:
-                quote = self._quote_record(ef, provider_symbol)
-            except Exception:
-                quote = {}
+                quote = query_provider("efinance.quote", lambda: self._quote_record(ef, provider_symbol))
+            except ProviderError as exc:
+                record_source_failure("efinance.quote", exc)
             try:
-                base = self._base_record(ef, provider_symbol)
-            except Exception:
-                base = {}
+                base = query_provider("efinance.base", lambda: self._base_record(ef, provider_symbol))
+            except ProviderError as exc:
+                record_source_failure("efinance.base", exc)
 
         latest_price = coerce_numeric(quote.get("最新价"))
         if latest_price is None:

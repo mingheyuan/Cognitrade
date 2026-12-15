@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from http.client import HTTPException
 from typing import Any
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
+
+from research_system.adapters.vendors.provider_execution import record_source_failure
 
 
 @dataclass(frozen=True)
@@ -44,7 +47,8 @@ class NetworkProfile:
             with urlopen(request, timeout=self.timeout_seconds):
                 latency_ms = int((time.perf_counter() - start) * 1000)
                 return NetworkProbeResult(name=name, url=url, reachable=True, latency_ms=latency_ms)
-        except Exception as exc:
+        except (OSError, HTTPException, ValueError) as exc:
+            record_source_failure("network.probe", exc)
             latency_ms = int((time.perf_counter() - start) * 1000)
             host = urlparse(url).netloc or url
             return NetworkProbeResult(

@@ -4,6 +4,11 @@ from __future__ import annotations
 from datetime import date
 from math import isfinite
 
+from research_system.adapters.vendors.provider_execution import (
+    RESPONSE_ERRORS,
+    record_source_failure,
+)
+
 FIELDS = ("pe", "pb", "pe_quantile", "pb_quantile", "industry_pe", "dcf")
 INDUSTRY_OBSERVATION = (
     "industry_pe", "industry_pb", "industry_valuation_date", "industry_valuation_basis",
@@ -98,6 +103,7 @@ def complete_cninfo(data, field_sources, *, ticker, target, trace):
         trace.append({**attempt, "status": "available", "data_date": day,
                       "classification_system": "CSRC", "industry_name": basis["industry_name"]})
         return updated, sources, True
-    except Exception as exc:
+    except RESPONSE_ERRORS as exc:
+        record_source_failure("cninfo.valuation", exc)
         trace.append({**attempt, "status": "provider_unavailable", "error_type": type(exc).__name__})
         return data, field_sources, False
