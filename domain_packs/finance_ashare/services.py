@@ -6,6 +6,7 @@ from research_system.runtime.domain_packs.providers import (
     HoldingReports,
     Methodology,
     PublicationProvider,
+    ReportRecovery,
     ReportRenderer,
     SecurityMaster,
     SnapshotCollector,
@@ -13,6 +14,12 @@ from research_system.runtime.domain_packs.providers import (
 
 
 class AShareServices(FinanceProvider):
+    @property
+    def report_recovery(self) -> ReportRecovery:
+        from .subagents import uzi_recovery
+
+        return uzi_recovery
+
     @property
     def holdings(self) -> HoldingReports:
         from . import holding_reports

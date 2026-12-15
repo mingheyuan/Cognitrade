@@ -1168,9 +1168,7 @@ class FundHoldingReportService:
                 # decisions, without mutating the frozen input artifact.
                 item["input_preflight"] = preflight
             if preflight is not None and preflight.get("can_start_analysis") is False:
-                from domain_packs.finance_ashare.subagents.uzi_recovery import (
-                    content_hash,
-                )
+                content_hash = finance.report_recovery.content_hash
 
                 blockers = list(preflight.get("input_blockers") or [])
                 reasons = [str(row.get("reason_code") or "frozen_input_invalid") for row in blockers]
@@ -1297,9 +1295,7 @@ class FundHoldingReportService:
                 "timeout" if isinstance(exc, TimeoutError) else getattr(exc, "code", None) or type(exc).__name__
             )
             if failure_reason_code == "report_workflow_version_mismatch":
-                from domain_packs.finance_ashare.subagents.uzi_recovery import (
-                    content_hash,
-                )
+                content_hash = finance.report_recovery.content_hash
 
                 recovery_override = {
                     "schema_version": "uzi-recovery-v1", "kind": "version_mismatch", "action": "restore_pinned_environment",
@@ -1727,7 +1723,7 @@ class FundHoldingReportService:
 
     @staticmethod
     def _recovery_decision(detail: dict[str, Any]) -> dict[str, Any]:
-        from domain_packs.finance_ashare.subagents.uzi_recovery import native_recovery
+        native_recovery = finance.report_recovery.native_recovery
 
         native = next((row for row in reversed(list(detail.get("artifacts") or []))
                        if isinstance(row, dict) and row.get("artifact_type") == "uzi_native_analysis"
@@ -1762,10 +1758,9 @@ class FundHoldingReportService:
             for issue in list((result.get("self_review") or {}).get("issues") or [])
             if isinstance(issue, dict)
         ]
-        from domain_packs.finance_ashare.subagents.uzi_recovery import (
-            recovery_content_hash,
-            recovery_issue_signature,
-        )
+        report_recovery = finance.report_recovery
+        recovery_content_hash = report_recovery.recovery_content_hash
+        recovery_issue_signature = report_recovery.recovery_issue_signature
 
         artifact_signature = sorted(
             (
@@ -1833,7 +1828,7 @@ class FundHoldingReportService:
 
     def _manifest_for_state(self, state: dict[str, Any]) -> dict[str, Any] | None:
         """Load exactly the frozen content, never replace it with newer evidence."""
-        from domain_packs.finance_ashare.subagents.uzi_recovery import content_hash
+        content_hash = finance.report_recovery.content_hash
 
         inline = state.get("_report_data_manifest")
         relative = str(state.get("_report_data_manifest_ref") or "")
@@ -1869,7 +1864,7 @@ class FundHoldingReportService:
         inline = state.get("_report_data_manifest")
         if not isinstance(inline, dict):
             return
-        from domain_packs.finance_ashare.subagents.uzi_recovery import content_hash
+        content_hash = finance.report_recovery.content_hash
 
         digest = content_hash(inline)
         if state.get("_report_data_manifest_ref"):

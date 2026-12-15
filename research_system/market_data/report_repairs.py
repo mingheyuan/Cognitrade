@@ -9,12 +9,14 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from domain_packs.finance_ashare.subagents.uzi_recovery import native_recovery
 from research_system.contracts.report_sources import HoldingReportSource
 from research_system.market_data.historical import capability_for_dimension
 from research_system.market_data.instruments import SecurityIdentityResolver
 from research_system.market_data.research_requests import ResearchDocumentRequest
+from research_system.runtime.domain_packs.finance import finance
 from research_system.runtime.event_store import record_runtime_failure
+
+native_recovery = finance.report_recovery.native_recovery
 
 
 def report_repair_plan(content: Mapping[str, object], *, symbol: str, as_of: date,

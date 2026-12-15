@@ -11,6 +11,7 @@ if TYPE_CHECKING:
     from research_system.adapters.vendors.provider_registry import (
         VendorProviderRegistry,
     )
+    from research_system.contracts.report_sources import NativeReportContent
 
 
 class Cancellation(Protocol):
@@ -159,7 +160,22 @@ class ReportRenderer(Protocol):
     def render_uzi_native_image(self, html_document: str, *, selector: str) -> bytes: ...
 
 
+class ReportRecovery(Protocol):
+    def content_hash(self, value: object) -> str: ...
+
+    def recovery_content_hash(self, value: object) -> str: ...
+
+    def recovery_issue_signature(self, issues: list[dict[str, object]]) -> tuple[object, ...]: ...
+
+    def native_recovery(
+        self, content: dict[str, object] | NativeReportContent, *, run_status: str = ...,
+    ) -> dict[str, object]: ...
+
+
 class FinanceProvider(Protocol):
+    @property
+    def report_recovery(self) -> ReportRecovery: ...
+
     @property
     def holdings(self) -> HoldingReports: ...
 

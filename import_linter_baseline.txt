@@ -9,12 +9,6 @@ packs research_system/adapters/vendors/tushare_dimension_router.py -> domain_pac
 packs research_system/adapters/vendors/uzi_global_peer_adapter.py -> domain_packs.finance_ashare.vendor.uzi_3_9_2.source_priority
 packs research_system/adapters/vendors/uzi_policy_search.py -> domain_packs.finance_ashare.native_sources
 packs research_system/adapters/vendors/uzi_policy_search.py -> domain_packs.finance_ashare.vendor.uzi_3_9_2.runtime
-packs research_system/api/fund_holding_report_service.py -> domain_packs.finance_ashare.subagents.uzi_recovery
-packs research_system/api/fund_holding_report_service.py -> domain_packs.finance_ashare.subagents.uzi_recovery
-packs research_system/api/fund_holding_report_service.py -> domain_packs.finance_ashare.subagents.uzi_recovery
-packs research_system/api/fund_holding_report_service.py -> domain_packs.finance_ashare.subagents.uzi_recovery
-packs research_system/api/fund_holding_report_service.py -> domain_packs.finance_ashare.subagents.uzi_recovery
-packs research_system/api/fund_holding_report_service.py -> domain_packs.finance_ashare.subagents.uzi_recovery
 packs research_system/market_data/agent_recovery.py -> domain_packs.finance_ashare.tools.uzi_data_recovery
 packs research_system/market_data/bundles.py -> domain_packs.finance_ashare.subagents.uzi_bonus_inputs
 packs research_system/market_data/company_profile_rebuild.py -> domain_packs.finance_ashare.subagents.uzi_392_native_methods
@@ -32,7 +26,6 @@ packs research_system/market_data/quant_auxiliary.py -> domain_packs.finance_ash
 packs research_system/market_data/quant_auxiliary.py -> domain_packs.finance_ashare.vendor.uzi_3_9_2.runtime
 packs research_system/market_data/quant_auxiliary.py -> domain_packs.finance_ashare.vendor.uzi_3_9_2.runtime
 packs research_system/market_data/report_execution_dependencies.py -> domain_packs.finance_ashare.subagents
-packs research_system/market_data/report_repairs.py -> domain_packs.finance_ashare.subagents.uzi_recovery
 packs research_system/market_data/research_enrichment.py -> domain_packs.finance_ashare.subagents.uzi_392_analysis
 packs research_system/market_data/research_enrichment.py -> domain_packs.finance_ashare.subagents.uzi_392_native_methods
 packs research_system/market_data/research_enrichment.py -> domain_packs.finance_ashare.subagents.uzi_input_views
