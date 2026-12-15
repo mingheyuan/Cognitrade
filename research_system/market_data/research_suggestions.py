@@ -26,6 +26,7 @@ from pydantic import (
     field_validator,
 )
 
+from research_system.common.hashing import parse_sha256
 from research_system.market_data.research_suggestion_diagnostics import (
     append_rejection_diagnostic,
 )
@@ -82,10 +83,11 @@ class _Refusal(ValueError):
         self.validation = validation
 
 
-def _hash(value):
-    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+def require_suggestion_hash(value: object) -> str:
+    digest = parse_sha256(value)
+    if digest is None:
         raise _Refusal("input_hash_mismatch")
-    return value
+    return digest
 
 
 def _pdf_line_view(text):
@@ -140,16 +142,16 @@ def _citation(citation, documents, *, profile=False):
     start, end = _locate_quote(text, citation.quote)
     result = {
         "evidence_id": citation.evidence_id,
-        "document_hash": _hash(document.get("document_hash")),
+        "document_hash": require_suggestion_hash(document.get("document_hash")),
         "start": start, "end": end, "quote": text[start:end],
     }
     if profile:
-        text_hash = _hash(document.get("text_content_hash"))
+        text_hash = require_suggestion_hash(document.get("text_content_hash"))
         if sha256(text.encode("utf-8")).hexdigest() != text_hash:
             raise _Refusal("text_hash_mismatch")
         result.update(
             source_snapshot_id=document["source_snapshot_id"],
-            source_snapshot_hash=_hash(document.get("source_snapshot_hash")),
+            source_snapshot_hash=require_suggestion_hash(document.get("source_snapshot_hash")),
             text_content_hash=text_hash,
         )
     return result
@@ -226,7 +228,7 @@ def resolve_fact_suggestions(suggestions, *, inputs, diagnostics=None):
                     citations.append(binding)
             proposal = {
                 **suggestion.model_dump(exclude={"citations"}),
-                "snapshot_hash": _hash(row.get("snapshot_hash")), "dimension": dimension,
+                "snapshot_hash": require_suggestion_hash(row.get("snapshot_hash")), "dimension": dimension,
                 "old_exists": suggestion.field in raw,
                 "old_value": deepcopy(raw.get(suggestion.field)),
                 "period_start": period[0], "period_end": period[1], "citations": citations,
@@ -278,7 +280,7 @@ def resolve_profile_suggestions(suggestions, *, scope, diagnostics=None):
             context["stage"] = "proposal_binding"
             proposal = {
                 **suggestion.model_dump(exclude={"citations", "classification_citations"}),
-                "snapshot_id": target["snapshot_id"], "snapshot_hash": _hash(target.get("snapshot_hash")),
+                "snapshot_id": target["snapshot_id"], "snapshot_hash": require_suggestion_hash(target.get("snapshot_hash")),
                 "old_exists": suggestion.field in raw, "old_value": deepcopy(raw.get(suggestion.field)),
                 "citations": _citations(suggestion.citations, scope["documents"], context, profile=True),
                 "classification_citations": _citations(suggestion.classification_citations, scope["documents"], context,

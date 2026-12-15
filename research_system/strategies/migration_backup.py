@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 from datetime import UTC, datetime
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,6 +11,7 @@ from typing import Any, Sequence
 
 from sqlalchemy.engine import make_url
 
+from research_system.common.hashing import file_sha256
 from research_system.runtime.core.id_utils import generate_ulid
 
 
@@ -92,7 +92,7 @@ def _backup_database(database_url: str, backup_root: Path) -> dict[str, Any]:
         "source": str(source),
         "path": str(destination),
         "size_bytes": destination.stat().st_size,
-        "sha256": _sha256(destination),
+        "sha256": file_sha256(destination),
     }
 
 
@@ -120,18 +120,10 @@ def _backup_workspace_indexes(workspace: Path, backup_root: Path) -> dict[str, A
             {
                 "relative_path": relative.as_posix(),
                 "size_bytes": destination.stat().st_size,
-                "sha256": _sha256(destination),
+                "sha256": file_sha256(destination),
             }
         )
     return {"status": "backed_up", "file_count": len(copied), "files": copied}
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _parser() -> argparse.ArgumentParser:

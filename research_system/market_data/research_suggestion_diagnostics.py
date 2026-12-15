@@ -10,6 +10,8 @@ from hashlib import sha256
 
 from pydantic import ValidationError
 
+from research_system.common.hashing import parse_sha256
+
 VERSION = "uzi-suggestion-rejection-diagnostics-v1"
 _MAX_DIAGNOSTICS = 32  # A group admits at most 24 facts and 3 profile proposals.
 _PATH_PARTS = frozenset({
@@ -47,13 +49,9 @@ def _identifier(value):
     return value if isinstance(value, str) and re.fullmatch(r"[0-9A-HJKMNP-TV-Z]{26}", value) else None
 
 
-def _hash(value):
-    return value if isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value) else None
-
-
 def _identity(row):
     return {"snapshot_id": _identifier(row.get("snapshot_id")),
-            "snapshot_hash": _hash(row.get("snapshot_hash")),
+            "snapshot_hash": parse_sha256(row.get("snapshot_hash")),
             "snapshot_id_fingerprint": _shape(row.get("snapshot_id"))}
 
 
@@ -86,9 +84,9 @@ def _citation_details(context, suggestion):
         text = row.get("inline_content")
         value = getattr(suggestion, "new_value", None)
         result["documents"].append({
-            "evidence_id": _identifier(row.get("evidence_id")), "document_hash": _hash(row.get("document_hash")),
+            "evidence_id": _identifier(row.get("evidence_id")), "document_hash": parse_sha256(row.get("document_hash")),
             "source_snapshot_id": _identifier(row.get("source_snapshot_id")),
-            "source_snapshot_hash": _hash(row.get("source_snapshot_hash")),
+            "source_snapshot_hash": parse_sha256(row.get("source_snapshot_hash")),
             "text": _shape(text),
             "literal_value_present": literal_text_present(value, text)
                 if isinstance(value, str) and isinstance(text, str) else None,

@@ -41,11 +41,11 @@ class UziHotTrendAdapter:
         }
 
     def _weibo(self) -> list[dict[str, Any]]:
-        data = self._json("https://weibo.com/ajax/side/hotSearch")
+        data = self._request_json("https://weibo.com/ajax/side/hotSearch")
         return [self._item(index, row.get("word"), f"https://s.weibo.com/weibo?q={quote(str(row.get('word') or ''))}", row.get("num")) for index, row in enumerate(((data.get("data") or {}).get("realtime") or [])[:50], 1) if row.get("word")]
 
     def _zhihu(self) -> list[dict[str, Any]]:
-        data = self._json("https://www.zhihu.com/api/v3/feed/topstory/hot-list-web?limit=50&desktop=true")
+        data = self._request_json("https://www.zhihu.com/api/v3/feed/topstory/hot-list-web?limit=50&desktop=true")
         rows = []
         for index, item in enumerate((data.get("data") or [])[:50], 1):
             target = item.get("target") or {}
@@ -55,24 +55,24 @@ class UziHotTrendAdapter:
         return rows
 
     def _baidu(self) -> list[dict[str, Any]]:
-        data = self._json("https://top.baidu.com/api/board?platform=wise&tab=realtime", mobile=True)
+        data = self._request_json("https://top.baidu.com/api/board?platform=wise&tab=realtime", mobile=True)
         cards = (data.get("data") or {}).get("cards") or []
         content = (cards[0] or {}).get("content") or [] if cards else []
         return [self._item(index, row.get("word") or row.get("query"), row.get("url") or "", row.get("hotScore")) for index, row in enumerate(content[:50], 1) if row.get("word") or row.get("query")]
 
     def _douyin(self) -> list[dict[str, Any]]:
-        data = self._json("https://www.douyin.com/aweme/v1/web/hot/search/list/")
+        data = self._request_json("https://www.douyin.com/aweme/v1/web/hot/search/list/")
         return [self._item(index, row.get("word"), f"https://www.douyin.com/search/{quote(str(row.get('word') or ''))}", row.get("hot_value")) for index, row in enumerate(((data.get("data") or {}).get("word_list") or [])[:50], 1) if row.get("word")]
 
     def _toutiao(self) -> list[dict[str, Any]]:
-        data = self._json("https://www.toutiao.com/hot-event/hot-board/?origin=toutiao_pc")
+        data = self._request_json("https://www.toutiao.com/hot-event/hot-board/?origin=toutiao_pc")
         return [self._item(index, row.get("Title") or row.get("title"), "", row.get("HotValue")) for index, row in enumerate((data.get("data") or [])[:50], 1) if row.get("Title") or row.get("title")]
 
     def _bilibili(self) -> list[dict[str, Any]]:
-        data = self._json("https://s.search.bilibili.com/main/hotword?limit=50")
+        data = self._request_json("https://s.search.bilibili.com/main/hotword?limit=50")
         return [self._item(index, row.get("keyword") or row.get("show_name"), "", row.get("heat_score")) for index, row in enumerate((data.get("list") or [])[:50], 1) if row.get("keyword") or row.get("show_name")]
 
-    def _json(self, url: str, *, mobile: bool = False) -> dict[str, Any]:
+    def _request_json(self, url: str, *, mobile: bool = False) -> dict[str, Any]:
         response = requests.get(url, headers={"User-Agent": self._UA_MOBILE if mobile else self._UA_PC}, timeout=15)
         response.raise_for_status()
         return dict(response.json() or {})

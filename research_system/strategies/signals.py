@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-import hashlib
-import json
 from dataclasses import dataclass
 from datetime import date
 from typing import Any
 
 from sqlalchemy import select
 
+from research_system.common import hashing
 from research_system.strategies.contracts import (
     BacktestMode,
     SignalState,
@@ -340,7 +339,7 @@ class SignalEngineService:
                 "source_signal_id": previous.id,
                 "reasons": reasons,
             }
-            content_hash = _hash(payload)
+            content_hash = hashing.content_hash(payload)
             existing = session.scalar(select(TradeSignal).where(TradeSignal.content_hash == content_hash))
             if existing is not None:
                 return self._signal_payload(existing)
@@ -535,7 +534,7 @@ class SignalEngineService:
             "extractor_version": document.pins.factor_extractor_version,
             "composite": result["composite"],
         }
-        source_hash = _hash(source_payload)
+        source_hash = hashing.content_hash(source_payload)
         existing = session.scalar(
             select(FactorSnapshot).where(
                 FactorSnapshot.subject_type == "fund",
@@ -608,7 +607,7 @@ class SignalEngineService:
             "as_of_date": report_set.as_of_date.isoformat(),
             "calculation": calculation,
         }
-        content_hash = _hash(content)
+        content_hash = hashing.content_hash(content)
         existing = session.scalar(select(TradeSignal).where(TradeSignal.content_hash == content_hash))
         if existing is not None:
             return existing
@@ -813,14 +812,6 @@ def decide_signal_state(
         state = SignalState.WATCH
         reasons.append(f"coverage_caps_state_to_watch:{coverage:.4f}<{gates.normal_coverage:.4f}")
     return state, reasons
-
-
-def _hash(payload: Any) -> str:
-    return hashlib.sha256(
-        json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str).encode(
-            "utf-8"
-        )
-    ).hexdigest()
 
 
 def _add_weekdays(value: date, days: int) -> date:

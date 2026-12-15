@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import ctypes
 import gc
-import hashlib
-import json
 import math
 import sqlite3
 import sys
@@ -22,6 +20,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 from domain_packs.finance_ashare.holding_reports import freeze_fund_holdings
+from research_system.common import hashing
 from research_system.market_data.report_inputs import bundle_hashes_for_symbols
 from research_system.runtime.core.artifact_board import ArtifactBoard
 from research_system.runtime.core.id_utils import generate_ulid
@@ -107,7 +106,7 @@ def frozen_analysis_input_hashes(manifest: dict | None, symbols: Iterable[str]) 
             "evidence_bindings": context["evidence_bindings"],
             "workflow_pins": pins,
         }
-        hashes[symbol] = hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
+        hashes[symbol] = hashing.content_hash(payload)
     return hashes
 
 
@@ -673,7 +672,7 @@ class ReportOrchestrationService:
                 "effective_date_policy": effective_date_policy,
                 "manual": manual,
             }
-            idempotency_key = f"daily-report:{_hash(key_payload)}"
+            idempotency_key = f"daily-report:{hashing.content_hash(key_payload)}"
             if force_new:
                 idempotency_key += f":{generate_ulid()}"
             existing = session.scalar(
@@ -1659,11 +1658,11 @@ class ReportOrchestrationService:
                     status="completed" if not initial_gaps else "blocked",
                     run_id=source_run_id,
                     artifact_id=source_artifact_id,
-                    input_hash=_hash({
+                    input_hash=hashing.content_hash({
                         "source_artifact_id": source_artifact_id, "as_of": as_of.isoformat(),
                         "fund_bundle_hash": fund_payload.get("fund_bundle_manifest_hash"),
                     }),
-                    content_hash=_hash(fund_payload),
+                    content_hash=hashing.content_hash(fund_payload),
                     confidence=1.0 if not initial_gaps else 0.0,
                     data_gaps_json=list(initial_gaps),
                     source_json=fund_payload,
@@ -1717,7 +1716,7 @@ class ReportOrchestrationService:
             report_set.data_gaps_json = list(
                 dict.fromkeys([*(report_set.data_gaps_json or []), reason])
             )
-            report_set.source_hash = _hash(
+            report_set.source_hash = hashing.content_hash(
                 {"report_set_id": report_set.id, "reason": reason, "revision": report_set.revision}
             )
             report_set.finalized_at = datetime.now(UTC)
@@ -1800,7 +1799,7 @@ class ReportOrchestrationService:
                         status=status,
                         run_id=str(item.get("child_run_id") or "") or None,
                         artifact_id=context_link.artifact_id,
-                        input_hash=_hash(
+                        input_hash=hashing.content_hash(
                             {
                                 "symbol": symbol,
                                 "as_of": as_of.isoformat(),
@@ -1847,7 +1846,7 @@ class ReportOrchestrationService:
                 if not failed_symbols and not gaps
                 else ReportSetStatus.FINAL_PARTIAL.value
             )
-            report_set.source_hash = _hash(
+            report_set.source_hash = hashing.content_hash(
                 {
                     "fund_artifact": report_set.source_artifact_id,
                     "batch_id": batch.get("batch_id"),
@@ -2056,7 +2055,7 @@ class ReportOrchestrationService:
         return (
             source,
             str(chosen.get("artifact_id") or "") or None,
-            (str(chosen.get("content_hash") or "") or (_hash(content) if content else None)),
+            (str(chosen.get("content_hash") or "") or (hashing.content_hash(content) if content else None)),
             float(chosen.get("confidence") or 0.0),
             gaps,
         )
@@ -2658,7 +2657,7 @@ class ReportOrchestrationService:
         first_seen = _datetime(availability.get("first_seen_at")) or datetime.now(UTC)
         retrieved = _datetime(availability.get("retrieved_at")) or first_seen
         published = _datetime(availability.get("published_at"))
-        content_hash = _hash(fund_payload)
+        content_hash = hashing.content_hash(fund_payload)
         source = f"fund_snapshot:{artifact_id or content_hash}"
         existing = session.scalar(
             select(EvidenceObservation).where(
@@ -2933,7 +2932,7 @@ class ReportOrchestrationService:
 
     @staticmethod
     def _pin_hash(document: StrategyDocumentV1) -> str:
-        return _hash(
+        return hashing.content_hash(
             {
                 "pins": document.pins.model_dump(mode="json"),
                 "research_profile": document.report_inputs.research_profile,
@@ -2980,7 +2979,7 @@ class ReportOrchestrationService:
 
     @staticmethod
     def _uzi_pin_hash(document: StrategyDocumentV1) -> str:
-        return _hash(
+        return hashing.content_hash(
             {
                 "uzi_methodology_version": document.pins.uzi_methodology_version,
                 "uzi_source_commit": document.pins.uzi_source_commit,
@@ -2999,7 +2998,7 @@ class ReportOrchestrationService:
         pin_hash: str,
         manifest_hash: str = "legacy-unverified",
     ) -> str:
-        input_hash = _hash(
+        input_hash = hashing.content_hash(
             {
                 "symbol": symbol,
                 "as_of": as_of.isoformat(),
@@ -3021,14 +3020,6 @@ class ReportOrchestrationService:
     @staticmethod
     def _is_local(scope: OwnerScope) -> bool:
         return scope.tenant_id == "local" and scope.user_id == "local_development"
-
-
-def _hash(payload: Any) -> str:
-    return hashlib.sha256(
-        json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str).encode(
-            "utf-8"
-        )
-    ).hexdigest()
 
 
 def _integer(value: Any) -> int | None:

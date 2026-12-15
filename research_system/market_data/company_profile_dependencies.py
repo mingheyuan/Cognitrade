@@ -8,11 +8,11 @@ cannot substitute for it. Old snapshots without a profile marker are unchanged.
 
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping
 from types import SimpleNamespace
 from typing import Any
 
+from research_system.common.hashing import is_plain_sha256
 from research_system.market_data.contracts import canonical_hash
 from research_system.market_data.dimension_contracts import DIMENSION_IDS
 from research_system.market_data.native_projection import project_native_result
@@ -74,7 +74,7 @@ def _lineage_error(basic, marker):
     catalog = {}
     for item in inputs:
         if (not isinstance(item, dict) or set(item) != {"snapshot_id", "snapshot_hash"}
-                or not _id(item["snapshot_id"]) or not _hash(item["snapshot_hash"])
+                or not _id(item["snapshot_id"]) or not is_plain_sha256(item["snapshot_hash"])
                 or item["snapshot_id"] in catalog):
             return "profile_lineage_inputs_invalid"
         catalog[item["snapshot_id"]] = item["snapshot_hash"]
@@ -92,7 +92,7 @@ def _lineage_error(basic, marker):
                     "input_basic_snapshot_id", "input_basic_snapshot_hash", "dependency_fingerprint",
                     "profile_input_hash"}
                     or not _id(binding["input_basic_snapshot_id"])
-                    or any(not _hash(binding[key]) for key in (
+                    or any(not is_plain_sha256(binding[key]) for key in (
                         "input_basic_snapshot_hash", "dependency_fingerprint", "profile_input_hash"))
                     or catalog.get(binding["input_basic_snapshot_id"]) != binding["input_basic_snapshot_hash"]
                     or binding["input_basic_snapshot_id"] in seen):
@@ -110,10 +110,6 @@ def _get(row: Any, key: str, default=None):
         if isinstance(row, Mapping)
         else getattr(row, key, default)
     )
-
-
-def _hash(value):
-    return type(value) is str and re.fullmatch(r"[0-9a-f]{64}", value) is not None
 
 
 def _id(value):
@@ -161,11 +157,11 @@ def _fingerprint_error(basic, marker):
         or rebuild.get("version") not in {_DEPENDENCY_RULES_VERSION, DEPENDENCY_LINEAGE_RULES_VERSION}
     ):
         return "profile_dependency_version_unsupported"
-    if not _id(marker.get("input_snapshot_id")) or not _hash(
+    if not _id(marker.get("input_snapshot_id")) or not is_plain_sha256(
         marker.get("input_snapshot_hash")
     ):
         return "profile_basic_input_invalid"
-    if not _hash(marker.get("dependency_fingerprint")):
+    if not is_plain_sha256(marker.get("dependency_fingerprint")):
         return "profile_fingerprint_invalid"
     payload = _get(basic, "payload_json")
     raw = payload.get("raw") if isinstance(payload, dict) else None
@@ -195,7 +191,7 @@ def _fingerprint_error(basic, marker):
         if (
             not isinstance(source, dict)
             or not _id(source.get("snapshot_id"))
-            or not _hash(source.get("snapshot_hash"))
+            or not is_plain_sha256(source.get("snapshot_hash"))
         ):
             return "profile_fingerprint_sources_invalid"
         inputs.append((source["snapshot_id"], source["snapshot_hash"]))
@@ -295,7 +291,7 @@ def check_company_profile_dependencies(selected_snapshots) -> dict[str, Any]:
             review_dimensions=list(review),
             required_dimensions=required,
         )
-    if isinstance(marker, dict) and _hash(marker.get("dependency_fingerprint")):
+    if isinstance(marker, dict) and is_plain_sha256(marker.get("dependency_fingerprint")):
         result["dependency_fingerprint"] = marker["dependency_fingerprint"]
     if error:
         result.update(
@@ -352,7 +348,7 @@ def check_company_profile_dependencies(selected_snapshots) -> dict[str, Any]:
                 receipt.get(key) == value for key, value in binding.items()
             ) for binding in permitted):
                 reason = "dependency_receipt_mismatch"
-            elif not _hash(receipt.get("raw_result_hash")) or receipt[
+            elif not is_plain_sha256(receipt.get("raw_result_hash")) or receipt[
                 "raw_result_hash"
             ] != _native_result_hash(dependencies[0]):
                 reason = "dependency_result_hash_mismatch"
