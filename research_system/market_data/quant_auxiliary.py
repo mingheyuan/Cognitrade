@@ -71,9 +71,9 @@ def _request(operation, **parameters):
 
 
 def load_native_quant_module():
-    from domain_packs.finance_ashare.vendor.uzi_3_9_2.runtime import (
-        Uzi392FetcherRuntime,
-    )
+    from research_system.runtime.domain_packs.finance import finance
+
+    Uzi392FetcherRuntime = finance.methodology.Uzi392FetcherRuntime
 
     if "lib.quant_signal" not in sys.modules:
         Uzi392FetcherRuntime(
@@ -95,12 +95,12 @@ class NativeQuantSource:
     """Execute the pinned fetch helpers, recording their otherwise swallowed errors."""
 
     def fetch(self, operation, parameters, *, deadline, cancellation=None):
-        from domain_packs.finance_ashare.vendor.uzi_3_9_2.runtime import (
-            UZI_ENVIRONMENT_LOCK,
-        )
         from research_system.adapters.vendors.uzi_request_timeout import (
             uzi_request_timeout_scope,
         )
+        from research_system.runtime.domain_packs.finance import finance
+
+        UZI_ENVIRONMENT_LOCK = finance.methodology.UZI_ENVIRONMENT_LOCK
 
         calls = []
 
@@ -586,9 +586,9 @@ def replay_quant_auxiliary_recording(recording, *, raw, binding=None):
     an empty fund universe. Preserve that control flow, disclose unavailable
     requests separately, and never weaken validation of the frozen recording.
     """
-    from domain_packs.finance_ashare.vendor.uzi_3_9_2.runtime import (
-        UZI_ENVIRONMENT_LOCK,
-    )
+    from research_system.runtime.domain_packs.finance import finance
+
+    UZI_ENVIRONMENT_LOCK = finance.methodology.UZI_ENVIRONMENT_LOCK
 
     validate_quant_auxiliary_recording(recording, raw=raw, binding=binding)
     unavailable, lock = {}, Lock()

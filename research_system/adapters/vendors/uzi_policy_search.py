@@ -53,9 +53,11 @@ def collect_policy_search(
     """
     import requests
 
-    from domain_packs.finance_ashare.native_sources import bounded_enrichment
     from research_system.market_data.contracts import cutoff_at_for_date
     from research_system.market_data.native_macro import verify_search_publication
+    from research_system.runtime.domain_packs.finance import finance
+
+    bounded_enrichment = finance.native_sources.bounded_enrichment
 
     target = as_of_date or datetime.now().astimezone().date()
     cutoff = cutoff_at or cutoff_at_for_date(target, "Asia/Shanghai")
@@ -130,9 +132,9 @@ def _configured_search(workspace_root: str | Path) -> _PolicySearch:
     if configured_compliant_providers():
         return _CompliantSearch(Path(workspace_root) / "cache" / "unified_search")
 
-    from domain_packs.finance_ashare.vendor.uzi_3_9_2.runtime import (
-        Uzi392FetcherRuntime,
-    )
+    from research_system.runtime.domain_packs.finance import finance
+
+    Uzi392FetcherRuntime = finance.methodology.Uzi392FetcherRuntime
 
     Uzi392FetcherRuntime(workspace_root=Path(workspace_root))
     search: _PolicySearch = import_module("lib.web_search").search_trusted

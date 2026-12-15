@@ -34,9 +34,9 @@ _UZI_UNAVAILABLE_QUALITIES = frozenset(
 def _native_integrity_module():
     """Load the pinned upstream module instead of maintaining a host copy."""
 
-    from domain_packs.finance_ashare.vendor.uzi_3_9_2.runtime import (
-        Uzi392FetcherRuntime,
-    )
+    from research_system.runtime.domain_packs.finance import finance
+
+    Uzi392FetcherRuntime = finance.methodology.Uzi392FetcherRuntime
 
     workspace_root = Path(__file__).resolve().parents[2]
     Uzi392FetcherRuntime(workspace_root=workspace_root)

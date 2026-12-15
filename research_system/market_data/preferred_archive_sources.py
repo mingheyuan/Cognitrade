@@ -21,7 +21,9 @@ def acquire_preferred_archive_source(*, dimension, symbol, as_of_date, settings)
 
 def apply_macro_search_fallback(receipt, fallback):
     """Merge an already-acquired macro search result into a per-symbol receipt."""
-    from domain_packs.finance_ashare.native_sources import merge_native_missing
+    from research_system.runtime.domain_packs.finance import finance
+
+    merge_native_missing = finance.native_sources.merge_native_missing
 
     value = {key: deepcopy(val) for key, val in receipt.items() if key != "binding_hash"}
     preferred, lower = value["result"], fallback["result"]
@@ -79,7 +81,9 @@ def _receipt(packet):
 
 
 def expected_native_result(packet):
-    from domain_packs.finance_ashare.native_sources import merge_native_missing
+    from research_system.runtime.domain_packs.finance import finance
+
+    merge_native_missing = finance.native_sources.merge_native_missing
     receipt = _receipt(packet)
     native = (packet.get("replay") or {}).get("native_result") if packet["status"] == "completed" else None
     preferred = receipt.get("result") if receipt else None

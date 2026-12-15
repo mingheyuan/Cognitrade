@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
+from contextlib import AbstractContextManager
+from contextvars import ContextVar
 from datetime import date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, TypedDict
@@ -246,7 +248,37 @@ class FundSnapshots(Protocol):
     def FundSnapshotSkill(self) -> type[FundSnapshot]: ...
 
 
+class NativeRuntime(Methodology, Protocol):
+    @property
+    def UZI_ENVIRONMENT_LOCK(self) -> AbstractContextManager[object]: ...
+
+    def Uzi392FetcherRuntime(self, *, workspace_root: Path) -> object: ...
+
+
+class NativeSources(Protocol):
+    @property
+    def SOURCE_DEADLINE(self) -> ContextVar[float | None]: ...
+
+    def bounded_enrichment(
+        self, fallback: Callable[[], object], *, timeout: float | None,
+    ) -> Mapping[str, object]: ...
+
+    def merge_native_missing(
+        self, preferred: dict[str, object], native: object,
+    ) -> dict[str, object]: ...
+
+
+class SourcePolicy(Protocol):
+    def source_policy_cache_key(self) -> str | None: ...
+
+
 class FinanceProvider(Protocol):
+    @property
+    def native_sources(self) -> NativeSources: ...
+
+    @property
+    def source_policy(self) -> SourcePolicy: ...
+
     @property
     def draft_recovery(self) -> DraftRecovery: ...
 
@@ -278,7 +310,7 @@ class FinanceProvider(Protocol):
     def security_master(self) -> type[SecurityMaster]: ...
 
     @property
-    def methodology(self) -> Methodology: ...
+    def methodology(self) -> NativeRuntime: ...
 
     @property
     def publication(self) -> PublicationProvider: ...

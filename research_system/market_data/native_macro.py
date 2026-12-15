@@ -161,10 +161,12 @@ def acquire_search_macro(
     """
     import requests
 
-    from domain_packs.finance_ashare.native_sources import bounded_enrichment
     from research_system.adapters.vendors.tushare_native_rules import (
         native_macro_signals,
     )
+    from research_system.runtime.domain_packs.finance import finance
+
+    bounded_enrichment = finance.native_sources.bounded_enrichment
 
     if (
         sha256((SCRIPTS / "fetch_macro.py").read_bytes()).hexdigest()
@@ -172,9 +174,7 @@ def acquire_search_macro(
     ):
         raise ValueError("native_macro_source_changed")
     if search is None:
-        from domain_packs.finance_ashare.vendor.uzi_3_9_2.runtime import (
-            Uzi392FetcherRuntime,
-        )
+        Uzi392FetcherRuntime = finance.methodology.Uzi392FetcherRuntime
 
         Uzi392FetcherRuntime(workspace_root=Path(workspace_root))
         native_search = importlib.import_module("lib.web_search")

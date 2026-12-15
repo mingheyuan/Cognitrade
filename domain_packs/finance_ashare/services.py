@@ -6,7 +6,8 @@ from research_system.runtime.domain_packs.providers import (
     FundMaster,
     FundSnapshots,
     HoldingReports,
-    Methodology,
+    NativeRuntime,
+    NativeSources,
     Postfetch,
     PublicationProvider,
     ReportRecovery,
@@ -14,10 +15,23 @@ from research_system.runtime.domain_packs.providers import (
     SearchBudget,
     SecurityMaster,
     SnapshotCollector,
+    SourcePolicy,
 )
 
 
 class AShareServices(FinanceProvider):
+    @property
+    def native_sources(self) -> NativeSources:
+        from . import native_sources
+
+        return native_sources
+
+    @property
+    def source_policy(self) -> SourcePolicy:
+        from .vendor.uzi_3_9_2 import source_priority
+
+        return source_priority
+
     @property
     def draft_recovery(self) -> DraftRecovery:
         from .tools import uzi_data_recovery
@@ -79,7 +93,7 @@ class AShareServices(FinanceProvider):
         return AShareSecurityMaster
 
     @property
-    def methodology(self) -> Methodology:
+    def methodology(self) -> NativeRuntime:
         from .vendor.uzi_3_9_2 import runtime
 
         return runtime
