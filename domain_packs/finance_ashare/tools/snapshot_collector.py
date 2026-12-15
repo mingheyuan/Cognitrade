@@ -72,7 +72,7 @@ from domain_packs.finance_ashare.tools.snapshots.pit import (
     parse_historical_facts,
 )
 from domain_packs.finance_ashare.tools.snapshots.quality import (
-    UNAVAILABLE_QUALITY_STATUSES,
+    summarize_collection_quality,
     apply_dimension_quality_contract as _apply_dimension_quality_contract,
     normalize_json_value,
     normalize_snapshot_quality as _normalize_snapshot_quality,
@@ -81,7 +81,10 @@ from domain_packs.finance_ashare.tools.snapshots.quality import (
     parse_raw_result,
 )
 from domain_packs.finance_ashare.tools.snapshots.recovery import (
+    RecoveryStages,
     append_recovery_failure,
+    parse_recovery_summary as _recovery_summary,
+    select_recovery_inputs,
     disable_historical_recovery,
     record_recovery_failure,
     reject_historical_recovery,
@@ -2172,6 +2175,63 @@ def _normalize_constituents(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return result
 
 
+def _recover_bundle(
+    snapshots: list[dict[str, object]],
+    symbols: list[str],
+    profile: str | None,
+    intent: str | None,
+    settings: Settings,
+    query: str,
+    cancellation: Cancellation | None,
+) -> RecoveryStages:
+    selected = profile.strip().lower() if profile is not None else ""
+    command = intent.strip() if intent is not None else ""
+    if command == "quick_scan" or (command.startswith("uzi_") and command not in _UZI_ROOT_ROUTE_INTENTS):
+        return RecoveryStages.disabled(selected or "uzi_command", "standalone_uzi_command")
+    if not selected:
+        raise ValueError("research_profile is required; choose lite, medium or deep")
+    if selected == "workspace_market_data":
+        return RecoveryStages.disabled(selected, "non_uzi_collection_profile")
+    if selected not in {"lite", "medium", "deep"}:
+        raise ValueError("research_profile must be lite, medium or deep")
+    rows, targets = select_recovery_inputs(snapshots, symbols)
+    if not any(isinstance(row["facts"].get("_uzi_raw_result"), dict) for row in rows):
+        return RecoveryStages.disabled(selected, "native_uzi_payload_unavailable")
+
+    # Evidence is frozen only after the integrity worklist has run to exhaustion.
+    qualitative = recover_qualitative_snapshots(
+        rows,
+        query=query,
+        symbols=targets,
+        profile=selected,
+        settings=settings,
+    )
+    playwright = recover_playwright_snapshots(
+        rows,
+        query=query,
+        symbols=targets,
+        profile=selected,
+        settings=settings,
+    )
+    strict = recover_suggested_fixes_until_exhausted(
+        rows,
+        query=query,
+        symbols=targets,
+        profile=selected,
+        settings=settings,
+        cancellation=cancellation,
+    )
+    evidence = collect_qualitative_agent_evidence(
+        rows,
+        query=query,
+        symbols=targets,
+        profile=selected,
+        settings=settings,
+        cancellation=cancellation,
+    )
+    return RecoveryStages(qualitative, playwright, strict, evidence)
+
+
 def _bundle_result(
     *,
     snapshots: list[dict[str, Any]],
@@ -2187,289 +2247,38 @@ def _bundle_result(
     cancellation: Any | None = None,
     parallelism: str = "per_snapshot_dimension",
 ) -> dict[str, Any]:
-    # Execute the pinned suggested-fix worklist until every real action either
-    # resolves its target or records an explicit exhaustion reason.  There is
-    # deliberately no fixed retry/round count.
-    normalized_snapshots = [
-        _normalize_snapshot_quality(snapshot) for snapshot in snapshots
-    ]
-    integrity_before = assess_integrity(normalized_snapshots, symbols)
-    selected_profile = str(research_profile or "").strip().lower()
-    normalized_intent = str(intent or "").strip()
-    profileless_uzi_command = normalized_intent == "quick_scan" or (
-        normalized_intent.startswith("uzi_")
-        and normalized_intent not in _UZI_ROOT_ROUTE_INTENTS
-    )
-    if not selected_profile and not profileless_uzi_command:
-        raise ValueError("research_profile is required; choose lite, medium or deep")
-    if profileless_uzi_command:
-        command_stage_disabled = {
-            "schema_version": "uzi-3.9.4-agent-os-v1",
-            "profile": selected_profile or "uzi_command",
-            "enabled": False,
-            "attempted": 0,
-            "succeeded": 0,
-            "failed": 0,
-            "attempts": [],
-            "disabled_reason": "standalone_uzi_command",
-        }
-        qualitative_recovery = dict(command_stage_disabled)
-        playwright_recovery = dict(command_stage_disabled)
-        qualitative_agent_evidence = dict(command_stage_disabled)
-        strict_recovery = dict(command_stage_disabled)
-    elif selected_profile in {"lite", "medium", "deep"}:
-        route_failed_symbols = {
-            str(snapshot.get("symbol") or "").strip()
-            for snapshot in normalized_snapshots
-            if isinstance(snapshot, dict)
-            and isinstance(snapshot.get("facts"), dict)
-            and snapshot["facts"].get("_uzi_symbol_route_failed") is True
-            and str(snapshot.get("symbol") or "").strip()
-        }
-        recovery_snapshots = [
-            snapshot
-            for snapshot in normalized_snapshots
-            if str(snapshot.get("symbol") or "").strip() not in route_failed_symbols
-        ]
-        recovery_symbols = [
-            symbol
-            for symbol in symbols
-            if str(symbol).strip() not in route_failed_symbols
-        ]
-        has_native_payload = any(
-            isinstance((snapshot.get("facts") or {}).get("_uzi_raw_result"), dict)
-            for snapshot in recovery_snapshots
-            if isinstance(snapshot, dict) and isinstance(snapshot.get("facts"), dict)
-        )
-        if has_native_payload:
-            # UZI 3.9.4 first completes Stage 1's six-dimension MX→DDGS and
-            # profile-scoped Playwright autofill.  The Agent then exhausts the
-            # integrity suggested-fix worklist before the three parallel
-            # task2.5 evidence groups are frozen for the analysis node.
-            qualitative_recovery = recover_qualitative_snapshots(
-                recovery_snapshots,
-                query=query,
-                symbols=recovery_symbols,
-                profile=selected_profile,
-                settings=settings,
-            )
-            playwright_recovery = recover_playwright_snapshots(
-                recovery_snapshots,
-                query=query,
-                symbols=recovery_symbols,
-                profile=selected_profile,
-                settings=settings,
-            )
-            strict_recovery = recover_suggested_fixes_until_exhausted(
-                recovery_snapshots,
-                query=query,
-                symbols=recovery_symbols,
-                profile=selected_profile,
-                settings=settings,
-                cancellation=cancellation,
-            )
-            qualitative_agent_evidence = collect_qualitative_agent_evidence(
-                recovery_snapshots,
-                query=query,
-                symbols=recovery_symbols,
-                profile=selected_profile,
-                settings=settings,
-                cancellation=cancellation,
-            )
-        else:
-            stage_disabled = {
-                "schema_version": "uzi-3.9.4-agent-os-v1",
-                "profile": selected_profile,
-                "enabled": False,
-                "attempted": 0,
-                "succeeded": 0,
-                "failed": 0,
-                "attempts": [],
-                "disabled_reason": "native_uzi_payload_unavailable",
-            }
-            qualitative_recovery = dict(stage_disabled)
-            playwright_recovery = dict(stage_disabled)
-            qualitative_agent_evidence = dict(stage_disabled)
-            strict_recovery = {
-                **stage_disabled,
-                "schema_version": "uzi-3.9.4-suggested-fix-loop-v1",
-                "critical_cleared": False,
-                "exhausted": True,
-                "exhausted_reason": "native_uzi_payload_unavailable",
-                "round_limit": None,
-            }
-    elif selected_profile == "workspace_market_data":
-        # Non-UZI workspaces (for example the standalone market-data view)
-        # share the collector but must not silently enter an analysis profile.
-        qualitative_recovery = {
-            "schema_version": "uzi-3.9.4-agent-os-v1",
-            "profile": selected_profile,
-            "enabled": False,
-            "attempted": 0,
-            "succeeded": 0,
-            "failed": 0,
-            "attempts": [],
-            "disabled_reason": "non_uzi_collection_profile",
-        }
-        playwright_recovery = dict(qualitative_recovery)
-        qualitative_agent_evidence = dict(qualitative_recovery)
-        strict_recovery = dict(qualitative_recovery)
-    else:
-        raise ValueError("research_profile must be lite, medium or deep")
-    normalized_snapshots = [
-        _normalize_snapshot_quality(snapshot) for snapshot in normalized_snapshots
-    ]
-    integrity_after = assess_integrity(normalized_snapshots, symbols)
-    integrity = {
-        **integrity_after,
-        "before_recovery": integrity_before,
-        "after_recovery": integrity_after,
-    }
-    collected_types = list(
-        dict.fromkeys(
-            str(snapshot.get("snapshot_type") or "")
-            for snapshot in normalized_snapshots
-            if isinstance(snapshot, dict) and snapshot.get("snapshot_type")
-        )
-    )
-    degraded_rows = [
-        snapshot
-        for snapshot in normalized_snapshots
-        if isinstance(snapshot, dict)
-        and str(snapshot.get("quality_status") or "") in UNAVAILABLE_QUALITY_STATUSES
-    ]
-    quality_counts: dict[str, int] = {}
-    for snapshot in normalized_snapshots:
-        quality = str(snapshot.get("quality_status") or "no_data")
-        quality_counts[quality] = quality_counts.get(quality, 0) + 1
-    if not normalized_snapshots:
-        collection_quality = "no_data"
-    elif quality_counts.get("available", 0) == 0:
-        collection_quality = next(
-            (
-                status
-                for status in (
-                    "degraded",
-                    "rate_limited",
-                    "provider_unavailable",
-                    "parse_failed",
-                    "no_data",
-                    "data_gap",
-                )
-                if quality_counts.get(status, 0)
-            ),
-            "no_data",
-        )
-    elif degraded_rows:
-        collection_quality = "degraded"
-    else:
-        collection_quality = "available"
+    normalized = [_normalize_snapshot_quality(snapshot) for snapshot in snapshots]
+    before = assess_integrity(normalized, symbols)
+    stages = _recover_bundle(normalized, symbols, research_profile, intent, settings, query, cancellation)
+    # The recovery stages mutate facts in place. Re-evaluate only after all four finish.
+    normalized = [_normalize_snapshot_quality(snapshot) for snapshot in normalized]
+    after = assess_integrity(normalized, symbols)
+    quality = summarize_collection_quality(normalized)
     return {
-        "snapshots": normalized_snapshots,
+        "snapshots": normalized,
         "symbols": _unique_symbols(symbols),
         "candidate_universe": universe_rows,
         "collection": {
             "universe_source": universe_source,
             "candidate_count": len(universe_rows) if universe_rows else len(symbols),
             "requested_snapshot_types": requested,
-            "collected_snapshot_types": collected_types,
+            "collected_snapshot_types": quality.types,
             "enrichment_snapshot_types": list(_SCREEN_ENRICHMENT_TYPES),
             "enrichment_targets": enrichment_targets,
-            "quality_status": collection_quality,
-            "quality_counts": quality_counts,
-            "degraded": bool(degraded_rows) or not bool(normalized_snapshots),
-            "degrade_reasons": list(
-                dict.fromkeys(
-                    str(
-                        snapshot.get("degrade_reason")
-                        or (snapshot.get("degrade_reasons") or [None])[0]
-                        or "snapshot_degraded"
-                    )
-                    for snapshot in degraded_rows
-                )
-            ),
+            "quality_status": quality.status,
+            "quality_counts": quality.counts,
+            "degraded": quality.degraded,
+            "degrade_reasons": quality.reasons,
             "parallelism": parallelism,
-            "uzi_integrity": integrity,
+            "uzi_integrity": {**after, "before_recovery": before, "after_recovery": after},
             "uzi_recovery": _recovery_summary(
-                normalized_snapshots,
-                qualitative=qualitative_recovery,
-                playwright=playwright_recovery,
-                agent_evidence=qualitative_agent_evidence,
-                strict=strict_recovery,
+                normalized,
+                qualitative=stages.qualitative,
+                playwright=stages.playwright,
+                agent_evidence=stages.agent_evidence,
+                strict=stages.strict,
             ),
         },
-    }
-
-
-def _recovery_summary(
-    snapshots: list[dict[str, Any]],
-    *,
-    qualitative: dict[str, Any] | None = None,
-    playwright: dict[str, Any] | None = None,
-    agent_evidence: dict[str, Any] | None = None,
-    strict: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    strict_payload = dict(strict or {})
-    attempts = []
-    for snapshot in snapshots:
-        if not isinstance(snapshot, dict):
-            continue
-        facts = snapshot.get("facts") if isinstance(snapshot.get("facts"), dict) else {}
-        recovery = (
-            facts.get("_uzi_recovery")
-            if isinstance(facts.get("_uzi_recovery"), dict)
-            else None
-        )
-        if recovery is not None:
-            attempts.append(
-                {
-                    "stage": "mx_ddgs",
-                    "symbol": snapshot.get("symbol"),
-                    "snapshot_type": snapshot.get("snapshot_type"),
-                    "status": recovery.get("status"),
-                    "source_id": recovery.get("source"),
-                    "query": recovery.get("query"),
-                }
-            )
-        playwright_fact = (
-            facts.get("_uzi_playwright_recovery")
-            if isinstance(facts.get("_uzi_playwright_recovery"), dict)
-            else None
-        )
-        if playwright_fact is not None:
-            attempts.append(
-                {
-                    "stage": "playwright",
-                    "symbol": snapshot.get("symbol"),
-                    "snapshot_type": snapshot.get("snapshot_type"),
-                    "status": playwright_fact.get("status"),
-                    "source_ids": playwright_fact.get("source_ids"),
-                    "trigger_reason": playwright_fact.get("trigger_reason"),
-                }
-            )
-    return {
-        "schema_version": "uzi-3.9.4-agent-os-v1",
-        "stage_order": [
-            "primary_providers",
-            "integrity_check",
-            "mx_api",
-            "ddgs",
-            "playwright",
-            "suggested_fix_loop",
-            "qualitative_agent_evidence",
-            "integrity_recheck",
-        ],
-        "order": ["mx_api", "ddgs", "playwright"],
-        "attempted": int(strict_payload.get("attempted") or 0) + len(attempts),
-        "succeeded": int(strict_payload.get("succeeded") or 0)
-        + sum(row.get("status") == "available" for row in attempts),
-        "failed": int(strict_payload.get("failed") or 0)
-        + sum(row.get("status") != "available" for row in attempts),
-        "attempts": [*list(strict_payload.get("attempts") or []), *attempts],
-        "strict_stage": strict_payload,
-        "qualitative_stage": dict(qualitative or {}),
-        "playwright_stage": dict(playwright or {}),
-        "qualitative_agent_evidence_stage": dict(agent_evidence or {}),
     }
 
 

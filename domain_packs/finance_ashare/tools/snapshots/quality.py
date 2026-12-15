@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
 from enum import Enum
@@ -327,3 +328,45 @@ def positive_dimension_value(value: object) -> bool:
     number = parse_python_float(text.replace(",", ""))
     # The existing rule treats display strings such as 1.82万亿 as observed.
     return number > 0 if number is not None else bool(text.strip())
+
+
+_COLLECTION_PRIORITY = (
+    "degraded",
+    "rate_limited",
+    "provider_unavailable",
+    "parse_failed",
+    "no_data",
+    "data_gap",
+)
+
+
+@dataclass(frozen=True)
+class CollectionQuality:
+    types: list[str]
+    status: str
+    counts: dict[str, int]
+    degraded: bool
+    reasons: list[str]
+
+
+def summarize_collection_quality(snapshots: Sequence[Mapping[str, Any]]) -> CollectionQuality:
+    """Summarize normalized snapshots in encounter order, including the no-data case."""
+    counts: dict[str, int] = {}
+    types: dict[str, None] = {}
+    reasons: dict[str, None] = {}
+    for snapshot in snapshots:
+        if kind := snapshot.get("snapshot_type"):
+            types[str(kind)] = None
+        quality = snapshot["quality_status"]
+        counts[quality] = counts.get(quality, 0) + 1
+        if quality in UNAVAILABLE_QUALITY_STATUSES:
+            detail = snapshot["degrade_reasons"]
+            reason = (
+                snapshot.get("degrade_reason") or (detail[0] if detail else None) or "snapshot_degraded"
+            )
+            reasons[str(reason)] = None
+    if "available" in counts:
+        status = "degraded" if reasons else "available"
+    else:
+        status = next((key for key in _COLLECTION_PRIORITY if key in counts), "no_data")
+    return CollectionQuality(list(types), status, counts, bool(reasons) or not snapshots, list(reasons))

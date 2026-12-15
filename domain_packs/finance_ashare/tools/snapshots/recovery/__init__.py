@@ -385,3 +385,119 @@ def _parse_recovery_sources(
         "field_sources": fields,
         "source_trace": [*_parse_trace(snapshot), *_parse_trace(recovery)],
     }
+
+
+@dataclass(frozen=True)
+class RecoveryStages:
+    qualitative: Mapping[str, object]
+    playwright: Mapping[str, object]
+    strict: Mapping[str, object]
+    agent_evidence: Mapping[str, object]
+
+    @classmethod
+    def disabled(cls, profile: str, reason: str) -> RecoveryStages:
+        stage = {
+            "schema_version": "uzi-3.9.4-agent-os-v1",
+            "profile": profile,
+            "enabled": False,
+            "attempted": 0,
+            "succeeded": 0,
+            "failed": 0,
+            "attempts": [],
+            "disabled_reason": reason,
+        }
+        strict = dict(stage)
+        if reason == "native_uzi_payload_unavailable":
+            strict.update(
+                {
+                    "schema_version": "uzi-3.9.4-suggested-fix-loop-v1",
+                    "critical_cleared": False,
+                    "exhausted": True,
+                    "exhausted_reason": reason,
+                    "round_limit": None,
+                }
+            )
+        return cls(stage, dict(stage), strict, dict(stage))
+
+
+def _parse_recovery_symbol(row: Mapping[str, object]) -> str:
+    return str(row.get("symbol") or "").strip()
+
+
+def select_recovery_inputs(
+    snapshots: list[dict[str, Any]],
+    symbols: list[str],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    # Whole-symbol pipeline failures must not be rebuilt one dimension at a time.
+    failed = {
+        symbol
+        for row in snapshots
+        if row["facts"].get("_uzi_symbol_route_failed") is True
+        and (symbol := _parse_recovery_symbol(row))
+    }
+    return (
+        [row for row in snapshots if _parse_recovery_symbol(row) not in failed],
+        [symbol for symbol in symbols if str(symbol).strip() not in failed],
+    )
+
+
+def parse_recovery_summary(
+    snapshots: Sequence[Mapping[str, Any]],
+    *,
+    qualitative: Mapping[str, Any] | None = None,
+    playwright: Mapping[str, Any] | None = None,
+    agent_evidence: Mapping[str, Any] | None = None,
+    strict: Mapping[str, Any] | None = None,
+) -> dict[str, object]:
+    strict_payload = dict(strict or {})
+    attempts = []
+    for snapshot in snapshots:
+        facts = parse_recovery_facts(snapshot)
+        recovery = facts.get("_uzi_recovery")
+        if isinstance(recovery, dict):
+            attempts.append(
+                {
+                    "stage": "mx_ddgs",
+                    "symbol": snapshot.get("symbol"),
+                    "snapshot_type": snapshot.get("snapshot_type"),
+                    "status": recovery.get("status"),
+                    "source_id": recovery.get("source"),
+                    "query": recovery.get("query"),
+                }
+            )
+        playwright_fact = facts.get("_uzi_playwright_recovery")
+        if isinstance(playwright_fact, dict):
+            attempts.append(
+                {
+                    "stage": "playwright",
+                    "symbol": snapshot.get("symbol"),
+                    "snapshot_type": snapshot.get("snapshot_type"),
+                    "status": playwright_fact.get("status"),
+                    "source_ids": playwright_fact.get("source_ids"),
+                    "trigger_reason": playwright_fact.get("trigger_reason"),
+                }
+            )
+    return {
+        "schema_version": "uzi-3.9.4-agent-os-v1",
+        "stage_order": [
+            "primary_providers",
+            "integrity_check",
+            "mx_api",
+            "ddgs",
+            "playwright",
+            "suggested_fix_loop",
+            "qualitative_agent_evidence",
+            "integrity_recheck",
+        ],
+        "order": ["mx_api", "ddgs", "playwright"],
+        "attempted": int(strict_payload.get("attempted") or 0) + len(attempts),
+        "succeeded": int(strict_payload.get("succeeded") or 0)
+        + sum(row.get("status") == "available" for row in attempts),
+        "failed": int(strict_payload.get("failed") or 0)
+        + sum(row.get("status") != "available" for row in attempts),
+        "attempts": [*list(strict_payload.get("attempts") or []), *attempts],
+        "strict_stage": strict_payload,
+        "qualitative_stage": dict(qualitative or {}),
+        "playwright_stage": dict(playwright or {}),
+        "qualitative_agent_evidence_stage": dict(agent_evidence or {}),
+    }
