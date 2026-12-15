@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
-from datetime import datetime, timezone
 import hashlib
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from threading import Event
 from time import monotonic
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
 
@@ -25,14 +25,166 @@ from research_system.schemas.core_runtime import (
 )
 from research_system.schemas.turn_runtime import TaskOutcome
 
+if TYPE_CHECKING:
+    from research_system.runtime.core.main_agent import MainAgent
+
 
 @dataclass
 class _CoreLoopSession:
-    state: Any
-    transcript: list[dict[str, Any]]
-    tool_results: list[Any]
+    state: MainAgentState
+    transcript: list[dict[str, object]]
+    tool_results: list[CoreToolResult]
     context: CoreToolContext
     board: ArtifactBoard
+
+
+_TERMINAL_STATES = frozenset(
+    {"completed", "completed_partial", "gated", "failed", "cancelled"}
+)
+
+
+def _parse_initial_state(
+    root: Path, context: TurnContext, agent: MainAgent
+) -> MainAgentState:
+    saved = read_json(root / "main_agent_state.json")
+    state = MainAgentState.model_validate(saved) if isinstance(saved, dict) else None
+    if state is None:
+        return MainAgentState(
+            run_id=context.run_id,
+            thread_id=context.thread_id,
+            request_id=context.request.request_id,
+            status="running",
+            mode=context.decision.recommended_mode,
+            intent=context.decision.intent,
+            request_kind=context.decision.request_kind,
+            tool_loop_limit=agent._tool_loop_limit(),
+        )
+
+    if context.recovery_continuation or context.resume:
+        # A recovery continuation reopens a terminal checkpoint even on a resumed turn.
+        if (
+            not context.recovery_continuation
+            and state.status in _TERMINAL_STATES
+            and (state.artifact_ids or state.error)
+        ):
+            return state
+        return state.model_copy(
+            update={
+                "status": "running",
+                "error": None,
+                "clarification_question": None,
+                "missing_fields": [],
+                "updated_at": _utc_now(),
+            }
+        )
+
+    return state.model_copy(
+        update={
+            "status": "running",
+            "mode": context.decision.recommended_mode,
+            "intent": context.decision.intent,
+            "request_kind": context.decision.request_kind,
+            "error": None,
+            "updated_at": _utc_now(),
+        }
+    )
+
+
+def _prepare_role_approval(
+    context: TurnContext,
+    approval_store: HumanApprovalStore,
+    agent: MainAgent,
+    root: Path,
+    state: MainAgentState,
+) -> MainAgentState:
+    role = context.role_contract
+    if role is None or not role.requires_approval:
+        return state
+
+    child_id = context.child_role_id or role.role_id
+    identity = (
+        f"{context.run_id}:{context.parent_turn_id or context.turn.turn_id}:{child_id}"
+    )
+    context.role_approval_id = (
+        "approval_" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:32]
+    )
+    approval = approval_store.get(context.role_approval_id)
+    if approval is None:
+        approval_store.request(
+            run_id=context.run_id,
+            node_id=f"child_role:{child_id}",
+            capability=role.role_id,
+            reason=f"子角色 {role.role_id} 需要人工审批。",
+            approval_id=context.role_approval_id,
+            user_id=context.request.user_id,
+            tenant_id=context.request.tenant_id,
+        )
+        approval = approval_store.get(context.role_approval_id)
+    if approval is None or approval.status == "approved":
+        return state
+
+    waiting = state.model_copy(
+        update={
+            "status": "waiting_approval",
+            "pending_approval_ids": [context.role_approval_id],
+            "continuation": {
+                "source": "child_role_approval",
+                "approval_id": context.role_approval_id,
+                "role_id": role.role_id,
+            },
+            "updated_at": _utc_now(),
+        }
+    )
+    agent._persist_state(root, waiting)
+    return waiting
+
+
+def _build_tool_context(
+    agent: MainAgent,
+    context: TurnContext,
+    root: Path,
+    board: ArtifactBoard,
+    cancellation: Event,
+    approval_store: HumanApprovalStore,
+) -> CoreToolContext:
+    actor = (
+        f"subagent:{context.child_role_id}" if context.child_role_id else "main_agent"
+    )
+    if context.role_contract is None:
+        allowed_tools = frozenset(
+            item.name
+            for item in agent.tools.definitions()
+            if item.name.startswith("core.")
+        )
+        allowed_permissions = None
+    else:
+        allowed_tools = frozenset(
+            item
+            for item in context.role_contract.allowed_tools
+            if item not in context.role_contract.denied_tools
+        )
+        allowed_permissions = frozenset(context.role_contract.allowed_permissions)
+    return CoreToolContext(
+        run_id=context.run_id,
+        thread_id=context.thread_id,
+        request_id=context.request.request_id,
+        user_id=context.request.user_id,
+        tenant_id=context.request.tenant_id,
+        run_root=root,
+        actor=actor,
+        turn_id=context.turn.turn_id,
+        artifact_board=board,
+        memory_store=getattr(agent, "memory_store", None),
+        settings=getattr(agent, "settings", None),
+        cancellation=cancellation,
+        event_callback=context.event_callback,
+        allowed_tools=allowed_tools,
+        allowed_permissions=allowed_permissions,
+        idempotency_key=context.request.idempotency_key,
+        hook_runtime=context.hook_runtime,
+        followup_task_handler=context.followup_task_handler,
+        approval_store=approval_store,
+    )
 
 
 class CoreLoopExecutor:
@@ -57,13 +209,7 @@ class CoreLoopExecutor:
             context.core_session = session
         if context.deadline_at is not None and monotonic() >= context.deadline_at:
             return self._timed_out(context, session)
-        if session.state.status in {
-            "completed",
-            "completed_partial",
-            "gated",
-            "failed",
-            "cancelled",
-        }:
+        if session.state.status in _TERMINAL_STATES:
             return self._result(
                 context,
                 session,
@@ -84,67 +230,18 @@ class CoreLoopExecutor:
     def _supports_incremental_main_agent(self) -> bool:
         return all(
             callable(getattr(self.main_agent, name, None))
-            for name in ("_provider_tool_turn", "_trim_transcript", "_assistant_artifact")
+            for name in (
+                "_provider_tool_turn",
+                "_trim_transcript",
+                "_assistant_artifact",
+            )
         ) and hasattr(self.main_agent, "tools")
 
     def _prepare(self, context: TurnContext) -> _CoreLoopSession:
         root = context.root
         board = ArtifactBoard(root / "artifact_board.jsonl")
         board.bind_thread(context.thread_id)
-        persisted = read_json(root / "main_agent_state.json")
-        if context.recovery_continuation and isinstance(persisted, dict):
-            persisted_state = MainAgentState.model_validate(persisted)
-            state = persisted_state.model_copy(
-                update={
-                    "status": "running",
-                    "error": None,
-                    "clarification_question": None,
-                    "missing_fields": [],
-                    "updated_at": _utc_now(),
-                }
-            )
-        elif context.resume and isinstance(persisted, dict):
-            persisted_state = MainAgentState.model_validate(persisted)
-            if persisted_state.status in {
-                "completed",
-                "completed_partial",
-                "gated",
-                "failed",
-                "cancelled",
-            } and (persisted_state.artifact_ids or persisted_state.error):
-                state = persisted_state
-            else:
-                state = persisted_state.model_copy(
-                    update={
-                        "status": "running",
-                        "error": None,
-                        "clarification_question": None,
-                        "missing_fields": [],
-                        "updated_at": _utc_now(),
-                    }
-                )
-        elif isinstance(persisted, dict):
-            state = MainAgentState.model_validate(persisted).model_copy(
-                update={
-                    "status": "running",
-                    "mode": context.decision.recommended_mode,
-                    "intent": context.decision.intent,
-                    "request_kind": context.decision.request_kind,
-                    "error": None,
-                    "updated_at": _utc_now(),
-                }
-            )
-        else:
-            state = MainAgentState(
-                run_id=context.run_id,
-                thread_id=context.thread_id,
-                request_id=context.request.request_id,
-                status="running",
-                mode=context.decision.recommended_mode,
-                intent=context.decision.intent,
-                request_kind=context.decision.request_kind,
-                tool_loop_limit=self.main_agent._tool_loop_limit(),
-            )
+        state = _parse_initial_state(root, context, self.main_agent)
         control_path = root / "execution_control.json"
         if not control_path.exists():
             write_json(
@@ -165,74 +262,14 @@ class CoreLoopExecutor:
                 mode=state.mode,
             )
         cancellation = Event()
-        approval_store = context.approval_store or HumanApprovalStore(root / "approvals.jsonl")
-        if context.role_contract is not None and context.role_contract.requires_approval:
-            context.role_approval_id = self._role_approval_id(context)
-            existing_approval = approval_store.get(context.role_approval_id)
-            if existing_approval is None:
-                approval_store.request(
-                    run_id=context.run_id,
-                    node_id=f"child_role:{context.child_role_id or context.role_contract.role_id}",
-                    capability=context.role_contract.role_id,
-                    reason=f"子角色 {context.role_contract.role_id} 需要人工审批。",
-                    approval_id=context.role_approval_id,
-                    user_id=context.request.user_id,
-                    tenant_id=context.request.tenant_id,
-                )
-                existing_approval = approval_store.get(context.role_approval_id)
-            if existing_approval is not None and existing_approval.status != "approved":
-                state = state.model_copy(
-                    update={
-                        "status": "waiting_approval",
-                        "pending_approval_ids": [context.role_approval_id],
-                        "continuation": {
-                            "source": "child_role_approval",
-                            "approval_id": context.role_approval_id,
-                            "role_id": context.role_contract.role_id,
-                        },
-                        "updated_at": _utc_now(),
-                    }
-                )
-                self.main_agent._persist_state(root, state)
-        actor = (
-            f"subagent:{context.child_role_id}"
-            if context.child_role_id
-            else "main_agent"
+        approval_store = context.approval_store or HumanApprovalStore(
+            root / "approvals.jsonl"
         )
-        if context.role_contract is None:
-            allowed_tools = frozenset(
-                item.name
-                for item in self.main_agent.tools.definitions()
-                if item.name.startswith("core.")
-            )
-            allowed_permissions = None
-        else:
-            allowed_tools = frozenset(
-                item
-                for item in context.role_contract.allowed_tools
-                if item not in context.role_contract.denied_tools
-            )
-            allowed_permissions = frozenset(context.role_contract.allowed_permissions)
-        core_context = CoreToolContext(
-            run_id=context.run_id,
-            thread_id=context.thread_id,
-            request_id=context.request.request_id,
-            user_id=context.request.user_id,
-            tenant_id=context.request.tenant_id,
-            run_root=root,
-            actor=actor,
-            turn_id=context.turn.turn_id,
-            artifact_board=board,
-            memory_store=getattr(self.main_agent, "memory_store", None),
-            settings=getattr(self.main_agent, "settings", None),
-            cancellation=cancellation,
-            event_callback=context.event_callback,
-            allowed_tools=allowed_tools,
-            allowed_permissions=allowed_permissions,
-            idempotency_key=context.request.idempotency_key,
-            hook_runtime=context.hook_runtime,
-            followup_task_handler=context.followup_task_handler,
-            approval_store=approval_store,
+        state = _prepare_role_approval(
+            context, approval_store, self.main_agent, root, state
+        )
+        core_context = _build_tool_context(
+            self.main_agent, context, root, board, cancellation, approval_store
         )
         transcript = list(state.transcript)
         if not transcript:
@@ -911,14 +948,6 @@ class CoreLoopExecutor:
             "tool_calls": len(session.tool_results),
         }
 
-    @staticmethod
-    def _role_approval_id(context: TurnContext) -> str:
-        identity = (
-            f"{context.run_id}:{context.parent_turn_id or context.turn.turn_id}:"
-            f"{context.child_role_id or context.role_contract.role_id}"
-        )
-        return "approval_" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:32]
-
     def _role_approval_outcome(
         self,
         context: TurnContext,
@@ -1257,7 +1286,7 @@ class CoreLoopExecutor:
 
 
 def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 __all__ = ["CoreLoopExecutor"]
