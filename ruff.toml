@@ -95,7 +95,6 @@ max-statements = 60
 "research_system/adapters/vendors/network_profile.py" = ["BLE001"]
 "research_system/adapters/vendors/trap_signals_policy.py" = ["I001"]
 "research_system/adapters/vendors/tushare_capital_enrichment.py" = ["BLE001", "C901", "PLR0912", "PLR0915"]
-"research_system/adapters/vendors/tushare_client.py" = ["BLE001", "I001", "RUF022"]
 "research_system/adapters/vendors/tushare_commodity_adapter.py" = ["C901", "I001", "PLC2701"]
 "research_system/adapters/vendors/tushare_context_adapter.py" = ["C901", "I001", "PLR0912", "PLR0915"]
 "research_system/adapters/vendors/tushare_dimension_router.py" = ["B023", "BLE001", "C420", "C901", "I001", "PLC0207", "PLC2701", "PLR0912", "PLR0915", "RUF022", "S110", "TRY201"]
