@@ -43,6 +43,7 @@ from research_system.market_data.fund_collection_jobs import (
     fund_dimension,
     parse_fund_launch,
 )
+from research_system.market_data.fund_collection_resume import select_pending
 from research_system.market_data.contracts import (
     CollectionStatus,
     SnapshotStatus,
@@ -64,7 +65,6 @@ from research_system.market_data.models import (
     MarketDataCollectionTask,
     MarketDataCollectionTaskResult,
     MarketDataSnapshot,
-    MarketDataSubscription,
 )
 from research_system.market_data.repository import MarketDataRepository
 from research_system.market_data.research_collection import (
@@ -766,254 +766,26 @@ class FundHoldingCollectionCoordinator:
     def resume_pending(self, *, resume_subscription_jobs: bool = True) -> list[str]:
         with self._lock:
             with self.database.session() as session:
-                now = self._collection_time()
-                cancelled_jobs = list(
-                    session.scalars(
-                        select(MarketDataCollectionJob).where(
-                            MarketDataCollectionJob.job_type == FUND_HOLDING_JOB_TYPE,
-                            MarketDataCollectionJob.status.in_(
-                                (
-                                    CollectionStatus.QUEUED.value,
-                                    CollectionStatus.RUNNING.value,
-                                )
-                            ),
-                            MarketDataCollectionJob.cancel_requested.is_(True),
-                        )
-                    )
+                plan = select_pending(
+                    session, now=self._collection_time(), resume_subscription_jobs=resume_subscription_jobs,
                 )
-                for listed_job in cancelled_jobs:
-                    job = fund_collection_jobs.lock_fund_job(session, listed_job.id)
-                    if (
-                        job is None
-                        or job.status
-                        not in {
-                            CollectionStatus.QUEUED.value,
-                            CollectionStatus.RUNNING.value,
-                        }
-                        or not job.cancel_requested
-                    ):
-                        continue
-                    self._finalize_cancelled_parent(
-                        session,
-                        job,
-                        now=now,
-                        reason="服务重启时完成已持久化的基金采集取消",
-                    )
-
-                jobs = list(
-                    session.scalars(
-                        select(MarketDataCollectionJob).where(
-                            MarketDataCollectionJob.job_type == FUND_HOLDING_JOB_TYPE,
-                            MarketDataCollectionJob.status.in_(
-                                (
-                                    CollectionStatus.QUEUED.value,
-                                    CollectionStatus.RUNNING.value,
-                                )
-                            ),
-                            MarketDataCollectionJob.cancel_requested.is_(False),
-                        )
-                    )
-                )
-                resumable: list[MarketDataCollectionJob] = []
-                for listed_job in jobs:
-                    job = fund_collection_jobs.lock_fund_job(session, listed_job.id)
-                    if (
-                        job is None
-                        or job.status
-                        not in {
-                            CollectionStatus.QUEUED.value,
-                            CollectionStatus.RUNNING.value,
-                        }
-                        or job.cancel_requested
-                    ):
-                        continue
-                    task = fund_collection_jobs.parent_task(session, job.id)
-                    session.refresh(task)
-                    if job.origin == "subscription":
-                        subscription = (
-                            session.get(MarketDataSubscription, job.subscription_id)
-                            if job.subscription_id
-                            else None
-                        )
-                        subscription_valid = bool(
-                            resume_subscription_jobs
-                            and subscription is not None
-                            and subscription.enabled
-                            and subscription.tenant_id == job.tenant_id
-                            and subscription.user_id == job.user_id
-                        )
-                        if not subscription_valid:
-                            self._finalize_cancelled_parent(
-                                session,
-                                job,
-                                now=now,
-                                reason=(
-                                    "subscription job not resumed because global or "
-                                    "per-symbol opt-in is disabled"
-                                ),
-                            )
-                            continue
-                    if (
-                        job.status == CollectionStatus.RUNNING.value
-                        and not fund_collection_leases.lease_expired(job.lease_until, now=now)
-                    ):
-                        continue
-                    if (
-                        task.status == CollectionStatus.RUNNING.value
-                        and not fund_collection_leases.lease_expired(task.lease_until, now=now)
-                    ):
-                        continue
-                    job.status = CollectionStatus.QUEUED.value
-                    job.lease_owner = None
-                    job.lease_until = None
-                    job.updated_at = now
-                    if task.status == CollectionStatus.RUNNING.value:
-                        task.status = CollectionStatus.QUEUED.value
-                        task.lease_owner = None
-                        task.lease_until = None
-                        task.updated_at = now
-                    resumable.append(job)
-                job_ids = [job.id for job in resumable]
-                recovery_specs: list[dict[str, Any]] = []
-                recovery_cancel_specs: list[dict[str, str]] = []
-                recovery_child_ids: list[str] = []
-                terminal_jobs = list(
-                    session.scalars(
-                        select(MarketDataCollectionJob).where(
-                            MarketDataCollectionJob.job_type == FUND_HOLDING_JOB_TYPE,
-                            MarketDataCollectionJob.status.in_(
-                                (
-                                    CollectionStatus.SUCCEEDED.value,
-                                    CollectionStatus.PARTIAL.value,
-                                    CollectionStatus.FAILED.value,
-                                )
-                            ),
-                            MarketDataCollectionJob.cancel_requested.is_(False),
-                        )
-                    )
-                )
-                for listed_job in terminal_jobs:
-                    job = fund_collection_jobs.lock_fund_job(session, listed_job.id)
-                    if (
-                        job is None
-                        or job.status
-                        not in {
-                            CollectionStatus.SUCCEEDED.value,
-                            CollectionStatus.PARTIAL.value,
-                            CollectionStatus.FAILED.value,
-                        }
-                        or job.cancel_requested
-                    ):
-                        continue
-                    checkpoint = dict(job.checkpoint_json or {})
-                    recovery = dict(checkpoint.get("agent_recovery") or {})
-                    if recovery.get("status") == "cancelling":
-                        cancelling_child_ids = [
-                            str(child_id)
-                            for child_id in list(checkpoint.get("child_job_ids") or [])
-                            if str(child_id).strip()
-                        ]
-                        recovery_child_ids.extend(cancelling_child_ids)
-                        recovery_cancel_specs.extend(
-                            {
-                                "job_id": child_id,
-                                "tenant_id": job.tenant_id,
-                                "user_id": job.user_id,
-                                "actor_id": str(
-                                    recovery.get("requested_by")
-                                    or job.requested_by
-                                    or "system"
-                                ),
-                            }
-                            for child_id in cancelling_child_ids
-                        )
-                        recovery.update(
-                            {
-                                "status": "cancelled",
-                                "lease_owner": None,
-                                "lease_until": None,
-                                "completed_at": iso(now),
-                                "message": "服务重启时完成组合 Agent 补采取消",
-                            }
-                        )
-                        checkpoint["agent_recovery"] = recovery
-                        job.checkpoint_json = checkpoint
-                        job.updated_at = now
-                        continue
-                    if recovery.get("status") not in {"queued", "running"}:
-                        continue
-                    if (
-                        dict(checkpoint.get("publication") or {}).get("status")
-                        == "published"
-                    ):
-                        continue
-                    if recovery.get("status") == "running" and not fund_collection_leases.lease_expired(
-                        self._optional_datetime(recovery.get("lease_until")),
-                        now=now,
-                    ):
-                        # Another process still owns this durable recovery
-                        # wave.  A rolling restart must not enqueue a second
-                        # parent worker while that lease remains valid.
-                        continue
-                    child_ids = [
-                        str(child_id)
-                        for child_id in list(checkpoint.get("child_job_ids") or [])
-                        if str(child_id).strip()
-                    ]
-                    if not child_ids:
-                        recovery.update(
-                            {
-                                "status": "failed",
-                                "completed_at": iso(now),
-                                "error_code": "agent_recovery_children_missing",
-                                "message": "服务重启后未找到持久化子任务，无法继续组合补采",
-                            }
-                        )
-                        checkpoint["agent_recovery"] = recovery
-                        job.checkpoint_json = checkpoint
-                        continue
-                    recovery.update(
-                        {
-                            "status": "queued",
-                            "lease_owner": None,
-                            "lease_until": None,
-                            "resumed_at": iso(now),
-                            "message": "服务重启后继续逐只执行 UZI Agent 缺口补采",
-                        }
-                    )
-                    checkpoint["agent_recovery"] = recovery
-                    job.checkpoint_json = checkpoint
-                    job.updated_at = now
-                    recovery_child_ids.extend(child_ids)
-                    recovery_specs.append(
-                        {
-                            "job_id": job.id,
-                            "tenant_id": job.tenant_id,
-                            "user_id": job.user_id,
-                            "actor_id": str(
-                                recovery.get("requested_by")
-                                or job.requested_by
-                                or "system"
-                            ),
-                            "child_ids": child_ids,
-                        }
-                    )
             cancel_child = getattr(self.equity_collection, "cancel", None)
             if callable(cancel_child):
-                for cancel_spec in recovery_cancel_specs:
+                for cancel_spec in plan.cancellations:
                     try:
                         cancel_child(**cancel_spec)
-                    except CollectionJobError:
-                        continue
-            if recovery_child_ids:
-                self._resume_equity_agent_children(recovery_child_ids)
-            for job_id in job_ids:
+                    except CollectionJobError as exc:
+                        # A child that settled during restart must not prevent the other submissions.
+                        record_runtime_failure("fund.resume_child_cancel", exc)
+            if plan.child_ids:
+                self._resume_equity_agent_children(plan.child_ids)
+            for job_id in plan.job_ids:
                 self.submit(job_id)
-            for spec in recovery_specs:
+            for spec in plan.recoveries:
                 self._submit_agent_recovery(**spec)
             return list(
                 dict.fromkeys(
-                    [*job_ids, *(str(spec["job_id"]) for spec in recovery_specs)]
+                    [*plan.job_ids, *(spec["job_id"] for spec in plan.recoveries)]
                 )
             )
 
@@ -1032,63 +804,6 @@ class FundHoldingCollectionCoordinator:
         if not callable(resume_children):
             return 0
         return int(resume_children(list(dict.fromkeys(child_ids))) or 0)
-
-    def _finalize_cancelled_parent(
-        self,
-        session,
-        job: MarketDataCollectionJob,
-        *,
-        now: datetime,
-        reason: str,
-    ) -> None:
-        task = fund_collection_jobs.parent_task(session, job.id)
-        session.refresh(task)
-        checkpoint = dict(job.checkpoint_json or {})
-        recovery = dict(checkpoint.get("agent_recovery") or {})
-        if recovery.get("status") in {"queued", "running", "cancelling"}:
-            recovery.update(
-                {
-                    "status": "cancelled",
-                    "lease_owner": None,
-                    "lease_until": None,
-                    "completed_at": iso(now),
-                    "message": "服务重启时完成已持久化的组合取消",
-                }
-            )
-            checkpoint["agent_recovery"] = recovery
-            checkpoint.pop("publication_candidate", None)
-            checkpoint["publication"] = {
-                "status": "blocked",
-                "error_code": "agent_recovery_cancelled",
-                "error_message": "组合补采已取消",
-                "updated_at": iso(now),
-            }
-            job.checkpoint_json = checkpoint
-        job.status = CollectionStatus.CANCELLED.value
-        job.cancel_requested = True
-        job.lease_owner = None
-        job.lease_until = None
-        job.error_summary = reason
-        job.progress_json = CollectionJobProgress(
-            completed=1,
-            total=1,
-            by_status={CollectionStatus.CANCELLED.value: 1},
-        ).to_db()
-        job.updated_at = now
-        job.completed_at = now
-        task.status = CollectionStatus.CANCELLED.value
-        task.retryable = False
-        task.next_retry_at = None
-        task.lease_owner = None
-        task.lease_until = None
-        task.updated_at = now
-        task.completed_at = now
-        fund_collection_jobs.cancel_linked_active_children(
-            session,
-            parent_job_id=job.id,
-            now=now,
-            reason=reason,
-        )
 
     def close(self) -> None:
         with self._lock:
@@ -1259,7 +974,7 @@ class FundHoldingCollectionCoordinator:
                     previous.get("status") not in {"running", "cancelling"}
                     or previous.get("lease_owner") != worker_id
                     or fund_collection_leases.lease_expired(
-                        self._optional_datetime(previous.get("lease_until")),
+                        fund_collection_leases.parse_recovery_deadline(previous.get("lease_until")),
                         now=completed_at,
                     )
                 ):
@@ -1450,7 +1165,7 @@ class FundHoldingCollectionCoordinator:
                     previous.get("status") != "running"
                     or previous.get("lease_owner") != worker_id
                     or fund_collection_leases.lease_expired(
-                        self._optional_datetime(previous.get("lease_until")),
+                        fund_collection_leases.parse_recovery_deadline(previous.get("lease_until")),
                         now=now,
                     )
                 ):
@@ -1490,7 +1205,7 @@ class FundHoldingCollectionCoordinator:
                 recovery.get("lease_owner") != lease_owner
                 or recovery.get("status") not in {"running", "cancelling"}
                 or fund_collection_leases.lease_expired(
-                    self._optional_datetime(recovery.get("lease_until")),
+                    fund_collection_leases.parse_recovery_deadline(recovery.get("lease_until")),
                     now=now,
                 )
             ):
@@ -1545,7 +1260,7 @@ class FundHoldingCollectionCoordinator:
                     recovery.get("status") not in {"running", "cancelling"}
                     or recovery.get("lease_owner") != lease_owner
                     or fund_collection_leases.lease_expired(
-                        self._optional_datetime(recovery.get("lease_until")),
+                        fund_collection_leases.parse_recovery_deadline(recovery.get("lease_until")),
                         now=self._collection_time(),
                     )
                 )
@@ -1578,7 +1293,7 @@ class FundHoldingCollectionCoordinator:
                 or recovery.get("status") != "running"
                 or recovery.get("lease_owner") != lease_owner
                 or fund_collection_leases.lease_expired(
-                    self._optional_datetime(recovery.get("lease_until")),
+                    fund_collection_leases.parse_recovery_deadline(recovery.get("lease_until")),
                     now=now,
                 )
             ):
@@ -1669,7 +1384,7 @@ class FundHoldingCollectionCoordinator:
                 previous.get("lease_owner") != lease_owner
                 or previous.get("status") not in {"running", "cancelling"}
                 or fund_collection_leases.lease_expired(
-                    self._optional_datetime(previous.get("lease_until")),
+                    fund_collection_leases.parse_recovery_deadline(previous.get("lease_until")),
                     now=now,
                 )
             ):
@@ -1743,7 +1458,7 @@ class FundHoldingCollectionCoordinator:
             if status == "cancelling" or (
                 status == "running"
                 and fund_collection_leases.lease_expired(
-                    self._optional_datetime(recovery.get("lease_until")),
+                    fund_collection_leases.parse_recovery_deadline(recovery.get("lease_until")),
                     now=self._collection_time(),
                 )
             ):
@@ -1752,17 +1467,6 @@ class FundHoldingCollectionCoordinator:
                 return child
             if monotonic() >= deadline:
                 raise TimeoutError("child agent recovery durable wait timed out")
-
-    @staticmethod
-    def _optional_datetime(value: Any) -> datetime | None:
-        if isinstance(value, datetime):
-            return value
-        if isinstance(value, str) and value.strip():
-            try:
-                return datetime.fromisoformat(value.replace("Z", "+00:00"))
-            except ValueError:
-                return None
-        return None
 
     def _portfolio_state_after_agent_recovery(self, job_id: str) -> dict[str, Any]:
         """Recompute the parent fund gate from current persisted child snapshots."""

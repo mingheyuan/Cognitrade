@@ -27,6 +27,17 @@ RENEW_INTERVAL_SECONDS = 10.0
 DURABLE_SIGNAL_POLL_SECONDS = 0.25
 
 
+def parse_recovery_deadline(value: object) -> datetime | None:
+    if isinstance(value, str) and value.strip():
+        # Legacy recovery records treat an invalid date as an absent lease.
+        normalized = value.replace("Z", "+00:00")
+        try:
+            return datetime.fromisoformat(normalized)
+        except ValueError as exc:
+            record_runtime_failure("fund.recovery_deadline", exc)
+    return value if isinstance(value, datetime) else None
+
+
 def lease_expired(value: datetime | None, *, now: datetime) -> bool:
     return value is None or as_aware_utc(value) <= now.astimezone(UTC)
 
