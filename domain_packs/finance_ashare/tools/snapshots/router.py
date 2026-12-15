@@ -3,11 +3,21 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from concurrent.futures import (
+    FIRST_COMPLETED,
+    Future,
+    ThreadPoolExecutor,
+    as_completed,
+    wait,
+)
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from typing import Protocol
+from datetime import date, datetime
+from pathlib import Path
+from threading import Lock
+from typing import Any, Protocol, TypedDict, Unpack
 
+from research_system.adapters.vendors.provider_registry import VendorProviderRegistry
 from research_system.adapters.vendors.uzi_request_timeout import (
     uzi_request_timeout_scope,
 )
@@ -213,3 +223,93 @@ class RootRoute:
                     )
             submit_available()
         return results
+
+
+class CollectionScope(TypedDict):
+    query: str
+    symbols: list[str]
+    snapshot_types: tuple[str, ...]
+    sector: str | None
+    cancellation: Cancellation | None
+    cache_root: Path | None
+    research_profile: str | None
+    max_workers: int | None
+    provider_registry: VendorProviderRegistry | None
+    progress_callback: ProgressCallback | None
+
+
+class ScopedRequest(CollectionScope):
+    as_of_date: date | None
+    cutoff_at: datetime | None
+    fixed_basic_by_symbol: Mapping[str, Mapping[str, object]] | None
+    fixed_materials_by_symbol: Mapping[str, Mapping[str, object]] | None
+
+
+class StockCollector(Protocol):
+    def __call__(self, **kwargs: Unpack[ScopedRequest]) -> list[dict[str, object]]: ...
+
+
+def _collect_scoped_symbol(
+    request: ScopedRequest,
+    collect: StockCollector,
+    symbol: str,
+    fetch_workers: int,
+    progress: ProgressCallback,
+) -> list[dict[str, object]]:
+    basic = request["fixed_basic_by_symbol"]
+    materials = request["fixed_materials_by_symbol"]
+    scoped: ScopedRequest = {
+        **request,
+        "symbols": [symbol],
+        "sector": None,
+        "max_workers": fetch_workers,
+        "progress_callback": progress,
+        "fixed_basic_by_symbol": {symbol: basic[symbol]} if basic is not None else None,
+        "fixed_materials_by_symbol": {symbol: materials[symbol]}
+        if materials is not None
+        else None,
+    }
+    return collect(**scoped)
+
+
+def collect_scoped_symbols(
+    request: ScopedRequest,
+    collect: StockCollector,
+    *,
+    per_symbol_total: int,
+    fetch_workers: int,
+) -> list[dict[str, object]]:
+    symbols = request["symbols"]
+    total = per_symbol_total * len(symbols)
+    workers = select_symbol_workers(request["max_workers"], len(symbols))
+    lock = Lock()
+    completed = [0] * len(symbols)
+    progress = request["progress_callback"]
+
+    def collect_symbol(index: int, symbol: str) -> list[dict[str, object]]:
+        def emit(update: Mapping[str, Any]) -> None:
+            if progress is None:
+                return
+            with lock:
+                completed[index] = max(completed[index], int(update["completed"]))
+                progress({**update, "completed": sum(completed), "total": total})
+
+        return _collect_scoped_symbol(request, collect, symbol, fetch_workers, emit)
+
+    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="uzi-pit-symbol")
+    futures = {
+        pool.submit(collect_symbol, index, symbol): index
+        for index, symbol in enumerate(symbols)
+    }
+    results: dict[int, list[dict[str, object]]] = {}
+    try:
+        for future in as_completed(futures):
+            if is_cancelled(request["cancellation"]):
+                for pending in futures:
+                    pending.cancel()
+                break
+            results[futures[future]] = future.result()
+    finally:
+        # A blocked provider thread cannot extend an already expired historical deadline.
+        pool.shutdown(wait=request["as_of_date"] is None, cancel_futures=True)
+    return [row for index in sorted(results) for row in results[index]]

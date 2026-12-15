@@ -12,7 +12,7 @@ from datetime import date, datetime
 from pathlib import Path
 from threading import Event, Lock
 from time import monotonic, sleep
-from typing import Any
+from typing import Any, Unpack
 from zoneinfo import ZoneInfo
 
 import requests
@@ -99,7 +99,9 @@ from domain_packs.finance_ashare.tools.snapshots.router import (
     ProgressCallback,
     RootRoute,
     is_cancelled as _cancelled,
-    select_symbol_workers,
+    CollectionScope,
+    ScopedRequest,
+    collect_scoped_symbols,
 )
 from domain_packs.finance_ashare.tools.uzi_data_recovery import (
     assess_integrity,
@@ -304,7 +306,7 @@ def _uzi_profile_environment(
                     os.environ[key] = value
 
 
-def _fixed_basic_inputs(
+def _parse_fixed_basic(
     fixed_basic_by_symbol: Mapping[str, dict[str, Any]] | None,
     *,
     symbols: list[str],
@@ -339,7 +341,10 @@ def _fixed_basic_inputs(
     return fixed
 
 
-def _fixed_materials_inputs(value, basic, *, requested, symbols):
+def _parse_fixed_materials(
+    value: Mapping[str, dict[str, object]] | None, basic: Mapping[str, Mapping[str, object]] | None,
+    *, requested: tuple[str, ...], symbols: list[str],
+) -> dict[str, dict[str, object]] | None:
     if value is None:
         if basic is not None and "futures" in requested and "materials" not in requested:
             raise ValueError("fixed_materials_dependency_required")
@@ -364,12 +369,12 @@ def collect_snapshots(
     symbols: Iterable[str],
     snapshot_types: Iterable[str],
     sector: str | None = None,
-    cancellation=None,
+    cancellation: Cancellation | None = None,
     cache_root: Path | None = None,
     research_profile: str | None = None,
     max_workers: int | None = None,
     provider_registry: VendorProviderRegistry | None = None,
-    progress_callback=None,
+    progress_callback: ProgressCallback | None = None,
     uzi_root_route: bool = False,
     uzi_root_route_mode: str = "single",
     no_resume: bool = False,
@@ -390,178 +395,52 @@ def collect_snapshots(
         dict.fromkeys(str(item).strip() for item in snapshot_types if str(item).strip())
     )
     resolved_symbols = _unique_symbols(symbols)
-    fixed_basic = _fixed_basic_inputs(
+    fixed_basic = _parse_fixed_basic(
         fixed_basic_by_symbol, symbols=resolved_symbols, requested=requested,
         sector=sector, uzi_root_route=uzi_root_route, as_of_date=as_of_date,
         cutoff_at=cutoff_at,
     )
-    fixed_materials = _fixed_materials_inputs(fixed_materials_by_symbol, fixed_basic,
+    fixed_materials = _parse_fixed_materials(fixed_materials_by_symbol, fixed_basic,
                                              requested=requested, symbols=resolved_symbols)
     if fixed_materials is not None and as_of_date is not None:
         from research_system.market_data.fixed_pit_inputs import validate_pit_input
         for symbol, raw in fixed_materials.items():
             validate_pit_input(raw, symbol=symbol, dimension="8_materials", day=as_of_date, cutoff=cutoff_at)
-    routed_types = [
-        snapshot_type
-        for snapshot_type in requested
-        if _uses_uzi_fetcher(snapshot_type)
-        and not (snapshot_type == "policy" and sector)
-    ]
-    has_uzi = any(_uses_uzi_fetcher(snapshot_type) for snapshot_type in requested)
-    if has_uzi:
-        with _uzi_profile_environment(research_profile, provider_registry):
-            # The pinned UZI root router is a current-state workflow.  Historical
-            # jobs must enter the source-bounded PIT path below; running the root
-            # route and trimming its output afterwards can leak today's values.
-            if uzi_root_route and routed_types and as_of_date is None:
-                return _collect_snapshots_with_uzi_root_router(
-                    query=query,
-                    symbols=resolved_symbols,
-                    snapshot_types=requested,
-                    sector=sector,
-                    cancellation=cancellation,
-                    cache_root=cache_root,
-                    research_profile=research_profile,
-                    max_workers=max_workers,
-                    provider_registry=provider_registry,
-                    progress_callback=progress_callback,
-                    route_mode=uzi_root_route_mode,
-                    no_resume=no_resume,
-                )
-            # Preserve the established on-demand path: each explicit symbol
-            # receives an independent native wave budget.
-            if not sector and len(resolved_symbols) > 1:
-                per_symbol_total = sum(
-                    snapshot_type in _SYMBOL_SKILLS for snapshot_type in requested
-                )
-                aggregate_total = per_symbol_total * len(resolved_symbols)
-                symbol_workers = select_symbol_workers(max_workers, len(resolved_symbols))
-                progress_lock = Lock()
-                completed_by_symbol: dict[int, int] = {}
-                collected_by_symbol: dict[int, list[dict[str, Any]]] = {}
-
-                def collect_symbol(
-                    symbol_index: int,
-                    symbol: str,
-                ) -> list[dict[str, Any]]:
-                    def emit_symbol_progress(progress: dict[str, Any]) -> None:
-                        if not callable(progress_callback):
-                            return
-                        with progress_lock:
-                            completed_by_symbol[symbol_index] = max(
-                                completed_by_symbol.get(symbol_index, 0),
-                                int(progress.get("completed") or 0),
-                            )
-                            progress_callback(
-                                {
-                                    **progress,
-                                    "completed": sum(completed_by_symbol.values()),
-                                    "total": aggregate_total,
-                                }
-                            )
-
-                    return _collect_scoped_stock_snapshots(
-                        query=query,
-                        symbols=[symbol],
-                        snapshot_types=requested,
-                        sector=None,
-                        cancellation=cancellation,
-                        cache_root=cache_root,
-                        research_profile=research_profile,
-                        # ``max_workers`` controls concurrent stock
-                        # pipelines.  UZI's inside-one-stock acquisition
-                        # budget remains six, matching the current root
-                        # workflow and avoiding the former accidental
-                        # serialisation of fund holdings.
-                        max_workers=_UZI_MAX_WORKERS,
-                        provider_registry=provider_registry,
-                        progress_callback=emit_symbol_progress,
-                        as_of_date=as_of_date,
-                        cutoff_at=cutoff_at,
-                        fixed_basic_by_symbol=(
-                            {symbol: fixed_basic[symbol]} if fixed_basic is not None else None
-                        ),
-                        fixed_materials_by_symbol=(
-                            {symbol: fixed_materials[symbol]} if fixed_materials is not None else None
-                        ),
-                    )
-
-                executor = ThreadPoolExecutor(
-                    max_workers=symbol_workers,
-                    thread_name_prefix="uzi-pit-symbol",
-                )
-                futures = {
-                    executor.submit(collect_symbol, symbol_index, symbol): symbol_index
-                    for symbol_index, symbol in enumerate(resolved_symbols)
-                }
-                try:
-                    for future in as_completed(futures):
-                        symbol_index = futures[future]
-                        if _cancelled(cancellation):
-                            for pending in futures:
-                                pending.cancel()
-                            break
-                        collected_by_symbol[symbol_index] = future.result()
-                finally:
-                    # Historical PIT fetchers are governed by explicit
-                    # per-dimension deadlines below.  A timed-out third-party
-                    # HTTPS handshake cannot be killed by Python, so waiting
-                    # here would turn the five-minute wave ceiling into an
-                    # unbounded job.  Keep the native/current path's lifetime
-                    # semantics unchanged while allowing historical jobs to
-                    # settle their timeout snapshots immediately.
-                    executor.shutdown(
-                        wait=as_of_date is None,
-                        cancel_futures=True,
-                    )
-                return [
-                    row
-                    for symbol_index in range(len(resolved_symbols))
-                    for row in collected_by_symbol.get(symbol_index, [])
-                ]
-            return _collect_scoped_stock_snapshots(
-                query=query,
-                symbols=resolved_symbols,
-                snapshot_types=requested,
-                sector=sector,
-                cancellation=cancellation,
-                cache_root=cache_root,
-                research_profile=research_profile,
-                max_workers=max_workers,
-                provider_registry=provider_registry,
-                progress_callback=progress_callback,
-                as_of_date=as_of_date,
-                cutoff_at=cutoff_at,
-                fixed_basic_by_symbol=fixed_basic,
-                fixed_materials_by_symbol=fixed_materials,
-            )
-    return _collect_snapshots(
-        query=query,
-        symbols=resolved_symbols,
-        snapshot_types=requested,
-        sector=sector,
-        cancellation=cancellation,
-        cache_root=cache_root,
-        research_profile=research_profile,
-        max_workers=max_workers,
-        provider_registry=provider_registry,
-        progress_callback=progress_callback,
-        as_of_date=as_of_date,
-        cutoff_at=cutoff_at,
-        fixed_basic_by_symbol=fixed_basic,
-        fixed_materials_by_symbol=fixed_materials,
+    scope = CollectionScope(
+        query=query, symbols=resolved_symbols, snapshot_types=requested, sector=sector,
+        cancellation=cancellation, cache_root=cache_root, research_profile=research_profile,
+        max_workers=max_workers, provider_registry=provider_registry, progress_callback=progress_callback,
     )
+    scoped = ScopedRequest(
+        **scope, as_of_date=as_of_date, cutoff_at=cutoff_at,
+        fixed_basic_by_symbol=fixed_basic, fixed_materials_by_symbol=fixed_materials,
+    )
+    native = [kind for kind in requested if _uses_uzi_fetcher(kind)]
+    if not native:
+        return _collect_snapshots(**scoped)
+    with _uzi_profile_environment(research_profile, provider_registry):
+        # Historical queries must never enter the current-stock root pipeline.
+        if uzi_root_route and as_of_date is None and any(kind != "policy" or not sector for kind in native):
+            return _collect_snapshots_with_uzi_root_router(
+                **scope, route_mode=uzi_root_route_mode, no_resume=no_resume,
+            )
+        if not sector and len(resolved_symbols) > 1:
+            return collect_scoped_symbols(
+                scoped, _collect_scoped_stock_snapshots,
+                per_symbol_total=sum(kind in _SYMBOL_SKILLS for kind in requested), fetch_workers=_UZI_MAX_WORKERS,
+            )
+        return _collect_scoped_stock_snapshots(**scoped)
 
 
-def _collect_scoped_stock_snapshots(**kwargs):
+def _collect_scoped_stock_snapshots(**kwargs: Unpack[ScopedRequest]) -> list[dict[str, object]]:
     """Keep scoped acquisition's native allowance independent of other stocks.
 
     Historical/sector entry semantics are unchanged. A timed-out current source
     retains its sealed private context; it cannot consume a later wave's quota.
     """
-    if kwargs.get("as_of_date") is not None or kwargs.get("sector") or len(kwargs["symbols"]) != 1:
+    if kwargs["as_of_date"] is not None or kwargs["sector"] or len(kwargs["symbols"]) != 1:
         return _collect_snapshots(**kwargs)
-    profile = importlib.import_module("lib.analysis_profile").get_profile(kwargs.get("research_profile"))
+    profile = importlib.import_module("lib.analysis_profile").get_profile(kwargs["research_profile"])
     budget = ThreadStockSearchBudget(profile.ddg_budget)
     try:
         with budget.transport():
@@ -569,10 +448,14 @@ def _collect_scoped_stock_snapshots(**kwargs):
     finally:
         budget.seal()
     receipt = budget.receipt()
-    return [{**row, "facts": {**(row.get("facts") or {}), "_uzi_execution": {
+    return [_parse_scoped_receipt(row, receipt) for row in rows]
+
+
+def _parse_scoped_receipt(row: Mapping[str, Any], receipt: Mapping[str, object]) -> dict[str, object]:
+    return {**row, "facts": {**(row.get("facts") or {}), "_uzi_execution": {
         "lane": "scoped_fetchers", "input_contract": "native-scoped-search-budget-v1",
         "search_budget": deepcopy(receipt),
-    }}} for row in rows]
+    }}}
 
 
 def _collect_cached_snapshot(
