@@ -75,7 +75,7 @@ def test_unavailable_timeseries_preserves_preferred_periods() -> None:
     provider = YahooGlobalPeerProvider(session=session, yf_module=Mock())
     preferred = {"periods": {"2025-12-31": {"revenue": 5}}}
     with patch(
-        "research_system.adapters.vendors.tushare_global_financials.collect_preferred_global_financials",
+        "research_system.adapters.tushare.global_financials.collect_preferred_global_financials",
         return_value=preferred,
     ):
         assert provider.financials("X") is preferred

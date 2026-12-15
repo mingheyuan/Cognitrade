@@ -344,7 +344,7 @@ class YahooGlobalPeerProvider:
 
     def financials(self, symbol: str, years: int = 6) -> dict[str, Any]:
         symbol = self.validate_symbol(symbol)
-        from .tushare_global_financials import (
+        from ..tushare.global_financials import (
             collect_preferred_global_financials,
             merge_annual_facts,
         )

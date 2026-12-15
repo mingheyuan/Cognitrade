@@ -10,6 +10,7 @@ from datetime import date, datetime, time, timedelta
 import math
 import re
 from time import monotonic
+from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
 from .market_router import MarketRouter
@@ -18,6 +19,9 @@ from .uzi_kline_projection import native_kline_data
 
 from research_system.adapters.tushare.queries import QUERY_ERRORS, RowSource, Rows, record_query_failure
 from research_system.common.numbers import to_float
+
+if TYPE_CHECKING:
+    from .tushare_dimension_router import DimensionQueries
 
 _ZONES = {"HK": ZoneInfo("Asia/Hong_Kong"), "US": ZoneInfo("America/New_York")}
 _SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -38,7 +42,7 @@ def classify_foreign_ticker(ticker: str) -> tuple[str, str] | None:
     return None
 
 
-def parse_foreign_report_day(value):
+def parse_foreign_report_day(value: object) -> date | None:
     value = str(value or "").strip().replace("-", "")[:8]
     try:
         return datetime.strptime(value, "%Y%m%d").date()
@@ -141,7 +145,7 @@ def _quotes(q, code, market, days):
     return api, ordered
 
 
-def fetch_financial_rows(q, code, market, historical):
+def fetch_financial_rows(q: DimensionQueries, code: str, market: str, historical: bool) -> tuple[str, Rows]:
     api = f"{market.lower()}_fina_indicator"
     cutoff = _cutoff(q)
     rows = _rows(q, api, ts_code=code, start_date=f"{q.target.year - 7}0101", end_date=q.target.strftime("%Y%m%d"))
@@ -161,7 +165,7 @@ def fetch_financial_rows(q, code, market, historical):
     return api, sorted(visible, key=lambda r: (parse_foreign_report_day(r["end_date"]), str(r.get("notice_date") or r.get("ann_date") or "")))
 
 
-def normalize_report_currency(value):
+def normalize_report_currency(value: object) -> object:
     return {"美元": "USD", "港元": "HKD", "港币": "HKD", "人民币": "CNY", "人民币元": "CNY"}.get(str(value), value)
 
 
@@ -207,7 +211,7 @@ def _basic(q, code, market, historical):
     return data
 
 
-def is_annual_report(row):
+def is_annual_report(row: dict[str, object]) -> bool:
     return (str(row.get("ind_type") or "").upper() in {"Q4", "Y"}
             or str(row.get("date_type") or "") == "年报"
             or str(row.get("report_type") or "").upper() in {"Q4", "年报", "年度"}

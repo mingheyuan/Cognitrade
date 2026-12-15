@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pandas as pd
 import pytest
 
-from research_system.adapters.vendors import tushare_global_financials as module
+from research_system.adapters.tushare import global_financials as module
 from research_system.adapters.vendors.uzi_global_peer_adapter import YahooGlobalPeerProvider
 
 
