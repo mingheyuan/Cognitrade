@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
+from research_system.common.numbers import parse_python_float
+
 from . import UZI_FETCHER_BY_SNAPSHOT_TYPE
 
 UNAVAILABLE_QUALITY_STATUSES = {
@@ -316,3 +318,12 @@ def normalize_snapshot_quality(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     period = normalized.get("data_period") or normalized.get("snapshot_date")
     normalized["data_period"] = str(period) if period else None
     return normalized
+
+
+def positive_dimension_value(value: object) -> bool:
+    if missing_dimension_value(value) or isinstance(value, bool):
+        return False
+    text = str(value)
+    number = parse_python_float(text.replace(",", ""))
+    # The existing rule treats display strings such as 1.82万亿 as observed.
+    return number > 0 if number is not None else bool(text.strip())

@@ -72,6 +72,7 @@ from domain_packs.finance_ashare.tools.snapshots.quality import (
     parse_dimension_observations,
     parse_pipeline_quality as _uzi_pipeline_quality_floor,
     parse_raw_result,
+    positive_dimension_value,
 )
 from domain_packs.finance_ashare.tools.snapshots.recovery import (
     append_recovery_failure,
@@ -84,6 +85,10 @@ from domain_packs.finance_ashare.tools.snapshots.recovery import (
     parse_recovery_date,
     reject_historical_recovery,
     replace_failed_result,
+)
+from domain_packs.finance_ashare.tools.snapshots.recovery.valuation import (
+    recover_valuation_snapshot,
+    valuation_has_core,
 )
 from domain_packs.finance_ashare.tools.uzi_data_recovery import (
     assess_integrity,
@@ -2011,7 +2016,7 @@ def _run_uzi_fetcher_snapshot(
             }
         ],
     }
-    if snapshot_type == "market" and not _positive_dimension_value(data.get("price")):
+    if snapshot_type == "market" and not positive_dimension_value(data.get("price")):
         snapshot = _recover_market_snapshot(
             snapshot=snapshot,
             query=query,
@@ -2029,8 +2034,8 @@ def _run_uzi_fetcher_snapshot(
             symbol=target_symbol,
             provider_registry=provider_registry,
         )
-    elif snapshot_type == "valuation" and not _valuation_has_core(data):
-        snapshot = _recover_valuation_snapshot(
+    elif snapshot_type == "valuation" and not valuation_has_core(data):
+        snapshot = recover_valuation_snapshot(
             snapshot=snapshot,
             dependencies=dependencies,
         )
@@ -2165,7 +2170,7 @@ def _fetcher_timeout_snapshot(
             cutoff_at=cutoff_at,
         )
     elif snapshot_type == "valuation":
-        snapshot = _recover_valuation_snapshot(
+        snapshot = recover_valuation_snapshot(
             snapshot=snapshot,
             dependencies=dependencies,
             as_of_date=as_of_date,
@@ -3052,123 +3057,6 @@ def _recover_kline_snapshot(
     return merged_live
 
 
-def _recover_valuation_snapshot(
-    *,
-    snapshot: dict[str, Any],
-    dependencies: dict[str, dict[str, Any]] | None,
-    as_of_date: date | None = None,
-) -> dict[str, Any]:
-    basic_result = (dependencies or {}).get("0_basic") or {}
-    basic = (
-        basic_result.get("data") if isinstance(basic_result.get("data"), dict) else {}
-    )
-    if not basic:
-        if as_of_date is not None:
-            return reject_historical_recovery(
-                snapshot,
-                dimension="10_valuation",
-                as_of_date=as_of_date,
-                rejection_reason="dependency_0_basic_missing",
-            )
-        return snapshot
-    if as_of_date is not None:
-        if (
-            basic_result.get("error")
-            or basic_result.get("_timeout")
-            or not _positive_dimension_value(basic.get("price"))
-            or find_future_dated_paths(basic_result, as_of_date)
-        ):
-            return reject_historical_recovery(
-                snapshot,
-                dimension="10_valuation",
-                as_of_date=as_of_date,
-                rejection_reason="dependency_0_basic_unverified_or_future_dated",
-            )
-    pe = basic.get("pe_ttm")
-    pe_basis = "ttm"
-    if missing_dimension_value(pe):
-        pe = basic.get("pe_dynamic")
-        pe_basis = "dynamic"
-    projected = {
-        "pe": str(pe) if not missing_dimension_value(pe) else None,
-        "pb": str(basic.get("pb"))
-        if not missing_dimension_value(basic.get("pb"))
-        else None,
-        "current_price": basic.get("price"),
-        "market_cap_raw": basic.get("market_cap_raw"),
-        "industry": basic.get("industry"),
-        "pe_basis": pe_basis if not missing_dimension_value(pe) else None,
-    }
-    if not any(not missing_dimension_value(value) for value in projected.values()):
-        if as_of_date is not None:
-            return reject_historical_recovery(
-                snapshot,
-                dimension="10_valuation",
-                as_of_date=as_of_date,
-                rejection_reason="dependency_0_basic_no_valuation_fields",
-            )
-        return snapshot
-    if as_of_date is not None and missing_dimension_value(projected["pe"]) and missing_dimension_value(projected["pb"]):
-        return reject_historical_recovery(
-            snapshot,
-            dimension="10_valuation",
-            as_of_date=as_of_date,
-            rejection_reason="dependency_0_basic_missing_pe_and_pb",
-        )
-    dependency_source = {
-        "skill": "uzi_dependency_recovery",
-        "vendor": "Agent OS",
-        "provider_id": "dependency.0_basic",
-        "source_id": str(basic_result.get("source") or "0_basic"),
-        "chain_position": 1,
-        "dim": "valuation",
-        "from_cache": False,
-    }
-    recovery = {
-        "source": dependency_source,
-        "source_trace": [
-            {
-                "provider_id": "dependency.0_basic",
-                "source_id": dependency_source["source_id"],
-                "status": "available",
-            }
-        ],
-    }
-    merged = merge_recovered_fields(
-        snapshot,
-        recovery=recovery,
-        projected=projected,
-        partial_reason="uzi_valuation_unavailable_current_fields_recovered_from_0_basic",
-        force_fields={"pe", "pb"},
-    )
-    if as_of_date is not None:
-        swapped = replace_failed_result(
-            merged,
-            symbol=str(snapshot.get("symbol") or ""),
-            recovered_data={
-                key: value
-                for key, value in projected.items()
-                if not missing_dimension_value(value)
-            },
-            recovery_source=dependency_source,
-            recovery_provider_id="dependency.0_basic",
-            extra_envelope={"_valuation_source_policy": "0_basic_dependency"},
-            always_update_source=True,
-        )
-        accepted = [
-            key for key, value in projected.items() if not missing_dimension_value(value)
-        ]
-        receipt = build_recovery_receipt(
-            status="passed",
-            dimension="10_valuation",
-            as_of_date=as_of_date,
-            accepted_fields=accepted,
-            provider_id="dependency.0_basic",
-        )
-        return attach_recovery_receipt(swapped, receipt)
-    return merged
-
-
 def _recover_lhb_snapshot(
     *,
     snapshot: dict[str, Any],
@@ -3652,24 +3540,6 @@ def _recover_capital_flow_snapshot(
         )
         return attach_recovery_receipt(recovered, receipt)
     return recovered
-
-
-def _positive_dimension_value(value: Any) -> bool:
-    if missing_dimension_value(value) or isinstance(value, bool):
-        return False
-    try:
-        return float(str(value).replace(",", "")) > 0
-    except (TypeError, ValueError):
-        # Market-cap strings such as ``1.82万亿`` still represent a real
-        # provider observation even though they are not plain floats.
-        return bool(str(value).strip())
-
-
-def _valuation_has_core(data: dict[str, Any]) -> bool:
-    return any(
-        _positive_dimension_value(data.get(field))
-        for field in ("pe", "pe_ttm", "pe_dynamic", "pb")
-    )
 
 
 def _peer_observation_count(data: dict[str, Any]) -> int:
