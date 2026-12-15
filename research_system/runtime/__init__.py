@@ -38,15 +38,17 @@ if TYPE_CHECKING:
     from .core.tool_registry import CoreToolError
     from .diagnostics.doctoring.doctor import build_status, run_doctor
     from .domain_packs.finance import finance
-    from .domain_packs.providers import SnapshotCollector
+    from .domain_packs.providers import FundMaster, SecurityMaster, SnapshotCollector
     from .storage.runs.retention import RunRetentionService
 
 __all__ = [
     "AgentOS",
     "ArtifactBoard",
     "CoreToolError",
+    "FundMaster",
     "HumanApprovalStore",
     "RunRetentionService",
+    "SecurityMaster",
     "Settings",
     "SnapshotCollector",
     "agent_os",
@@ -105,10 +107,18 @@ def __getattr__(name: str) -> object:
         from .domain_packs.finance import finance
 
         return finance
-    if name == "SnapshotCollector":
-        from .domain_packs.providers import SnapshotCollector
+    if name in {"FundMaster", "SecurityMaster", "SnapshotCollector"}:
+        from .domain_packs.providers import (
+            FundMaster,
+            SecurityMaster,
+            SnapshotCollector,
+        )
 
-        return SnapshotCollector
+        return {
+            "FundMaster": FundMaster,
+            "SecurityMaster": SecurityMaster,
+            "SnapshotCollector": SnapshotCollector,
+        }[name]
     if name == "AgentOS":
         from .agent_os import AgentOS
 

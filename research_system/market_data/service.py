@@ -144,9 +144,9 @@ class MarketDataCenterService:
             registry=self.fund_registry,
         )
         if identity_resolver is None:
-            from domain_packs.finance_ashare.tools.fund_master import FundSecurityMaster
+            from research_system.runtime.domain_packs.finance import finance
 
-            identity_resolver = SecurityIdentityResolver(FundSecurityMaster())
+            identity_resolver = SecurityIdentityResolver(finance.fund_master())
         self.identity_resolver = identity_resolver
         self.providers = providers or MarketDataProviderCatalog(settings)
         self.subscriptions = MarketDataSubscriptionService(

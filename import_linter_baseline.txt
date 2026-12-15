@@ -9,8 +9,6 @@ packs research_system/adapters/vendors/tushare_dimension_router.py -> domain_pac
 packs research_system/adapters/vendors/uzi_global_peer_adapter.py -> domain_packs.finance_ashare.vendor.uzi_3_9_2.source_priority
 packs research_system/adapters/vendors/uzi_policy_search.py -> domain_packs.finance_ashare.native_sources
 packs research_system/adapters/vendors/uzi_policy_search.py -> domain_packs.finance_ashare.vendor.uzi_3_9_2.runtime
-packs research_system/api/finance_market_data_service.py -> domain_packs.finance_ashare.tools.fund_master
-packs research_system/api/finance_market_data_service.py -> domain_packs.finance_ashare.tools.security_master
 packs research_system/api/fund_holding_report_service.py -> domain_packs.finance_ashare.holding_reports
 packs research_system/api/fund_holding_report_service.py -> domain_packs.finance_ashare.reporting
 packs research_system/api/fund_holding_report_service.py -> domain_packs.finance_ashare.subagents.uzi_recovery
@@ -47,6 +45,5 @@ packs research_system/market_data/research_enrichment.py -> domain_packs.finance
 packs research_system/market_data/research_enrichment.py -> domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive
 packs research_system/market_data/research_prompt_views.py -> domain_packs.finance_ashare.subagents.uzi_input_views
 packs research_system/market_data/research_prompt_views.py -> domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive
-packs research_system/market_data/service.py -> domain_packs.finance_ashare.tools.fund_master
 packs research_system/market_data/uzi_gate.py -> domain_packs.finance_ashare.vendor.uzi_3_9_2.runtime
 packs research_system/strategies/orchestration.py -> domain_packs.finance_ashare.holding_reports

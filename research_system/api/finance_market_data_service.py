@@ -5,15 +5,20 @@ from collections.abc import Iterable
 from datetime import UTC, date, datetime
 from pathlib import Path
 from threading import RLock
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy.exc import SQLAlchemyError
 
-from domain_packs.finance_ashare.tools.fund_master import FundSecurityMaster
-from domain_packs.finance_ashare.tools.security_master import AShareSecurityMaster
 from research_system.common import first_float
 from research_system.market_data import MarketDataServiceError
 from research_system.runtime import SnapshotCollector, finance, record_runtime_failure
+
+if TYPE_CHECKING:
+    from research_system.runtime import FundMaster as FundSecurityMaster
+    from research_system.runtime import SecurityMaster as AShareSecurityMaster
+else:
+    FundSecurityMaster = finance.fund_master
+    AShareSecurityMaster = finance.security_master
 
 _EXCHANGE_FUND_PREFIXES = ("50", "51", "52", "56", "58", "15", "16")
 _STOCK_ONLY_PREFIXES = ("60", "68", "30", "002", "003", "43", "83", "87", "92")
