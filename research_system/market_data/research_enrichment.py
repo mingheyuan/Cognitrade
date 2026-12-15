@@ -11,14 +11,21 @@ from __future__ import annotations
 import math
 import re
 from collections import defaultdict
+from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from copy import deepcopy
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from threading import Event
 from time import monotonic
-from typing import TYPE_CHECKING, Literal
+from typing import (
+    TYPE_CHECKING,
+    Literal,
+    Protocol,
+    TypedDict,
+    cast,
+)
 
 from pydantic import (
     BaseModel,
@@ -31,6 +38,7 @@ from pydantic import (
     model_validator,
 )
 from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from research_system.common.timeutil import as_aware_utc
 from research_system.contracts.collection_jobs import CollectionJobProgress
@@ -52,11 +60,14 @@ from research_system.market_data.contracts import (
     canonical_json,
     cutoff_at_for_date,
 )
+from research_system.market_data.dimension_contracts import DimensionRegistry
 from research_system.market_data.historical import capability_for_dimension
 from research_system.market_data.ingestion import SnapshotIngestionService
 from research_system.market_data.models import (
     MarketDataCollectionJob,
     MarketDataCollectionTask,
+    MarketDataEvidence,
+    MarketDataSnapshot,
 )
 from research_system.market_data.native_projection import project_native_result
 from research_system.market_data.repository import MarketDataRepository
@@ -91,6 +102,7 @@ from research_system.market_data.resolver import (
     snapshot_pit_visibility_errors,
 )
 from research_system.runtime.domain_packs.finance import finance
+from research_system.runtime.domain_packs.providers import Cancellation
 from research_system.runtime.event_store import record_runtime_failure
 
 UziInputBudgetExceeded = finance.input_views.UziInputBudgetExceeded
@@ -205,8 +217,27 @@ class CompanyResearchSuggestionGroup(ResearchSuggestionGroup):
         return self
 
 
+class _ChangeCancellation(Cancellation, Protocol):
+    def set(self) -> None: ...
+
+
+class _Revision(TypedDict):
+    input_snapshot_id: str
+    snapshot_id: str
+    content_hash: str
+    dimension: str
+    native_projection: dict[str, object]
+    facts_count: int
+
+
+class _AppliedChanges(TypedDict):
+    version: str
+    revisions: list[_Revision]
+    rejected: list[dict[str, object]]
+
+
 class FactRefusal(ValueError):
-    def __init__(self, reason: str):
+    def __init__(self, reason: str) -> None:
         super().__init__(reason)
         self.reason = reason
 
@@ -214,17 +245,17 @@ class FactRefusal(ValueError):
 class _LocalCancellation:
     """Add writable lease-loss cancellation to a read-only worker signal."""
 
-    def __init__(self, parent):
+    def __init__(self, parent: Cancellation | None) -> None:
         self.parent = parent
         self.local = Event()
 
-    def is_set(self):
+    def is_set(self) -> bool:
         return self.local.is_set() or (self.parent is not None and self.parent.is_set())
 
-    def set(self):
+    def set(self) -> None:
         self.local.set()
 
-    def wait(self, timeout=None):
+    def wait(self, timeout: float | None = None) -> bool:
         deadline = None if timeout is None else monotonic() + timeout
         while not self.is_set():
             remaining = None if deadline is None else deadline - monotonic()
@@ -234,7 +265,7 @@ class _LocalCancellation:
         return True
 
 
-def _stop_reason(deadline_at, cancellation) -> str | None:
+def _stop_reason(deadline_at: float | None, cancellation: Cancellation | None) -> str | None:
     if cancellation is not None and cancellation.is_set():
         return "cancelled"
     if deadline_at is not None and monotonic() >= deadline_at:
@@ -263,7 +294,7 @@ def parse_fact_period(text: str) -> tuple[date, date] | None:
     return None
 
 
-def document_rejection_reason(evidence, cutoff) -> str | None:
+def document_rejection_reason(evidence: MarketDataEvidence, cutoff: datetime) -> str | None:
     if (
         evidence.source_kind != "research_document" or not evidence.inline_content
         or not evidence.content_ref or not evidence.content_hash
@@ -284,7 +315,9 @@ def document_rejection_reason(evidence, cutoff) -> str | None:
     return None
 
 
-def _document_view(evidence, bindings):
+def _document_view(
+    evidence: MarketDataEvidence, bindings: Mapping[str, dict[str, object]]
+) -> dict[str, object]:
     """The provider and proposal validator must use identical character offsets.
 
     Keep the historical `inline_content` protocol key, but explicitly mark the
@@ -299,7 +332,9 @@ def _document_view(evidence, bindings):
             "document_view_version": DOCUMENT_VIEW_VERSION}
 
 
-def _research_documents(snapshot, evidence, cutoff):
+def _research_documents(
+    snapshot: MarketDataSnapshot, evidence: list[MarketDataEvidence], cutoff: datetime,
+) -> list[dict[str, object]]:
     bindings = snapshot_text_bindings(snapshot, evidence)
     return [{"evidence_id": row.id, "document_hash": row.content_hash,
              "url": row.source_url, "published_at": as_aware_utc(row.published_at).isoformat(),
@@ -309,7 +344,9 @@ def _research_documents(snapshot, evidence, cutoff):
             for row in evidence if document_rejection_reason(row, cutoff) is None]
 
 
-def _validate_fact(repository, snapshot, proposal: FactProposal):
+def _validate_fact(
+    repository: MarketDataRepository, snapshot: MarketDataSnapshot, proposal: FactProposal
+) -> None:
     if snapshot.dimension != proposal.dimension or proposal.field not in FACT_FIELDS.get(proposal.dimension, ()):
         raise FactRefusal("field_not_supported")
     if snapshot.content_hash != proposal.snapshot_hash:
@@ -319,43 +356,44 @@ def _validate_fact(repository, snapshot, proposal: FactProposal):
     cutoff = cutoff_at_for_date(snapshot.as_of_date, snapshot.exchange_timezone)
     if snapshot_pit_visibility_errors(repository, snapshot, cutoff):
         raise FactRefusal("input_pit_invalid")
-    raw = dict(snapshot.payload_json.get("raw") or {})
-    if proposal.old_exists != (proposal.field in raw) or canonical_json(raw.get(proposal.field)) != canonical_json(proposal.old_value):
-        raise FactRefusal("old_value_mismatch")
-    if canonical_json(proposal.old_value) == canonical_json(proposal.new_value) and proposal.old_exists:
-        raise FactRefusal("no_change")
-    value = proposal.new_value
-    if isinstance(value, bool) or not isinstance(value, (str, int, float)) or (
-        isinstance(value, str) and not value.strip()
-    ) or (isinstance(value, (int, float)) and not math.isfinite(value)):
-        raise FactRefusal("value_type_not_supported")
+    _verify_previous_fact_from_db(snapshot, proposal)
+    value = _fact_value(proposal)
     if proposal.period_end > snapshot.as_of_date:
         raise FactRefusal("period_after_cutoff")
     if proposal.period_start > proposal.period_end:
         raise FactRefusal("period_invalid")
-    evidence = {row.id: row for row in repository.list_snapshot_evidence(snapshot.id)}
-    try:
-        bindings = snapshot_text_bindings(snapshot, evidence.values())
-    except ResearchTextError as exc:
-        raise FactRefusal(exc.code) from None
-    quotes, documents = [], {}
-    for citation in proposal.citations:
-        row = evidence.get(citation.evidence_id)
-        if row is None:
-            raise FactRefusal("evidence_not_bound")
-        if row.content_hash != citation.document_hash:
-            raise FactRefusal("document_hash_mismatch")
-        if reason := document_rejection_reason(row, cutoff):
-            raise FactRefusal(reason)
-        try:
-            content = _document_view(row, bindings)["inline_content"]
-        except ResearchTextError as exc:
-            raise FactRefusal(exc.code) from None
-        if content[citation.start:citation.end] != citation.quote:
-            raise FactRefusal("excerpt_mismatch")
-        documents[row.id] = {"evidence_id": row.id, "document_hash": row.content_hash,
-                             "inline_content": content}
-        quotes.append(citation.quote)
+    _validate_fact_support(repository, snapshot, proposal, value, cutoff)
+
+
+def _verify_previous_fact_from_db(snapshot: MarketDataSnapshot, proposal: FactProposal) -> None:
+    # Earlier snapshots can omit raw. An absent field must still differ from a stored null.
+    raw = dict(snapshot.payload_json.get("raw") or {})
+    if proposal.old_exists != (proposal.field in raw):
+        raise FactRefusal("old_value_mismatch")
+    previous = canonical_json(raw.get(proposal.field))
+    if previous != canonical_json(proposal.old_value):
+        raise FactRefusal("old_value_mismatch")
+    if previous == canonical_json(proposal.new_value) and proposal.old_exists:
+        raise FactRefusal("no_change")
+
+
+def _fact_value(proposal: FactProposal) -> str | float:
+    value = proposal.new_value
+    if value is None or isinstance(value, bool):
+        raise FactRefusal("value_type_not_supported")
+    if isinstance(value, str):
+        if not value.strip():
+            raise FactRefusal("value_type_not_supported")
+    elif not math.isfinite(value):
+        raise FactRefusal("value_type_not_supported")
+    return value
+
+
+def _validate_fact_support(
+    repository: MarketDataRepository, snapshot: MarketDataSnapshot, proposal: FactProposal,
+    value: str | float, cutoff: datetime,
+) -> None:
+    quotes, documents = _verified_excerpts(repository, snapshot, proposal, cutoff)
     if not any(proposal.period_text in quote for quote in quotes):
         citations = [ref.model_dump() for ref in proposal.citations]
         binding = report_period_citation(
@@ -380,31 +418,101 @@ def _validate_fact(repository, snapshot, proposal: FactProposal):
         raise FactRefusal("value_not_grounded")
 
 
-def _evidence_inputs(repository, snapshot_id):
-    return [EvidenceInput(
-        provider=row.provider, source_url=row.source_url, source_kind=row.source_kind,
-        title=row.title, mime_type=row.mime_type, content_hash=row.content_hash,
-        content_ref=row.content_ref, inline_content=row.inline_content,
-        published_at=as_aware_utc(row.published_at), observed_at=as_aware_utc(row.observed_at),
-        grade=row.grade, immutable_proof=row.immutable_proof, is_manual=row.is_manual,
-        metadata=deepcopy(row.metadata_json or {}),
-    ) for row in repository.list_snapshot_evidence(snapshot_id)]
+def _verified_excerpts(
+    repository: MarketDataRepository, snapshot: MarketDataSnapshot,
+    proposal: FactProposal, cutoff: datetime,
+) -> tuple[list[str], dict[str, dict[str, str]]]:
+    evidence = {row.id: row for row in repository.list_snapshot_evidence(snapshot.id)}
+    try:
+        bindings = snapshot_text_bindings(snapshot, evidence.values())
+    except ResearchTextError as exc:
+        raise FactRefusal(exc.code) from None
+    quotes: list[str] = []
+    documents: dict[str, dict[str, str]] = {}
+    for citation in proposal.citations:
+        row = evidence.get(citation.evidence_id)
+        if row is None:
+            raise FactRefusal("evidence_not_bound")
+        if row.content_hash != citation.document_hash:
+            raise FactRefusal("document_hash_mismatch")
+        if reason := document_rejection_reason(row, cutoff):
+            raise FactRefusal(reason)
+        try:
+            # document_rejection_reason requires the original excerpt before full-text expansion.
+            content = cast(str, _document_view(row, bindings)["inline_content"])
+        except ResearchTextError as exc:
+            raise FactRefusal(exc.code) from None
+        if content[citation.start:citation.end] != citation.quote:
+            raise FactRefusal("excerpt_mismatch")
+        documents[row.id] = {"evidence_id": row.id, "document_hash": row.content_hash,
+                             "inline_content": content}
+        quotes.append(citation.quote)
+    return quotes, documents
 
 
-def persist_fact_revisions(repository, *, proposals, registry, job_id: str, now=None,
-                           allowed_snapshot_ids=None, deadline_at=None, cancellation=None,
-                           write_fence=None):
-    """Validate all proposals against immutable inputs; revise each scope once."""
-    now = now or datetime.now(timezone.utc)
-    groups, rejected, revisions = defaultdict(list), [], []
-    # Fence in the SAME transaction before loading ORM objects. In particular,
-    # don't let SQLite's naive loaded timestamps participate in lease SQL's
-    # synchronize-evaluate comparison with the owner's aware UTC cutoff.
-    if proposals and write_fence is not None and not write_fence(repository.session):
-        if cancellation is not None:
-            cancellation.set()
-        return {"version": ENRICHMENT_VERSION, "revisions": [],
-                "rejected": [{"reason": "worker_lease_lost"}]}
+def _evidence_inputs(repository: MarketDataRepository, snapshot_id: str) -> list[EvidenceInput]:
+    return [EvidenceInput.model_validate({
+        "provider": row.provider, "source_url": row.source_url, "source_kind": row.source_kind,
+        "title": row.title, "mime_type": row.mime_type, "content_hash": row.content_hash,
+        "content_ref": row.content_ref, "inline_content": row.inline_content,
+        "published_at": as_aware_utc(row.published_at), "observed_at": as_aware_utc(row.observed_at),
+        "grade": row.grade, "immutable_proof": row.immutable_proof, "is_manual": row.is_manual,
+        "metadata": deepcopy(row.metadata_json or {}),
+    }) for row in repository.list_snapshot_evidence(snapshot_id)]
+
+
+def _revision_from_db(
+    repository: MarketDataRepository, snapshot_id: str,
+    facts: list[FactProposal], now: datetime, job_id: str,
+) -> SnapshotIngestInput:
+    original = repository.require_snapshot(snapshot_id)
+    payload = deepcopy(original.payload_json)
+    raw = payload.setdefault("raw", {})
+    for fact in facts:
+        raw[fact.field] = fact.new_value
+    manifest = deepcopy(original.query_manifest_json or {})
+    serialized = [row.model_dump(mode="json") for row in facts]
+    manifest["research_enrichment"] = {
+        "version": ENRICHMENT_VERSION, "input_snapshot_id": original.id,
+        "period_binding_version": PERIOD_BINDING_VERSION,
+        "input_snapshot_hash": original.content_hash,
+        "facts": serialized,
+        "proposal_hash": canonical_hash(serialized),
+        "collector_envelope_preserved": True, "report_delivery_assessed": False,
+    }
+    if (manifest.get("research_archive") or {}).get("text_extractions"):
+        manifest["research_enrichment"]["document_view_version"] = DOCUMENT_VIEW_VERSION
+    if now > cutoff_at_for_date(original.as_of_date, original.exchange_timezone):
+        manifest["pit_mode"] = "historical_reconstruction"
+    fields = deepcopy(original.field_sources_json or {})
+    for fact in facts:
+        fields[f"raw.{fact.field}"] = {"evidence_ids": [ref.evidence_id for ref in fact.citations], "origin": ENRICHMENT_VERSION}
+    evidence = _evidence_inputs(repository, snapshot_id)
+    return SnapshotIngestInput.model_validate({
+        "symbol": original.symbol, "market": original.market, "exchange_timezone": original.exchange_timezone,
+        "dimension": original.dimension, "contract_version": original.contract_version,
+        "as_of_date": original.as_of_date, "status": original.status, "payload": payload,
+        "effective_at": as_aware_utc(original.effective_at),
+        "published_at": max([as_aware_utc(original.published_at), *(row.published_at for row in evidence)]),
+        "observed_at": now, "ingested_at": now, "source_version": original.source_version,
+        "source_priority": original.source_priority, "origin": "derived", "query_manifest": manifest,
+        "validation": deepcopy(original.validation_json), "field_sources": fields, "evidence": evidence,
+        "collection_task_id": original.collection_task_id,
+        "provider_attempt_id": f"{ENRICHMENT_VERSION}:{job_id}:{manifest['research_enrichment']['proposal_hash']}",
+        "series_points": [SeriesPointInput(
+            series_key=row.series_key, point_at=as_aware_utc(row.point_at),
+            effective_at=as_aware_utc(row.effective_at), published_at=as_aware_utc(row.published_at),
+            observed_at=as_aware_utc(row.observed_at), value=row.value_json,
+            source_version=row.source_version, metadata=row.metadata_json,
+        ) for row in repository.list_snapshot_series_points(snapshot_id)],
+    })
+
+
+def _group_verified_facts(
+    repository: MarketDataRepository, proposals: Iterable[object], allowed_snapshot_ids: set[str] | None,
+    deadline_at: float | None, cancellation: Cancellation | None, rejected: list[dict[str, object]],
+) -> dict[str, list[FactProposal]]:
+    groups: dict[str, list[FactProposal]] = defaultdict(list)
     for item in proposals:
         if reason := _stop_reason(deadline_at, cancellation):
             rejected.append({"reason": reason})
@@ -425,50 +533,36 @@ def persist_fact_revisions(repository, *, proposals, registry, job_id: str, now=
                 "reason": exc.reason if isinstance(exc, FactRefusal) else "proposal_invalid",
                 "error_type": type(exc).__name__,
             })
+    return groups
+
+
+def persist_fact_revisions(
+    repository: MarketDataRepository, *, proposals: Iterable[object], registry: DimensionRegistry,
+    job_id: str, now: datetime | None = None, allowed_snapshot_ids: set[str] | None = None,
+    deadline_at: float | None = None, cancellation: Cancellation | None = None,
+    write_fence: Callable[[Session], bool] | None = None,
+) -> _AppliedChanges:
+    """Validate all proposals against immutable inputs; revise each scope once."""
+    now = now or datetime.now(UTC)
+    rejected: list[dict[str, object]] = []
+    revisions: list[_Revision] = []
+    # Fence in the SAME transaction before loading ORM objects. In particular,
+    # don't let SQLite's naive loaded timestamps participate in lease SQL's
+    # synchronize-evaluate comparison with the owner's aware UTC cutoff.
+    if proposals and write_fence is not None and not write_fence(repository.session):
+        if cancellation is not None:
+            # Only a fenced writer can revoke the lease. Its local signal or Event is writable.
+            cast(_ChangeCancellation, cancellation).set()
+        return {"version": ENRICHMENT_VERSION, "revisions": [],
+                "rejected": [{"reason": "worker_lease_lost"}]}
+    groups = _group_verified_facts(
+        repository, proposals, allowed_snapshot_ids, deadline_at, cancellation, rejected
+    )
     for snapshot_id, facts in groups.items():
         if reason := _stop_reason(deadline_at, cancellation):
             rejected.append({"snapshot_id": snapshot_id, "reason": reason})
             break
-        original = repository.require_snapshot(snapshot_id)
-        payload = deepcopy(original.payload_json)
-        raw = payload.setdefault("raw", {})
-        for fact in facts:
-            raw[fact.field] = fact.new_value
-        manifest = deepcopy(original.query_manifest_json or {})
-        manifest["research_enrichment"] = {
-            "version": ENRICHMENT_VERSION, "input_snapshot_id": original.id,
-            "period_binding_version": PERIOD_BINDING_VERSION,
-            "input_snapshot_hash": original.content_hash,
-            "facts": [row.model_dump(mode="json") for row in facts],
-            "proposal_hash": canonical_hash([row.model_dump(mode="json") for row in facts]),
-            "collector_envelope_preserved": True, "report_delivery_assessed": False,
-        }
-        if (manifest.get("research_archive") or {}).get("text_extractions"):
-            manifest["research_enrichment"]["document_view_version"] = DOCUMENT_VIEW_VERSION
-        if now > cutoff_at_for_date(original.as_of_date, original.exchange_timezone):
-            manifest["pit_mode"] = "historical_reconstruction"
-        fields = deepcopy(original.field_sources_json or {})
-        for fact in facts:
-            fields[f"raw.{fact.field}"] = {"evidence_ids": [ref.evidence_id for ref in fact.citations], "origin": ENRICHMENT_VERSION}
-        evidence = _evidence_inputs(repository, snapshot_id)
-        ingest = SnapshotIngestInput(
-            symbol=original.symbol, market=original.market, exchange_timezone=original.exchange_timezone,
-            dimension=original.dimension, contract_version=original.contract_version,
-            as_of_date=original.as_of_date, status=original.status, payload=payload,
-            effective_at=as_aware_utc(original.effective_at),
-            published_at=max([as_aware_utc(original.published_at), *(row.published_at for row in evidence)]),
-            observed_at=now, ingested_at=now, source_version=original.source_version,
-            source_priority=original.source_priority, origin="derived", query_manifest=manifest,
-            validation=deepcopy(original.validation_json), field_sources=fields, evidence=evidence,
-            collection_task_id=original.collection_task_id,
-            provider_attempt_id=f"{ENRICHMENT_VERSION}:{job_id}:{manifest['research_enrichment']['proposal_hash']}",
-            series_points=[SeriesPointInput(
-                series_key=row.series_key, point_at=as_aware_utc(row.point_at),
-                effective_at=as_aware_utc(row.effective_at), published_at=as_aware_utc(row.published_at),
-                observed_at=as_aware_utc(row.observed_at), value=row.value_json,
-                source_version=row.source_version, metadata=row.metadata_json,
-            ) for row in repository.list_snapshot_series_points(snapshot_id)],
-        )
+        ingest = _revision_from_db(repository, snapshot_id, facts, now, job_id)
         # Roll back this revision if the hard PIT boundary rejects it. Normal
         # contract/collector failures are retained, not silently promoted.
         try:
@@ -489,7 +583,9 @@ def persist_fact_revisions(repository, *, proposals, registry, job_id: str, now=
                 })
         except Exception as exc:  # noqa: BLE001 - savepoint rolls back one rejected revision, retaining its reason
             record_runtime_failure("research.fact_revision", exc)
-            rejected.append({"snapshot_id": snapshot_id, "reason": getattr(exc, "reason", "revision_validation_failed"), "error_type": type(exc).__name__})
+            # Other injected persistence failures may also carry a provider-specific reason.
+            failure = exc.reason if isinstance(exc, FactRefusal) else getattr(exc, "reason", "revision_validation_failed")
+            rejected.append({"snapshot_id": snapshot_id, "reason": failure, "error_type": type(exc).__name__})
     return {"version": ENRICHMENT_VERSION, "revisions": revisions, "rejected": rejected}
 
 
