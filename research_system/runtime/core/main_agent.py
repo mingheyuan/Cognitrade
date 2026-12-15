@@ -1,11 +1,13 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import json
 import re
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from threading import RLock
-from typing import Any, Callable
+from typing import Any, cast
 
 from research_system.runtime.core.artifact_board import ArtifactBoard
 from research_system.runtime.core.main_agent_planner import MainAgentPlanRole
@@ -14,7 +16,10 @@ from research_system.runtime.core.tool_registry import (
     CoreToolRegistry,
     build_core_tool_registry,
 )
-from research_system.runtime.event_store import append_canonical_event, record_runtime_failure
+from research_system.runtime.event_store import (
+    append_canonical_event,
+    record_runtime_failure,
+)
 from research_system.runtime.follow_up import FollowUpRuntime
 from research_system.runtime.hooks import StopHookInput, StopHookOutcome
 from research_system.runtime.presentation.display import localize_runtime_error
@@ -33,7 +38,136 @@ from research_system.schemas.turn_runtime import TurnConfig
 
 
 def utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
+
+
+def _parse_json_object(raw: object) -> dict[str, object] | None:
+    if isinstance(raw, dict):
+        return dict(raw)
+    text = str(raw or "").strip()
+    decoder = json.JSONDecoder()
+    index = text.find("{")
+    while index >= 0:
+        try:
+            payload, _ = decoder.raw_decode(text[index:])
+        except json.JSONDecodeError:
+            # An earlier brace in model commentary need not begin the actual object.
+            index = text.find("{", index + 1)
+        else:
+            # The default decoder can only produce an object when starting at '{'.
+            return cast(dict[str, object], payload)
+    return None
+
+
+@dataclass(frozen=True)
+class _PromptRows:
+    keys: tuple[str, ...]
+    limit: int
+    text_limit: int
+    omitted_key: str
+
+    def compact(self, rows: list[object]) -> list[object]:
+        result: list[object] = []
+        for row in rows[: self.limit]:
+            if isinstance(row, dict):
+                result.append(
+                    {
+                        key: str(row[key])[: self.text_limit] if isinstance(row[key], str) else row[key]
+                        for key in self.keys
+                        if key in row
+                    }
+                )
+            else:
+                result.append(str(row)[: self.text_limit])
+        if len(rows) > self.limit:
+            result.append({self.omitted_key: len(rows) - self.limit})
+        return result
+
+
+_EVIDENCE = _PromptRows(
+    ("title", "dimension", "source", "status", "summary", "symbol"),
+    12,
+    200,
+    "omitted_evidence_count",
+)
+_FACTORS = _PromptRows(
+    ("name", "title", "dimension", "symbol", "score", "signal", "status", "summary", "conclusion"),
+    15,
+    250,
+    "omitted_factors_count",
+)
+_FAILED = _PromptRows(
+    ("ticker", "symbol", "name", "weight", "status", "reason", "critical_count", "quality_status"),
+    15,
+    200,
+    "omitted_failed_count",
+)
+
+
+def _parse_report_facts(report: Mapping[str, object]) -> dict[str, object]:
+    compact = dict(report or {})
+    evidence = compact.get("evidence")
+    if isinstance(evidence, list):
+        compact["evidence"] = _EVIDENCE.compact(evidence)
+    assessment = compact.get("assessment")
+    if isinstance(assessment, dict):
+        retained = {key: value for key, value in assessment.items() if key not in {"factors", "failed"}}
+        for key, projection in (("factors", _FACTORS), ("failed", _FAILED)):
+            rows = assessment.get(key)
+            if isinstance(rows, list):
+                retained[key] = projection.compact(rows)
+        compact["assessment"] = retained
+    return compact
+
+
+def _parse_constituent(row: Mapping[str, object]) -> dict[str, object]:
+    raw_entry = row.get("raw")
+    raw = raw_entry if isinstance(raw_entry, dict) else {}
+    dimensions = raw.get("dimensions")
+    basic = dimensions.get("0_basic") if dimensions else None
+    data = (basic.get("data") if basic else None) or {}
+    summary = row.get("synthesis")
+    synthesis = summary if isinstance(summary, dict) else {}
+    review = row.get("self_review")
+    return {
+        "symbol": row.get("symbol") or raw.get("ticker"),
+        "name": synthesis.get("name") or data.get("name"),
+        "industry": data.get("industry"),
+        "report_allowed": row.get("report_allowed"),
+        "quality_status": row.get("quality_status"),
+        "critical_count": review.get("critical_count") if isinstance(review, dict) else None,
+        "overall_score": synthesis.get("overall_score"),
+        "verdict_label": synthesis.get("verdict_label"),
+        "verdict_detail": synthesis.get("verdict_detail"),
+    }
+
+
+def _parse_artifact_rows(rows: Iterable[object] | None) -> Iterator[dict[str, object]]:
+    return (row for row in list(rows or []) if isinstance(row, dict))
+
+
+def _parse_synthesis(raw: object, raise_on_error: bool) -> dict[str, object] | None:
+    payload = _parse_json_object(raw)
+    if payload is None:
+        if raise_on_error:
+            raise ValueError("research_synthesis_invalid_json")
+        return None
+    conclusion = str(payload.get("conclusion") or "").strip()
+    assistant_message = str(payload.get("assistant_message") or conclusion).strip()
+    follow_up = [
+        str(item).strip()[:500]
+        for item in list(cast(Iterable[object], payload.get("follow_up") or []))
+        if str(item).strip()
+    ][:5]
+    if not conclusion or not assistant_message:
+        if raise_on_error:
+            raise ValueError("research_synthesis_missing_required_fields")
+        return None
+    return {
+        "conclusion": conclusion[:2_000],
+        "assistant_message": assistant_message[:4_000],
+        "follow_up": follow_up,
+    }
 
 
 class MainAgent:
@@ -231,8 +365,8 @@ class MainAgent:
         except Exception as exc:  # noqa: BLE001 - Provider I/O for an optional progress message must not stop the run.
             record_runtime_failure("agent.progress", exc)
             return None
-        payload = self._parse_json_object(raw)
-        if not isinstance(payload, dict):
+        payload = _parse_json_object(raw)
+        if payload is None:
             return None
         current = str(payload.get("current") or "").strip()
         next_action = str(payload.get("next") or "").strip()
@@ -242,118 +376,44 @@ class MainAgent:
 
     @staticmethod
     def _compact_synthesis_facts(
-        report: dict[str, Any],
-        artifacts: list[dict[str, Any]] | None,
-    ) -> dict[str, Any]:
-        """Keep all constituent verdicts and report facts within the synthesis prompt budget."""
-        compact_report = dict(report or {})
-        evidence = compact_report.get("evidence")
-        if isinstance(evidence, list):
-            slim_evidence = []
-            for item in evidence[:12]:
-                if isinstance(item, dict):
-                    slim_evidence.append({
-                        key: (str(item[key])[:200] if isinstance(item[key], str) else item[key])
-                        for key in ("title", "dimension", "source", "status", "summary", "symbol")
-                        if key in item
-                    })
-                else:
-                    slim_evidence.append(str(item)[:200])
-            if len(evidence) > 12:
-                slim_evidence.append({"omitted_evidence_count": len(evidence) - 12})
-            compact_report["evidence"] = slim_evidence
-        assessment = compact_report.get("assessment")
-        if isinstance(assessment, dict):
-            compact_assessment = {
-                key: value
-                for key, value in assessment.items()
-                if key not in {"factors", "failed"}
-            }
-            factors = assessment.get("factors")
-            if isinstance(factors, list):
-                slim_factors = []
-                for factor in factors[:15]:
-                    if isinstance(factor, dict):
-                        slim_factors.append({
-                            key: (str(factor[key])[:250] if isinstance(factor[key], str) else factor[key])
-                            for key in ("name", "title", "dimension", "symbol", "score", "signal", "status", "summary", "conclusion")
-                            if key in factor
-                        })
-                    else:
-                        slim_factors.append(str(factor)[:250])
-                if len(factors) > 15:
-                    slim_factors.append({"omitted_factors_count": len(factors) - 15})
-                compact_assessment["factors"] = slim_factors
-            failed = assessment.get("failed")
-            if isinstance(failed, list):
-                slim_failed = []
-                for row in failed[:15]:
-                    if isinstance(row, dict):
-                        slim_failed.append({
-                            key: (str(row[key])[:200] if isinstance(row[key], str) else row[key])
-                            for key in ("ticker", "symbol", "name", "weight", "status", "reason", "critical_count", "quality_status")
-                            if key in row
-                        })
-                    else:
-                        slim_failed.append(str(row)[:200])
-                if len(failed) > 15:
-                    slim_failed.append({"omitted_failed_count": len(failed) - 15})
-                compact_assessment["failed"] = slim_failed
-            compact_report["assessment"] = compact_assessment
-        portfolio_constituent_results: list[dict[str, Any]] = []
-        compact_artifacts: list[dict[str, Any]] = []
-        for artifact in list(artifacts or []):
-            if not isinstance(artifact, dict):
-                continue
-            artifact_type = str(artifact.get("artifact_type") or "")
-            if artifact_type in {"snapshot", "stock_snapshot_bundle"}:
+        report: dict[str, object],
+        artifacts: list[dict[str, object]] | None,
+    ) -> dict[str, object]:
+        """Preserve constituent verdicts before applying the final prompt budget."""
+        compact = _parse_report_facts(report)
+        constituents: list[dict[str, object]] = []
+        entries: list[dict[str, object]] = []
+        for artifact in _parse_artifact_rows(artifacts):
+            kind = str(artifact.get("artifact_type"))
+            if kind in {"snapshot", "stock_snapshot_bundle"}:
                 continue
             content = artifact.get("content")
-            if artifact_type == "uzi_native_analysis" and isinstance(content, dict):
-                results_summary = []
-                for row in list(content.get("results") or []):
-                    if not isinstance(row, dict):
-                        continue
-                    raw = row.get("raw") if isinstance(row.get("raw"), dict) else {}
-                    basic = ((raw.get("dimensions") or {}).get("0_basic") or {}).get("data") or {}
-                    syn = row.get("synthesis") if isinstance(row.get("synthesis"), dict) else {}
-                    review = row.get("self_review") if isinstance(row.get("self_review"), dict) else {}
-                    results_summary.append({
-                        "symbol": row.get("symbol") or raw.get("ticker"),
-                        "name": syn.get("name") or basic.get("name"),
-                        "industry": basic.get("industry"),
-                        "report_allowed": row.get("report_allowed"),
-                        "quality_status": row.get("quality_status"),
-                        "critical_count": review.get("critical_count"),
-                        "overall_score": syn.get("overall_score"),
-                        "verdict_label": syn.get("verdict_label"),
-                        "verdict_detail": syn.get("verdict_detail"),
-                    })
-                portfolio_constituent_results = results_summary
-                compact_artifacts.append({
-                    "artifact_id": artifact.get("artifact_id"),
-                    "artifact_type": artifact_type,
-                    "content": {
-                        "profile": content.get("profile"),
-                        "school": content.get("school"),
-                        "report_allowed": content.get("report_allowed"),
-                        "quality_status": content.get("quality_status"),
-                        "critical_count": content.get("critical_count"),
-                        "warning_count": content.get("warning_count"),
-                        "results": results_summary,
-                    },
-                })
-                continue
-            compact_entry = {
-                key: value
-                for key, value in artifact.items()
-                if key not in {"source_refs", "raw"}
-            }
-            compact_artifacts.append(compact_entry)
+            if kind == "uzi_native_analysis" and isinstance(content, dict):
+                # Only the last native analysis supplies the top-level portfolio.
+                constituents = [_parse_constituent(row) for row in _parse_artifact_rows(content.get("results"))]
+                entries.append(
+                    {
+                        "artifact_id": artifact.get("artifact_id"),
+                        "artifact_type": kind,
+                        "content": {
+                            "profile": content.get("profile"),
+                            "school": content.get("school"),
+                            "report_allowed": content.get("report_allowed"),
+                            "quality_status": content.get("quality_status"),
+                            "critical_count": content.get("critical_count"),
+                            "warning_count": content.get("warning_count"),
+                            "results": constituents,
+                        },
+                    }
+                )
+            else:
+                entries.append(
+                    {key: value for key, value in artifact.items() if key not in {"source_refs", "raw"}}
+                )
         return {
-            "portfolio_constituent_results": portfolio_constituent_results,
-            "report": compact_report,
-            "active_board_artifacts": compact_artifacts,
+            "portfolio_constituent_results": constituents,
+            "report": compact,
+            "active_board_artifacts": entries,
         }
 
     def compose_research_synthesis(
@@ -413,27 +473,7 @@ class MainAgent:
             except Exception as exc:  # noqa: BLE001 - Optional synthesis isolates failures from the external provider.
                 record_runtime_failure("agent.synthesis", exc)
                 return None
-        payload = self._parse_json_object(raw)
-        if not isinstance(payload, dict):
-            if raise_on_error:
-                raise ValueError("research_synthesis_invalid_json")
-            return None
-        conclusion = str(payload.get("conclusion") or "").strip()
-        assistant_message = str(payload.get("assistant_message") or conclusion).strip()
-        follow_up = [
-            str(item).strip()[:500]
-            for item in list(payload.get("follow_up") or [])
-            if str(item).strip()
-        ][:5]
-        if not conclusion or not assistant_message:
-            if raise_on_error:
-                raise ValueError("research_synthesis_missing_required_fields")
-            return None
-        return {
-            "conclusion": conclusion[:2_000],
-            "assistant_message": assistant_message[:4_000],
-            "follow_up": follow_up,
-        }
+        return _parse_synthesis(raw, raise_on_error)
 
     def _materialize_intake_clarification(
         self,
@@ -761,25 +801,6 @@ class MainAgent:
         current = str(progress.current if progress else "").strip() or fallback_current
         next_action = str(progress.next if progress else "").strip() or fallback_next
         return current[:500], next_action[:500]
-
-    @staticmethod
-    def _parse_json_object(raw: Any) -> dict[str, Any] | None:
-        if isinstance(raw, dict):
-            return dict(raw)
-        text = str(raw or "").strip()
-        if not text:
-            return None
-        decoder = json.JSONDecoder()
-        for index, character in enumerate(text):
-            if character != "{":
-                continue
-            try:
-                payload, _ = decoder.raw_decode(text[index:])
-            except json.JSONDecodeError:
-                continue
-            if isinstance(payload, dict):
-                return payload
-        return None
 
     @staticmethod
     def _trim_tool_output(output: dict[str, Any]) -> dict[str, Any]:
