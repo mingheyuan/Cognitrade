@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 from threading import Lock
-from typing import Any, Protocol, TypedDict, Unpack
+from typing import Any, Literal, NamedTuple, Protocol, TypedDict, Unpack
 
 from research_system.adapters.vendors.provider_registry import VendorProviderRegistry
 from research_system.adapters.vendors.uzi_request_timeout import (
@@ -419,3 +419,76 @@ def select_symbol_types(
     return [kind for kind in _SCREEN_BASE_TYPES if kind in kinds] or list(
         _SCREEN_BASE_TYPES
     )
+
+
+class SnapshotTask(NamedTuple):
+    position: int
+    symbol: str
+    kind: str
+
+
+@dataclass(frozen=True)
+class FetchWave:
+    query: str
+    timeout_seconds: float
+    fetcher_timeout: Callable[[str], float]
+    on_timeout: Callable[[SnapshotTask, float], dict[str, object]]
+    store: Callable[[int, str, str, dict[str, object]], None]
+    operation: Literal["snapshots.fetch", "snapshots.skill"]
+    cancellation: Cancellation | None
+
+    def _read_result(
+        self,
+        task: SnapshotTask,
+        future: Future[dict[str, object]],
+        operation: str,
+    ) -> dict[str, object]:
+        try:
+            result = future.result(timeout=self.fetcher_timeout(task.kind))
+        except TimeoutError:
+            return self.on_timeout(task, self.fetcher_timeout(task.kind))
+        except Exception as exc:  # noqa: BLE001 - A failed source cannot discard other dimensions completed in the same wave.
+            record_runtime_failure(operation, exc)
+            return build_fetcher_failure(
+                query=self.query,
+                symbol=task.symbol,
+                snapshot_type=task.kind,
+                exc=exc,
+            )
+        else:
+            return result
+
+    def _finish_expired(
+        self,
+        futures: Mapping[Future[dict[str, object]], SnapshotTask],
+        results: Mapping[int, Mapping[str, object]],
+    ) -> None:
+        # A task may have finished between the wave deadline and cancellation.
+        for future, task in futures.items():
+            if task.position in results:
+                continue
+            if future.done() and not future.cancelled():
+                result = self._read_result(
+                    task, future, f"{self.operation}_after_deadline"
+                )
+            else:
+                future.cancel()
+                result = self.on_timeout(task, self.timeout_seconds)
+            self.store(task.position, task.symbol, task.kind, result)
+
+    def collect_results(
+        self,
+        futures: Mapping[Future[dict[str, object]], SnapshotTask],
+        results: Mapping[int, Mapping[str, object]],
+    ) -> None:
+        try:
+            for future in as_completed(futures, timeout=self.timeout_seconds):
+                if is_cancelled(self.cancellation):
+                    for pending in futures:
+                        pending.cancel()
+                    break
+                task = futures[future]
+                result = self._read_result(task, future, self.operation)
+                self.store(task.position, task.symbol, task.kind, result)
+        except TimeoutError:
+            self._finish_expired(futures, results)

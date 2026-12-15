@@ -4,7 +4,7 @@ import importlib
 import inspect
 import os
 from collections.abc import Callable, Iterable, Mapping
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import contextmanager
 from copy import deepcopy
@@ -103,6 +103,8 @@ from domain_packs.finance_ashare.tools.snapshots.router import (
     RootRoute,
     is_cancelled as _cancelled,
     CollectionScope,
+    FetchWave,
+    SnapshotTask,
     parse_constituents,
     parse_constituent_symbols,
     parse_unique_symbols,
@@ -786,6 +788,14 @@ def _collect_snapshots(
             # native consumer cannot mutate another consumer's fixed input.
             return deepcopy(raw) if fixed_basic_by_symbol is not None else raw
 
+        def timeout_result(task: SnapshotTask, seconds: float) -> dict[str, object]:
+            dependencies = {"0_basic": dependency_basic(task.symbol)} if task.symbol in basic_by_symbol else None
+            return _fetcher_timeout_snapshot(
+                query=query, symbol=task.symbol, snapshot_type=task.kind, timeout_seconds=seconds,
+                provider_registry=providers, dependencies=dependencies,
+                as_of_date=as_of_date, cutoff_at=cutoff_at,
+            )
+
         invocation_symbol_by_symbol = {
             symbol: str(raw.get("ticker") or symbol).strip() or symbol
             for symbol, raw in basic_by_symbol.items()
@@ -871,7 +881,7 @@ def _collect_snapshots(
                 max_workers=min(requested_workers, len(wave2_tasks)),
                 thread_name_prefix="finance-snapshot",
             )
-            futures: dict[Any, tuple[int, str, str]] = {}
+            futures: dict[Any, SnapshotTask] = {}
             material_futures: dict[str, Any] = {}
             futures_tasks = [task for task in wave2_tasks if task[2] == "futures"]
             other_wave2_tasks = [task for task in wave2_tasks if task[2] != "futures"]
@@ -917,7 +927,7 @@ def _collect_snapshots(
                         research_profile,
                         *((as_of_date, cutoff_at) if as_of_date is not None else ()),
                     )
-                futures[future] = (index, symbol, snapshot_type)
+                futures[future] = SnapshotTask(index, symbol, snapshot_type)
                 if snapshot_type == "materials":
                     material_futures[symbol] = future
 
@@ -974,95 +984,19 @@ def _collect_snapshots(
                     invocation_symbol_by_symbol.get(symbol, symbol),
                     material_futures.get(symbol),
                 )
-                futures[future] = (index, symbol, snapshot_type)
+                futures[future] = SnapshotTask(index, symbol, snapshot_type)
 
             emit_progress(
                 phase="collecting",
                 snapshot_type=wave2_tasks[0][2],
             )
+            wave = FetchWave(
+                query=query, timeout_seconds=wave_timeout_seconds, fetcher_timeout=_uzi_per_fetcher_timeout_seconds,
+                on_timeout=timeout_result, store=store_result,
+                operation="snapshots.fetch", cancellation=cancellation,
+            )
             try:
-                try:
-                    for future in as_completed(
-                        futures,
-                        timeout=wave_timeout_seconds,
-                    ):
-                        index, symbol, snapshot_type = futures[future]
-                        if _cancelled(cancellation):
-                            for pending in futures:
-                                pending.cancel()
-                            break
-                        try:
-                            result = future.result(
-                                timeout=_uzi_per_fetcher_timeout_seconds(snapshot_type)
-                            )
-                        except FutureTimeoutError:
-                            result = _fetcher_timeout_snapshot(
-                                query=query,
-                                symbol=symbol,
-                                snapshot_type=snapshot_type,
-                                timeout_seconds=_uzi_per_fetcher_timeout_seconds(
-                                    snapshot_type
-                                ),
-                                provider_registry=providers,
-                                dependencies={"0_basic": dependency_basic(symbol)} if symbol in basic_by_symbol else None,
-                                as_of_date=as_of_date,
-                                cutoff_at=cutoff_at,
-                            )
-                        except Exception as exc:  # noqa: BLE001 - The native source task owns only its dimension.
-                            record_runtime_failure("snapshots.fetch", exc)
-                            result = _fetcher_failure_snapshot(
-                                query=query,
-                                symbol=symbol,
-                                snapshot_type=snapshot_type,
-                                exc=exc,
-                            )
-                        store_result(index, symbol, snapshot_type, result)
-                except FutureTimeoutError:
-                    for future, (index, symbol, snapshot_type) in futures.items():
-                        if index in results:
-                            continue
-                        deps_for_sym = {"0_basic": dependency_basic(symbol)} if symbol in basic_by_symbol else None
-                        if future.done() and not future.cancelled():
-                            try:
-                                result = future.result(
-                                    timeout=_uzi_per_fetcher_timeout_seconds(
-                                        snapshot_type
-                                    )
-                                )
-                            except FutureTimeoutError:
-                                result = _fetcher_timeout_snapshot(
-                                    query=query,
-                                    symbol=symbol,
-                                    snapshot_type=snapshot_type,
-                                    timeout_seconds=_uzi_per_fetcher_timeout_seconds(
-                                        snapshot_type
-                                    ),
-                                    provider_registry=providers,
-                                    dependencies=deps_for_sym,
-                                    as_of_date=as_of_date,
-                                    cutoff_at=cutoff_at,
-                                )
-                            except Exception as exc:  # noqa: BLE001 - A completed source task still has a distinct outcome after a wave timeout.
-                                record_runtime_failure("snapshots.fetch_after_deadline", exc)
-                                result = _fetcher_failure_snapshot(
-                                    query=query,
-                                    symbol=symbol,
-                                    snapshot_type=snapshot_type,
-                                    exc=exc,
-                                )
-                        else:
-                            future.cancel()
-                            result = _fetcher_timeout_snapshot(
-                                query=query,
-                                symbol=symbol,
-                                snapshot_type=snapshot_type,
-                                timeout_seconds=wave_timeout_seconds,
-                                provider_registry=providers,
-                                dependencies=deps_for_sym,
-                                as_of_date=as_of_date,
-                                cutoff_at=cutoff_at,
-                            )
-                        store_result(index, symbol, snapshot_type, result)
+                wave.collect_results(futures, results)
             finally:
                 # Pinned UZI uses a ThreadPoolExecutor context manager, which
                 # waits for already-running calls before the profile env can be
@@ -1111,81 +1045,15 @@ def _collect_snapshots(
                         dependencies,
                         research_profile,
                     )
-                futures[future] = (index, symbol, snapshot_type)
+                futures[future] = SnapshotTask(index, symbol, snapshot_type)
             emit_progress(phase="collecting", snapshot_type=bonus_tasks[0][2])
+            wave = FetchWave(
+                query=query, timeout_seconds=_UZI_BONUS_WAVE_TIMEOUT_SECONDS, fetcher_timeout=lambda _kind: _UZI_BONUS_FETCHER_TIMEOUT_SECONDS,
+                on_timeout=timeout_result, store=store_result,
+                operation="snapshots.skill", cancellation=None,
+            )
             try:
-                try:
-                    for future in as_completed(
-                        futures,
-                        timeout=_UZI_BONUS_WAVE_TIMEOUT_SECONDS,
-                    ):
-                        index, symbol, snapshot_type = futures[future]
-                        try:
-                            result = future.result(
-                                timeout=_UZI_BONUS_FETCHER_TIMEOUT_SECONDS
-                            )
-                        except FutureTimeoutError:
-                            result = _fetcher_timeout_snapshot(
-                                query=query,
-                                symbol=symbol,
-                                snapshot_type=snapshot_type,
-                                timeout_seconds=_UZI_BONUS_FETCHER_TIMEOUT_SECONDS,
-                                provider_registry=providers,
-                                dependencies={"0_basic": dependency_basic(symbol)} if symbol in basic_by_symbol else None,
-                                as_of_date=as_of_date,
-                                cutoff_at=cutoff_at,
-                            )
-                        except Exception as exc:  # noqa: BLE001 - A skill failure cannot discard the other completed snapshots.
-                            record_runtime_failure("snapshots.skill", exc)
-                            result = _fetcher_failure_snapshot(
-                                query=query,
-                                symbol=symbol,
-                                snapshot_type=snapshot_type,
-                                exc=exc,
-                            )
-                        store_result(index, symbol, snapshot_type, result)
-                except FutureTimeoutError:
-                    for future, (index, symbol, snapshot_type) in futures.items():
-                        if index in results:
-                            continue
-                        deps_for_sym = {"0_basic": dependency_basic(symbol)} if symbol in basic_by_symbol else None
-                        if future.done() and not future.cancelled():
-                            try:
-                                result = future.result(
-                                    timeout=_UZI_BONUS_FETCHER_TIMEOUT_SECONDS
-                                )
-                            except FutureTimeoutError:
-                                result = _fetcher_timeout_snapshot(
-                                    query=query,
-                                    symbol=symbol,
-                                    snapshot_type=snapshot_type,
-                                    timeout_seconds=_UZI_BONUS_FETCHER_TIMEOUT_SECONDS,
-                                    provider_registry=providers,
-                                    dependencies=deps_for_sym,
-                                    as_of_date=as_of_date,
-                                    cutoff_at=cutoff_at,
-                                )
-                            except Exception as exc:  # noqa: BLE001 - Retain the actual error from a skill completed before cancellation.
-                                record_runtime_failure("snapshots.skill_after_deadline", exc)
-                                result = _fetcher_failure_snapshot(
-                                    query=query,
-                                    symbol=symbol,
-                                    snapshot_type=snapshot_type,
-                                    exc=exc,
-                                )
-                        else:
-                            future.cancel()
-                            result = _fetcher_timeout_snapshot(
-                                query=query,
-                                symbol=symbol,
-                                snapshot_type=snapshot_type,
-                                timeout_seconds=_UZI_BONUS_WAVE_TIMEOUT_SECONDS,
-                                provider_registry=providers,
-                                dependencies=deps_for_sym,
-                                as_of_date=as_of_date,
-                                cutoff_at=cutoff_at,
-                            )
-                        store_result(index, symbol, snapshot_type, result)
+                wave.collect_results(futures, results)
             finally:
                 executor.shutdown(
                     wait=as_of_date is None,
