@@ -16,6 +16,7 @@ from domain_packs.finance_ashare.tools.uzi_data_recovery import (
 from research_system.common.timeutil import as_aware_utc
 from research_system.market_data.bundles import native_transport_facts
 from research_system.market_data.contracts import (
+    DimensionCoverage,
     SnapshotIngestInput,
     canonical_hash,
     cutoff_at_for_date,
@@ -483,6 +484,38 @@ def _provider_gap_scopes(
     return scopes
 
 
+def select_draft_tasks(
+    session: Session, job_id: str, requested_task_ids: Iterable[str] | None
+) -> list[MarketDataCollectionTask]:
+    job = session.get(MarketDataCollectionJob, job_id)
+    if job is None:
+        raise DraftAgentRecoveryError(
+            "collection_job_not_found", "未找到采集任务"
+        )
+    query = select(MarketDataCollectionTask).where(MarketDataCollectionTask.job_id == job.id)
+    if requested_task_ids is not None:
+        if isinstance(requested_task_ids, (str, bytes)):
+            raise DraftAgentRecoveryError("postfetch_task_scope_invalid", "补搜任务范围无效")
+        requested_task_ids = frozenset(requested_task_ids)
+        query = query.where(MarketDataCollectionTask.id.in_(requested_task_ids))
+    tasks = list(session.scalars(query))
+    if requested_task_ids is not None and {task.id for task in tasks} != requested_task_ids:
+        raise DraftAgentRecoveryError("postfetch_task_scope_invalid", "补搜任务范围未获授权")
+    return tasks
+
+
+def load_coverage_snapshots(
+    session: Session, dimensions: Iterable[DimensionCoverage]
+) -> dict[str, MarketDataSnapshot]:
+    rows: dict[str, MarketDataSnapshot] = {}
+    for item in dimensions:
+        if item.snapshot_id:
+            row = session.get(MarketDataSnapshot, item.snapshot_id)
+            if row is not None:
+                rows[item.dimension] = row
+    return rows
+
+
 def _load_draft_inputs(
     database: StrategyDatabase,
     *,
@@ -496,20 +529,7 @@ def _load_draft_inputs(
     task_ids: dict[tuple[str, str], str] = {}
     symbols: list[str] = []
     with database.session() as session:
-        job = session.get(MarketDataCollectionJob, job_id)
-        if job is None:
-            raise DraftAgentRecoveryError(
-                "collection_job_not_found", "未找到采集任务"
-            )
-        query = select(MarketDataCollectionTask).where(MarketDataCollectionTask.job_id == job.id)
-        if requested_task_ids is not None:
-            if isinstance(requested_task_ids, (str, bytes)):
-                raise DraftAgentRecoveryError("postfetch_task_scope_invalid", "补搜任务范围无效")
-            requested_task_ids = frozenset(requested_task_ids)
-            query = query.where(MarketDataCollectionTask.id.in_(requested_task_ids))
-        tasks = list(session.scalars(query))
-        if requested_task_ids is not None and {task.id for task in tasks} != requested_task_ids:
-            raise DraftAgentRecoveryError("postfetch_task_scope_invalid", "补搜任务范围未获授权")
+        tasks = select_draft_tasks(session, job_id, requested_task_ids)
         repository = MarketDataRepository(session)
         resolver = SnapshotResolver(repository, registry=registry)
         seen_scopes: set[tuple[str, str, date]] = set()
@@ -544,15 +564,7 @@ def _load_draft_inputs(
                     as_of_date=as_of_date,
                     exchange_timezone=task.exchange_timezone,
                 )
-                rows_by_dimension: dict[str, MarketDataSnapshot] = {}
-                for item in coverage.dimensions:
-                    row = (
-                        session.get(MarketDataSnapshot, item.snapshot_id)
-                        if item.snapshot_id
-                        else None
-                    )
-                    if row is not None:
-                        rows_by_dimension[item.dimension] = row
+                rows_by_dimension = load_coverage_snapshots(session, coverage.dimensions)
                 for contract in registry:
                     if requested_task_ids is not None and contract.dimension != "0_basic" and not any(
                         selected.symbol == task.symbol and selected.dimension == contract.dimension
@@ -823,8 +835,10 @@ def _cancelled(cancellation: Any | None) -> bool:
 
 __all__ = [
     "DraftAgentRecoveryError",
+    "load_coverage_snapshots",
     "preserve_recovery_input_provenance",
     "project_native_snapshot",
     "recover_collection_job_draft",
+    "select_draft_tasks",
     "snapshot_identity",
 ]
