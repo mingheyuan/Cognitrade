@@ -28,12 +28,11 @@ from pydantic import (
     model_validator,
 )
 
-from research_system.runtime.providers.errors import LLMProviderError
 from domain_packs.finance_ashare import prompt_templates as prompts
+from domain_packs.finance_ashare.subagents import reader_hints
 from domain_packs.finance_ashare.subagents.uzi_agent_roleplay import (
     LATEST_UZI_SOURCE_COMMIT,
 )
-from .uzi_evidence_bindings import bind_citation, citation_validation_context
 from domain_packs.finance_ashare.subagents.uzi_input_views import (
     DEFAULT_PROMPT_VIEW_MAX_CHARACTERS,
     UziInputBudgetExceeded,
@@ -55,6 +54,10 @@ from domain_packs.finance_ashare.subagents.uzi_stage_progress import (
     notify_stage_progress,
 )
 from research_system.runtime.event_store import record_runtime_failure
+from research_system.runtime.providers.errors import LLMProviderError
+from research_system.runtime.providers.frozen_documents import FrozenDocuments
+
+from .uzi_evidence_bindings import bind_citation, citation_validation_context
 
 _LOGGER = logging.getLogger("uvicorn.error")
 _QUALITATIVE_STAGE_CACHE_SCHEMA_VERSION = "uzi-3.9.4-qualitative-stage-v9-bound-citations"
@@ -645,19 +648,8 @@ def _evaluate_group(
     return result
 
 
-def _catalog_priority(labels: list[str]) -> tuple[int, str]:
-    primary = labels[0] if labels else ""
-    if primary.startswith("company_context"):
-        return (0, primary)
-    if primary.startswith("evidence."):
-        return (1, primary)
-    if primary.startswith("stock_document["):
-        return (2, primary)
-    return (3, primary)
-
-
 def _compact_frozen_reader_hints(
-    corpus: Any,
+    corpus: FrozenDocuments,
     evidence_bundle: dict[str, dict[str, Any]],
     *,
     max_catalog_chars: int = 16000,
@@ -666,72 +658,12 @@ def _compact_frozen_reader_hints(
 ) -> str:
     """Build bounded prioritized catalog, allowed-URL, and inline short-doc hints."""
 
-    catalog_rows: list[dict[str, Any]] = []
-    raw_catalog = list(getattr(corpus, "_catalog", []) or [])
-    prioritized_catalog = sorted(
-        raw_catalog,
-        key=lambda doc: (
-            *_catalog_priority([str(item) for item in list(doc.get("labels") or []) if str(item)]),
-            str(doc.get("id") or ""),
-        ),
-    )
-    for index, doc in enumerate(prioritized_catalog):
-        labels = [str(item) for item in list(doc.get("labels") or []) if str(item)]
-        entry = {
-            "id": str(doc.get("id") or ""),
-            "chars": int(doc.get("characters") or 0),
-            "label": (labels[0] if labels else "")[:80],
-        }
-        candidate = catalog_rows + [entry]
-        if len(json.dumps(candidate, ensure_ascii=False, separators=(",", ":"))) > max_catalog_chars:
-            remaining = len(prioritized_catalog) - index
-            if remaining > 0:
-                catalog_rows.append({"truncated": remaining})
-            break
-        catalog_rows = candidate
-    catalog_json = json.dumps(catalog_rows, ensure_ascii=False, separators=(",", ":"))
-
-    allowed_by_dim: dict[str, list[str]] = {}
-    for dim, bundle in evidence_bundle.items():
-        urls = [str(u) for u in list((bundle or {}).get("allowed_urls") or []) if isinstance(u, str) and u.strip()][:25]
-        if not urls:
-            continue
-        candidate_urls = {**allowed_by_dim, dim: urls}
-        if len(json.dumps(candidate_urls, ensure_ascii=False, separators=(",", ":"))) > max_urls_chars:
-            shrunk = urls[:5]
-            if shrunk:
-                candidate_shrunk = {**allowed_by_dim, dim: shrunk}
-                if len(json.dumps(candidate_shrunk, ensure_ascii=False, separators=(",", ":"))) <= max_urls_chars:
-                    allowed_by_dim = candidate_shrunk
-            break
-        allowed_by_dim = candidate_urls
-    urls_json = json.dumps(allowed_by_dim, ensure_ascii=False, separators=(",", ":"))
-
-    bodies = getattr(corpus, "_bodies", None) or {}
-    inline_rows: list[dict[str, Any]] = []
-    for doc in prioritized_catalog:
-        labels = [str(item) for item in list(doc.get("labels") or []) if str(item)]
-        primary = labels[0] if labels else ""
-        if not (primary.startswith("company_context") or primary.startswith("evidence.")):
-            continue
-        doc_id = str(doc.get("id") or "")
-        body = bodies.get(doc_id)
-        if not isinstance(body, str) or len(body) > 2500:
-            continue
-        entry = {"id": doc_id, "label": primary[:80], "text": body}
-        candidate_inline = inline_rows + [entry]
-        if len(json.dumps(candidate_inline, ensure_ascii=False, separators=(",", ":"))) > max_inline_docs_chars:
-            break
-        inline_rows = candidate_inline
-    inline_suffix = (
-        prompts.TEMPLATES["inline_docs"].format(
-            documents=json.dumps(inline_rows, ensure_ascii=False, separators=(",", ":")),
-        )
-        if inline_rows
-        else ""
-    )
+    catalog = sorted(corpus._catalog, key=reader_hints.catalog_priority)
+    urls = {dim: bundle["allowed_urls"] for dim, bundle in evidence_bundle.items()}
     return prompts.TEMPLATES["catalog"].format(
-        catalog=catalog_json, urls=urls_json, inline=inline_suffix
+        catalog=reader_hints.encode_catalog(catalog, max_catalog_chars),
+        urls=reader_hints.encode_allowed_urls(urls, max_urls_chars),
+        inline=reader_hints.inline_documents(catalog, corpus._bodies, max_inline_docs_chars),
     )
 
 
