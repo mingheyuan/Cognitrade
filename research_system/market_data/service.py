@@ -11,14 +11,13 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from research_system.common.symbols import normalize_code
-from research_system.common.timeutil import as_aware_utc, parse_date, to_iso, utc_now_iso
-
 from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.exc import OperationalError
 
+from research_system.common.timeutil import as_aware_utc, to_iso, utc_now_iso
 from research_system.contracts.collection_jobs import CollectionJobProgress
+from research_system.market_data import service_inputs
 from research_system.market_data.bundles import (
     BundleIntegrityError,
     BundleMaterializer,
@@ -30,7 +29,6 @@ from research_system.market_data.collection import (
     EQUITY_COLLECTION_JOB_TYPES,
     CollectionJobError,
     MarketDataCollectionCoordinator,
-    market_scope,
 )
 from research_system.market_data.company_profile_dependencies import (
     check_company_profile_dependencies,
@@ -54,7 +52,6 @@ from research_system.market_data.ingestion import (
     SnapshotIngestionService,
 )
 from research_system.market_data.instruments import (
-    AssetType,
     SecurityIdentityError,
     SecurityIdentityResolver,
 )
@@ -85,36 +82,29 @@ from research_system.market_data.report_inputs import (
 from research_system.market_data.repository import MarketDataRepository
 from research_system.market_data.research_archive import research_publication_projection
 from research_system.market_data.resolver import SnapshotResolver
+from research_system.market_data.service_inputs import (
+    MarketDataServiceError,
+    parse_asset_type,
+    parse_market_scope,
+    parse_market_timestamp,
+)
 from research_system.market_data.subscriptions import (
     MarketDataSubscriptionScheduler,
     MarketDataSubscriptionService,
     SubscriptionError,
 )
+from research_system.market_data.trading_calendar import trading_dates
 from research_system.persistence.database import StrategyDatabase
 from research_system.runtime.platform.settings import Settings
-from research_system.market_data.trading_calendar import trading_dates
 
+# Keep named parser imports available without changing the service's wildcard exports.
+parse_market_date = service_inputs.parse_market_date
+parse_market_symbol = service_inputs.parse_market_symbol
 
 FUND_MULTIDAY_MAX_TRADING_DAYS_MISSING_OR_STALE = 20
 FUND_MULTIDAY_MAX_TRADING_DAYS_FORCE_ALL = 5
 FUND_MULTIDAY_MAX_CALENDAR_SPAN_DAYS = 45
 _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
-
-
-class MarketDataServiceError(RuntimeError):
-    def __init__(
-        self,
-        code: str,
-        message: str,
-        *,
-        status_code: int = 400,
-        details: dict[str, Any] | None = None,
-    ) -> None:
-        super().__init__(message)
-        self.code = str(code)
-        self.message = str(message)
-        self.status_code = int(status_code)
-        self.details = dict(details or {})
 
 
 class MarketDataCenterService:
@@ -206,7 +196,7 @@ class MarketDataCenterService:
         cutoff_at: datetime | None = None,
     ) -> dict[str, Any]:
         symbol = parse_market_symbol(symbol)
-        resolved_market, exchange_timezone = _market_and_timezone(symbol, market)
+        resolved_market, exchange_timezone = parse_market_scope(symbol, market)
         registry = self._registry_for_market(resolved_market)
         with self.database.session() as session:
             repository = MarketDataRepository(session)
@@ -319,7 +309,7 @@ class MarketDataCenterService:
         """
 
         symbol = parse_market_symbol(symbol)
-        resolved_market, exchange_timezone = _market_and_timezone(symbol, market)
+        resolved_market, exchange_timezone = parse_market_scope(symbol, market)
         target_date = as_of_date or datetime.now(ZoneInfo(exchange_timezone)).date()
         with self.database.session() as session:
             repository = MarketDataRepository(session)
@@ -392,7 +382,7 @@ class MarketDataCenterService:
         asset_family: str = "auto",
         allow_network: bool = False,
     ) -> dict[str, Any]:
-        declared = _asset_type_for_family(asset_family)
+        declared = parse_asset_type(asset_family)
         resolver_kwargs = {
             "asset_type": declared,
             "fund_type": "fund" if asset_family == "fund" else None,
@@ -1059,10 +1049,10 @@ class MarketDataCenterService:
         del tenant_id, user_id
         now = datetime.now(timezone.utc)
         symbol = parse_market_symbol(request.get("symbol"))
-        market, exchange_timezone = _market_and_timezone(symbol, str(request.get("market") or ""))
+        market, exchange_timezone = parse_market_scope(symbol, str(request.get("market") or ""))
         registry = self._registry_for_market(market)
-        cutoff = _datetime(request.get("cutoff_at"), "cutoff_at")
-        published_at = _datetime(request.get("published_at"), "published_at")
+        cutoff = parse_market_timestamp(request.get("cutoff_at"), "cutoff_at")
+        published_at = parse_market_timestamp(request.get("published_at"), "published_at")
         if published_at > cutoff:
             raise MarketDataServiceError(
                 "manual_snapshot_future_leak",
@@ -1079,7 +1069,7 @@ class MarketDataCenterService:
             row.setdefault("immutable_proof", False)
             row.setdefault("published_at", published_at)
             row.setdefault("observed_at", now)
-            evidence_published_at = _datetime(
+            evidence_published_at = parse_market_timestamp(
                 row.get("published_at"), "evidence.published_at"
             )
             if evidence_published_at > cutoff:
@@ -1107,7 +1097,7 @@ class MarketDataCenterService:
                 status=str(request.get("status") or ""),
                 payload=dict(request.get("payload") or {}),
                 effective_at=(
-                    _datetime(request.get("effective_at"), "effective_at")
+                    parse_market_timestamp(request.get("effective_at"), "effective_at")
                     if request.get("effective_at")
                     else published_at
                 ),
@@ -1401,7 +1391,7 @@ class MarketDataCenterService:
 
     def publish_bundle(self, *, actor_id: str, request: Mapping[str, Any]) -> dict[str, Any]:
         symbol = parse_market_symbol(request.get("symbol"))
-        market, exchange_timezone = _market_and_timezone(symbol, str(request.get("market") or ""))
+        market, exchange_timezone = parse_market_scope(symbol, str(request.get("market") or ""))
         registry = self._registry_for_market(market)
         try:
             with self.database.session() as session:
@@ -1412,7 +1402,7 @@ class MarketDataCenterService:
                     market=market,
                     as_of_date=parse_market_date(request.get("as_of_date")),
                     cutoff_at=(
-                        _datetime(request.get("cutoff_at"), "cutoff_at")
+                        parse_market_timestamp(request.get("cutoff_at"), "cutoff_at")
                         if request.get("cutoff_at")
                         else None
                     ),
@@ -1457,7 +1447,7 @@ class MarketDataCenterService:
         request: Mapping[str, Any],
     ) -> dict[str, Any]:
         try:
-            resolved_market, exchange_timezone = _market_and_timezone(
+            resolved_market, exchange_timezone = parse_market_scope(
                 symbol, str(request.get("market") or "")
             )
             requested_timezone = str(request.get("timezone") or "").strip()
@@ -1525,7 +1515,7 @@ class MarketDataCenterService:
             "weights": dict(request.get("weights") or {}),
             "requested_by": actor_id,
             "requested_evaluation_at": (
-                to_iso(_datetime(request.get("evaluation_at"), "evaluation_at"))
+                to_iso(parse_market_timestamp(request.get("evaluation_at"), "evaluation_at"))
                 if request.get("evaluation_at")
                 else None
             ),
@@ -1690,7 +1680,7 @@ class MarketDataCenterService:
         return self.fund_registry if normalized == FUND_MARKET else self.registry
 
     def _resolve_collection_identity(self, symbol: str, *, asset_family: str):
-        declared = _asset_type_for_family(asset_family)
+        declared = parse_asset_type(asset_family)
         try:
             resolver_kwargs = {
                 "asset_type": declared,
@@ -1966,13 +1956,6 @@ class MarketDataCenterService:
         }
 
 
-def parse_market_symbol(value: object) -> str:
-    symbol = normalize_code(value)
-    if not symbol:
-        raise MarketDataServiceError("market_data_symbol_missing", "缺少证券代码")
-    return symbol
-
-
 def _job_contains_symbol(job: MarketDataCollectionJob, requested_symbol: str) -> bool:
     requested = str(requested_symbol or "").strip().upper()
     requested_base = requested.split(".", 1)[0]
@@ -1981,77 +1964,6 @@ def _job_contains_symbol(job: MarketDataCollectionJob, requested_symbol: str) ->
         if candidate == requested or candidate.split(".", 1)[0] == requested_base:
             return True
     return False
-
-
-def _normalize_market(value: str, symbol: str) -> str:
-    normalized = str(value or "").strip().upper()
-    aliases = {
-        "CN": "CN_EQUITY",
-        "A": "CN_EQUITY",
-        "A_SHARE": "CN_EQUITY",
-        "FUND": "CN_FUND",
-        "CN_FUND": "CN_FUND",
-        "HK": "HK_EQUITY",
-        "US": "US_EQUITY",
-    }
-    if normalized in aliases:
-        return aliases[normalized]
-    if normalized:
-        return normalized
-    return market_scope(symbol)[0]
-
-
-def _market_and_timezone(symbol: str, market: str) -> tuple[str, str]:
-    _, inferred_timezone = market_scope(symbol)
-    resolved_market = _normalize_market(market, symbol)
-    timezone_by_market = {
-        "CN_EQUITY": "Asia/Shanghai",
-        "HK_EQUITY": "Asia/Hong_Kong",
-        "US_EQUITY": "America/New_York",
-        "CN_FUND": "Asia/Shanghai",
-    }
-    return resolved_market, timezone_by_market.get(resolved_market, inferred_timezone)
-
-
-def _asset_type_for_family(value: str) -> AssetType | None:
-    normalized = str(value or "auto").strip().lower()
-    if normalized == "auto":
-        return None
-    if normalized == "equity":
-        return AssetType.STOCK
-    if normalized == "fund":
-        # A family can contain both exchange and OTC funds; fund_type supplies
-        # the namespace hint while the resolver determines the exact subtype.
-        return None
-    raise MarketDataServiceError(
-        "asset_family_invalid",
-        "asset_family 必须是 auto、equity 或 fund",
-        status_code=422,
-    )
-
-
-def parse_market_date(value: object) -> date:
-    try:
-        return parse_date(value)
-    except ValueError as exc:
-        raise MarketDataServiceError("market_data_date_invalid", "日期格式必须为 YYYY-MM-DD") from exc
-
-
-def _datetime(value: Any, field_name: str) -> datetime:
-    if isinstance(value, datetime):
-        parsed = value
-    else:
-        try:
-            parsed = datetime.fromisoformat(str(value or "").replace("Z", "+00:00"))
-        except ValueError as exc:
-            raise MarketDataServiceError(
-                "market_data_datetime_invalid", f"{field_name} 必须为带时区的 ISO 时间"
-            ) from exc
-    if parsed.tzinfo is None or parsed.utcoffset() is None:
-        raise MarketDataServiceError(
-            "market_data_datetime_naive", f"{field_name} 必须包含时区"
-        )
-    return parsed.astimezone(timezone.utc)
 
 
 def _conflict_candidate_ids(row: MarketDataConflict) -> set[str]:
