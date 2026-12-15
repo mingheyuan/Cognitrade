@@ -1,9 +1,7 @@
 from __future__ import annotations
 
-import hashlib
 import importlib
 import inspect
-import json
 import math
 import os
 from collections.abc import Callable, Iterable, Mapping
@@ -12,13 +10,10 @@ from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal
-from enum import Enum
 from pathlib import Path
 from threading import Event, Lock
 from time import monotonic, sleep
 from typing import Any
-from uuid import UUID
 from zoneinfo import ZoneInfo
 
 import requests
@@ -56,6 +51,11 @@ from domain_packs.finance_ashare.skills.uzi_source_snapshot.skill import (
     ValuationSnapshotSkill,
 )
 from domain_packs.finance_ashare.tools.security_master import AShareSecurityMaster
+from domain_packs.finance_ashare.tools.snapshots.cache import SnapshotCache
+from domain_packs.finance_ashare.tools.snapshots.quality import (
+    UNAVAILABLE_QUALITY_STATUSES,
+    normalize_json_value,
+)
 from domain_packs.finance_ashare.tools.uzi_data_recovery import (
     assess_integrity,
     collect_qualitative_agent_evidence,
@@ -86,7 +86,6 @@ from research_system.adapters.vendors.uzi_request_timeout import (
     uzi_request_timeout_scope,
 )
 from research_system.runtime.platform.settings import Settings
-from research_system.runtime.storage.jsonl import read_json, write_json
 
 
 class _BasicMarketSnapshotSkill(MarketSnapshotSkill):
@@ -169,42 +168,6 @@ _UZI_FETCHER_BY_SNAPSHOT_TYPE = {
 }
 _SCREEN_BASE_TYPES = ("market", "fundamental", "notice")
 _SCREEN_ENRICHMENT_TYPES = ("capital_flow", "sentiment", "events", "lhb")
-_SNAPSHOT_CACHE_TTLS = {
-    "market": 3600,
-    "capital_flow": 3600,
-    "sentiment": 3600,
-    "lhb": 3600,
-    "kline": 3600,
-    "fundamental": 86400,
-    "notice": 86400,
-    "events": 86400,
-    "sector": 86400,
-    "policy": 86400,
-    "fund_holders": 90 * 86400,
-    "similar_stocks": 86400,
-}
-_DEFAULT_SNAPSHOT_CACHE_TTL = 43200
-_SNAPSHOT_CACHE_SCHEMA_VERSIONS = {
-    "policy": "native-policy-topics-pit-v1+full-query-cache-v2",
-    "governance": "controller-pledge-v2+chairman-disclosures-v2",
-    "market": "valuation-history-v2",
-    "fundamental": "financial-history-v3",
-    "kline": "kline-550-v2",
-    "peers": "global-peers-v2",
-    "materials": "uzi-industry-materials-v2",
-    "futures": "candidate-material-inventory-two-day-trend-v6",
-    "capital_flow": "capital-main-flow-columns-v7",
-}
-_UZI_NATIVE_SNAPSHOT_CACHE_SCHEMA_VERSION = "uzi-3.9.4-native-raw-v1+quality-v3-native+tushare-priority-v3"
-_UNAVAILABLE_QUALITY_STATUSES = {
-    "degraded",
-    "data_gap",
-    "assumption_only",
-    "no_data",
-    "provider_unavailable",
-    "rate_limited",
-    "parse_failed",
-}
 _UZI_MINI_RACER_FETCHERS = frozenset({"7_industry", "10_valuation", "12_capital_flow"})
 _UZI_MINI_RACER_LOCK = Lock()
 _UZI_MINI_RACER_TIMEOUT_ACTIVE = Event()
@@ -252,69 +215,6 @@ _UZI_PROFILE_ENV_KEYS = (
     "UZI_DDG_BUDGET",
     "UZI_FUND_STATS_TOP",
 )
-_SNAPSHOT_PROVIDER_HINTS = {
-    "market": "akshare",
-    "fundamental": "akshare",
-    "notice": "cninfo",
-    "capital_flow": "akshare",
-    "sentiment": "akshare",
-    "events": "akshare",
-    "lhb": "akshare",
-    "sector": "akshare",
-    "policy": "cninfo",
-    "fund_holders": "akshare",
-    "similar_stocks": "akshare",
-}
-
-
-def normalize_json_value(value: Any) -> Any:
-    """Convert provider-native scalar values into strict JSON values.
-
-    AkShare and pandas may expose ``date``, ``Timestamp`` or NumPy scalar
-    objects inside otherwise ordinary dictionaries.  Pack artifacts and the
-    raw-provider cache are JSON contracts, so those runtime-specific values
-    must be normalized at the Pack boundary instead of relying on permissive
-    ``default=str`` persistence.
-    """
-
-    if value is None or isinstance(value, (str, bool, int)):
-        return value
-    if isinstance(value, float):
-        return value if math.isfinite(value) else None
-    if isinstance(value, datetime):
-        return value.isoformat()
-    if isinstance(value, date):
-        return value.isoformat()
-    if isinstance(value, Decimal):
-        return float(value) if value.is_finite() else None
-    if isinstance(value, Enum):
-        return normalize_json_value(value.value)
-    if isinstance(value, (Path, UUID)):
-        return str(value)
-    if isinstance(value, dict):
-        return {
-            str(normalize_json_value(key)): normalize_json_value(item)
-            for key, item in value.items()
-        }
-    if isinstance(value, (list, tuple, set, frozenset)):
-        return [normalize_json_value(item) for item in value]
-
-    # NumPy scalar values expose ``item``; pandas Timestamp-like values expose
-    # ``to_pydatetime``.  Keep these imports optional because providers are
-    # allowed to run without pandas/NumPy in lightweight tests.
-    to_pydatetime = getattr(value, "to_pydatetime", None)
-    if callable(to_pydatetime):
-        converted = to_pydatetime()
-        if converted is not value:
-            return normalize_json_value(converted)
-    scalar_item = getattr(value, "item", None)
-    if callable(scalar_item):
-        converted = scalar_item()
-        if converted is not value:
-            return normalize_json_value(converted)
-    if str(value) in {"<NA>", "NaT", "nan"}:
-        return None
-    return value
 
 
 def _uzi_fetcher_wave_timeout_seconds(profile: str | None) -> float:
@@ -1853,7 +1753,7 @@ def _annotate_point_in_time_snapshot(
         start = actual_start
     retrieved_at = datetime.now(timezone.utc).isoformat()
     availability = str(facts.get("availability") or "").strip().lower()
-    if availability not in _UNAVAILABLE_QUALITY_STATUSES and projected:
+    if availability not in UNAVAILABLE_QUALITY_STATUSES and projected:
         availability = "available"
     elif not availability:
         availability = "data_gap"
@@ -4881,77 +4781,11 @@ def _default_provider_registry() -> VendorProviderRegistry:
     return VendorProviderRegistry(Settings.from_env(repository_root))
 
 
-def _snapshot_cache_path(
-    *,
-    cache_root: Path | None,
-    snapshot_type: str,
-    target: str,
-    profile: str | None,
-) -> Path | None:
-    if cache_root is None:
-        return None
-    payload = _snapshot_cache_context(
-        snapshot_type=snapshot_type,
-        target=target,
-        profile=profile,
-    )
-    digest = hashlib.sha256(
-        json.dumps(
-            payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
-        ).encode("utf-8")
-    ).hexdigest()
-    return (
-        Path(cache_root) / "finance_ashare" / "snapshot_partitions" / f"{digest}.json"
-    )
-
-
-def _snapshot_cache_schema_version(snapshot_type: str) -> str:
-    base_version = _SNAPSHOT_CACHE_SCHEMA_VERSIONS.get(snapshot_type, "1")
-    if snapshot_type in _UZI_FETCHER_BY_SNAPSHOT_TYPE:
-        return f"{base_version}+{_UZI_NATIVE_SNAPSHOT_CACHE_SCHEMA_VERSION}"
-    return base_version
-
-
-def _snapshot_cache_context(
-    *,
-    snapshot_type: str,
-    target: str,
-    profile: str | None,
-) -> dict[str, Any]:
-    """Describe the Pack-owned raw Provider cache, not a reusable Board fact."""
-
-    cache_profile = (
-        ""
-        if _uses_uzi_resume_cache(snapshot_type)
-        else str(profile or "").strip().lower()
-    )
-    return {
-        "cache_layer": "provider_raw",
-        "domain_id": "finance_ashare",
-        "artifact_type": "snapshot",
-        "snapshot_type": snapshot_type,
-        "provider": _SNAPSHOT_PROVIDER_HINTS.get(snapshot_type, snapshot_type),
-        "schema_version": _snapshot_cache_schema_version(snapshot_type),
-        "target": str(target).strip(),
-        "profile": cache_profile,
-    }
-
-
-def _snapshot_quality(snapshot: dict[str, Any]) -> str:
-    facts = snapshot.get("facts") if isinstance(snapshot.get("facts"), dict) else {}
-    declared = (
-        str(
-            snapshot.get("quality_status")
-            or snapshot.get("status")
-            or facts.get("availability")
-            or ""
-        )
-        .strip()
-        .lower()
-    )
-    if declared in _UNAVAILABLE_QUALITY_STATUSES:
-        return declared
-    return "degraded" if snapshot.get("degraded") else "available"
+_CACHE = SnapshotCache(_UZI_FETCHER_BY_SNAPSHOT_TYPE, _uses_uzi_resume_cache)
+_snapshot_cache_context = _CACHE.context
+_snapshot_cache_path = _CACHE.path
+_load_snapshot_cache = _CACHE.load
+_save_snapshot_cache = _CACHE.save
 
 
 def _normalized_security_code(value: Any) -> str:
@@ -5072,94 +4906,6 @@ def _uzi_pipeline_quality_floor(
 
 def _apply_quality_floor(declared: str, quality_floor: str | None) -> str:
     return quality_floor if quality_floor is not None else declared
-
-
-def _load_snapshot_cache(
-    *,
-    cache_root: Path | None,
-    snapshot_type: str,
-    target: str,
-    profile: str | None,
-    allow_expired: bool = False,
-) -> dict[str, Any] | None:
-    path = _snapshot_cache_path(
-        cache_root=cache_root,
-        snapshot_type=snapshot_type,
-        target=target,
-        profile=profile,
-    )
-    if path is None:
-        return None
-    payload = read_json(path)
-    if not isinstance(payload, dict) or not isinstance(payload.get("snapshot"), dict):
-        return None
-    if payload.get("cache_layer") != "provider_raw":
-        return None
-    if payload.get("cache_context") != _snapshot_cache_context(
-        snapshot_type=snapshot_type,
-        target=target,
-        profile=profile,
-    ):
-        return None
-    try:
-        expires_at = datetime.fromisoformat(str(payload.get("expires_at") or ""))
-    except ValueError:
-        return None
-    if expires_at.tzinfo is None:
-        expires_at = expires_at.replace(tzinfo=timezone.utc)
-    if expires_at <= datetime.now(timezone.utc) and not allow_expired:
-        return None
-    snapshot = dict(payload["snapshot"])
-    if _snapshot_quality(snapshot) != "available":
-        # Degraded/data-gap records remain inspectable on disk but can never
-        # silently become a reusable fact in a later Run.
-        return None
-    return snapshot
-
-
-def _save_snapshot_cache(
-    *,
-    cache_root: Path | None,
-    snapshot_type: str,
-    target: str,
-    profile: str | None,
-    snapshot: dict[str, Any],
-) -> None:
-    path = _snapshot_cache_path(
-        cache_root=cache_root,
-        snapshot_type=snapshot_type,
-        target=target,
-        profile=profile,
-    )
-    if path is None:
-        return
-    safe_snapshot = normalize_json_value(snapshot)
-    if not isinstance(safe_snapshot, dict):
-        raise TypeError("snapshot cache payload must normalize to an object")
-    now = datetime.now(timezone.utc)
-    ttl = _SNAPSHOT_CACHE_TTLS.get(snapshot_type, _DEFAULT_SNAPSHOT_CACHE_TTL)
-    cache_context = _snapshot_cache_context(
-        snapshot_type=snapshot_type,
-        target=target,
-        profile=profile,
-    )
-    write_json(
-        path,
-        {
-            "cache_layer": "provider_raw",
-            "domain_id": "finance_ashare",
-            "artifact_type": "snapshot",
-            "snapshot_type": snapshot_type,
-            "provider": _SNAPSHOT_PROVIDER_HINTS.get(snapshot_type, snapshot_type),
-            "schema_version": cache_context["schema_version"],
-            "profile": str(profile or "").strip().lower() or None,
-            "cache_context": cache_context,
-            "created_at": now.isoformat(),
-            "expires_at": (now + timedelta(seconds=ttl)).isoformat(),
-            "quality_status": _snapshot_quality(safe_snapshot),
-            "snapshot": safe_snapshot,
-        },
-    )
 
 
 def _missing_scope_snapshot(*, query: str, snapshot_type: str) -> dict[str, Any]:
@@ -5585,7 +5331,7 @@ def _bundle_result(
         snapshot
         for snapshot in normalized_snapshots
         if isinstance(snapshot, dict)
-        and str(snapshot.get("quality_status") or "") in _UNAVAILABLE_QUALITY_STATUSES
+        and str(snapshot.get("quality_status") or "") in UNAVAILABLE_QUALITY_STATUSES
     ]
     quality_counts: dict[str, int] = {}
     for snapshot in normalized_snapshots:
@@ -5752,11 +5498,11 @@ def _normalize_snapshot_quality(snapshot: dict[str, Any]) -> dict[str, Any]:
         .strip()
         .lower()
     )
-    if declared not in {"available", *_UNAVAILABLE_QUALITY_STATUSES}:
+    if declared not in {"available", *UNAVAILABLE_QUALITY_STATUSES}:
         declared = "degraded" if bool(normalized.get("degraded")) else "available"
     if bool(normalized.get("degraded")) and declared == "available":
         declared = "degraded"
-    if declared in _UNAVAILABLE_QUALITY_STATUSES and not bool(
+    if declared in UNAVAILABLE_QUALITY_STATUSES and not bool(
         normalized.get("degraded")
     ):
         normalized["degraded"] = True
