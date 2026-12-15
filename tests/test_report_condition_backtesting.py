@@ -1333,10 +1333,10 @@ def test_dual_site_slimming_preserves_repair_plans_on_failed_and_completed_nodes
     from research_system.market_data.report_repairs import report_repair_plan
     from research_system.strategies.factors import extract_uzi_stock_factors
     from research_system.strategies.models import CanonicalUziAnalysis, OrchestrationJob
-    from research_system.strategies.orchestration import (
-        ReportOrchestrationService,
-        _can_slim_holding_uzi_source,
-        _slim_holding_uzi_source,
+    from research_system.strategies.orchestration import ReportOrchestrationService
+    from research_system.strategies.reports.canonical import (
+        can_slim_holding_uzi_source,
+        slim_holding_uzi_source,
     )
 
     as_of = date(2026, 8, 3)
@@ -1440,14 +1440,14 @@ def test_dual_site_slimming_preserves_repair_plans_on_failed_and_completed_nodes
             out["recovery"].pop("input_hash", None)
         return out
 
-    assert _can_slim_holding_uzi_source("failed", failed_content) is False
-    assert _can_slim_holding_uzi_source("completed", {**failed_content, "report_allowed": False}) is False
-    assert _can_slim_holding_uzi_source("completed", {**completed_with_repairs, "critical_count": 1}) is False
-    assert _can_slim_holding_uzi_source("completed", completed_with_repairs) is True
+    assert can_slim_holding_uzi_source("failed", failed_content) is False
+    assert can_slim_holding_uzi_source("completed", {**failed_content, "report_allowed": False}) is False
+    assert can_slim_holding_uzi_source("completed", {**completed_with_repairs, "critical_count": 1}) is False
+    assert can_slim_holding_uzi_source("completed", completed_with_repairs) is True
 
     # Completed node slimming preserves all repair_plan() decisions & factors
     before_plan = report_repair_plan(completed_with_repairs, symbol=SYMBOL, as_of=as_of, today=today)
-    slimmed_completed = _slim_holding_uzi_source(completed_with_repairs)
+    slimmed_completed = slim_holding_uzi_source(completed_with_repairs)
     assert slimmed_completed["storage_mode"] == "slim_v1"
     after_plan = report_repair_plan(slimmed_completed, symbol=SYMBOL, as_of=as_of, today=today)
     assert _decision_fields(before_plan) == _decision_fields(after_plan)

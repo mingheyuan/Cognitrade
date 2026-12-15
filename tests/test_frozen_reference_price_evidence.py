@@ -361,7 +361,7 @@ def test_compact_uzi_native_analysis_content_preserves_basic_price_anchor():
 
 def test_slim_holding_uzi_source_preserves_factors_and_price_proof_identically():
     from research_system.strategies.factors import extract_uzi_stock_factors
-    from research_system.strategies.orchestration import _slim_holding_uzi_source
+    from research_system.strategies.reports.canonical import slim_holding_uzi_source
 
     manifest, content = fixture_input()
     anchor = 180.25
@@ -400,7 +400,7 @@ def test_slim_holding_uzi_source_preserves_factors_and_price_proof_identically()
     content["critical_count"] = 0
 
     before_factors = extract_uzi_stock_factors(content)["factor_values"]
-    slim = _slim_holding_uzi_source(content)
+    slim = slim_holding_uzi_source(content)
     assert slim["storage_mode"] == "slim_v1"
     assert "agent_analysis" not in slim["results"][0]
     assert "self_review" not in slim["results"][0]

@@ -372,14 +372,14 @@ class ReportOrchestrationTests(unittest.TestCase):
         self.assertEqual(events, ["cancel_requested", "running", "cancelling", "cancelled"])
 
     def test_parent_control_does_not_return_before_child_cancelled(self) -> None:
-        from research_system.strategies.orchestration import _JobControlRequested
+        from research_system.strategies.reports.batch_runner import JobControlRequested
 
         states = iter([{"status": "running"}, {"status": "cancelled"}])
         with patch.object(self.orchestration, "_heartbeat", return_value="cancelled"), \
                 patch.object(self.holding_service, "cancel") as cancel, \
                 patch.object(self.holding_service, "detail", side_effect=lambda *_args, **_kwargs: next(states)) as detail, \
                 patch("research_system.strategies.orchestration.time.sleep"):
-            with self.assertRaises(_JobControlRequested):
+            with self.assertRaises(JobControlRequested):
                 self.orchestration._wait_batch("batch-cancel", self.owner, job_id="test-control", timeout_seconds=30)
         cancel.assert_called_once()
         self.assertEqual(detail.call_count, 2)
