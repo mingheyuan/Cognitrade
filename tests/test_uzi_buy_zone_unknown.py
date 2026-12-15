@@ -36,7 +36,7 @@ class UnknownZoneProvider(CaptureProvider):
 
 
 def test_native_validator_already_allows_disclosed_null_price_as_warning():
-    host._initialize_native_imports()
+    host.initialize_native_imports()
     validator = importlib.import_module("lib.agent_analysis_validator")
     issues = validator.validate({"narrative_override": {"buy_zones": {
         key: {"price": None, "rationale": MISSING["rationale"]}

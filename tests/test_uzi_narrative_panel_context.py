@@ -33,8 +33,8 @@ def test_methodology_prose_and_rules_survive_with_original_identity(pass_key, fa
 
 
 def prepared_input():
-    host._initialize_native_imports()
-    prepared = host._prepare_native_computation(host.build_uzi_raw(make_lite_snapshots(), "600000"),
+    host.initialize_native_imports()
+    prepared = host.prepare_native_computation(host.build_uzi_raw(make_lite_snapshots(), "600000"),
                                                profile="medium", school=None)
     baseline = prepared["panel"]
     original = baseline["investors"][0]

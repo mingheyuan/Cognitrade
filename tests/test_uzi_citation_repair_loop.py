@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from jsonschema import Draft202012Validator
 
-from domain_packs.finance_ashare.subagents.uzi_392_analysis import _agent_repairable
+from domain_packs.finance_ashare.subagents.uzi_392_analysis import agent_repairable
 from domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive import apply_qualitative_deep_dive
 from domain_packs.finance_ashare.subagents.uzi_recovery import native_recovery
 from tests.test_uzi_qualitative_deep_dive import QualitativeProvider, make_qualitative_rows, build_deep_base
@@ -36,7 +36,7 @@ def test_citation_gap_is_not_cached_and_only_bad_group_is_repaired(tmp_path):
     assert all(r["stage"] == "qualitative_A · Macro-Policy" for r in execution["failure_records"])
     issue = {"severity": "critical", "category": "agent-os-boundary", "dim": "qualitative_deep_dive",
              "evidence": str(execution), "failure_records": execution["failure_records"]}
-    assert _agent_repairable([issue], provider)
+    assert agent_repairable([issue], provider)
     recovery = native_recovery({"results": [{"qualitative_execution": execution,
                                               "self_review": {"issues": [issue]}}]})
     assert recovery["kind"] == "output_invalid"
@@ -65,7 +65,7 @@ def test_real_absence_is_source_gap_and_not_repeated(tmp_path):
     assert {r["kind"] for r in execution["failure_records"]} == {"source_gap"}
     issue = {"severity": "critical", "category": "agent-os-boundary", "dim": "qualitative_deep_dive",
              "evidence": str(execution), "failure_records": execution["failure_records"]}
-    assert not _agent_repairable([issue], provider)
+    assert not agent_repairable([issue], provider)
     recovery = native_recovery({"results": [{"qualitative_execution": execution,
                                               "self_review": {"issues": [issue]}}]})
     assert recovery["kind"] == "source_gap"

@@ -47,7 +47,7 @@ def report_execution_dependencies(
 
     try:
         raw = native.build_uzi_raw(list(item["snapshots"]), str(item["symbol"]))
-        prepared = native._prepare_native_computation(raw, profile=profile, school=school)
+        prepared = native.prepare_native_computation(raw, profile=profile, school=school)
         diagnostics: dict[str, Any] = {}
         native._synthesize_native(
             prepared["raw_after_derivation"], prepared["dimensions"], prepared["panel"],

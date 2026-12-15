@@ -181,7 +181,7 @@ class UziDeepRoleplayTests(unittest.TestCase):
         )
 
     def test_skip_with_missing_data_survives_native_merge_with_chinese_verdict(self) -> None:
-        host._initialize_native_imports()
+        host.initialize_native_imports()
         import importlib
 
         merge_investor_overrides = importlib.import_module("lib.panel_evidence").merge_investor_overrides

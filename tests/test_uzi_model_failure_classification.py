@@ -7,9 +7,9 @@ import pytest
 from pydantic import BaseModel, ValidationError
 
 from domain_packs.finance_ashare.subagents.uzi_392_analysis import (
-    _agent_failure_kind,
-    _agent_repairable,
-    _review_feedback_for_agent_stage,
+    agent_failure_kind,
+    agent_repairable,
+    review_feedback_for_agent_stage,
 )
 from domain_packs.finance_ashare.subagents.uzi_llm_support import (
     UziStageFailures,
@@ -59,7 +59,7 @@ def test_wrapped_validation_is_not_provider_failure_or_transient_retry():
     cause = invalid_output()
     wrapper = LLMProviderError(f"llm_request_failed: ValidationError: {cause}")
     wrapper.__cause__ = cause
-    assert _agent_failure_kind(wrapper) == "agent_content_invalid"
+    assert agent_failure_kind(wrapper) == "agent_content_invalid"
     record = model_failure_record(wrapper, stage="qualitative_B")
     assert record["validation_fields"] == ["value"]
     assert "secret" not in str(record)
@@ -85,9 +85,9 @@ def test_mixed_failures_preserve_actual_deadline_and_output_causes():
     failures = [model_failure_record(invalid_output(), stage="qualitative_A"),
                 model_failure_record(LLMDeadlineError("llm_stage_deadline_exceeded"), stage="roleplay_B")]
     aggregate = UziStageFailures(failures)
-    assert _agent_failure_kind(aggregate) == "llm_stage_deadline"
+    assert agent_failure_kind(aggregate) == "llm_stage_deadline"
     assert {x["kind"] for x in aggregate.failures} == {"llm_stage_deadline", "agent_content_invalid"}
-    assert _agent_failure_kind(LLMCancelledError("llm_request_cancelled")) == "llm_cancelled"
+    assert agent_failure_kind(LLMCancelledError("llm_request_cancelled")) == "llm_cancelled"
 
 
 def test_mixed_group_failure_retains_manual_scope_but_stops_automatic_waves():
@@ -96,7 +96,7 @@ def test_mixed_group_failure_retains_manual_scope_but_stops_automatic_waves():
                  model_failure_record(invalid_output(), stage="qualitative_A"),
                  model_failure_record(TimeoutError("llm_request_timeout: 5s"), stage="qualitative_B"),
              ]}
-    assert not _agent_repairable([issue], SimpleNamespace(available=True))
+    assert not agent_repairable([issue], SimpleNamespace(available=True))
     recovery = native_recovery({"results": [{"self_review": {"issues": [issue]}}]})
     assert {x["kind"] for x in recovery["failure_records"]} == {"agent_content_invalid", "llm_transport_timeout"}
     assert recovery["repairable_stages"] == ["qualitative_A"]
@@ -204,19 +204,22 @@ def test_specific_schema_failure_does_not_invalidate_other_stage_caches():
     record = model_failure_record(invalid_output(), stage="dimensions_6_10")
     issues = [{"dim": "agent_analysis", "evidence": "agent_reviewed!=true"},
               {"dim": "agent_analysis", "evidence": "agent_content_invalid", "failure_records": [record]}]
-    assert _review_feedback_for_agent_stage(issues, stage="dimensions", stage_id="dimensions_1_5") == []
-    selected = _review_feedback_for_agent_stage(issues, stage="dimensions", stage_id="dimensions_6_10")
+    assert review_feedback_for_agent_stage(issues, stage="dimensions", stage_id="dimensions_1_5") == []
+    selected = review_feedback_for_agent_stage(issues, stage="dimensions", stage_id="dimensions_6_10")
     assert len(selected) == 1
     assert selected[0]["failure_records"] == [record]
-    assert _review_feedback_for_agent_stage(issues, stage="narrative") == []
-    assert _review_feedback_for_agent_stage(issues, stage="buy_zone", zone_name="value") == []
+    assert review_feedback_for_agent_stage(issues, stage="narrative") == []
+    assert review_feedback_for_agent_stage(issues, stage="buy_zone", zone_name="value") == []
 
 
 def _native_missing_aggregate_issue():
     import importlib
-    from domain_packs.finance_ashare.subagents.uzi_392_analysis import _uzi_native_environment
 
-    with _uzi_native_environment(profile="medium", school=None):
+    from domain_packs.finance_ashare.subagents.uzi_392_analysis import (
+        uzi_native_environment,
+    )
+
+    with uzi_native_environment(profile="medium", school=None):
         return importlib.import_module("lib.self_review").check_agent_analysis_exists({"ag": None})[0].to_dict()
 
 
@@ -249,15 +252,15 @@ def test_native_missing_aggregate_is_not_broadcast_over_scoped_failure(stage_arg
     ]}
     issues = [native, cause]
     original = deepcopy(issues)
-    assert _review_feedback_for_agent_stage(issues, **stage_args) == []
+    assert review_feedback_for_agent_stage(issues, **stage_args) == []
     assert issues == original  # Native critical is not deleted or downgraded.
-    assert _review_feedback_for_agent_stage([native], **stage_args) == [native]
+    assert review_feedback_for_agent_stage([native], **stage_args) == [native]
     unscoped = {"dim": "agent_analysis", "failure_records": [
         model_failure_record(invalid_output(), stage="agent_analysis"),
     ]}
-    assert _review_feedback_for_agent_stage([native, unscoped], **stage_args) == [native, unscoped]
+    assert review_feedback_for_agent_stage([native, unscoped], **stage_args) == [native, unscoped]
     unrelated = {"dim": "agent_analysis", "issue": "真正的通用结构错误", "evidence": "invalid root type"}
-    assert _review_feedback_for_agent_stage([*issues, unrelated], **stage_args) == [unrelated]
+    assert review_feedback_for_agent_stage([*issues, unrelated], **stage_args) == [unrelated]
 
 
 @pytest.mark.parametrize("profile,expected_kind", [("lite", "pipeline_failure"), ("medium", "source_gap")])
@@ -347,7 +350,10 @@ def test_value_deadline_recovery_reuses_successful_same_input_stage_caches(tmp_p
 
 
 def test_exhausted_value_stops_more_waves_and_stays_run_local():
-    from domain_packs.finance_ashare.subagents.uzi_392_analysis import _raise_exhausted_stage, execute_native_analysis
+    from domain_packs.finance_ashare.subagents.uzi_392_analysis import (
+        execute_native_analysis,
+        raise_exhausted_stage,
+    )
     from tests.test_uzi_392_analysis import LiteAgentProvider, make_lite_snapshots
     provider = LiteAgentProvider()
     value_failure = model_failure_record(LLMDeadlineError("deadline"), stage="buy_zone_value")
@@ -357,7 +363,7 @@ def test_exhausted_value_stops_more_waves_and_stays_run_local():
         calls.append(kwargs["review_feedback"])
         if len(calls) == 1:
             raise UziStageFailures([value_failure])
-        _raise_exhausted_stage(kwargs["review_feedback"], "buy_zone_value")
+        raise_exhausted_stage(kwargs["review_feedback"], "buy_zone_value")
         return {"agent_reviewed": True}  # A budget leak would incorrectly reach this.
 
     module = "domain_packs.finance_ashare.subagents.uzi_392_analysis"
@@ -660,7 +666,7 @@ def test_fixed_native_data_critical_never_invalidates_output_stage(stage_args):
              "issue": "维度 19_contests data 为空", "evidence": "_timeout=False, error=",
              "suggested_fix": "补齐后写入 agent_analysis.dim_commentary"}
     original = deepcopy(issue)
-    assert _review_feedback_for_agent_stage([issue], **stage_args) == []
+    assert review_feedback_for_agent_stage([issue], **stage_args) == []
     assert issue == original
 
 
@@ -787,7 +793,7 @@ def test_input_blocked_qualitative_group_preserves_error_but_other_group_repairs
     c_failures = [row for row in failures if row["stage"].startswith("qualitative_C")]
     assert {row["kind"] for row in c_failures} == {"source_gap", "agent_content_invalid"}
     issue = {"category": "agent-os-boundary", "dim": "qualitative_deep_dive", "failure_records": failures}
-    assert _agent_repairable([issue], provider)  # A still has usable input.
+    assert agent_repairable([issue], provider)  # A still has usable input.
     second = apply_qualitative_deep_dive({}, snapshot_rows=rows, llm_provider=provider,
                                        previous_failures=failures)
     assert {k[0]: v for k, v in provider.calls.items()} == {"A": 2, "B": 1, "C": 1}

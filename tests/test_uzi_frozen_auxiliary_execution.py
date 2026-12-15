@@ -56,7 +56,7 @@ def quant_snapshots():
 
 def test_frozen_response_production_synthesis_matches_unmodified_native(database):
     raw = build_uzi_raw(quant_snapshots(), "600000")
-    prepared = analysis._prepare_native_computation(raw, profile="lite", school=None)
+    prepared = analysis.prepare_native_computation(raw, profile="lite", school=None)
     raw = prepared["raw_after_derivation"]
     frozen = frozen_auxiliary(database, raw, source=Source())
     before = deepcopy(frozen)
@@ -64,7 +64,7 @@ def test_frozen_response_production_synthesis_matches_unmodified_native(database
         raw, prepared["dimensions"], prepared["panel"], profile="lite",
         school=None, agent_analysis=None, auxiliary_input=frozen,
     )
-    with analysis._uzi_native_environment(profile="lite", school=None):
+    with analysis.uzi_native_environment(profile="lite", school=None):
         expected_panel = deepcopy(prepared["panel"])
         with replay_quant_auxiliary_recording(frozen["recording"], raw=raw,
                                              binding=frozen["binding"]):

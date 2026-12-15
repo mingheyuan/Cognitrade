@@ -259,7 +259,7 @@ class UziSnapshotRuntimeParityTests(unittest.TestCase):
             "UZI_SCHOOL": "A",
         }
         with patch.dict(os.environ, outer, clear=False):
-            with uzi_392_analysis._uzi_native_environment(
+            with uzi_392_analysis.uzi_native_environment(
                 profile="medium",
                 school="I",
             ):

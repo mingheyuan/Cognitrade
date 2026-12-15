@@ -10,7 +10,7 @@ from domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive import (
 
 
 def test_native_five_character_rationale_and_more_than_three_debate_rounds():
-    host._initialize_native_imports()
+    host.initialize_native_imports()
     zone = host.AgentBuyZone(price=10, rationale="净资产折价", basis_fields=["raw.nav"], calculation="NAV×0.8")
     debate = host.AgentGreatDivide(punchline="折价支持买方，库存风险支持卖方。",
         bull_say_rounds=[host.GroundedRound(text="净资产折价", evidence_paths=["raw.nav"])] * 4,
@@ -53,7 +53,7 @@ def test_pinned_minimums_and_frozen_price_basis_are_retained():
 
 @pytest.mark.parametrize("metadata", [{}, {"retrieved_at": None}, {"retrieved_at": ""}])
 def test_native_citation_does_not_require_example_retrieval_metadata(metadata):
-    host._initialize_native_imports()
+    host.initialize_native_imports()
     citation = {"source": "公开年报", "url": "https://example.org/annual",
                 "finding": "公司披露研发投入增加。", **metadata}
     native = {"agent_reviewed": True, "qualitative_deep_dive": {

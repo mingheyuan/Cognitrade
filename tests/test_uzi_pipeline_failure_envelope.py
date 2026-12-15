@@ -3,7 +3,9 @@
 import pytest
 from pydantic import BaseModel, ValidationError
 
-from domain_packs.finance_ashare.subagents.uzi_392_analysis import _failed_symbol_analysis
+from domain_packs.finance_ashare.subagents.uzi_392_analysis import (
+    failed_symbol_analysis,
+)
 from domain_packs.finance_ashare.subagents.uzi_llm_support import UziRequestDeadline
 from domain_packs.finance_ashare.subagents.uzi_recovery import native_recovery
 from research_system.runtime.providers.errors import LLMProviderError
@@ -16,7 +18,7 @@ from research_system.runtime.providers.errors import LLMProviderError
     (TypeError("unexpected native nullable mapping"), "pipeline_failure", "inspect"),
 ])
 def test_outer_exception_keeps_same_failure_in_execution_and_recovery(error, expected_kind, expected_action):
-    result = _failed_symbol_analysis("688041.SH", profile="medium", exc=error, recovery_history=[])
+    result = failed_symbol_analysis("688041.SH", profile="medium", exc=error, recovery_history=[])
     review = result["self_review"]
     recovery = native_recovery({"results": [result], "report_allowed": False})
     assert recovery["kind"] == expected_kind
@@ -33,7 +35,7 @@ def test_outer_exception_keeps_same_failure_in_execution_and_recovery(error, exp
 
 
 def test_root_collection_failure_still_routes_to_explicit_collection():
-    result = _failed_symbol_analysis("688041.SH", profile="medium", failure_type="RootCollectionError", recovery_history=[])
+    result = failed_symbol_analysis("688041.SH", profile="medium", failure_type="RootCollectionError", recovery_history=[])
     recovery = native_recovery({"results": [result], "report_allowed": False})
     assert recovery["kind"] == "source_gap"
     assert recovery["action"] == "collect_data"
@@ -48,7 +50,7 @@ def test_actual_schema_validation_remains_output_failure_without_raw_values():
     try:
         Output.model_validate({"value": "secret-token"})
     except ValidationError as exc:
-        result = _failed_symbol_analysis("688041.SH", profile="medium", exc=exc, recovery_history=[])
+        result = failed_symbol_analysis("688041.SH", profile="medium", exc=exc, recovery_history=[])
     recovery = native_recovery({"results": [result], "report_allowed": False})
     assert recovery["kind"] == "output_invalid"
     assert recovery["repairable_stages"] == ["native_pipeline"]

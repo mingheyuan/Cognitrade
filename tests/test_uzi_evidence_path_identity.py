@@ -7,9 +7,9 @@ from copy import deepcopy
 import pytest
 
 from domain_packs.finance_ashare.subagents.uzi_392_analysis import (
-    _leaf_paths,
-    _normalize_evidence_paths,
-    _path_number,
+    leaf_paths,
+    normalize_evidence_paths,
+    path_number,
 )
 
 
@@ -25,39 +25,39 @@ def frozen():
 def test_real_year_dictionary_key_keeps_its_exact_frozen_identity(frozen, prefix):
     suffix = "4_peers.data.global_peer_comparison.benchmarks.roe.2024.median"
     expected = "raw.dimensions." + suffix
-    paths = _normalize_evidence_paths([prefix + suffix], allowed_paths=set(_leaf_paths(frozen)))
+    paths = normalize_evidence_paths([prefix + suffix], allowed_paths=set(leaf_paths(frozen)))
     assert paths == [expected]
-    assert _path_number(frozen, paths[0]) == 18.5
+    assert path_number(frozen, paths[0]) == 18.5
 
 
 def test_year_container_expands_real_leaves_without_becoming_an_array(frozen):
     base = "raw.dimensions.4_peers.data.global_peer_comparison.benchmarks.roe.2024"
-    paths = _normalize_evidence_paths([base], allowed_paths=set(_leaf_paths(frozen)))
+    paths = normalize_evidence_paths([base], allowed_paths=set(leaf_paths(frozen)))
     assert paths == [base + ".median", base + ".n"]
 
 
 def test_real_array_dot_index_alias_still_works(frozen):
-    paths = _normalize_evidence_paths(["4_peers.data.history.0.roe"], allowed_paths=set(_leaf_paths(frozen)))
+    paths = normalize_evidence_paths(["4_peers.data.history.0.roe"], allowed_paths=set(leaf_paths(frozen)))
     assert paths == ["raw.dimensions.4_peers.data.history[0].roe"]
-    assert _path_number(frozen, paths[0]) == 15.0
+    assert path_number(frozen, paths[0]) == 15.0
 
 
 def test_every_advertised_leaf_can_be_copied_verbatim(frozen):
-    allowed = set(_leaf_paths(frozen))
+    allowed = set(leaf_paths(frozen))
     for path in allowed:
-        assert _normalize_evidence_paths([path], allowed_paths=allowed) == [path]
+        assert normalize_evidence_paths([path], allowed_paths=allowed) == [path]
 
 
 def test_unknown_year_child_is_not_guessed_or_replaced_with_a_sibling(frozen):
-    allowed = set(_leaf_paths(frozen))
+    allowed = set(leaf_paths(frozen))
     unknown = "raw.dimensions.4_peers.data.global_peer_comparison.benchmarks.roe.2024.median.fake"
-    paths = _normalize_evidence_paths([unknown], allowed_paths=allowed)
+    paths = normalize_evidence_paths([unknown], allowed_paths=allowed)
     assert not set(paths) & allowed
 
 
 def test_exact_numeric_dictionary_key_wins_over_index_heuristic():
     allowed = {"raw.dimensions.4_peers.data.keys.0", "raw.dimensions.4_peers.data.history[0]"}
-    assert _normalize_evidence_paths(["raw.dimensions.4_peers.data.keys.0"], allowed_paths=allowed) == [
+    assert normalize_evidence_paths(["raw.dimensions.4_peers.data.keys.0"], allowed_paths=allowed) == [
         "raw.dimensions.4_peers.data.keys.0",
     ]
 
@@ -65,7 +65,7 @@ def test_exact_numeric_dictionary_key_wins_over_index_heuristic():
 def test_mixed_year_keys_and_array_indices_use_frozen_structure():
     leaf = "raw.dimensions.4_peers.data.by_year.2024.history[0].roe"
     alias = "4_peers.data.by_year.2024.history.0.roe"
-    assert _normalize_evidence_paths([alias], allowed_paths={leaf}) == [leaf]
+    assert normalize_evidence_paths([alias], allowed_paths={leaf}) == [leaf]
 
 
 @pytest.mark.parametrize("prefix", ["raw.dimensions.", "dimensions.", ""])
@@ -73,18 +73,18 @@ def test_exact_frozen_field_takes_precedence_over_legacy_alias(prefix):
     field = "2_kline.data.indicators.macd"
     leaf = "raw.dimensions." + field
     allowed = {leaf, "raw.dimensions.2_kline.data.macd"}
-    assert _normalize_evidence_paths([prefix + field], allowed_paths=allowed) == [leaf]
+    assert normalize_evidence_paths([prefix + field], allowed_paths=allowed) == [leaf]
 
 
 def test_year_path_with_prose_only_resolves_the_real_frozen_leaf(frozen):
     leaf = "raw.dimensions.4_peers.data.global_peer_comparison.benchmarks.roe.2024.median"
-    assert _normalize_evidence_paths([leaf + "（行业中位数）"], allowed_paths=set(_leaf_paths(frozen))) == [leaf]
+    assert normalize_evidence_paths([leaf + "（行业中位数）"], allowed_paths=set(leaf_paths(frozen))) == [leaf]
 
 
 def test_split_year_and_array_paths_preserve_both_identities(frozen):
     year = "raw.dimensions.4_peers.data.global_peer_comparison.benchmarks.roe.2024.median"
     array = "raw.dimensions.4_peers.data.history[0].roe"
-    assert _normalize_evidence_paths([year + "，4_peers.data.history.0.roe"], allowed_paths=set(_leaf_paths(frozen))) == [year, array]
+    assert normalize_evidence_paths([year + "，4_peers.data.history.0.roe"], allowed_paths=set(leaf_paths(frozen))) == [year, array]
 
 
 def test_actual_analysis_stages_preserve_year_evidence_and_reuse_valid_cache(tmp_path, monkeypatch):
@@ -96,8 +96,8 @@ def test_actual_analysis_stages_preserve_year_evidence_and_reuse_valid_cache(tmp
         raise AssertionError("Frozen path regression must not perform network I/O")
 
     monkeypatch.setattr(socket.socket, "connect", denied)
-    host._initialize_native_imports()
-    prepared = host._prepare_native_computation(
+    host.initialize_native_imports()
+    prepared = host.prepare_native_computation(
         host.build_uzi_raw(make_lite_snapshots(), "600000"), profile="medium", school=None,
     )
     raw = prepared["raw_after_derivation"]

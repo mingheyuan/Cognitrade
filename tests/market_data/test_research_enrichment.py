@@ -228,7 +228,7 @@ def test_lost_fence_locally_cancels_read_only_worker_and_later_scope(source, mon
 def test_native_recompute_is_actual_prepare_entry_and_preserves_input(monkeypatch):
     from domain_packs.finance_ashare.subagents import uzi_392_analysis as native
     calls = []
-    monkeypatch.setattr(native, "_prepare_native_computation", lambda raw, **kwargs: calls.append((deepcopy(raw), kwargs)) or {"features": {"industry_growth": 25}, "raw_after_derivation": raw})
+    monkeypatch.setattr(native, "prepare_native_computation", lambda raw, **kwargs: calls.append((deepcopy(raw), kwargs)) or {"features": {"industry_growth": 25}, "raw_after_derivation": raw})
     raw = {"ticker": "600519.SH", "dimensions": {"7_industry": {"data": {"growth": "25%"}}}}
     original = deepcopy(raw)
     result = enrichment.recompute_native_facts(raw, profile="medium", deadline_at=monotonic() + 10)

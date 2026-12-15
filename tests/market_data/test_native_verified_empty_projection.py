@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from domain_packs.finance_ashare.subagents.uzi_392_analysis import (
-    _initialize_native_imports,
+    initialize_native_imports,
 )
 from research_system.market_data.native_projection import project_native_result
 from research_system.market_data.uzi_adapter import UziSnapshotAdapter
@@ -73,7 +73,7 @@ def test_every_dimension_keeps_source_types_and_error_envelope():
 
 
 def test_verified_empty_collection_gate_matches_original_native_empty_check(monkeypatch):
-    _initialize_native_imports()
+    initialize_native_imports()
     monkeypatch.setenv("UZI_DEPTH", "medium")
     monkeypatch.delenv("UZI_CLI_ONLY", raising=False)
     monkeypatch.delenv("CI", raising=False)

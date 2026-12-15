@@ -19,24 +19,24 @@ from domain_packs.finance_ashare.subagents.uzi_392_analysis import (
     AgentBuyZonePayload,
     AgentDimensionPayload,
     AgentNarrativeCorePayload,
-    _align_feature_identity,
-    _apply_scoring_exclusions,
-    _canonical_evidence_path,
-    _deep_methods_compatible_raw,
-    _historical_pit_snapshot_rows,
-    _initialize_native_imports,
-    _normalize_evidence_paths,
-    _normalize_payload_paths,
-    _panel_with_roleplay_overrides,
-    _profile_empty_dimension_issues,
-    _profile_native_panel,
-    _safe_error_detail,
-    _self_review_compatible_raw,
-    _snapshot_rows_for_symbol,
-    _uzi_native_environment,
-    _workflow_dimension_keys,
+    align_feature_identity,
+    apply_scoring_exclusions,
+    canonical_evidence_path,
+    deep_methods_compatible_raw,
     execute_native_analysis,
+    historical_pit_snapshot_rows,
+    initialize_native_imports,
+    normalize_evidence_paths,
+    normalize_payload_paths,
+    panel_with_roleplay_overrides,
+    profile_empty_dimension_issues,
+    profile_native_panel,
     run_native_self_review,
+    safe_error_detail,
+    self_review_compatible_raw,
+    snapshot_rows_for_symbol,
+    uzi_native_environment,
+    workflow_dimension_keys,
 )
 from domain_packs.finance_ashare.vendor.uzi_3_9_2.runtime import Uzi392FetcherRuntime
 from tests.test_uzi_392_native_methods import make_native_snapshots
@@ -264,7 +264,7 @@ class _ConcurrencyProvider(LiteAgentProvider):
 
 class Uzi392AnalysisGateTests(unittest.TestCase):
     def test_mechanical_reviews_match_native_for_every_profile_even_with_pit_markers(self) -> None:
-        _initialize_native_imports()
+        initialize_native_imports()
         raw = {"ticker": "600000", "market": "A", "dimensions": {
             "0_basic": {"data": {"industry": "半导体"}},
             "19_contests": {"data": {}, "_excluded_from_scoring": True},
@@ -272,13 +272,13 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
         }}
         agent = {"agent_reviewed": True, "dim_commentary": {}}
         panel = {"investors": [{"signal": "neutral", "score": 50}]}
-        compatible = _self_review_compatible_raw(raw)
+        compatible = self_review_compatible_raw(raw)
         ctx = {"ticker": "600000", "market": "A", "raw": compatible, "dims": compatible["dimensions"],
                "syn": {}, "panel": panel, "ag": agent}
         native = importlib.import_module("lib.self_review")
         for profile in ("lite", "medium", "deep"):
             with self.subTest(profile=profile):
-                with _uzi_native_environment(profile=profile, school=None):
+                with uzi_native_environment(profile=profile, school=None):
                     expected = [issue.to_dict() for check in native.CHECKS for issue in check(ctx)]
                 actual = run_native_self_review(symbol="600000", profile=profile, school=None, raw=raw,
                     dimensions={}, panel=panel, synthesis={}, agent_analysis=agent, agent_validation_issues=[],
@@ -287,7 +287,7 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
                 self.assertEqual(actual["issues"], expected)
 
     def test_root_market_identity_overrides_suffix_only_feature_inference(self) -> None:
-        aligned = _align_feature_identity(
+        aligned = align_feature_identity(
             {"ticker": "688041", "market": "US", "code": "688041"},
             {"ticker": "688041", "full": "688041.SH", "market": "A", "code": "688041"},
         )
@@ -327,8 +327,8 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
             "domain_packs.finance_ashare.subagents.uzi_392_analysis.panel_for_profile",
             return_value=profile_rows,
         ):
-            native = _profile_native_panel(panel, "deep")
-            overridden = _panel_with_roleplay_overrides(
+            native = profile_native_panel(panel, "deep")
+            overridden = panel_with_roleplay_overrides(
                 panel,
                 {
                     "grounded": {
@@ -348,7 +348,7 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
         self.assertIsNone(overridden["consensus_warning"])
 
     def test_historical_pit_does_not_bypass_native_full_agent_evidence_gate(self) -> None:
-        _initialize_native_imports()
+        initialize_native_imports()
         execution = {
             "required": True,
             "status": "evidence_preflight_failed",
@@ -387,7 +387,7 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
         self.assertEqual(current_issue["severity"], "critical")
         self.assertEqual(historical_issue, current_issue)
         self.assertTrue(
-            _historical_pit_snapshot_rows([
+            historical_pit_snapshot_rows([
                 {"query_manifest": {"pit_mode": "historical_reconstruction"}}
             ])
         )
@@ -412,7 +412,7 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
                 ))
 
     def test_terminal_historical_gap_preserves_exact_native_score_and_weight(self) -> None:
-        _initialize_native_imports()
+        initialize_native_imports()
         raw = {
             "ticker": "600000",
             "dimensions": {
@@ -436,7 +436,7 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
         }
         score_fns = importlib.import_module("lib.pipeline.score_fns")
 
-        scored = _apply_scoring_exclusions(score_fns.score_dimensions(raw), raw)
+        scored = apply_scoring_exclusions(score_fns.score_dimensions(raw), raw)
 
         self.assertEqual(scored, score_fns.score_dimensions(raw))
         self.assertGreater(scored["dimensions"]["12_capital_flow"]["weight"], 0)
@@ -496,7 +496,7 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
         self.assertEqual(provider.max_active, 2)
 
     def test_full_agent_workflow_expands_lite_to_all_dimensions_and_hard_gates(self) -> None:
-        self.assertEqual(len(_workflow_dimension_keys("lite", full_agent_workflow=True)), 20)
+        self.assertEqual(len(workflow_dimension_keys("lite", full_agent_workflow=True)), 20)
 
         result = execute_native_analysis(
             make_lite_snapshots(),
@@ -517,7 +517,7 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
     def test_nullable_moat_scores_are_normalized_only_for_deep_methods(self) -> None:
         raw = {"dimensions": {"14_moat": {"data": {"scores": None}}}}
 
-        compatible = _deep_methods_compatible_raw(raw)
+        compatible = deep_methods_compatible_raw(raw)
 
         self.assertIsNone(raw["dimensions"]["14_moat"]["data"]["scores"])
         self.assertEqual(
@@ -526,7 +526,7 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
         )
 
     def test_profile_empty_check_includes_native_number_six_bonus_dimension(self) -> None:
-        issues = _profile_empty_dimension_issues(
+        issues = profile_empty_dimension_issues(
             {
                 "dimensions": {
                     "6_research": {"data": {"reports": ["ok"]}},
@@ -541,7 +541,7 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
         self.assertEqual(issues[0]["severity"], "warning")
 
     def test_profile_empty_check_does_not_treat_historical_marker_as_native_error(self) -> None:
-        issues = _profile_empty_dimension_issues(
+        issues = profile_empty_dimension_issues(
             {
                 "dimensions": {
                     "19_contests": {
@@ -608,7 +608,7 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
             },
         ]
 
-        selected = _snapshot_rows_for_symbol(rows, "600519.SH")
+        selected = snapshot_rows_for_symbol(rows, "600519.SH")
 
         self.assertEqual(
             [row.get("symbol") for row in selected],
@@ -740,7 +740,7 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
             }
         }
 
-        compatible = _self_review_compatible_raw(raw)
+        compatible = self_review_compatible_raw(raw)
 
         self.assertIsNone(raw["dimensions"]["0_basic"]["data"]["industry"])
         self.assertEqual(compatible["dimensions"]["0_basic"]["data"]["industry"], "")
@@ -1288,7 +1288,7 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
         self.assertEqual(result["results"][0]["raw"]["ticker"], "600000.SH")
 
     def test_agent_error_detail_is_preserved_without_credentials(self) -> None:
-        detail = _safe_error_detail(
+        detail = safe_error_detail(
             RuntimeError("llm_request_timeout: 25s token=super-secret")
         )
 
@@ -1298,35 +1298,35 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
 
     def test_model_dot_index_paths_are_canonicalized_before_grounding(self) -> None:
         self.assertEqual(
-            _canonical_evidence_path(
+            canonical_evidence_path(
                 "raw.dimensions.1_financials.data.revenue_history.5"
             ),
             "raw.dimensions.1_financials.data.revenue_history[5]",
         )
         self.assertEqual(
-            _canonical_evidence_path("recovery_tasks.0.suggested_actions.2"),
+            canonical_evidence_path("recovery_tasks.0.suggested_actions.2"),
             "recovery_tasks[0].suggested_actions[2]",
         )
         self.assertEqual(
-            _canonical_evidence_path("0_basic.data.price"),
+            canonical_evidence_path("0_basic.data.price"),
             "raw.dimensions.0_basic.data.price",
         )
         self.assertEqual(
-            _canonical_evidence_path("dimensions.10_valuation.data.pe"),
+            canonical_evidence_path("dimensions.10_valuation.data.pe"),
             "raw.dimensions.10_valuation.data.pe",
         )
         self.assertEqual(
-            _canonical_evidence_path(
+            canonical_evidence_path(
                 "raw.dimensions.10_valuation_models.data.dcf.intrinsic_per_share"
             ),
             "raw.dimensions.20_valuation_models.data.dcf.intrinsic_per_share",
         )
         self.assertEqual(
-            _canonical_evidence_path("20_valuation_models.data.dcf.safety_margin_pct"),
+            canonical_evidence_path("20_valuation_models.data.dcf.safety_margin_pct"),
             "raw.dimensions.20_valuation_models.data.dcf.safety_margin_pct",
         )
         self.assertEqual(
-            _canonical_evidence_path("2_kline.data.indicators.ma_align"),
+            canonical_evidence_path("2_kline.data.indicators.ma_align"),
             "raw.dimensions.2_kline.data.ma_align",
         )
 
@@ -1338,7 +1338,7 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
             "raw.dimensions.0_basic.data.history"
         ]
 
-        _normalize_payload_paths(
+        normalize_payload_paths(
             payload,
             allowed_paths={
                 "raw.dimensions.0_basic.data.history[0].date",
@@ -1361,7 +1361,7 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
             "raw.dimensions.0_basic.data.market_overview.valuation.pe",
         }
 
-        normalized = _normalize_evidence_paths(
+        normalized = normalize_evidence_paths(
             [
                 "raw.dimensions.0_basic.data.market_overview.latest_bar、"
                 "raw.dimensions.0_basic.data.market_overview.valuation"
@@ -1377,7 +1377,7 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
             for index in range(12)
         }
 
-        normalized = _normalize_evidence_paths(
+        normalized = normalize_evidence_paths(
             ["panel.school_scores"],
             allowed_paths=allowed,
             max_items=10,
@@ -1393,7 +1393,7 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
             "panel.signal_distribution.bearish characteristic path unavailable; corrected below"
         ]
 
-        _normalize_payload_paths(
+        normalize_payload_paths(
             payload,
             allowed_paths={
                 "panel.signal_distribution.bearish",
@@ -1407,7 +1407,7 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
         )
 
     def test_non_path_suffix_after_exact_leaf_path_is_removed(self) -> None:
-        normalized = _normalize_evidence_paths(
+        normalized = normalize_evidence_paths(
             ["panel.school_scores.C.verdictลง"],
             allowed_paths={"panel.school_scores.C.verdict"},
         )
@@ -1422,7 +1422,7 @@ class Uzi392AnalysisGateTests(unittest.TestCase):
             "panel.signal_distribution.bearish.unavailable"
         ]
 
-        _normalize_payload_paths(
+        normalize_payload_paths(
             payload,
             allowed_paths={"panel.signal_distribution.bearish"},
         )

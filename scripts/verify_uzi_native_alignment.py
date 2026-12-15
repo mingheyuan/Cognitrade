@@ -213,22 +213,22 @@ def _legacy_replay(host, raw, agent_analysis, panel_input, profile, school):
     score = importlib.import_module("lib.pipeline.score_fns")
     methods = importlib.import_module("compute_deep_methods")
     sf = importlib.import_module("lib.stock_features")
-    features = host._align_feature_identity(sf.extract_features(raw, raw.get("dimensions", {})), raw)
+    features = host.align_feature_identity(sf.extract_features(raw, raw.get("dimensions", {})), raw)
     dim20 = methods.compute_dim_20(features, raw)
     raw["dimensions"]["20_valuation_models"] = dim20
     dim21 = methods.compute_dim_21(features, raw, dim20.get("data"))
     raw["dimensions"]["21_research_workflow"] = dim21
-    dim22 = methods.compute_dim_22(features, host._deep_methods_compatible_raw(raw), dim20.get("data"), dim21.get("data"))
+    dim22 = methods.compute_dim_22(features, host.deep_methods_compatible_raw(raw), dim20.get("data"), dim21.get("data"))
     dim22["data"]["portfolio_rebalance"] = {"quality_status": "data_gap", "data_gap": ["explicit_portfolio_positions_required"], "result": None}
     raw["dimensions"]["22_deep_methods"] = dim22
-    dimensions = host._apply_scoring_exclusions(score.score_dimensions(raw), raw)
-    with host._uzi_native_environment(profile=profile, school=school):
+    dimensions = host.apply_scoring_exclusions(score.score_dimensions(raw), raw)
+    with host.uzi_native_environment(profile=profile, school=school):
         computed = score.generate_panel(dimensions, raw)
-        panel = host._profile_native_panel(_stage2_panel(panel_input, computed), profile)
+        panel = host.profile_native_panel(_stage2_panel(panel_input, computed), profile)
         before_panel = deepcopy(panel)
         synthesis = score.generate_synthesis(raw, dimensions, panel, agent_analysis=agent_analysis)
     overrides = (agent_analysis or {}).get("per_investor_override") or {}
-    panel = host._panel_with_roleplay_overrides(panel, overrides, profile=profile) if overrides else host._profile_native_panel(panel, profile)
+    panel = host.panel_with_roleplay_overrides(panel, overrides, profile=profile) if overrides else host.profile_native_panel(panel, profile)
     review = host.run_native_self_review(symbol=str(raw.get("full") or raw.get("ticker")), profile=profile,
         school=school, raw=raw, dimensions=dimensions, panel=panel, synthesis=synthesis,
         agent_analysis=agent_analysis, agent_validation_issues=host._validate_agent_analysis(agent_analysis) if agent_analysis else [],
@@ -332,7 +332,7 @@ def worker(args) -> int:
                     module_spec.loader.exec_module(host)
                 else:
                     host = importlib.import_module(HOST_MODULE)
-                host._initialize_native_imports()
+                host.initialize_native_imports()
             profile = importlib.import_module("lib.analysis_profile")
             profile.apply_profile_to_env(profile.get_profile(spec["profile"]))
             os.environ.pop("UZI_SKIP_REVIEW", None)

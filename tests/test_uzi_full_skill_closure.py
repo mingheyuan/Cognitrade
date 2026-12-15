@@ -52,8 +52,8 @@ class DebateProvider(CaptureProvider):
 
 @pytest.mark.parametrize("profile", ["lite", "medium", "deep"])
 def test_full_skill_accepts_and_requires_agent_debate_in_every_profile(tmp_path, profile):
-    host._initialize_native_imports()
-    prepared = host._prepare_native_computation(host.build_uzi_raw(make_lite_snapshots(), "600000"),
+    host.initialize_native_imports()
+    prepared = host.prepare_native_computation(host.build_uzi_raw(make_lite_snapshots(), "600000"),
                                                 profile=profile, school=None)
     provider = DebateProvider(tmp_path)
     result = host._generate_agent_analysis(
@@ -241,8 +241,8 @@ def test_expired_parent_deadline_cannot_start_warning_request(tmp_path):
 
 
 def test_missing_debate_fails_only_narrative_and_does_not_cache_it(tmp_path):
-    host._initialize_native_imports()
-    prepared = host._prepare_native_computation(host.build_uzi_raw(make_lite_snapshots(), "600000"),
+    host.initialize_native_imports()
+    prepared = host.prepare_native_computation(host.build_uzi_raw(make_lite_snapshots(), "600000"),
                                                 profile="medium", school=None)
     class MissingDebateProvider(CaptureProvider):
         def parse(self, **kwargs):

@@ -5,7 +5,7 @@ from copy import deepcopy
 from unittest.mock import patch
 
 from domain_packs.finance_ashare.subagents.uzi_392_analysis import (
-    _initialize_native_imports,
+    initialize_native_imports,
     run_native_self_review,
 )
 
@@ -24,7 +24,7 @@ def make_native_review(**updates):
 
 
 def test_native_failure_and_skill_failure_have_separate_counts():
-    _initialize_native_imports()
+    initialize_native_imports()
     native = importlib.import_module("lib.self_review")
 
     def check_data(ctx):
@@ -51,7 +51,7 @@ def test_native_failure_and_skill_failure_have_separate_counts():
 
 
 def test_native_checks_see_unmodified_nullable_and_valuation_fields():
-    _initialize_native_imports()
+    initialize_native_imports()
     native = importlib.import_module("lib.self_review")
     raw = {"ticker": "688041.SH", "market": "A", "dimensions": {
         "0_basic": {"data": {"industry": None}},
@@ -78,7 +78,7 @@ def test_native_checks_see_unmodified_nullable_and_valuation_fields():
 
 
 def test_model_failure_is_not_reported_as_native_check_failure():
-    _initialize_native_imports()
+    initialize_native_imports()
     native = importlib.import_module("lib.self_review")
     with patch.object(native, "CHECKS", []):
         result = make_native_review(agent_validation_issues=[{
@@ -135,10 +135,10 @@ def test_legacy_review_is_not_invented_as_native_pass():
 
 def test_pipeline_failure_does_not_claim_native_review_ran():
     from domain_packs.finance_ashare.subagents.uzi_392_analysis import (
-        _failed_symbol_analysis,
+        failed_symbol_analysis,
     )
 
-    result = _failed_symbol_analysis("688041.SH", profile="medium",
+    result = failed_symbol_analysis("688041.SH", profile="medium",
                                      exc=TimeoutError("queue expired"), recovery_history=[])
     review = result["self_review"]
     assert review["critical_count"] == 1

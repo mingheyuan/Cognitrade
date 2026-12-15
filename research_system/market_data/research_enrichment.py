@@ -906,9 +906,9 @@ def recompute_native_facts(raw, *, profile, deadline_at, cancellation=None, nati
         return {"status": reason}
     if native_recompute is None:
         from domain_packs.finance_ashare.subagents.uzi_392_analysis import (
-            _prepare_native_computation,
+            prepare_native_computation,
         )
-        native_recompute = _prepare_native_computation
+        native_recompute = prepare_native_computation
     before = canonical_hash(raw)
     result = native_recompute(deepcopy(raw), profile=profile, school=None)
     status = _stop_reason(deadline_at, cancellation) or "completed"

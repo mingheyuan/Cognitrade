@@ -140,7 +140,7 @@ def _resolve_analysis_reasoning_effort(provider: Any, profile: str) -> str:
 
 
 @contextmanager
-def _uzi_native_environment(*, profile: str, school: str | None):
+def uzi_native_environment(*, profile: str, school: str | None):
     """Expose request-local settings to the pinned functions that read env.
 
     UZI's native Python functions intentionally read ``UZI_DEPTH``,
@@ -152,7 +152,7 @@ def _uzi_native_environment(*, profile: str, school: str | None):
     selected_school = str(school or "").strip().upper()
     if selected_school and selected_school not in _UZI_SCHOOLS:
         raise ValueError("school must be one of A, B, C, D, E, F, G, H or I")
-    _initialize_native_imports()
+    initialize_native_imports()
     native_profile = importlib.import_module("lib.analysis_profile").get_profile(profile)
     updates = {
         "UZI_DEPTH": profile,
@@ -186,13 +186,13 @@ def _profile_dimension_keys(profile: str) -> tuple[str, ...]:
     boundary must never infer this value from process-wide ``UZI_DEPTH``.
     """
 
-    _initialize_native_imports()
+    initialize_native_imports()
     native_profile = importlib.import_module("lib.analysis_profile").get_profile(profile)
     enabled = set(native_profile.fetchers_enabled)
     return tuple(key for key in _DIMENSION_KEYS if key in enabled)
 
 
-def _workflow_dimension_keys(
+def workflow_dimension_keys(
     profile: str,
     *,
     full_agent_workflow: bool,
@@ -219,7 +219,7 @@ def _scoring_excluded_dimensions(raw: dict[str, Any]) -> set[str]:
     }
 
 
-def _apply_scoring_exclusions(
+def apply_scoring_exclusions(
     scored: dict[str, Any],
     raw: dict[str, Any],
 ) -> dict[str, Any]:
@@ -227,7 +227,7 @@ def _apply_scoring_exclusions(
     return scored
 
 
-def _deep_methods_compatible_raw(raw: dict[str, Any]) -> dict[str, Any]:
+def deep_methods_compatible_raw(raw: dict[str, Any]) -> dict[str, Any]:
     """Recover a nullable optional mapping for UZI's deep-method reader.
 
     UZI 3.9.4 sanitizes nullable feature values at each modeling
@@ -420,7 +420,7 @@ class AgentBuyZonePayload(BaseModel):
     zone: AgentBuyZone
 
 
-def _profile_native_panel(
+def profile_native_panel(
     panel: dict[str, Any],
     profile: str,
     *,
@@ -634,7 +634,7 @@ def _profile_native_panel(
     return recomputed
 
 
-def _panel_with_roleplay_overrides(
+def panel_with_roleplay_overrides(
     panel: dict[str, Any],
     overrides: dict[str, Any],
     *,
@@ -665,14 +665,14 @@ def _panel_with_roleplay_overrides(
         if not row.get("comment") and row.get("headline"):
             row["comment"] = row["headline"]
         applied_ids.add(str(investor_id))
-    return _profile_native_panel(
+    return profile_native_panel(
         result,
         profile,
         grounded_override_ids=applied_ids,
     )
 
 
-def _align_feature_identity(
+def align_feature_identity(
     features: dict[str, Any],
     raw: dict[str, Any],
 ) -> dict[str, Any]:
@@ -752,21 +752,21 @@ def _validate_native_panel_overrides(
     investors = deepcopy(panel.get("investors") or [])
     if not investors or not overrides:
         return
-    with _uzi_native_environment(profile=profile, school=school):
+    with uzi_native_environment(profile=profile, school=school):
         importlib.import_module("lib.panel_evidence").merge_investor_overrides(
             investors,
             overrides,
         )
 
 
-def _prepare_native_computation(
+def prepare_native_computation(
     raw: dict[str, Any], *, profile: str, school: str | None,
 ) -> dict[str, Any]:
     """The production and replay entry for Tasks 1.5–3; no cache or LLM I/O."""
     working = deepcopy(raw)
     working.setdefault("dimensions", {})
     architecture_deltas = []
-    with _uzi_native_environment(profile=profile, school=school):
+    with uzi_native_environment(profile=profile, school=school):
         native_features = importlib.import_module("lib.stock_features")
         modeling_features = native_features.sanitize_features(
             native_features.extract_features(working, working["dimensions"])
@@ -776,7 +776,7 @@ def _prepare_native_computation(
         working["dimensions"]["20_valuation_models"] = dim20
         dim21 = methods.compute_dim_21(modeling_features, working, dim20["data"])
         working["dimensions"]["21_research_workflow"] = dim21
-        compatible = _deep_methods_compatible_raw(working)
+        compatible = deep_methods_compatible_raw(working)
         if compatible != working:
             architecture_deltas.append({
                 "code": "nullable_moat_scores_computation_copy",
@@ -822,7 +822,7 @@ def _synthesize_native(
     )
 
     result_panel = deepcopy(panel)
-    with _uzi_native_environment(profile=profile, school=school):
+    with uzi_native_environment(profile=profile, school=school):
         scope = (
             replay_quant_auxiliary_recording(
                 auxiliary_input.get("recording") or {}, raw=raw,
@@ -849,7 +849,7 @@ def replay_native_alignment(
     by the native Agent. Neither caller inputs nor frozen artifacts are changed.
     Model/workflow/PIT completion is not asserted by this deterministic replay.
     """
-    prepared = _prepare_native_computation(raw, profile=profile, school=school)
+    prepared = prepare_native_computation(raw, profile=profile, school=school)
     initial_panel = deepcopy(panel if panel is not None else prepared["panel"])
     final_panel, synthesis = _synthesize_native(
         prepared["raw_after_derivation"], prepared["dimensions"], initial_panel,
@@ -889,7 +889,7 @@ def execute_native_analysis(
     selected_school = str(school or "").strip().upper() or None
     if selected_school is not None and selected_school not in _UZI_SCHOOLS:
         raise ValueError("school must be one of A, B, C, D, E, F, G, H or I")
-    _initialize_native_imports()
+    initialize_native_imports()
     llm_provider = with_uzi_request_control(
         llm_provider, cancellation=cancellation, deadline_at=deadline_at,
         progress_callback=progress_callback,
@@ -979,7 +979,7 @@ def execute_native_analysis(
             stage_total=len(unique_symbols),
         )
         if root_collection_failed(symbol):
-            return _failed_symbol_analysis(
+            return failed_symbol_analysis(
                 symbol,
                 profile=selected_profile,
                 failure_type="RootCollectionError",
@@ -1005,7 +1005,7 @@ def execute_native_analysis(
             failure = exc
         if cancellation is not None and cancellation.is_set():
             raise failure
-        return _failed_symbol_analysis(
+        return failed_symbol_analysis(
             symbol,
             profile=selected_profile,
             exc=failure,
@@ -1018,7 +1018,7 @@ def execute_native_analysis(
             for symbol_index, symbol in enumerate(unique_symbols, start=1)
         ]
     else:
-        _initialize_native_imports()
+        initialize_native_imports()
         ordered_results: list[dict[str, Any] | None] = [None] * len(unique_symbols)
         with ThreadPoolExecutor(
             max_workers=stock_workers,
@@ -1086,7 +1086,7 @@ def execute_native_analysis(
     return content
 
 
-def _failed_symbol_analysis(
+def failed_symbol_analysis(
     symbol: str,
     *,
     profile: str,
@@ -1155,7 +1155,7 @@ def _failed_symbol_analysis(
         "report_allowed": False,
         "quality_status": "data_gap",
         "computation_error": (
-            f"{error_type}: {_safe_error_detail(exc) or 'analysis_unavailable'}"
+            f"{error_type}: {safe_error_detail(exc) or 'analysis_unavailable'}"
             if exc is not None
             else f"{error_type}: analysis_unavailable"
         ),
@@ -1198,13 +1198,13 @@ def _auxiliary_gap_result(
     }
 
 
-def _snapshot_rows_for_symbol(
+def snapshot_rows_for_symbol(
     snapshot_rows: list[dict[str, Any]],
     symbol: str,
 ) -> list[dict[str, Any]]:
     """Keep current-symbol and explicitly unscoped evidence only."""
 
-    _initialize_native_imports()
+    initialize_native_imports()
     market_router = importlib.import_module("lib.market_router")
 
     def canonical(value: object) -> str:
@@ -1242,12 +1242,12 @@ def _execute_symbol(
     full_agent_workflow: bool = False,
     auxiliary_input: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    _initialize_native_imports()
-    symbol_snapshot_rows = _snapshot_rows_for_symbol(snapshot_rows, symbol)
-    historical_pit = _historical_pit_snapshot_rows(symbol_snapshot_rows)
+    initialize_native_imports()
+    symbol_snapshot_rows = snapshot_rows_for_symbol(snapshot_rows, symbol)
+    historical_pit = historical_pit_snapshot_rows(symbol_snapshot_rows)
     raw = build_uzi_raw(symbol_snapshot_rows, symbol)
     data_integrity = importlib.import_module("lib.data_integrity")
-    enabled_dimension_keys = set(_workflow_dimension_keys(
+    enabled_dimension_keys = set(workflow_dimension_keys(
         profile,
         full_agent_workflow=full_agent_workflow,
     ))
@@ -1262,7 +1262,7 @@ def _execute_symbol(
     computation_error: str | None = None
     computation_diagnostics: dict[str, Any] = {}
     try:
-        prepared = _prepare_native_computation(raw, profile=profile, school=school)
+        prepared = prepare_native_computation(raw, profile=profile, school=school)
         raw = prepared["raw_after_derivation"]
         features = prepared["features"]
         dimensions = prepared["dimensions"]
@@ -1339,7 +1339,7 @@ def _execute_symbol(
         workflow_progress = WorkflowStageProgress(progress_callback, totals={
             "qualitative": 3 if qualitative_required else 0,
             "roleplay": native_roleplay_group_count(rule_panel, school=school) if roleplay_required else 0,
-            "analysis": math.ceil(len(_workflow_dimension_keys(profile, full_agent_workflow=full_agent_workflow)) / 5) + 5,
+            "analysis": math.ceil(len(workflow_dimension_keys(profile, full_agent_workflow=full_agent_workflow)) / 5) + 5,
         })
         research_progress = workflow_progress.phase("qualitative")
         role_progress = workflow_progress.phase("roleplay")
@@ -1548,7 +1548,7 @@ def _execute_symbol(
             except Exception as exc:  # noqa: BLE001 - Each analysis stage owns its recovery budget and diagnostics.
                 record_runtime_failure("uzi.agent_stage", exc)
                 check_uzi_request_control(cancellation, deadline_at)
-                failure_kind = _agent_failure_kind(exc)
+                failure_kind = agent_failure_kind(exc)
                 current_failures = (
                     exc.failures if isinstance(exc, UziStageFailures)
                     else [model_failure_record(exc, stage="agent_analysis")]
@@ -1567,14 +1567,14 @@ def _execute_symbol(
                     profile,
                     analysis_cycle,
                     exc.__class__.__name__,
-                    _safe_error_detail(exc),
+                    safe_error_detail(exc),
                 )
                 agent_issues = [{
                     "severity": "error",
                     "field": "agent_analysis",
                     "message": (
                         f"Agent 分析生成失败：{exc.__class__.__name__}: "
-                        f"{_safe_error_detail(exc)}"
+                        f"{safe_error_detail(exc)}"
                     ),
                     "suggestion": "按自审问题修正结构化 Agent 分析后重算",
                     "failure_kind": failure_kind,
@@ -1708,7 +1708,7 @@ def _execute_symbol(
             recovery_history[-1]["exhausted_reason"] = "unchanged_recovery_state_after_recompute"
             break
         seen_recovery_states.add(progress_state["state_hash"])
-        if not _agent_repairable(critical_rows, llm_provider):
+        if not agent_repairable(critical_rows, llm_provider):
             recovery_history[-1]["exhausted_reason"] = "no_remaining_agent_recovery_action"
             break
         if any(str(row.get("dim") or "") == "qualitative_deep_dive" for row in critical_rows):
@@ -1869,7 +1869,7 @@ def _generate_agent_analysis(
 ) -> dict[str, Any] | None:
     if llm_provider is None or not bool(getattr(llm_provider, "available", True)):
         return None
-    expected_dimensions = _workflow_dimension_keys(
+    expected_dimensions = workflow_dimension_keys(
         profile,
         full_agent_workflow=full_agent_workflow,
     )
@@ -1895,19 +1895,19 @@ def _generate_agent_analysis(
         row.pop("fail_rule_ids", None)
         panel_methodology.append(method)
     frozen = {
-        "raw": _compact_raw_for_agent(without_native_demo_holdings(raw), truncations=view_truncations),
-        "dimension_scores": _compact(dimensions, path="dimension_scores", truncations=view_truncations),
+        "raw": compact_raw_for_agent(without_native_demo_holdings(raw), truncations=view_truncations),
+        "dimension_scores": compact_analysis_value(dimensions, path="dimension_scores", truncations=view_truncations),
         "panel": panel_view,
-        "recovery_tasks": _compact(recovery_tasks, path="recovery_tasks", truncations=view_truncations),
+        "recovery_tasks": compact_analysis_value(recovery_tasks, path="recovery_tasks", truncations=view_truncations),
     }
     research_prompt = _qualitative_research_prompt(
         _qualitative_research_context(qualitative_research)
     )
-    allowed_paths = set(_leaf_paths(frozen))
+    allowed_paths = set(leaf_paths(frozen))
     numeric_paths = {
         path
         for path in allowed_paths
-        if _path_number(frozen, path) is not None
+        if path_number(frozen, path) is not None
     }
     base_system_prompt = prompts.TEMPLATES["analysis"].format(
         profile=profile,
@@ -1938,13 +1938,13 @@ def _generate_agent_analysis(
     ) -> AgentDimensionPayload:
         dimension_batch = expected_dimensions[offset : offset + dimension_batch_size]
         stage_name = f"dimensions_{offset + 1}_{offset + len(dimension_batch)}"
-        stage_feedback = _review_feedback_for_agent_stage(
+        stage_feedback = review_feedback_for_agent_stage(
             review_feedback,
             stage="dimensions",
             dimension_keys=dimension_batch,
             stage_id=stage_name,
         )
-        _raise_exhausted_stage(stage_feedback, stage_name)
+        raise_exhausted_stage(stage_feedback, stage_name)
         stage_feedback_json = _compact_json(stage_feedback)
         included_raw_dimensions = list(dimension_batch)
         if "0_basic" not in included_raw_dimensions:
@@ -1971,7 +1971,7 @@ def _generate_agent_analysis(
             for key in dict.fromkeys(included_raw_dimensions)
             if key in raw_dimensions
         }
-        dimension_allowed_paths = set(_leaf_paths(dimension_evidence))
+        dimension_allowed_paths = set(leaf_paths(dimension_evidence))
         if not dimension_allowed_paths.issubset(allowed_paths):
             raise ValueError("dimension evidence projection changed frozen path identities")
         dimension_system_prompt = prompts.TEMPLATES["dimensions_system"].format(
@@ -2052,7 +2052,7 @@ def _generate_agent_analysis(
                 )
             unknown_rows: dict[str, list[str]] = {}
             for row in dimensions_payload.dimensions:
-                row.commentary.evidence_paths = _normalize_evidence_paths(
+                row.commentary.evidence_paths = normalize_evidence_paths(
                     row.commentary.evidence_paths,
                     allowed_paths=dimension_allowed_paths,
                     max_items=8,
@@ -2146,7 +2146,7 @@ def _generate_agent_analysis(
         for path in row.commentary.evidence_paths
     })
     cited_real_values = {
-        path: _path_value(frozen, path)
+        path: path_value(frozen, path)
         for path in cited_dimension_paths
     }
     narrative_evidence = {
@@ -2160,10 +2160,10 @@ def _generate_agent_analysis(
         "raw": _narrative_model_evidence(frozen["raw"]),
     }
     narrative_allowed_paths = set(cited_dimension_paths)
-    narrative_allowed_paths.update(_leaf_paths({"dimension_scores": frozen["dimension_scores"]}))
-    narrative_allowed_paths.update(_leaf_paths({"panel": frozen["panel"]}))
-    narrative_allowed_paths.update(_leaf_paths({"recovery_tasks": frozen["recovery_tasks"]}))
-    narrative_allowed_paths.update(_leaf_paths({"raw": narrative_evidence["raw"]}))
+    narrative_allowed_paths.update(leaf_paths({"dimension_scores": frozen["dimension_scores"]}))
+    narrative_allowed_paths.update(leaf_paths({"panel": frozen["panel"]}))
+    narrative_allowed_paths.update(leaf_paths({"recovery_tasks": frozen["recovery_tasks"]}))
+    narrative_allowed_paths.update(leaf_paths({"raw": narrative_evidence["raw"]}))
     if not narrative_allowed_paths.issubset(allowed_paths):
         raise ValueError("narrative evidence projection changed frozen path identities")
     full_debate_contract = f"{debate_instruction}\n" if full_agent_workflow else ""
@@ -2193,17 +2193,17 @@ def _generate_agent_analysis(
     narrative_core_prompt = prompts.TEMPLATES["narrative_user"].format(
         debate=debate_instruction,
         feedback=_compact_json(
-            _review_feedback_for_agent_stage(review_feedback, stage="narrative")
+            review_feedback_for_agent_stage(review_feedback, stage="narrative")
         ),
     )
-    _raise_exhausted_stage(review_feedback, "narrative_core")
+    raise_exhausted_stage(review_feedback, "narrative_core")
     stage_index += 1
     narrative_cache_path = _agent_stage_cache_path(
         llm_provider,
         profile=profile,
         stage="narrative_core",
         system_prompt=narrative_system_prompt,
-    ) if not _review_feedback_for_agent_stage(review_feedback, stage="narrative") else None
+    ) if not review_feedback_for_agent_stage(review_feedback, stage="narrative") else None
     narrative_retry_feedback = ""
     seen_narrative_failure_signatures: set[tuple[str, ...]] = set()
     while True:
@@ -2313,7 +2313,7 @@ def _generate_agent_analysis(
         dimension_keys: tuple[str, ...],
         zone_stage_index: int,
     ) -> AgentBuyZone:
-        stage_feedback = _review_feedback_for_agent_stage(
+        stage_feedback = review_feedback_for_agent_stage(
             review_feedback,
             stage="buy_zone",
             zone_name=zone_name,
@@ -2338,7 +2338,7 @@ def _generate_agent_analysis(
             )
         }
         numeric_values_by_path = {
-            path: _path_number(frozen, path)
+            path: path_number(frozen, path)
             for path in sorted(zone_numeric_paths)
         }
         numeric_system_prompt = prompts.TEMPLATES["buy_zone_system"].format(
@@ -2355,7 +2355,7 @@ def _generate_agent_analysis(
             feedback=_compact_json(stage_feedback),
         )
         zone_stage = f"buy_zone_{zone_name}"
-        _raise_exhausted_stage(review_feedback, zone_stage)
+        raise_exhausted_stage(review_feedback, zone_stage)
         zone_cache_path = _agent_stage_cache_path(
             llm_provider,
             profile=profile,
@@ -2401,7 +2401,7 @@ def _generate_agent_analysis(
                 if isinstance(buy_zone_result, AgentBuyZonePayload)
                 else AgentBuyZonePayload.model_validate(buy_zone_result)
             )
-            buy_zone_payload.zone.basis_fields = _normalize_evidence_paths(
+            buy_zone_payload.zone.basis_fields = normalize_evidence_paths(
                 buy_zone_payload.zone.basis_fields,
                 allowed_paths=zone_numeric_paths,
                 max_items=6,
@@ -2513,7 +2513,7 @@ def _generate_agent_analysis(
         expected_dimensions=expected_dimensions,
         debate_required=bool(debate_required),
     )
-    _normalize_payload_paths(payload, allowed_paths=allowed_paths)
+    normalize_payload_paths(payload, allowed_paths=allowed_paths)
     _validate_grounding(payload, allowed_paths=allowed_paths, numeric_paths=numeric_paths)
     return _to_upstream_agent_analysis(payload)
 
@@ -2598,7 +2598,7 @@ def _acknowledge_native_warnings(
     raise AssertionError("bounded warning review must return or raise")
 
 
-def _review_feedback_for_agent_stage(
+def review_feedback_for_agent_stage(
     rows: list[dict[str, Any]],
     *,
     stage: str,
@@ -2688,7 +2688,7 @@ def _missing_aggregate_consequence(row: dict[str, Any]) -> bool:
     )
 
 
-def _raise_exhausted_stage(rows: list[dict[str, Any]], stage: str) -> None:
+def raise_exhausted_stage(rows: list[dict[str, Any]], stage: str) -> None:
     failures = [failure for row in rows for failure in row.get("failure_records") or []
                 if failure.get("stage") == stage and failure.get("kind") in EXHAUSTED_MODEL_FAILURES]
     if failures:
@@ -2736,7 +2736,7 @@ def _load_agent_stage_cache(
             "Ignoring invalid UZI agent stage cache: path=%s error=%s:%s",
             path,
             exc.__class__.__name__,
-            _safe_error_detail(exc),
+            safe_error_detail(exc),
         )
         try:
             path.unlink(missing_ok=True)
@@ -2765,7 +2765,7 @@ def _write_agent_stage_cache(path: Path | None, payload: BaseModel) -> None:
             "Unable to persist UZI agent stage cache: path=%s error=%s:%s",
             path,
             exc.__class__.__name__,
-            _safe_error_detail(exc),
+            safe_error_detail(exc),
         )
 
 
@@ -2844,7 +2844,7 @@ def _parse_agent_stage(
             stage,
             monotonic() - started_at,
             exc.__class__.__name__,
-            _safe_error_detail(exc),
+            safe_error_detail(exc),
         )
         _notify_progress(
             progress_callback,
@@ -2919,31 +2919,31 @@ def _normalize_narrative_core_paths(
     *,
     allowed_paths: set[str],
 ) -> None:
-    payload.panel_evidence_paths = _normalize_evidence_paths(
+    payload.panel_evidence_paths = normalize_evidence_paths(
         payload.panel_evidence_paths,
         allowed_paths=allowed_paths,
         max_items=10,
     )
-    payload.conclusion_evidence_paths = _normalize_evidence_paths(
+    payload.conclusion_evidence_paths = normalize_evidence_paths(
         payload.conclusion_evidence_paths,
         allowed_paths=allowed_paths,
         max_items=10,
     )
     for risk in payload.risks:
-        risk.evidence_paths = _normalize_evidence_paths(
+        risk.evidence_paths = normalize_evidence_paths(
             risk.evidence_paths,
             allowed_paths=allowed_paths,
             max_items=6,
         )
     if payload.great_divide_override is not None:
         for row in payload.great_divide_override.bull_say_rounds:
-            row.evidence_paths = _normalize_evidence_paths(
+            row.evidence_paths = normalize_evidence_paths(
                 row.evidence_paths,
                 allowed_paths=allowed_paths,
                 max_items=6,
             )
         for row in payload.great_divide_override.bear_say_rounds:
-            row.evidence_paths = _normalize_evidence_paths(
+            row.evidence_paths = normalize_evidence_paths(
                 row.evidence_paths,
                 allowed_paths=allowed_paths,
                 max_items=6,
@@ -3000,7 +3000,7 @@ def _validate_profile_payload(
         raise ValueError("great_divide_override is disabled for this UZI profile")
 
 
-def _normalize_payload_paths(
+def normalize_payload_paths(
     payload: AgentAnalysisPayload,
     *,
     allowed_paths: set[str] | None = None,
@@ -3015,50 +3015,50 @@ def _normalize_payload_paths(
     """
 
     for row in payload.dim_commentary.values():
-        row.evidence_paths = _normalize_evidence_paths(
+        row.evidence_paths = normalize_evidence_paths(
             row.evidence_paths,
             allowed_paths=allowed_paths,
             max_items=8,
         )
-    payload.panel_evidence_paths = _normalize_evidence_paths(
+    payload.panel_evidence_paths = normalize_evidence_paths(
         payload.panel_evidence_paths,
         allowed_paths=allowed_paths,
         max_items=10,
     )
-    payload.narrative_override.conclusion_evidence_paths = _normalize_evidence_paths(
+    payload.narrative_override.conclusion_evidence_paths = normalize_evidence_paths(
         payload.narrative_override.conclusion_evidence_paths,
         allowed_paths=allowed_paths,
         max_items=10,
     )
     if payload.great_divide_override is not None:
         for row in payload.great_divide_override.bull_say_rounds:
-            row.evidence_paths = _normalize_evidence_paths(
+            row.evidence_paths = normalize_evidence_paths(
                 row.evidence_paths,
                 allowed_paths=allowed_paths,
                 max_items=6,
             )
         for row in payload.great_divide_override.bear_say_rounds:
-            row.evidence_paths = _normalize_evidence_paths(
+            row.evidence_paths = normalize_evidence_paths(
                 row.evidence_paths,
                 allowed_paths=allowed_paths,
                 max_items=6,
             )
     for row in payload.narrative_override.risks:
-        row.evidence_paths = _normalize_evidence_paths(
+        row.evidence_paths = normalize_evidence_paths(
             row.evidence_paths,
             allowed_paths=allowed_paths,
             max_items=6,
         )
     for name in ("value", "growth", "technical", "youzi"):
         zone = getattr(payload.narrative_override.buy_zones, name)
-        zone.basis_fields = _normalize_evidence_paths(
+        zone.basis_fields = normalize_evidence_paths(
             zone.basis_fields,
             allowed_paths=allowed_paths,
             max_items=6,
         )
 
 
-def _normalize_evidence_paths(
+def normalize_evidence_paths(
     paths: list[str],
     *,
     allowed_paths: set[str] | None,
@@ -3116,7 +3116,7 @@ def _evidence_path_retry_feedback(
     rows: list[dict[str, Any]] = []
     for dimension_id, paths in sorted(unknown_rows.items()):
         for raw_path in paths:
-            path = _canonical_evidence_path(raw_path, allowed_paths=allowed_paths)
+            path = canonical_evidence_path(raw_path, allowed_paths=allowed_paths)
             candidates: list[str] = []
             scalar_parent = re.sub(r"\[\d+\]$", "", path)
             if scalar_parent in allowed_paths:
@@ -3157,7 +3157,7 @@ def _resolve_evidence_path(
     grounding gate; this helper never guesses a sibling field.
     """
 
-    path = _canonical_evidence_path(raw_path, allowed_paths=allowed_paths)
+    path = canonical_evidence_path(raw_path, allowed_paths=allowed_paths)
     if allowed_paths is None or path in allowed_paths:
         return [path], True
     exact_prefixes = [
@@ -3205,7 +3205,7 @@ def _qualify_evidence_path(path: str) -> str:
     return path
 
 
-def _canonical_evidence_path(
+def canonical_evidence_path(
     path: str, *, allowed_paths: set[str] | None = None,
 ) -> str:
     normalized = _qualify_evidence_path(str(path).strip())
@@ -3247,7 +3247,7 @@ def _canonical_evidence_path(
     return result + normalized[end:]
 
 
-def _safe_error_detail(exc: Exception) -> str:
+def safe_error_detail(exc: Exception) -> str:
     detail = str(exc).strip() or "no_detail"
     detail = re.sub(
         r"(?i)(api[_-]?key|authorization|bearer|token|cookie)(\s*[:=]\s*)[^\s,;]+",
@@ -3257,7 +3257,7 @@ def _safe_error_detail(exc: Exception) -> str:
     return detail[:600]
 
 
-def _agent_failure_kind(exc: Exception) -> str:
+def agent_failure_kind(exc: Exception) -> str:
     return model_failure_kind(exc)
 
 
@@ -3373,7 +3373,7 @@ def _validate_agent_analysis(agent_analysis: dict[str, Any]) -> list[dict[str, A
     ]
 
 
-def _agent_repairable(
+def agent_repairable(
     critical_rows: list[dict[str, Any]],
     llm_provider: Any | None,
 ) -> bool:
@@ -3531,7 +3531,7 @@ def _profile_coverage_issues(
     ]
 
 
-def _profile_empty_dimension_issues(
+def profile_empty_dimension_issues(
     raw: dict[str, Any],
     *,
     enabled_dimension_keys: set[str],
@@ -3573,7 +3573,7 @@ def _profile_empty_dimension_issues(
     return issues
 
 
-def _historical_pit_snapshot_rows(rows: list[dict[str, Any]]) -> bool:
+def historical_pit_snapshot_rows(rows: list[dict[str, Any]]) -> bool:
     return any(
         str((row.get("query_manifest") or {}).get("pit_mode") or "")
         == "historical_reconstruction"
@@ -3601,7 +3601,7 @@ def _historical_qualitative_evidence_unavailable(
     )
 
 
-def _self_review_compatible_raw(raw: dict[str, Any]) -> dict[str, Any]:
+def self_review_compatible_raw(raw: dict[str, Any]) -> dict[str, Any]:
     """Apply UZI's declared empty-string defaults without mutating evidence.
 
     Two upstream checks use ``dict.get(key, "")`` and then perform substring
@@ -3665,7 +3665,7 @@ def run_native_python_review(
     neither reads the native cache nor adds host guards or producer-key fixes.
     The nullable/DCF compatibility view is deliberately not a native input.
     """
-    _initialize_native_imports()
+    initialize_native_imports()
     review_module = importlib.import_module("lib.self_review")
     review_raw = deepcopy(raw)
     ctx = {
@@ -3674,7 +3674,7 @@ def run_native_python_review(
         "ag": deepcopy(agent_analysis), "dims": review_raw.get("dimensions") or {},
     }
     issues: list[dict[str, Any]] = []
-    with _uzi_native_environment(profile=profile, school=school):
+    with uzi_native_environment(profile=profile, school=school):
         for check in review_module.CHECKS:
             try:
                 issues.extend(row.to_dict() for row in (check(ctx) or []))
@@ -3853,7 +3853,7 @@ def run_native_self_review(
         "profile": profile,
         "school": school,
         "enabled_dimensions": list(_profile_dimension_keys(profile)),
-        "agent_dimensions": list(_workflow_dimension_keys(profile, full_agent_workflow=full_agent_workflow)),
+        "agent_dimensions": list(workflow_dimension_keys(profile, full_agent_workflow=full_agent_workflow)),
         "profile_coverage_pct": coverage,
         "gate_policy": (
             "uzi_full_agent_hard_gates;critical_blocks_html_pdf;warning_allowed"
@@ -3975,7 +3975,7 @@ def _merge_self_review_warnings(
     synthesis["data_gaps"] = data_gaps
 
 
-def _compact(
+def compact_analysis_value(
     value: Any,
     *,
     depth: int = 0,
@@ -4000,7 +4000,7 @@ def _compact(
     )
 
 
-def _compact_raw_for_agent(
+def compact_raw_for_agent(
     raw: dict[str, Any],
     *,
     truncations: list[dict[str, Any]] | None = None,
@@ -4014,7 +4014,7 @@ def _compact_raw_for_agent(
     for max_seq, max_txt in ((16, 800), (10, 600), (6, 400)):
         attempt_notices: list[dict[str, Any]] = []
         try:
-            view = _compact(
+            view = compact_analysis_value(
                 raw,
                 path="raw",
                 truncations=attempt_notices,
@@ -4043,7 +4043,7 @@ def _compact_panel_for_agent(panel: dict[str, Any], *, school: str | None = None
 
     member_key = "investors" if isinstance(panel.get("investors"), list) else "votes"
     compact = {
-        str(key): _compact(value, path=f"panel.{key}", truncations=truncations)
+        str(key): compact_analysis_value(value, path=f"panel.{key}", truncations=truncations)
         for key, value in panel.items()
         if key not in {"votes", "investors", "per_investor_override"}
     }
@@ -4054,7 +4054,7 @@ def _compact_panel_for_agent(panel: dict[str, Any], *, school: str | None = None
         if school and str(row.get("school") or row.get("group") or "") != school:
             continue
         vote = {
-            key: _compact(row.get(key), path=f"panel.{member_key}[{len(votes)}].{key}", truncations=truncations)
+            key: compact_analysis_value(row.get(key), path=f"panel.{member_key}[{len(votes)}].{key}", truncations=truncations)
             for key in (
                 "investor_id", "name", "perspective_label", "school", "group", "mandate",
                 "signal", "confidence", "score", "verdict", "headline",
@@ -4093,7 +4093,7 @@ def _compact_panel_for_agent(panel: dict[str, Any], *, school: str | None = None
     overrides = panel.get("per_investor_override")
     if isinstance(overrides, dict):
         compact["per_investor_override"] = {
-            str(key): _compact(value, path=f"panel.per_investor_override.{key}", truncations=truncations)
+            str(key): compact_analysis_value(value, path=f"panel.per_investor_override.{key}", truncations=truncations)
             for key, value in overrides.items()
         }
     compact["seat_count"] = len(votes)
@@ -4108,7 +4108,7 @@ def _indexed_sequence_items(value: Any) -> dict[str, Any] | None:
     return None
 
 
-def _leaf_paths(value: Any, prefix: str = "") -> list[str]:
+def leaf_paths(value: Any, prefix: str = "") -> list[str]:
     from domain_packs.finance_ashare.subagents.uzi_input_views import is_prompt_omission
 
     if is_prompt_omission(value):
@@ -4118,24 +4118,24 @@ def _leaf_paths(value: Any, prefix: str = "") -> list[str]:
         paths: list[str] = []
         for index_key, item in indexed_items.items():
             child = f"{prefix}[{index_key}]"
-            paths.extend(_leaf_paths(item, child))
+            paths.extend(leaf_paths(item, child))
         return paths or ([prefix] if prefix else [])
     if isinstance(value, dict):
         paths: list[str] = []
         for key, item in value.items():
             child = f"{prefix}.{key}" if prefix else str(key)
-            paths.extend(_leaf_paths(item, child))
+            paths.extend(leaf_paths(item, child))
         return paths or ([prefix] if prefix else [])
     if isinstance(value, list):
         paths = []
         for index, item in enumerate(value):
             child = f"{prefix}[{index}]"
-            paths.extend(_leaf_paths(item, child))
+            paths.extend(leaf_paths(item, child))
         return paths or ([prefix] if prefix else [])
     return [prefix] if prefix else []
 
 
-def _path_value(root: Any, path: str) -> Any:
+def path_value(root: Any, path: str) -> Any:
     current = root
     for token in path.replace("]", "").replace("[", ".").split("."):
         if token == "":
@@ -4159,9 +4159,9 @@ def _path_value(root: Any, path: str) -> Any:
     return current
 
 
-def _path_number(root: Any, path: str) -> float | None:
+def path_number(root: Any, path: str) -> float | None:
     try:
-        current = _path_value(root, path)
+        current = path_value(root, path)
     except KeyError:
         return None
     if isinstance(current, bool):
@@ -4173,12 +4173,39 @@ def _path_number(root: Any, path: str) -> float | None:
     return number if math.isfinite(number) else None
 
 
-def _initialize_native_imports() -> None:
+def initialize_native_imports() -> None:
     Uzi392FetcherRuntime(workspace_root=Path(__file__).resolve().parents[3] / "workspace")
 
 
 __all__ = [
     "AgentAnalysisPayload",
+    "agent_failure_kind",
+    "agent_repairable",
+    "align_feature_identity",
+    "apply_scoring_exclusions",
+    "canonical_evidence_path",
+    "compact_analysis_value",
+    "compact_raw_for_agent",
+    "deep_methods_compatible_raw",
     "execute_native_analysis",
+    "failed_symbol_analysis",
+    "historical_pit_snapshot_rows",
+    "initialize_native_imports",
+    "leaf_paths",
+    "normalize_evidence_paths",
+    "normalize_payload_paths",
+    "panel_with_roleplay_overrides",
+    "path_number",
+    "path_value",
+    "prepare_native_computation",
+    "profile_empty_dimension_issues",
+    "profile_native_panel",
+    "raise_exhausted_stage",
+    "review_feedback_for_agent_stage",
     "run_native_self_review",
+    "safe_error_detail",
+    "self_review_compatible_raw",
+    "snapshot_rows_for_symbol",
+    "uzi_native_environment",
+    "workflow_dimension_keys",
 ]

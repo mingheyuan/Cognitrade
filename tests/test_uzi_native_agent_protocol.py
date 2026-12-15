@@ -71,7 +71,7 @@ def test_narrative_can_review_model_assumptions_and_catalysts_without_earlier_ci
         assert any(path.startswith(f"raw.dimensions.{key}.") for path in paths)
     # These are actual frozen numeric/model facts, not Task2.5 hypotheses.
     assert "987654321" not in json.dumps(models)
-    assert all(path in paths for path in host._leaf_paths({"raw": {"dimensions": models}}))
+    assert all(path in paths for path in host.leaf_paths({"raw": {"dimensions": models}}))
 
 
 @pytest.mark.parametrize("profile", ["lite", "medium", "deep"])
@@ -89,8 +89,8 @@ def test_full_agent_request_coverage_and_fixed_input_preservation(tmp_path, prof
                 }
             return result
     provider = FullProvider(tmp_path)
-    host._initialize_native_imports()
-    prepared = host._prepare_native_computation(
+    host.initialize_native_imports()
+    prepared = host.prepare_native_computation(
         host.build_uzi_raw(make_lite_snapshots(), "600000"), profile=profile, school=None,
     )
     original = deepcopy(prepared)
@@ -101,7 +101,7 @@ def test_full_agent_request_coverage_and_fixed_input_preservation(tmp_path, prof
         full_agent_workflow=True, qualitative_research=research(),
     )
     assert prepared == original
-    assert set(result["dim_commentary"]) == set(host._workflow_dimension_keys(profile, full_agent_workflow=True))
+    assert set(result["dim_commentary"]) == set(host.workflow_dimension_keys(profile, full_agent_workflow=True))
     assert len(provider.requests) == (len(result["dim_commentary"]) + 4) // 5 + 5
     assert all(FACTCHECK in row["system_prompt"] for row in provider.requests)
     assert not any(row.get("tools") for row in provider.requests)
@@ -122,5 +122,5 @@ def test_narrative_model_projection_preserves_null_errors_and_actual_paths():
     row = result["dimensions"]["20_valuation_models"]
     assert row["error"] == "recorded failure" and row["_timeout"] is True and row["source"] == "recorded"
     assert row["data"] == {"dcf": {"assumptions": {"beta": 1.3}, "intrinsic_per_share": None}, "lbo": False}
-    for path in host._leaf_paths({"raw": result}):
-        assert host._path_value({"raw": result}, path) == host._path_value({"raw": raw}, path)
+    for path in host.leaf_paths({"raw": result}):
+        assert host.path_value({"raw": result}, path) == host.path_value({"raw": raw}, path)

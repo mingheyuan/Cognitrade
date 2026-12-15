@@ -95,7 +95,7 @@ def test_unexpected_native_probe_failure_is_not_a_new_source_gap_or_start_gate(d
     frozen = frozen_auxiliary(database, build_uzi_raw(rows, "600000"), source=Source())
     def broken(*_args, **_kwargs):
         raise TypeError("sensitive source payload must not appear in diagnostics")
-    monkeypatch.setattr(native, "_prepare_native_computation", broken)
+    monkeypatch.setattr(native, "prepare_native_computation", broken)
     result = report_input_readiness([item(rows, frozen)], {"research_profile": "lite"})
     diagnostics = result["stocks"][0]["execution_dependencies"]
     assert diagnostics["status"] == "probe_failed"

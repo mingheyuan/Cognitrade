@@ -13,10 +13,10 @@ from tests.test_uzi_392_analysis import LiteAgentProvider, make_lite_snapshots
 
 
 def test_recorded_overrides_do_not_recompute_native_aggregates():
-    analysis._initialize_native_imports()
+    analysis.initialize_native_imports()
     score_fns = importlib.import_module("lib.pipeline.score_fns")
     raw = build_uzi_raw(make_lite_snapshots(), "600000")
-    with analysis._uzi_native_environment(profile="lite", school=None):
+    with analysis.uzi_native_environment(profile="lite", school=None):
         dims = score_fns.score_dimensions(raw)
         panel = score_fns.generate_panel(dims, raw)
     agent = {"agent_reviewed": True, "per_investor_override": {
@@ -28,7 +28,7 @@ def test_recorded_overrides_do_not_recompute_native_aggregates():
         raw, profile="lite", agent_analysis=agent, panel=panel,
     )
     assert panel == original
-    with analysis._uzi_native_environment(profile="lite", school=None):
+    with analysis.uzi_native_environment(profile="lite", school=None):
         expected = deepcopy(panel)
         score_fns.generate_synthesis(result["raw_after_derivation"], result["dimensions"],
                                      expected, agent_analysis=deepcopy(agent))
@@ -38,7 +38,7 @@ def test_recorded_overrides_do_not_recompute_native_aggregates():
 
 
 def test_live_analysis_does_not_apply_the_legacy_host_projection():
-    with patch.object(analysis, "_profile_native_panel", side_effect=AssertionError("host re-score")):
+    with patch.object(analysis, "profile_native_panel", side_effect=AssertionError("host re-score")):
         result = analysis.execute_native_analysis(
             snapshot_rows=make_lite_snapshots(), symbols=["600000"], profile="lite",
             llm_provider=LiteAgentProvider(),

@@ -50,7 +50,7 @@ def test_fallback_synthesis_matches_unmodified_native_helpers(database, profile,
     raw = analysis.build_uzi_raw(quant_snapshots(), "600000")
     raw["fund_managers"] = [{"fund_code": f"{i:06}", "fund_name": f"Fund {i}"}
                             for i in range(manager_count)]
-    prepared = analysis._prepare_native_computation(raw, profile=profile, school=None)
+    prepared = analysis.prepare_native_computation(raw, profile=profile, school=None)
     raw = prepared["raw_after_derivation"]
     frozen = frozen_auxiliary(database, raw, source=PartialSource(case))
     if case == "no_recording":
@@ -79,7 +79,7 @@ def test_fallback_synthesis_matches_unmodified_native_helpers(database, profile,
         rows = source_rows("top_holdings", fund_code=symbol, top_n=10, holdings_year=date)
         return SimpleNamespace(empty=not rows, head=lambda _n: SimpleNamespace(to_dict=lambda _kind: rows))
 
-    with analysis._uzi_native_environment(profile=profile, school=None):
+    with analysis.uzi_native_environment(profile=profile, school=None):
         module = import_module("lib.quant_signal")
         holders = import_module("fetch_fund_holders")
         expected_panel = deepcopy(prepared["panel"])
