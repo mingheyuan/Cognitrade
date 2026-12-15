@@ -1,14 +1,14 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
-import fcntl
-import json
+import logging
 import os
 from pathlib import Path
 import time
 from zoneinfo import ZoneInfo
 from typing import Any
 
+from research_system.adapters.tushare.lhb import fetch_cached_lhb_rows, fetch_lhb_rows
 from research_system.adapters.vendors.tushare_client import create_tushare_client
 
 from research_system.adapters.vendors.tushare_utils import tushare_code
@@ -55,17 +55,7 @@ class TuShareCapitalFlowAdapter:
 
 
 
-def _lhb_read(q, api, *, retries: int = 0, **params):
-    """Keep a successful empty response distinct from a failed query."""
-    for attempt in range(retries + 1):
-        try:
-            return q.rows(api, **params), True
-        except Exception:
-            if attempt < retries:
-                time.sleep(0.4 * (attempt + 1))
-                continue
-            # _Queries records the sanitized API error; no credentials are retained.
-            return [], False
+_LOGGER = logging.getLogger(__name__)
 
 
 def _lhb_disk_cache_dir() -> Path | None:
@@ -73,62 +63,14 @@ def _lhb_disk_cache_dir() -> Path | None:
         return None
     try:
         from research_system.runtime.platform.settings import Settings
+
         root = Path(Settings.from_env().workspace_root) / "cache" / "tushare_lhb"
         root.mkdir(parents=True, exist_ok=True)
+    except (ImportError, OSError, ValueError, TypeError) as exc:
+        _LOGGER.warning("lhb.cache configuration failed type=%s", type(exc).__name__)
+    else:
         return root
-    except Exception:
-        return None
-
-
-def _lhb_cached_rows(q, cache_name: str, ttl_seconds: float, api: str, *, retries: int = 1, **params):
-    """Share immutable/daily market-wide LHB TuShare responses across concurrent symbols."""
-    cache_dir = _lhb_disk_cache_dir()
-    if cache_dir is None or not hasattr(q, "client"):
-        return _lhb_read(q, api, retries=retries, **params)
-    cache_path = cache_dir / f"{cache_name}.json"
-    lock_path = cache_dir / f"{cache_name}.lock"
-    now = time.time()
-
-    def _try_read():
-        try:
-            if cache_path.is_file():
-                doc = json.loads(cache_path.read_text(encoding="utf-8"))
-                if isinstance(doc, dict) and isinstance(doc.get("rows"), list) and (now - float(doc.get("ts", 0))) < ttl_seconds:
-                    return doc["rows"]
-        except Exception:
-            pass
-        return None
-
-    hit = _try_read()
-    if hit is not None:
-        return hit, True
-
-    lock_fh = None
-    try:
-        lock_fh = open(lock_path, "w", encoding="utf-8")
-        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
-        hit = _try_read()
-        if hit is not None:
-            return hit, True
-        rows, ok = _lhb_read(q, api, retries=retries, **params)
-        if ok and len(rows) < 10000:
-            try:
-                tmp = cache_path.with_suffix(f".{os.getpid()}.tmp")
-                tmp.write_text(json.dumps({"ts": time.time(), "rows": rows}, ensure_ascii=False, default=str), encoding="utf-8")
-                os.replace(tmp, cache_path)
-            except Exception:
-                pass
-        return rows, ok
-    finally:
-        if lock_fh is not None:
-            try:
-                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
-            except Exception:
-                pass
-            try:
-                lock_fh.close()
-            except Exception:
-                pass
+    return None
 
 
 def collect_lhb(q, code: str) -> dict[str, Any]:
@@ -143,12 +85,12 @@ def collect_lhb(q, code: str) -> dict[str, Any]:
     exchange = "SZSE" if code.endswith(".SZ") else "SSE"
     use_market_cache = hasattr(q, "client") and _lhb_disk_cache_dir() is not None
     if use_market_cache:
-        calendar, calendar_ok = _lhb_cached_rows(
-            q, f"cal_{exchange}_{first}_{end}", 24 * 3600.0,
+        calendar, calendar_ok = fetch_cached_lhb_rows(
+            _lhb_disk_cache_dir(), q, f"cal_{exchange}_{first}_{end}", 24 * 3600.0,
             "trade_cal", exchange=exchange, start_date=first, end_date=end,
         )
     else:
-        calendar, calendar_ok = _lhb_read(
+        calendar, calendar_ok = fetch_lhb_rows(
             q, "trade_cal", exchange=exchange, start_date=first, end_date=end,
         )
     calendar = [r for r in calendar if _compact_date(r.get("cal_date")) in expected
@@ -163,9 +105,11 @@ def collect_lhb(q, code: str) -> dict[str, Any]:
             # top_list(trade_date=day) returns all listed stocks for that day (~50-150 rows).
             # Caching market-wide by trade_date cuts 10-stock fund queries from 200 -> 20 calls.
             ttl = 2 * 3600.0 if day >= today_compact else 7 * 86400.0
-            rows, success = _lhb_cached_rows(q, f"top_list_{day}", ttl, "top_list", trade_date=day)
+            rows, success = fetch_cached_lhb_rows(
+                _lhb_disk_cache_dir(), q, f"top_list_{day}", ttl, "top_list", trade_date=day
+            )
         else:
-            rows, success = _lhb_read(q, "top_list", ts_code=code, trade_date=day)
+            rows, success = fetch_lhb_rows(q, "top_list", ts_code=code, trade_date=day)
         # Neither start_date/end_date nor an unbounded fallback is supported by
         # top_list. Only successful bounded calls can prove an empty window.
         if not success or len(rows) >= 10000:
@@ -175,12 +119,12 @@ def collect_lhb(q, code: str) -> dict[str, Any]:
                 and _compact_date(r.get("trade_date")) == day]
         statistics.extend(rows)
         if rows:
-            seats, seats_ok = _lhb_read(q, "top_inst", retries=1 if use_market_cache else 0, ts_code=code, trade_date=day)
+            seats, seats_ok = fetch_lhb_rows(q, "top_inst", retries=1 if use_market_cache else 0, ts_code=code, trade_date=day)
             if seats_ok and len(seats) < 10000:
                 seat_completed.append(day)
                 raw_seats.extend(r for r in seats if r.get("ts_code") == code
                                  and _compact_date(r.get("trade_date")) == day)
-    hot, hot_ok = _lhb_read(q, "hm_detail", ts_code=code, start_date=first, end_date=end)
+    hot, hot_ok = fetch_lhb_rows(q, "hm_detail", ts_code=code, start_date=first, end_date=end)
     # The documented response cap is 2,000. Saturation does not prove coverage.
     hot_complete = hot_ok and len(hot) < 2000
     hot = [r for r in hot if r.get("ts_code") == code
