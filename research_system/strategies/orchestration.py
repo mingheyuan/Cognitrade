@@ -4,9 +4,7 @@ import math
 import time
 from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import nullcontext
-from copy import deepcopy
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime
 from pathlib import Path
 from threading import Event, RLock, Thread
 from typing import Any, Iterable, Literal
@@ -14,10 +12,12 @@ from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
 from sqlalchemy import func, select
-from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
+from sqlalchemy.exc import SQLAlchemyError
 
 from domain_packs.finance_ashare.holding_reports import freeze_fund_holdings
 from research_system.common import hashing
+from research_system.common.numbers import first_float
+from research_system.common.timeutil import parse_optional_date
 from research_system.contracts.report_jobs import (
     ManifestReference,
     ReportDayOutcome,
@@ -44,14 +44,9 @@ from research_system.strategies.factors import (
     extract_uzi_score,
 )
 from research_system.strategies.jobs.recovery import ChildBatch, ReportJobRecovery
-from research_system.strategies.reports.batch_runner import (
-    DayResult, FundInput, JobControlRequested as _JobControlRequested, PreparedDay, ReportBatchRunner,
-    ReportDay, Reservation, find_day_reports, fund_from_run, pinned_fund_bundle, runtime_scope,
-)
 from research_system.strategies.jobs.scheduler import ReportScheduler
 from research_system.strategies.jobs.store import ReportJobStore
 from research_system.strategies.models import (
-    CanonicalUziAnalysis,
     DailyReportNode,
     DailyReportSet,
     EvidenceObservation,
@@ -60,12 +55,38 @@ from research_system.strategies.models import (
     StrategyAssignment,
     StrategyVersion,
 )
+from research_system.strategies.reports.batch_runner import (
+    DayResult,
+    FundInput,
+    PreparedDay,
+    ReportBatchRunner,
+    ReportDay,
+    find_day_reports,
+    fund_from_run,
+    pinned_fund_bundle,
+    runtime_scope,
+)
+from research_system.strategies.reports.batch_runner import (
+    JobControlRequested as _JobControlRequested,
+)
+from research_system.strategies.reports.canonical import (
+    CanonicalAnalysisStore,
+    UziSource,
+    canonical_completed,
+    canonical_node,
+    canonical_uzi_key,
+    read_uzi_source,
+    uzi_pin_hash,
+)
+from research_system.strategies.reports.canonical import (
+    can_slim_holding_uzi_source as _can_slim_holding_uzi_source,
+)
+from research_system.strategies.reports.canonical import (
+    slim_holding_uzi_source as _slim_holding_uzi_source,
+)
 from research_system.strategies.repository import StrategyRepository
 from research_system.strategies.service import OwnerScope
 from research_system.strategies.trading_calendar import trading_dates
-
-from research_system.common.numbers import first_float
-from research_system.common.timeutil import optional_timestamp_utc, parse_optional_date
 
 
 def _job_error(exc: Exception, as_of_date: str | None) -> ReportJobError:
@@ -311,162 +332,10 @@ def frozen_reference_price_evidence(
     return proof
 
 
-_SLIM_SYNTHESIS_KEYS = frozenset({
-    "ticker", "name", "overall_score", "verdict_label", "verdict_detail",
-    "fundamental_score", "panel_consensus", "consensus_valid", "school_lock",
-    "school_scores", "short_consensus", "institutional_modeling",
-    "detected_style", "style_label_cn", "style_explanation", "quant_signal",
-    "agent_reviewed", "panel_insights", "debate", "great_divide", "risks",
-    "buy_zones", "friendly", "dashboard", "battle_plan", "summary",
-})
-_SLIM_PANEL_KEYS = frozenset({
-    "ticker", "panel_consensus", "consensus_valid", "hollow_verdicts",
-    "hollow_pct", "hollow_ids", "consensus_warning", "vote_distribution",
-    "signal_distribution", "abstention_distribution", "school_scores",
-    "long_active", "short_consensus", "consensus_formula",
-})
-_SLIM_NODE_KEEP_KEYS = frozenset({
-    "source_commit", "methodology_version", "profile", "agent_workflow_mode",
-    "school", "critical_count", "warning_count", "report_allowed",
-    "quality_status", "holding_context", "uzi_overall_score",
-    "canonical_run_id", "report_stage", "input_preflight", "recovery",
-    "reference_price_evidence", "supported", "canonical_reused",
-    "canonical_artifact_id", "canonical_content_hash",
-    "context_link_artifact_id",
-})
-
-
-def _slim_qualitative_execution(qe: Any) -> dict[str, Any] | None:
-    if not isinstance(qe, dict):
-        return None
-    kept: dict[str, Any] = {}
-    for key in ("pending_evidence", "input_gaps", "errors"):
-        val = qe.get(key)
-        if val:
-            kept[key] = deepcopy(val)
-    return kept or None
-
-
-def _slim_self_review(sr: Any) -> dict[str, Any] | None:
-    if not isinstance(sr, dict):
-        return None
-    kept: dict[str, Any] = {}
-    issues = sr.get("issues")
-    if isinstance(issues, list) and issues:
-        kept["issues"] = deepcopy(issues)
-    exec_status = sr.get("execution_status")
-    if isinstance(exec_status, dict):
-        failure_records = exec_status.get("failure_records")
-        if isinstance(failure_records, list) and failure_records:
-            kept["execution_status"] = {"failure_records": deepcopy(failure_records)}
-    return kept or None
-
-
-def _can_slim_holding_uzi_source(status: str, source: Mapping[str, Any]) -> bool:
-    """Only completed, report-allowed nodes with zero critical issues can be slimmed."""
-    return (
-        status == "completed"
-        and isinstance(source, Mapping)
-        and source.get("report_allowed") is True
-        and int(source.get("critical_count") or 0) == 0
-    )
-
-
-def _slim_result_row(row: Any) -> Any:
-    if not isinstance(row, dict):
-        return row
-    slim: dict[str, Any] = {}
-    for k in ("symbol", "school", "report_allowed", "quality_status", "agent_workflow_mode"):
-        if k in row:
-            slim[k] = row[k]
-    raw = row.get("raw")
-    if isinstance(raw, dict):
-        dims = raw.get("dimensions")
-        slim_dims: dict[str, Any] = {}
-        if isinstance(dims, dict):
-            basic_dim = dims.get("0_basic")
-            basic_data = basic_dim.get("data") if isinstance(basic_dim, dict) else None
-            if isinstance(basic_data, dict) and basic_data.get("price") is not None:
-                slim_dims["0_basic"] = {
-                    "data": {
-                        k: basic_data[k]
-                        for k in ("code", "name", "price", "currency")
-                        if k in basic_data
-                    }
-                }
-            for dim_key, dim_val in dims.items():
-                if not isinstance(dim_val, dict):
-                    continue
-                obs = dim_val.get("_market_data_observation")
-                reason_code = obs.get("reason_code") if isinstance(obs, dict) else None
-                if reason_code:
-                    slim_dims.setdefault(dim_key, {})["_market_data_observation"] = {
-                        "reason_code": reason_code,
-                    }
-        slim_raw: dict[str, Any] = {
-            "ticker": raw.get("ticker"),
-            "market": raw.get("market"),
-            "dimension_count": raw.get("dimension_count") or (len(dims) if isinstance(dims, dict) else 0),
-            "omitted_in_replay": True,
-        }
-        if slim_dims:
-            slim_raw["dimensions"] = slim_dims
-        slim["raw"] = slim_raw
-    if isinstance(row.get("dimensions"), dict):
-        slim["dimensions"] = row["dimensions"]
-    if isinstance(row.get("panel"), dict):
-        slim["panel"] = {
-            k: v for k, v in row["panel"].items() if k in _SLIM_PANEL_KEYS
-        }
-    if isinstance(row.get("synthesis"), dict):
-        slim["synthesis"] = {
-            k: v for k, v in row["synthesis"].items() if k in _SLIM_SYNTHESIS_KEYS
-        }
-    if isinstance(row.get("integrity"), dict):
-        slim["integrity"] = {
-            k: v
-            for k, v in row["integrity"].items()
-            if k in {"status", "quality_status", "report_allowed", "critical_count", "warning_count"}
-        }
-    slim_qe = _slim_qualitative_execution(row.get("qualitative_execution"))
-    if slim_qe:
-        slim["qualitative_execution"] = slim_qe
-    slim_sr = _slim_self_review(row.get("self_review"))
-    if slim_sr:
-        slim["self_review"] = slim_sr
-    if isinstance(row.get("recovery_history"), list) and row["recovery_history"]:
-        slim["recovery_history"] = deepcopy(row["recovery_history"])
-    return slim
-
-
-def _slim_holding_uzi_source(source: dict[str, Any]) -> dict[str, Any]:
-    """Keep hot structured factors and repair metadata; full prose stays in canonical_run_id."""
-    if not isinstance(source, dict) or not source:
-        return source
-    slim: dict[str, Any] = {
-        k: source[k] for k in _SLIM_NODE_KEEP_KEYS if k in source
-    }
-    if isinstance(source.get("recovery_history"), list) and source["recovery_history"]:
-        slim["recovery_history"] = deepcopy(source["recovery_history"])
-    slim_qe = _slim_qualitative_execution(source.get("qualitative_execution"))
-    if slim_qe:
-        slim["qualitative_execution"] = slim_qe
-    slim_sr = _slim_self_review(source.get("self_review"))
-    if slim_sr:
-        slim["self_review"] = slim_sr
-    if isinstance(source.get("results"), list):
-        slim["results"] = [_slim_result_row(row) for row in source["results"]]
-    if any(k in source for k in ("dimensions", "panel", "synthesis", "raw")):
-        row_slim = _slim_result_row(source)
-        for k in ("raw", "dimensions", "panel", "synthesis"):
-            if k in row_slim:
-                slim[k] = row_slim[k]
-    slim["storage_mode"] = "slim_v1"
-    return slim
-
-
 class ReportOrchestrationService:
     """Persistent daily-report coordinator; threads execute work but never own state."""
+
+    _canonical_uzi_key = staticmethod(canonical_uzi_key)
 
     def __init__(
         self,
@@ -498,7 +367,9 @@ class ReportOrchestrationService:
         self._batch_timeout_seconds = self.batches.batch_timeout_seconds
         self._record_batch_execution_progress = self.batches.record_batch_execution_progress
         self._lock = RLock()
-        self._canonical_lock = RLock()
+        self.canonical = CanonicalAnalysisStore(self.jobs, self._uzi_source, time)
+        self._heartbeat_canonical = self.canonical.heartbeat
+        self._publish_canonical_results = self.canonical.publish
         self._executor = ThreadPoolExecutor(
             max_workers=max(1, min(int(max_workers), 4)),
             thread_name_prefix="cognitrade-report-job",
@@ -590,14 +461,14 @@ class ReportOrchestrationService:
                 record_runtime_failure("reports.estimate_source", exc)
         if not symbols:
             symbols = [f"unknown-{index + 1}" for index in range(document.report_inputs.top_n)]
-        pin_hash = self._uzi_pin_hash(document)
+        pin_hash = uzi_pin_hash(document)
         hits = 0
         if source_available:
             with self.database.session() as session:
                 for as_of in dates:
                     for symbol in symbols:
                         canonical = self._canonical_uzi_key(symbol, as_of, pin_hash)
-                        if self._canonical_completed(session, scope, canonical):
+                        if canonical_completed(session, scope, canonical):
                             hits += 1
         total = len(symbols) * len(dates)
         return {
@@ -857,6 +728,7 @@ class ReportOrchestrationService:
 
     def repair_plan(self, scope: OwnerScope, job_id: str) -> dict[str, Any]:
         from zoneinfo import ZoneInfo
+
         from research_system.market_data.report_repairs import report_repair_plan
 
         with self.database.session() as session:
@@ -1102,7 +974,7 @@ class ReportOrchestrationService:
     ) -> DayResult:
         return self.batches.run_day(
             job_id=job_id, request=request, as_of=as_of, previous_batch_id=previous_batch_id,
-            prepare=self._prepare_day, reserve=self._reserve_day, publish=self._publish_day,
+            prepare=self._prepare_day, reserve=self.canonical.reserve_day, publish=self.canonical.publish_day,
             wait=self._wait_batch, record=self._record_batch_execution_progress, finalize=self._finish_day,
         )
 
@@ -1119,7 +991,7 @@ class ReportOrchestrationService:
                 session, scope, request.assignment_id, strategy_version_id=version_id,
             )
             pin_hash = self._pin_hash(document)
-            uzi_pin_hash = self._uzi_pin_hash(document)
+            uzi_hash = uzi_pin_hash(document)
             existing, building = find_day_reports(session, scope, assignment.fund_code, as_of, pin_hash)
             if existing is not None and not request.retry and not has_bundle_boundary and not previous_batch_id:
                 self._recompute_signal(scope, assignment.id, existing.id, strategy_version_id=version.id)
@@ -1133,7 +1005,7 @@ class ReportOrchestrationService:
                     building = None
             source_run_id = (request.source_run_id.strip() or None) if request.source_run_id is not None else None
             day = ReportDay(
-                job_id, request, as_of, scope, assignment, version, document, pin_hash, uzi_pin_hash,
+                job_id, request, as_of, scope, assignment, version, document, pin_hash, uzi_hash,
                 building.id if building is not None else None,
                 building.source_run_id if building is not None and building.source_run_id else source_run_id,
                 None if request.full_rerun else previous_batch_id,
@@ -1224,21 +1096,6 @@ class ReportOrchestrationService:
                 },
             )
         return report_manifest
-
-    def _reserve_day(self, prepared: PreparedDay, symbols: list[str] | None) -> Reservation:
-        day = prepared.day
-        return self._canonical_plan(
-            day.scope, job_id=day.job_id, holdings=prepared.fund.frozen["holdings"],
-            as_of=day.as_of, pin_hash=day.uzi_pin_hash, manifest_hashes=prepared.hashes,
-            claim_symbols=set(symbols) if symbols is not None else None,
-        )
-
-    def _publish_day(self, prepared: PreparedDay, batch: ChildBatch, owned: dict[str, str]) -> None:
-        day = prepared.day
-        self._publish_canonical_results(
-            day.scope, job_id=day.job_id, owned=owned, batch=batch,
-            as_of=day.as_of, pin_hash=day.uzi_pin_hash, report_manifest=prepared.manifest,
-        )
 
     def _finish_day(self, prepared: PreparedDay, batch: ChildBatch) -> list[str]:
         day = prepared.day
@@ -1410,7 +1267,7 @@ class ReportOrchestrationService:
                     pin_hash,
                     (manifest_hashes or {}).get(symbol, "legacy-unverified"),
                 )
-                previous = self._canonical_node(session, scope, canonical)
+                previous = canonical_node(session, scope, canonical)
                 if previous is not None:
                     previous_by_key[canonical] = previous
                 source, artifact_id, content_hash, confidence, gaps = self._uzi_source(
@@ -1618,392 +1475,12 @@ class ReportOrchestrationService:
         )
 
     def _uzi_source(
-        self,
-        scope: OwnerScope,
-        item: dict[str, Any],
-        *,
-        previous: DailyReportNode | None,
+        self, scope: OwnerScope, item: Mapping[str, Any], *, previous: DailyReportNode | None,
         report_manifest: dict[str, Any] | None = None,
-    ) -> tuple[dict[str, Any], str | None, str | None, float, list[str]]:
-        if item.get("canonical_reused") and previous is not None:
-            source = dict(previous.source_json or {})
-            source["reference_price_evidence"] = frozen_reference_price_evidence(report_manifest, str(item.get("symbol") or ""), source)
-            return (
-                source,
-                (previous.source_json or {}).get("canonical_artifact_id") or previous.artifact_id,
-                (previous.source_json or {}).get("canonical_content_hash") or previous.content_hash,
-                float(previous.confidence or 0.0),
-                list(previous.data_gaps_json or []),
-            )
-        run_id = str(item.get("child_run_id") or "")
-        if not run_id:
-            return {}, None, None, 0.0, list(item.get("data_gap") or ["holding_uzi_missing"])
-        try:
-            artifacts = self._run_artifacts(run_id, scope)
-        except (OSError, ValueError, SQLAlchemyError) as exc:
-            # A missing or invalid child archive is a disclosed holding gap.
-            record_runtime_failure("reports.holding_artifacts", exc)
-            return {}, None, None, 0.0, list(item.get("data_gap") or ["holding_uzi_unavailable"])
-        native = next(
-            (row for row in reversed(artifacts) if row.get("artifact_type") == "uzi_native_analysis"),
-            None,
-        )
-        report = next(
-            (row for row in reversed(artifacts) if row.get("artifact_type") == "research_report"),
-            None,
-        )
-        chosen = native or report or {}
-        content = dict(chosen.get("content") or {})
-        report_content = dict((report or {}).get("content") or {})
-        score = extract_uzi_score({"source": content})
-        recovery = dict(item.get("recovery") or {})
-        input_reason_codes = set(item.get("data_gap") or []) | set(recovery.get("reason_codes") or [])
-        input_blocked = "input_preflight_blocked" in input_reason_codes or (
-            recovery.get("kind") in {"input_integrity", "version_mismatch"}
-            and "report_input" in (recovery.get("stages") or [])
-        )
-        source = {
-            **content,
-            "uzi_overall_score": score,
-            "report_allowed": report_content.get("report_allowed", content.get("report_allowed")),
-            "critical_count": report_content.get("critical_count", content.get("critical_count", 0)),
-            "canonical_run_id": run_id,
-            "report_stage": "final_self_review" if report else "native_analysis" if native else "input_preflight" if input_blocked else "execution",
-            **({"input_preflight": item["input_preflight"]} if item.get("input_preflight") else {}),
-            **({"recovery": item["recovery"]} if item.get("recovery") else {}),
-            "reference_price_evidence": frozen_reference_price_evidence(report_manifest, str(item.get("symbol") or ""), content),
-        }
-        gaps = list(
-            dict.fromkeys(
-                [
-                    *(item.get("data_gap") or []),
-                    *((chosen or {}).get("risk_flags") or []),
-                    *((report or {}).get("risk_flags") or []),
-                ]
-            )
-        )
-        return (
-            source,
-            str(chosen.get("artifact_id") or "") or None,
-            (str(chosen.get("content_hash") or "") or (hashing.content_hash(content) if content else None)),
-            float(chosen.get("confidence") or 0.0),
-            gaps,
-        )
-
-    def _canonical_plan(
-        self,
-        scope: OwnerScope,
-        *,
-        job_id: str,
-        holdings: list[dict[str, Any]],
-        as_of: date,
-        pin_hash: str,
-        manifest_hashes: dict[str, str] | None = None,
-        claim_symbols: set[str] | None,
-    ) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
-        supported = {
-            str(row.get("symbol") or ""): dict(row)
-            for row in holdings
-            if bool(row.get("supported")) and str(row.get("symbol") or "")
-        }
-        requested = set(supported) if claim_symbols is None else set(supported).intersection(claim_symbols)
-        reuse, owned, pending = self._reserve_canonical_bulk(
-            scope,
-            job_id=job_id,
-            holdings=supported,
-            requested=requested,
-            as_of=as_of,
-            pin_hash=pin_hash,
-            manifest_hashes=manifest_hashes,
-        )
-        deadline = time.monotonic() + 60 * 30
-        next_heartbeat = time.monotonic()
-        while pending and time.monotonic() < deadline:
-            if time.monotonic() >= next_heartbeat:
-                control = self._heartbeat(job_id)
-                if control != JobStatus.RUNNING.value:
-                    raise _JobControlRequested(control)
-                self._heartbeat_canonical(job_id, set(owned.values()))
-                next_heartbeat = time.monotonic() + 10.0
-            time.sleep(0.25)
-            waiting_holdings = {
-                symbol: supported[symbol]
-                for symbol in pending.values()
-                if symbol in supported
-            }
-            current_reuse, current_owned, pending = self._reserve_canonical_bulk(
-                scope,
-                job_id=job_id,
-                holdings=waiting_holdings,
-                requested=set(waiting_holdings),
-                as_of=as_of,
-                pin_hash=pin_hash,
-                manifest_hashes=manifest_hashes,
-            )
-            reuse.update(current_reuse)
-            owned.update(current_owned)
-        if pending:
-            raise TimeoutError(
-                "canonical UZI reservation timed out: " + ",".join(sorted(pending.values()))
-            )
-        return reuse, owned
-
-    def _reserve_canonical_bulk(
-        self,
-        scope: OwnerScope,
-        *,
-        job_id: str,
-        holdings: dict[str, dict[str, Any]],
-        requested: set[str],
-        as_of: date,
-        pin_hash: str,
-        manifest_hashes: dict[str, str] | None = None,
-    ) -> tuple[dict[str, dict[str, Any]], dict[str, str], dict[str, str]]:
-        records = [
-            (
-                self._canonical_uzi_key(
-                    symbol,
-                    as_of,
-                    pin_hash,
-                    (manifest_hashes or {}).get(symbol, "legacy-unverified"),
-                ),
-                symbol,
-            )
-            for symbol in holdings
-        ]
-        records.sort()
-        for attempt in range(8):
-            reuse: dict[str, dict[str, Any]] = {}
-            owned: dict[str, str] = {}
-            pending: dict[str, str] = {}
-            guard = self._canonical_lock if self.database.is_sqlite else nullcontext()
-            try:
-                with guard:
-                    with self.database.session() as session:
-                        now = datetime.now(UTC)
-                        for canonical_key, symbol in records:
-                            analysis = session.scalar(
-                                select(CanonicalUziAnalysis)
-                                .where(
-                                    CanonicalUziAnalysis.tenant_id == scope.tenant_id,
-                                    CanonicalUziAnalysis.user_id == scope.user_id,
-                                    CanonicalUziAnalysis.canonical_key == canonical_key,
-                                )
-                                .with_for_update()
-                            )
-                            if analysis is None:
-                                node = self._canonical_node(session, scope, canonical_key)
-                                if node is not None and node.run_id:
-                                    analysis = CanonicalUziAnalysis(
-                                        tenant_id=scope.tenant_id,
-                                        user_id=scope.user_id,
-                                        canonical_key=canonical_key,
-                                        symbol=symbol,
-                                        as_of_date=as_of,
-                                        pin_set_hash=pin_hash,
-                                        status="completed",
-                                        run_id=node.run_id,
-                                        artifact_id=node.artifact_id,
-                                        content_hash=node.content_hash,
-                                        confidence=node.confidence,
-                                        source_json=dict(node.source_json or {}),
-                                        data_gaps_json=list(node.data_gaps_json or []),
-                                        completed_at=node.created_at,
-                                    )
-                                    session.add(analysis)
-                                    reuse[symbol] = self._canonical_payload(node)
-                                elif symbol in requested:
-                                    analysis = CanonicalUziAnalysis(
-                                        tenant_id=scope.tenant_id,
-                                        user_id=scope.user_id,
-                                        canonical_key=canonical_key,
-                                        symbol=symbol,
-                                        as_of_date=as_of,
-                                        pin_set_hash=pin_hash,
-                                        status="reserved",
-                                        producer_job_id=job_id,
-                                        lease_owner=self._worker_id,
-                                        lease_until=now + timedelta(seconds=90),
-                                    )
-                                    session.add(analysis)
-                                    owned[symbol] = canonical_key
-                                continue
-                            if analysis.status == "completed" and analysis.run_id:
-                                reuse[symbol] = self._canonical_payload(analysis)
-                                continue
-                            if symbol not in requested:
-                                continue
-                            lease_until = optional_timestamp_utc(analysis.lease_until)
-                            can_claim = (
-                                analysis.producer_job_id == job_id
-                                or analysis.status == "failed"
-                                or lease_until is None
-                                or lease_until <= now
-                            )
-                            if can_claim:
-                                analysis.status = "reserved"
-                                analysis.producer_job_id = job_id
-                                analysis.lease_owner = self._worker_id
-                                analysis.lease_until = now + timedelta(seconds=90)
-                                analysis.run_id = None
-                                analysis.artifact_id = None
-                                analysis.content_hash = None
-                                analysis.confidence = None
-                                analysis.source_json = {}
-                                analysis.data_gaps_json = []
-                                analysis.error_summary = None
-                                analysis.completed_at = None
-                                owned[symbol] = canonical_key
-                            else:
-                                pending[canonical_key] = symbol
-                        session.flush()
-                return reuse, owned, pending
-            except (IntegrityError, OperationalError):
-                if attempt == 7:
-                    raise
-                time.sleep(0.05 * (attempt + 1))
-        raise RuntimeError("canonical UZI reservation retry exhausted")
-
-    def _heartbeat_canonical(self, job_id: str, canonical_keys: set[str]) -> None:
-        if not canonical_keys:
-            return
-        with self.database.write_session() as session:
-            rows = list(
-                session.scalars(
-                    select(CanonicalUziAnalysis).where(
-                        CanonicalUziAnalysis.producer_job_id == job_id,
-                        CanonicalUziAnalysis.status == "reserved",
-                        CanonicalUziAnalysis.canonical_key.in_(canonical_keys),
-                    )
-                )
-            )
-            lease_until = datetime.now(UTC) + timedelta(seconds=90)
-            for row in rows:
-                row.lease_owner = self._worker_id
-                row.lease_until = lease_until
-
-    def _publish_canonical_results(
-        self,
-        scope: OwnerScope,
-        *,
-        job_id: str,
-        owned: dict[str, str],
-        batch: Mapping[str, Any],
-        as_of: date,
-        pin_hash: str,
-        report_manifest: dict[str, Any] | None = None,
-    ) -> None:
-        if not owned:
-            return
-        self._heartbeat_canonical(job_id, set(owned.values()))
-        items = {
-            str(item.get("symbol") or ""): dict(item)
-            for item in batch.get("holdings") or []
-        }
-        results: dict[str, dict[str, Any]] = {}
-        for symbol, canonical_key in owned.items():
-            item = items.get(symbol, {"symbol": symbol, "status": "failed"})
-            source, artifact_id, content_hash, confidence, gaps = self._uzi_source(
-                scope,
-                item,
-                previous=None,
-                report_manifest=report_manifest,
-            )
-            completed = bool(item.get("report_available")) and extract_uzi_score(source) is not None
-            canonical_status = "completed" if completed else "failed"
-            canonical_source = (
-                _slim_holding_uzi_source(source)
-                if _can_slim_holding_uzi_source(canonical_status, source)
-                else source
-            )
-            results[canonical_key] = {
-                "symbol": symbol,
-                "status": canonical_status,
-                "run_id": str(item.get("child_run_id") or "") or None,
-                "artifact_id": artifact_id,
-                "content_hash": content_hash,
-                "confidence": confidence,
-                "source": canonical_source,
-                "gaps": gaps,
-                "error": None if completed else str(item.get("error") or item.get("status") or "failed"),
-            }
-        with self.database.session() as session:
-            now = datetime.now(UTC)
-            for canonical_key, result in results.items():
-                analysis = session.scalar(
-                    select(CanonicalUziAnalysis)
-                    .where(
-                        CanonicalUziAnalysis.tenant_id == scope.tenant_id,
-                        CanonicalUziAnalysis.user_id == scope.user_id,
-                        CanonicalUziAnalysis.canonical_key == canonical_key,
-                    )
-                    .with_for_update()
-                )
-                if (
-                    analysis is None
-                    or analysis.status != "reserved"
-                    or analysis.producer_job_id != job_id
-                ):
-                    continue
-                analysis.symbol = result["symbol"]
-                analysis.as_of_date = as_of
-                analysis.pin_set_hash = pin_hash
-                analysis.status = result["status"]
-                analysis.run_id = result["run_id"]
-                analysis.artifact_id = result["artifact_id"]
-                analysis.content_hash = result["content_hash"]
-                analysis.confidence = result["confidence"]
-                analysis.source_json = result["source"]
-                analysis.data_gaps_json = result["gaps"]
-                analysis.error_summary = result["error"]
-                analysis.lease_owner = None
-                analysis.lease_until = None
-                analysis.completed_at = now
-
-    @staticmethod
-    def _canonical_payload(row: CanonicalUziAnalysis | DailyReportNode) -> dict[str, Any]:
-        return {
-            "run_id": row.run_id,
-            "artifact_id": row.artifact_id,
-            "content_hash": row.content_hash,
-            "confidence": row.confidence,
-        }
-
-    @staticmethod
-    def _canonical_analysis(
-        session,
-        scope: OwnerScope,
-        canonical_key: str,
-    ) -> CanonicalUziAnalysis | None:
-        return session.scalar(
-            select(CanonicalUziAnalysis).where(
-                CanonicalUziAnalysis.tenant_id == scope.tenant_id,
-                CanonicalUziAnalysis.user_id == scope.user_id,
-                CanonicalUziAnalysis.canonical_key == canonical_key,
-                CanonicalUziAnalysis.status == "completed",
-            )
-        )
-
-    @classmethod
-    def _canonical_completed(cls, session, scope: OwnerScope, canonical_key: str) -> bool:
-        analysis = cls._canonical_analysis(session, scope, canonical_key)
-        if analysis is not None and analysis.run_id:
-            return True
-        return cls._canonical_node(session, scope, canonical_key) is not None
-
-    @staticmethod
-    def _canonical_node(session, scope: OwnerScope, canonical_key: str) -> DailyReportNode | None:
-        return session.scalar(
-            select(DailyReportNode)
-            .where(
-                DailyReportNode.tenant_id == scope.tenant_id,
-                DailyReportNode.user_id == scope.user_id,
-                DailyReportNode.node_type == "holding_uzi",
-                DailyReportNode.canonical_key == canonical_key,
-                DailyReportNode.status == "completed",
-            )
-            .order_by(DailyReportNode.created_at.desc())
-            .limit(1)
+    ) -> UziSource:
+        return read_uzi_source(
+            self._run_artifacts, frozen_reference_price_evidence, scope, item,
+            previous=previous, report_manifest=report_manifest,
         )
 
     def _wait_batch(
@@ -2250,40 +1727,6 @@ class ReportOrchestrationService:
         if effective_date_policy == "backfill_next_trading_day" and first_effective < current.date():
             return first_effective
         return next_weekday(first_effective) if current >= cutoff else first_effective
-
-    @staticmethod
-    def _uzi_pin_hash(document: StrategyDocumentV1) -> str:
-        return hashing.content_hash(
-            {
-                "uzi_methodology_version": document.pins.uzi_methodology_version,
-                "uzi_source_commit": document.pins.uzi_source_commit,
-                "model_id": document.pins.model_id,
-                "model_parameters": document.pins.model_parameters,
-                "prompt_hash": document.pins.prompt_hash,
-                "output_schema_versions": document.pins.output_schema_versions,
-                "research_profile": document.report_inputs.research_profile,
-            }
-        )
-
-    @staticmethod
-    def _canonical_uzi_key(
-        symbol: str,
-        as_of: date,
-        pin_hash: str,
-        manifest_hash: str = "legacy-unverified",
-    ) -> str:
-        input_hash = hashing.content_hash(
-            {
-                "symbol": symbol,
-                "as_of": as_of.isoformat(),
-                "uzi_pin_set_hash": pin_hash,
-                "market_data_manifest_hash": manifest_hash,
-            }
-        )
-        return (
-            f"uzi:{symbol}:{as_of.isoformat()}:{pin_hash}:"
-            f"{manifest_hash}:{input_hash}"
-        )
 
 
 def _integer(value: Any) -> int | None:
