@@ -50,6 +50,9 @@ from domain_packs.finance_ashare.skills.uzi_source_snapshot.skill import (
     ValuationSnapshotSkill,
 )
 from domain_packs.finance_ashare.tools.security_master import AShareSecurityMaster
+from domain_packs.finance_ashare.tools.snapshots import (
+    UZI_FETCHER_BY_SNAPSHOT_TYPE as _UZI_FETCHER_BY_SNAPSHOT_TYPE,
+)
 from domain_packs.finance_ashare.tools.snapshots.cache import SnapshotCache
 from domain_packs.finance_ashare.tools.snapshots.pit import (
     calculate_kline_indicators,
@@ -59,9 +62,14 @@ from domain_packs.finance_ashare.tools.snapshots.pit import (
     project_native_aliases,
 )
 from domain_packs.finance_ashare.tools.snapshots.quality import (
-    missing_dimension_value,
     UNAVAILABLE_QUALITY_STATUSES,
+    apply_dimension_quality_contract as _apply_dimension_quality_contract,
+    missing_dimension_value,
     normalize_json_value,
+    normalize_snapshot_quality as _normalize_snapshot_quality,
+    parse_dimension_observations,
+    parse_pipeline_quality as _uzi_pipeline_quality_floor,
+    parse_raw_result,
 )
 from domain_packs.finance_ashare.tools.uzi_data_recovery import (
     assess_integrity,
@@ -150,31 +158,8 @@ _SYMBOL_SKILLS = {
     "similar_stocks": SimilarStocksSnapshotSkill,
 }
 _CANONICAL_SYMBOL_SKILLS = dict(_SYMBOL_SKILLS)
-_UZI_FETCHER_BY_SNAPSHOT_TYPE = {
-    "market": "0_basic",
-    "fundamental": "1_financials",
-    "kline": "2_kline",
-    "macro": "3_macro",
-    "peers": "4_peers",
-    "chain": "5_chain",
-    "research": "6_research",
-    "industry": "7_industry",
-    "materials": "8_materials",
-    "futures": "9_futures",
-    "valuation": "10_valuation",
-    "governance": "11_governance",
-    "capital_flow": "12_capital_flow",
-    "policy": "13_policy",
-    "moat": "14_moat",
-    "events": "15_events",
-    "lhb": "16_lhb",
-    "sentiment": "17_sentiment",
-    "trap": "18_trap",
-    "contests": "19_contests",
-    "fund_holders": "6_fund_holders",
-    "similar_stocks": "similar_stocks",
-}
 _point_in_time_financial_projection = parse_financial_facts
+_dimension_observations = parse_dimension_observations
 _SCREEN_BASE_TYPES = ("market", "fundamental", "notice")
 _SCREEN_ENRICHMENT_TYPES = ("capital_flow", "sentiment", "events", "lhb")
 _UZI_MINI_RACER_FETCHERS = frozenset({"7_industry", "10_valuation", "12_capital_flow"})
@@ -1072,7 +1057,7 @@ def _collect_snapshots(
             for index, symbol, snapshot_type in tasks
             if snapshot_type == "market"
             and index in results
-            and (raw := _uzi_raw_result(results[index])) is not None
+            and (raw := parse_raw_result(results[index])) is not None
         }
         basic_by_symbol.update(deepcopy(dict(fixed_basic_by_symbol or {})))
 
@@ -1232,7 +1217,7 @@ def _collect_snapshots(
                     material_snapshot = cached_material_by_symbol[symbol]
                 if isinstance(material_snapshot, dict):
                     if _uses_uzi_fetcher("futures"):
-                        material_raw = _uzi_raw_result(material_snapshot)
+                        material_raw = parse_raw_result(material_snapshot)
                         if material_raw is not None:
                             dependencies["8_materials"] = {
                                 **material_raw,
@@ -2041,7 +2026,8 @@ def _project_uzi_symbol_snapshot(
     )
     if bonus_field and (bonus_value is None or (raw_result or {}).get("_timeout")):
         availability = "data_gap"
-    availability = _apply_quality_floor(availability, quality_floor)
+    if quality_floor is not None:
+        availability = quality_floor
 
     fallback_reason = execution.get("fallback_reason")
     fallback_applied = dimension_fallback or bool(fallback_reason)
@@ -3842,7 +3828,7 @@ def _recover_governance_snapshot(
             projected[field] = classified[field]
     controller_fields = {"pledge", "pledges", "actual_controller", "controller", "controller_pledge_coverage"}
     current_facts = sanitize_governance_pledge(dict(snapshot.get("facts") or {}))
-    envelope = _uzi_raw_result(snapshot) or {}
+    envelope = parse_raw_result(snapshot) or {}
     current_native = sanitize_governance_pledge(
         dict(envelope["data"]) if isinstance(envelope.get("data"), dict) else {}
     )
@@ -4250,22 +4236,6 @@ def _merge_recovered_fields(
     return merged_snapshot
 
 
-def _dimension_observations(snapshot: dict[str, Any]) -> dict[str, Any]:
-    from research_system.market_data.native_field_contracts import native_empty_value
-
-    raw = _uzi_raw_result(snapshot) or {}
-    observations = (
-        dict(raw.get("data") or {}) if isinstance(raw.get("data"), dict) else {}
-    )
-    facts = snapshot.get("facts") if isinstance(snapshot.get("facts"), dict) else {}
-    for field, value in facts.items():
-        if field.startswith("_") or field in {"availability", "data_gap", "message"}:
-            continue
-        if field not in observations or native_empty_value(observations[field]):
-            observations[field] = value
-    return observations
-
-
 def _peer_observation_count(data: dict[str, Any]) -> int:
     rows = data.get("peer_table") or data.get("peer_comparison") or []
     if isinstance(rows, list):
@@ -4288,88 +4258,6 @@ def _peer_observation_count(data: dict[str, Any]) -> int:
         else 0
     )
     return max(local_count, global_count)
-
-
-def _apply_dimension_quality_contract(snapshot: dict[str, Any]) -> dict[str, Any]:
-    """Use the pinned UZI field rules without extra host business requirements."""
-    from research_system.market_data.native_field_contracts import native_field_quality
-
-    snapshot_type = str(snapshot.get("snapshot_type") or "")
-    dimension = _UZI_FETCHER_BY_SNAPSHOT_TYPE.get(snapshot_type)
-    if dimension is None:
-        return dict(snapshot)
-    if dimension == "11_governance":
-        from research_system.adapters.vendors.controller_pledge import sanitize_governance_pledge
-
-        # Recovery and cached/native inputs can reach this boundary after the
-        # preferred source chain. Keep their company totals as supplementary
-        # observations rather than filling the controller-specific field.
-        facts = sanitize_governance_pledge(dict(snapshot.get("facts") or {}))
-        envelope = facts.get("_uzi_raw_result")
-        if isinstance(envelope, dict) and isinstance(envelope.get("data"), dict):
-            envelope_data = sanitize_governance_pledge(envelope["data"])
-            controller_fields = {"pledge", "pledges", "actual_controller", "controller", "controller_pledge_coverage"}
-            if envelope_data.get("pledge"):
-                for field in controller_fields:
-                    facts.pop(field, None)
-            elif facts.get("pledge"):
-                for field in controller_fields:
-                    envelope_data.pop(field, None)
-            facts["_uzi_raw_result"] = {
-                **envelope, "data": envelope_data,
-            }
-        snapshot = {**snapshot, "facts": facts}
-    data = _dimension_observations(snapshot)
-    contract = native_field_quality(dimension, {"raw": data})
-    native_envelope = _uzi_raw_result(snapshot)
-    envelope = native_envelope or {}
-    pipeline = envelope.get("_pipeline")
-    pipeline = pipeline if isinstance(pipeline, dict) else {}
-    error = str(envelope.get("error") or (
-        pipeline.get("error") if pipeline.get("quality") in {None, "", "error"} else ""
-    ) or "").strip()
-    source_error = bool(error or envelope.get("_timeout") or pipeline.get("quality") == "error")
-    if native_envelope is None and "uzi_pipeline_error" in (snapshot.get("degrade_reasons") or []):
-        source_error = True
-    declared = str(snapshot.get("quality_status") or snapshot.get("status") or "").lower()
-    transport_failure = declared in {
-        "error", "failed", "provider_unavailable", "rate_limited", "parse_failed", "timeout",
-    }
-    facts = dict(snapshot.get("facts") or {})
-    historical_disclosure = (
-        facts.get("availability") == "historically_unavailable"
-        or facts.get("excluded_from_scoring") is True
-    )
-    if source_error or transport_failure or historical_disclosure:
-        quality = declared if transport_failure else "data_gap"
-        native_quality = "error" if source_error or transport_failure else contract["quality"]
-        gaps = list(pipeline.get("data_gaps") or []) if source_error else list(contract["data_gaps"])
-        reasons = list(snapshot.get("degrade_reasons") or [])
-        if source_error:
-            reasons = list(dict.fromkeys([*reasons, "uzi_pipeline_error"]))
-        reason = error or snapshot.get("degrade_reason") or native_quality
-    else:
-        native_quality = contract["quality"]
-        quality = {"full": "available", "partial": "degraded", "missing": "data_gap"}[native_quality]
-        gaps = list(contract["data_gaps"])
-        reasons = [] if native_quality == "full" else [f"uzi_pipeline_{native_quality}"]
-        reason = reasons[0] if reasons else None
-    # Existing provider diagnostic codes remain in their original fact/source
-    # envelope. Only declared native fields populate the business gap list.
-    if not historical_disclosure:
-        facts["availability"] = quality
-    checked = dict(snapshot)
-    checked.update(
-        facts=facts,
-        quality_status=quality,
-        native_quality_status=native_quality,
-        native_field_contract=contract,
-        degraded=quality != "available",
-        missing_fields=gaps,
-        degrade_reason=reason,
-        degrade_reasons=reasons,
-    )
-    return checked
 
 
 def _fetcher_failure_snapshot(
@@ -4452,12 +4340,6 @@ def _fetcher_failure_snapshot(
             }
         ],
     }
-
-
-def _uzi_raw_result(snapshot: dict[str, Any]) -> dict[str, Any] | None:
-    facts = snapshot.get("facts") if isinstance(snapshot.get("facts"), dict) else {}
-    result = facts.get("_uzi_raw_result")
-    return dict(result) if isinstance(result, dict) else None
 
 
 def _instantiate_skill(skill_cls, provider_registry: VendorProviderRegistry | None):
@@ -4569,36 +4451,6 @@ def _capital_flow_has_target_observation(
     return isinstance(market_value_history, list) and any(
         isinstance(row, dict) and row for row in market_value_history
     )
-
-
-def _uzi_pipeline_quality_floor(
-    *,
-    snapshot_type: str,
-    symbol: str,
-    data: dict[str, Any],
-    pipeline_meta: dict[str, Any],
-    error: str,
-) -> tuple[str | None, list[str], list[str]]:
-    """Project native field quality while retaining the native ERROR short circuit."""
-    del symbol
-    from research_system.market_data.native_field_contracts import native_field_quality
-
-    if error or str(pipeline_meta.get("quality") or "").lower() == "error":
-        return "data_gap", list(pipeline_meta.get("data_gaps") or []), ["uzi_pipeline_error"]
-    dimension = _UZI_FETCHER_BY_SNAPSHOT_TYPE.get(snapshot_type)
-    if dimension is None:
-        return None, [], []
-    result = native_field_quality(dimension, {"raw": data})
-    quality = result["quality"]
-    return (
-        {"full": "available", "partial": "degraded", "missing": "data_gap"}[quality],
-        result["data_gaps"],
-        [] if quality == "full" else [f"uzi_pipeline_{quality}"],
-    )
-
-
-def _apply_quality_floor(declared: str, quality_floor: str | None) -> str:
-    return quality_floor if quality_floor is not None else declared
 
 
 def _missing_scope_snapshot(*, query: str, snapshot_type: str) -> dict[str, Any]:
@@ -5159,116 +5011,6 @@ def _recovery_summary(
         "playwright_stage": dict(playwright or {}),
         "qualitative_agent_evidence_stage": dict(agent_evidence or {}),
     }
-
-
-def _normalize_snapshot_quality(snapshot: dict[str, Any]) -> dict[str, Any]:
-    """Promote source quality to a stable per-dimension contract."""
-
-    if str(snapshot.get("snapshot_type") or "") in _UZI_FETCHER_BY_SNAPSHOT_TYPE:
-        normalized = _apply_dimension_quality_contract(snapshot)
-        normalized["scope"] = (
-            "symbol" if str(normalized.get("symbol") or "").strip()
-            else "sector" if normalized.get("sector") or normalized.get("snapshot_type") in {"macro", "industry", "policy"}
-            else "symbol"
-        )
-        normalized["data_period"] = str(normalized.get("data_period") or normalized.get("snapshot_date") or "") or None
-        return normalized
-
-    normalized = dict(snapshot)
-    facts = (
-        dict(normalized.get("facts"))
-        if isinstance(normalized.get("facts"), dict)
-        else {}
-    )
-    normalized["facts"] = facts
-    declared = (
-        str(
-            normalized.get("quality_status")
-            or normalized.get("status")
-            or facts.get("availability")
-            or ""
-        )
-        .strip()
-        .lower()
-    )
-    if declared not in {"available", *UNAVAILABLE_QUALITY_STATUSES}:
-        declared = "degraded" if bool(normalized.get("degraded")) else "available"
-    if bool(normalized.get("degraded")) and declared == "available":
-        declared = "degraded"
-    if declared in UNAVAILABLE_QUALITY_STATUSES and not bool(
-        normalized.get("degraded")
-    ):
-        normalized["degraded"] = True
-    raw_result = facts.get("_uzi_raw_result")
-    pipeline_meta = (
-        raw_result.get("_pipeline")
-        if isinstance(raw_result, dict)
-        and isinstance(raw_result.get("_pipeline"), dict)
-        else {}
-    )
-    raw_data = (
-        raw_result.get("data")
-        if isinstance(raw_result, dict) and isinstance(raw_result.get("data"), dict)
-        else {}
-    )
-    raw_error = (
-        str((raw_result or {}).get("error") or pipeline_meta.get("error") or "").strip()
-        if isinstance(raw_result, dict)
-        else ""
-    )
-    quality_floor, pipeline_gaps, pipeline_reasons = _uzi_pipeline_quality_floor(
-        snapshot_type=str(normalized.get("snapshot_type") or ""),
-        symbol=str(
-            (raw_result or {}).get("full")
-            or (raw_result or {}).get("ticker")
-            or normalized.get("symbol")
-            or ""
-        )
-        if isinstance(raw_result, dict)
-        else str(normalized.get("symbol") or ""),
-        data=dict(raw_data),
-        pipeline_meta=dict(pipeline_meta),
-        error=raw_error,
-    )
-    declared = _apply_quality_floor(declared, quality_floor)
-    normalized["degraded"] = declared != "available"
-    reasons = [
-        str(item).strip()
-        for item in (
-            list(normalized.get("degrade_reasons") or [])
-            + (
-                [normalized.get("degrade_reason")]
-                if normalized.get("degrade_reason")
-                else []
-            )
-            + list(facts.get("data_gap") or [])
-            + pipeline_reasons
-        )
-        if str(item).strip()
-    ]
-    normalized["quality_status"] = declared
-    normalized["degrade_reasons"] = list(dict.fromkeys(reasons))
-    normalized["missing_fields"] = list(
-        dict.fromkeys(
-            str(item).strip()
-            for item in list(normalized.get("missing_fields") or []) + pipeline_gaps
-            if str(item).strip()
-        )
-    )
-    facts["availability"] = declared
-    normalized["scope"] = (
-        "symbol"
-        if str(normalized.get("symbol") or "").strip()
-        else "sector"
-        if normalized.get("sector")
-        or str(normalized.get("snapshot_type") or "") in {"sector", "policy", "macro"}
-        else "symbol"
-    )
-    normalized["data_period"] = (
-        str(normalized.get("data_period") or normalized.get("snapshot_date") or "")
-        or None
-    )
-    return normalized
 
 
 def _cancelled(cancellation) -> bool:
