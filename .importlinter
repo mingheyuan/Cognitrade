@@ -29,3 +29,7 @@ type = project-imports
 [importlinter:contract:private]
 name = Project modules and tests share public names only
 type = project-imports
+
+[importlinter:contract:bidirectional]
+name = Framework and domain packages must avoid bidirectional dependencies
+type = project-imports

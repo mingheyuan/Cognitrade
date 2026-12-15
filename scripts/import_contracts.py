@@ -97,6 +97,41 @@ def private_dependencies(root: Path) -> Iterator[str]:
                         yield f"{relative.as_posix()} -> {target}.{member}"
 
 
+def package_group(module: str) -> str:
+    # Framework layers are siblings. A pack has an additional namespace level.
+    parts = module.split(".")
+    depth = 3 if parts[0] == "domain_packs" else 2
+    return ".".join(parts[:depth])
+
+
+def package_edges(root: Path) -> Iterator[tuple[str, str]]:
+    for folder in ("research_system", "domain_packs"):
+        for path in (root / folder).rglob("*.py"):
+            relative = path.relative_to(root)
+            if "vendor" in relative.parts:
+                continue
+            module = ".".join(relative.with_suffix("").parts).removesuffix(".__init__")
+            source = package_group(module)
+            for target, members in imports(path, root):
+                if target.partition(".")[0] not in {"research_system", "domain_packs"}:
+                    continue
+                if members and (
+                    target == "research_system"
+                    or target.startswith("domain_packs.") and target.count(".") == 1
+                ):
+                    for member in members:
+                        yield source, package_group(f"{target}.{member}")
+                else:
+                    yield source, package_group(target)
+
+
+def bidirectional_dependencies(root: Path) -> Iterator[str]:
+    edges = set(package_edges(root))
+    for source, target in sorted(edges):
+        if source < target and (target, source) in edges:
+            yield f"{source} <-> {target}"
+
+
 def dependencies(rule: str, graph: ImportGraph, root: Path) -> Iterator[str]:
     match rule:
         case "contracts":
@@ -105,6 +140,8 @@ def dependencies(rule: str, graph: ImportGraph, root: Path) -> Iterator[str]:
             return api_dependencies(graph)
         case "packs":
             return pack_dependencies(root)
+        case "bidirectional":
+            return bidirectional_dependencies(root)
         case "private":
             return private_dependencies(root)
         case _:
