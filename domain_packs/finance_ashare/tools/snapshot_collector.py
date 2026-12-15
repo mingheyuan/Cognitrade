@@ -54,6 +54,9 @@ from domain_packs.finance_ashare.tools.snapshots import (
     UZI_FETCHER_BY_SNAPSHOT_TYPE as _UZI_FETCHER_BY_SNAPSHOT_TYPE,
 )
 from domain_packs.finance_ashare.tools.snapshots.cache import SnapshotCache
+from domain_packs.finance_ashare.tools.snapshots.fetch import (
+    project_uzi_symbol_snapshot as _project_uzi_symbol_snapshot,
+)
 from domain_packs.finance_ashare.tools.snapshots.pit import (
     parse_point_in_time_snapshot as _annotate_point_in_time_snapshot,
     bind_historical_failure as _bind_historical_failure,
@@ -67,7 +70,7 @@ from domain_packs.finance_ashare.tools.snapshots.quality import (
     normalize_json_value,
     normalize_snapshot_quality as _normalize_snapshot_quality,
     parse_dimension_observations,
-    parse_pipeline_quality as _uzi_pipeline_quality_floor,
+    parse_pipeline_quality,
     parse_raw_result,
     positive_dimension_value,
 )
@@ -177,6 +180,7 @@ _CANONICAL_SYMBOL_SKILLS = dict(_SYMBOL_SKILLS)
 _point_in_time_financial_projection = parse_financial_facts
 _point_in_time_uzi_projection = parse_historical_facts
 _dimension_observations = parse_dimension_observations
+_uzi_pipeline_quality_floor = parse_pipeline_quality
 _SCREEN_BASE_TYPES = ("market", "fundamental", "notice")
 _SCREEN_ENRICHMENT_TYPES = ("capital_flow", "sentiment", "events", "lhb")
 _UZI_MINI_RACER_FETCHERS = frozenset({"7_industry", "10_valuation", "12_capital_flow"})
@@ -1661,217 +1665,6 @@ def _uses_uzi_resume_cache(snapshot_type: str) -> bool:
     return _uses_uzi_fetcher(snapshot_type) and snapshot_type not in {
         "market",
         *_UZI_BONUS_SNAPSHOT_TYPES,
-    }
-
-
-def _project_uzi_symbol_snapshot(
-    *,
-    query: str,
-    requested_symbol: str,
-    snapshot_type: str,
-    symbol_result: dict[str, Any],
-) -> dict[str, Any]:
-    """Project one requested Artifact without changing UZI's raw envelope."""
-
-    fetcher_id = _UZI_FETCHER_BY_SNAPSHOT_TYPE[snapshot_type]
-    dimensions = (
-        symbol_result.get("dimensions")
-        if isinstance(symbol_result.get("dimensions"), dict)
-        else {}
-    )
-    raw_result = dimensions.get(fetcher_id)
-    if not isinstance(raw_result, dict):
-        raw_result = None
-    # SKILL wave 3 produces root lists, not numbered dimensions. Preserve its
-    # separately captured source envelope so [] on failure is not success.
-    bonus_results = symbol_result.get("_uzi_bonus_results") or {}
-    bonus_key = {"fund_holders": "fund_managers", "similar_stocks": "similar_stocks"}.get(snapshot_type)
-    if bonus_key and isinstance(bonus_results, dict) and isinstance(bonus_results.get(bonus_key), dict):
-        raw_result = bonus_results[bonus_key]
-    execution = (
-        dict(symbol_result.get("_uzi_execution") or {})
-        if isinstance(symbol_result.get("_uzi_execution"), dict)
-        else {"lane": "unknown", "fallback_reason": None}
-    )
-    lane = str(execution.get("lane") or "unknown")
-    execution = {
-        "lane": lane,
-        "fallback_reason": execution.get("fallback_reason"),
-        **({"input_contract": execution["input_contract"]} if execution.get("input_contract") else {}),
-        **({"search_budget": execution["search_budget"]} if isinstance(execution.get("search_budget"), dict) else {}),
-    }
-
-    top_level_fields = {
-        key: {
-            "present": key in symbol_result,
-            "value": symbol_result.get(key),
-        }
-        for key in ("fund_managers", "similar_stocks")
-    }
-    root_fields = {
-        key: {
-            "present": key in symbol_result,
-            "value": symbol_result.get(key),
-        }
-        for key in ("ticker", "market", "code", "full", "fetched_at")
-    }
-    data = (
-        dict(raw_result.get("data") or {})
-        if raw_result is not None and isinstance(raw_result.get("data"), dict)
-        else {}
-    )
-    bonus_field = {
-        "fund_holders": "fund_managers",
-        "similar_stocks": "similar_stocks",
-    }.get(snapshot_type)
-    bonus_present = False
-    bonus_value: Any = None
-    if bonus_field is not None:
-        spill = top_level_fields[bonus_field]
-        bonus_present = bool(spill["present"])
-        bonus_value = spill["value"]
-        if bonus_present:
-            data[bonus_field] = bonus_value
-
-    bonus_result = (
-        bonus_value
-        if isinstance(bonus_value, dict)
-        and "data" in bonus_value
-        and ("source" in bonus_value or isinstance(bonus_value.get("_pipeline"), dict))
-        else None
-    )
-    diagnostic_result = raw_result if raw_result is not None else bonus_result
-    pipeline_meta = (
-        diagnostic_result.get("_pipeline")
-        if diagnostic_result is not None and isinstance(diagnostic_result.get("_pipeline"), dict)
-        else {}
-    )
-    error = str(
-        (diagnostic_result or {}).get("error")
-        or (pipeline_meta.get("error") if pipeline_meta.get("quality") in {None, "", "error"} else "")
-        or ("fetcher timed out" if (diagnostic_result or {}).get("_timeout") else "")
-    ).strip()
-    if raw_result is not None:
-        availability = "available" if data and not error else "data_gap"
-        source_text = str(raw_result.get("source") or f"uzi:{fetcher_id}").strip()
-        dimension_fallback = bool(raw_result.get("fallback"))
-    elif bonus_field is not None:
-        # Legacy has no bonus dimension envelopes. Pipeline failures can spill
-        # a DimResult at symbol-root: preserve that original value, but expose
-        # its failure rather than mistaking a non-null envelope for success.
-        # Keep [] and None distinct in `_uzi_top_level_fields`.
-        availability = (
-            "available" if bonus_present and bonus_value is not None and not error else "data_gap"
-        )
-        source_text = str((bonus_result or {}).get("source") or f"uzi:{lane}:top_level:{bonus_field}")
-        dimension_fallback = bool((bonus_result or {}).get("fallback"))
-        if not bonus_present or bonus_value is None:
-            error = error or f"{fetcher_id}_missing_from_{lane}_collection"
-    else:
-        availability = "data_gap"
-        source_text = f"uzi:{lane}:missing:{fetcher_id}"
-        dimension_fallback = True
-        error = f"{fetcher_id}_missing_from_{lane}_collection"
-
-    quality_floor, pipeline_gaps, pipeline_reasons = _uzi_pipeline_quality_floor(
-        snapshot_type=snapshot_type,
-        symbol=str(
-            symbol_result.get("full") or symbol_result.get("ticker") or requested_symbol
-        ),
-        data=data,
-        pipeline_meta=pipeline_meta,
-        error=error,
-    )
-    if bonus_field and (bonus_value is None or (raw_result or {}).get("_timeout")):
-        availability = "data_gap"
-    if quality_floor is not None:
-        availability = quality_floor
-
-    fallback_reason = execution.get("fallback_reason")
-    fallback_applied = dimension_fallback or bool(fallback_reason)
-    actual_source = dict((diagnostic_result or {}).get("_source") or {})
-    native_source_trace = list((diagnostic_result or {}).get("_source_trace") or []) + [
-        {
-            "source_id": source_text,
-            "provider_id": actual_source.get("provider_id") or f"uzi_3_9_2.{fetcher_id}",
-            "status": availability,
-            "fallback": fallback_applied,
-            **({"error_type": error.split(":", 1)[0]} if error else {}),
-        }
-    ]
-    facts: dict[str, Any] = {
-        **data,
-        "availability": availability,
-        "_uzi_fetcher_id": fetcher_id,
-        "_uzi_execution": execution,
-        "_uzi_root_fields": root_fields,
-        "_uzi_source_trace": native_source_trace,
-        "_uzi_top_level_fields": top_level_fields,
-    }
-    if raw_result is not None:
-        facts["_uzi_raw_result"] = raw_result
-
-    if snapshot_type == "market":
-        facts["market_overview"] = {
-            "security_name": data.get("name"),
-            "industry": data.get("industry"),
-            "latest_bar": {
-                "close": data.get("price"),
-                "pct_change": data.get("change_pct"),
-            },
-            "valuation": {
-                "pe_ttm": data.get("pe_ttm"),
-                "pb": data.get("pb"),
-                "market_cap": data.get("market_cap_raw") or data.get("market_cap"),
-            },
-        }
-    elif snapshot_type == "fundamental":
-        facts["financial_abstract"] = data
-    elif snapshot_type == "kline":
-        facts["history"] = data
-
-    basic = dimensions.get("0_basic")
-    basic_data = (
-        basic.get("data")
-        if isinstance(basic, dict) and isinstance(basic.get("data"), dict)
-        else {}
-    )
-    industry = str(basic_data.get("industry") or "").strip() or None
-    retrieved_at = datetime.now(timezone.utc).isoformat()
-    return {
-        "snapshot_type": snapshot_type,
-        "symbol": requested_symbol,
-        "sector": industry
-        if snapshot_type in {"macro", "industry", "policy"}
-        else None,
-        "query": query,
-        "snapshot_date": retrieved_at[:10],
-        "retrieved_at": retrieved_at,
-        "facts": facts,
-        "quality_status": availability,
-        "degraded": availability != "available",
-        "degrade_reason": error
-        or (
-            pipeline_reasons[0]
-            if pipeline_reasons
-            else (None if availability == "available" else f"{fetcher_id}_data_missing")
-        ),
-        "degrade_reasons": pipeline_reasons,
-        "missing_fields": pipeline_gaps
-        or ([] if availability == "available" else [snapshot_type]),
-        "fallback_applied": fallback_applied,
-        "field_sources": dict((diagnostic_result or {}).get("field_sources") or {}),
-        "source": {
-            "skill": f"uzi_{snapshot_type}_snapshot_skill",
-            "vendor": "UZI-Skill",
-            "provider_id": actual_source.get("provider_id") or f"uzi_3_9_2.{fetcher_id}",
-            "source_id": source_text,
-            "chain_position": 0,
-            "dim": snapshot_type,
-            "from_cache": bool(pipeline_meta.get("cached")),
-            **actual_source,
-        },
-        "source_trace": native_source_trace,
     }
 
 

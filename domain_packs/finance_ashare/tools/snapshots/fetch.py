@@ -1,0 +1,298 @@
+"""Project a native collection without changing dimension or root evidence."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any, NotRequired, TypedDict
+
+from . import UZI_FETCHER_BY_SNAPSHOT_TYPE
+from .quality import parse_pipeline_quality
+
+_BONUS_FIELDS = {"fund_holders": "fund_managers", "similar_stocks": "similar_stocks"}
+_ROOT_FIELDS = ("ticker", "market", "code", "full", "fetched_at")
+
+
+class _Execution(TypedDict):
+    lane: str
+    fallback_reason: object
+    input_contract: NotRequired[object]
+    search_budget: NotRequired[dict[str, object]]
+
+
+def _parse_execution(value: object) -> _Execution:
+    # A pre-lane result carries no execution metadata.
+    if isinstance(value, dict):
+        execution: _Execution = {
+            "lane": str(value.get("lane") or "unknown"),
+            "fallback_reason": value.get("fallback_reason"),
+        }
+        if contract := value.get("input_contract"):
+            execution["input_contract"] = contract
+        budget = value.get("search_budget")
+        if isinstance(budget, dict):
+            execution["search_budget"] = budget
+        return execution
+    return {"lane": "unknown", "fallback_reason": None}
+
+
+def _capture_fields(
+    result: Mapping[str, object], keys: tuple[str, ...]
+) -> dict[str, dict[str, object]]:
+    return {key: {"present": key in result, "value": result.get(key)} for key in keys}
+
+
+def _parse_dimension_data(raw: Mapping[str, object] | None) -> dict[str, object]:
+    data = raw.get("data") if raw is not None else None
+    return dict(data) if isinstance(data, dict) else {}
+
+
+@dataclass(frozen=True)
+class _Dimension:
+    fetcher_id: str
+    raw: Mapping[str, Any] | None
+    data: dict[str, object]
+    bonus_key: str | None
+    bonus_value: object
+    diagnostic: Mapping[str, Any] | None
+    pipeline: Mapping[str, Any]
+    industry: str | None
+
+    @classmethod
+    def from_provider(
+        cls, result: Mapping[str, object], snapshot_type: str
+    ) -> _Dimension:
+        fetcher_id = UZI_FETCHER_BY_SNAPSHOT_TYPE[snapshot_type]
+        fields = result.get("dimensions")
+        dimensions = fields if isinstance(fields, dict) else {}
+        raw = dimensions.get(fetcher_id)
+        bonus_key = _BONUS_FIELDS.get(snapshot_type)
+        bonus = result.get("_uzi_bonus_results")
+        # Wave 3 emits root lists separately from the fetcher's diagnostic envelope.
+        if (
+            bonus_key is not None
+            and isinstance(bonus, dict)
+            and isinstance(bonus.get(bonus_key), dict)
+        ):
+            raw = bonus[bonus_key]
+        raw = raw if isinstance(raw, dict) else None
+        data = _parse_dimension_data(raw)
+        value = result.get(bonus_key) if bonus_key is not None else None
+        if bonus_key is not None and bonus_key in result:
+            data[bonus_key] = value
+        diagnostic = raw
+        if (
+            raw is None
+            and isinstance(value, dict)
+            and "data" in value
+            and ("source" in value or isinstance(value.get("_pipeline"), dict))
+        ):
+            diagnostic = value
+        pipeline = diagnostic.get("_pipeline") if diagnostic is not None else None
+        basic = dimensions.get("0_basic")
+        basic_data = basic.get("data") if isinstance(basic, dict) else None
+        industry = (
+            str(basic_data.get("industry") or "").strip()
+            if isinstance(basic_data, dict)
+            else None
+        )
+        return cls(
+            fetcher_id,
+            raw,
+            data,
+            bonus_key,
+            value,
+            diagnostic,
+            pipeline if isinstance(pipeline, dict) else {},
+            industry or None,
+        )
+
+
+@dataclass(frozen=True)
+class _Outcome:
+    status: str
+    error: str
+    source: str
+    fallback: bool
+
+
+def _parse_outcome(dimension: _Dimension, lane: str) -> _Outcome:
+    diagnostic = dimension.diagnostic or {}
+    pipeline = dimension.pipeline
+    error = str(
+        diagnostic.get("error")
+        or (
+            pipeline.get("error")
+            if pipeline.get("quality") in {None, "", "error"}
+            else ""
+        )
+        or ("fetcher timed out" if diagnostic.get("_timeout") else "")
+    ).strip()
+    raw = dimension.raw
+    fetcher_id = dimension.fetcher_id
+    if raw is not None:
+        status = "available" if dimension.data and not error else "data_gap"
+        source = str(raw.get("source") or f"uzi:{fetcher_id}").strip()
+        return _Outcome(status, error, source, bool(raw.get("fallback")))
+    missing = f"{fetcher_id}_missing_from_{lane}_collection"
+    if dimension.bonus_key is not None:
+        # Empty bonus lists and missing fields carry distinct meanings in legacy results.
+        if dimension.bonus_value is None:
+            error = error or missing
+        status = "data_gap" if error else "available"
+        source = str(
+            diagnostic.get("source") or f"uzi:{lane}:top_level:{dimension.bonus_key}"
+        )
+        return _Outcome(status, error, source, bool(diagnostic.get("fallback")))
+    return _Outcome("data_gap", missing, f"uzi:{lane}:missing:{fetcher_id}", True)
+
+
+def _parse_source(
+    diagnostic: Mapping[str, Any] | None,
+    snapshot_type: str,
+    fetcher_id: str,
+    outcome: _Outcome,
+    from_cache: bool,
+) -> tuple[dict[str, object], list[object], dict[str, object]]:
+    payload = diagnostic or {}
+    actual = dict(payload.get("_source") or {})
+    provider_id = actual.get("provider_id") or f"uzi_3_9_2.{fetcher_id}"
+    source = {
+        "skill": f"uzi_{snapshot_type}_snapshot_skill",
+        "vendor": "UZI-Skill",
+        "provider_id": provider_id,
+        "source_id": outcome.source,
+        "chain_position": 0,
+        "dim": snapshot_type,
+        "from_cache": from_cache,
+        **actual,
+    }
+    trace = list(payload.get("_source_trace") or [])
+    trace.append(
+        {
+            "source_id": outcome.source,
+            "provider_id": provider_id,
+            "status": outcome.status,
+            "fallback": outcome.fallback,
+            **({"error_type": outcome.error.split(":", 1)[0]} if outcome.error else {}),
+        }
+    )
+    return source, trace, dict(payload.get("field_sources") or {})
+
+
+def _add_native_fields(
+    facts: dict[str, object],
+    snapshot_type: str,
+    data: dict[str, object],
+) -> None:
+    if snapshot_type == "market":
+        facts["market_overview"] = {
+            "security_name": data.get("name"),
+            "industry": data.get("industry"),
+            "latest_bar": {
+                "close": data.get("price"),
+                "pct_change": data.get("change_pct"),
+            },
+            "valuation": {
+                "pe_ttm": data.get("pe_ttm"),
+                "pb": data.get("pb"),
+                "market_cap": data.get("market_cap_raw") or data.get("market_cap"),
+            },
+        }
+    elif snapshot_type == "fundamental":
+        facts["financial_abstract"] = data
+    elif snapshot_type == "kline":
+        facts["history"] = data
+
+
+def _evaluate_symbol(
+    dimension: _Dimension,
+    execution: _Execution,
+    snapshot_type: str,
+    symbol: str,
+) -> tuple[_Outcome, list[str], list[str]]:
+    outcome = _parse_outcome(dimension, execution["lane"])
+    floor, gaps, reasons = parse_pipeline_quality(
+        snapshot_type=snapshot_type,
+        symbol=symbol,
+        data=dimension.data,
+        pipeline_meta=dimension.pipeline,
+        error=outcome.error,
+    )
+    status = outcome.status
+    if dimension.bonus_key and (
+        dimension.bonus_value is None
+        or (dimension.raw is not None and dimension.raw.get("_timeout"))
+    ):
+        status = "data_gap"
+    if floor is not None:
+        status = floor
+    fallback = outcome.fallback or bool(execution["fallback_reason"])
+    return _Outcome(status, outcome.error, outcome.source, fallback), gaps, reasons
+
+
+def project_uzi_symbol_snapshot(
+    *,
+    query: str,
+    requested_symbol: str,
+    snapshot_type: str,
+    symbol_result: Mapping[str, object],
+) -> dict[str, object]:
+    """Project one requested artifact, retaining absent, empty, and failed root values."""
+    dimension = _Dimension.from_provider(symbol_result, snapshot_type)
+    execution = _parse_execution(symbol_result.get("_uzi_execution"))
+    symbol = str(
+        symbol_result.get("full") or symbol_result.get("ticker") or requested_symbol
+    )
+    outcome, gaps, reasons = _evaluate_symbol(
+        dimension, execution, snapshot_type, symbol
+    )
+    source, trace, field_sources = _parse_source(
+        dimension.diagnostic,
+        snapshot_type,
+        dimension.fetcher_id,
+        outcome,
+        bool(dimension.pipeline.get("cached")),
+    )
+    facts: dict[str, object] = {
+        **dimension.data,
+        "availability": outcome.status,
+        "_uzi_fetcher_id": dimension.fetcher_id,
+        "_uzi_execution": execution,
+        "_uzi_root_fields": _capture_fields(symbol_result, _ROOT_FIELDS),
+        "_uzi_source_trace": trace,
+        "_uzi_top_level_fields": _capture_fields(
+            symbol_result, tuple(_BONUS_FIELDS.values())
+        ),
+    }
+    if dimension.raw is not None:
+        facts["_uzi_raw_result"] = dimension.raw
+    _add_native_fields(facts, snapshot_type, dimension.data)
+    retrieved_at = datetime.now(UTC).isoformat()
+    available = outcome.status == "available"
+    reason = (
+        reasons[0]
+        if reasons
+        else (None if available else f"{dimension.fetcher_id}_data_missing")
+    )
+    return {
+        "snapshot_type": snapshot_type,
+        "symbol": requested_symbol,
+        "sector": dimension.industry
+        if snapshot_type in {"macro", "industry", "policy"}
+        else None,
+        "query": query,
+        "snapshot_date": retrieved_at[:10],
+        "retrieved_at": retrieved_at,
+        "facts": facts,
+        "quality_status": outcome.status,
+        "degraded": not available,
+        "degrade_reason": outcome.error or reason,
+        "degrade_reasons": reasons,
+        "missing_fields": gaps or ([] if available else [snapshot_type]),
+        "fallback_applied": outcome.fallback,
+        "field_sources": field_sources,
+        "source": source,
+        "source_trace": trace,
+    }
