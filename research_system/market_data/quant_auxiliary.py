@@ -23,6 +23,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 
+from research_system.common.timeutil import timestamp_utc, utc_now
 from research_system.market_data.contracts import (
     canonical_hash,
     canonical_json,
@@ -52,14 +53,6 @@ class QuantAuxiliaryInputError(ValueError):
         super().__init__(code)
         self.code = code
         self.missing_requests = list(missing_requests)
-
-
-def _utc(value):
-    return (
-        value.replace(tzinfo=timezone.utc)
-        if value.tzinfo is None
-        else value.astimezone(timezone.utc)
-    )
 
 
 def quant_input_hash(raw):
@@ -252,8 +245,8 @@ def _read(repository, ref, *, provider, cutoff_at=None):
         provider != _RECEIPT_PROVIDER
         and cutoff_at is not None
         and (
-            _utc(evidence.observed_at) > _utc(cutoff_at)
-            or _utc(evidence.published_at) > _utc(cutoff_at)
+            timestamp_utc(evidence.observed_at) > timestamp_utc(cutoff_at)
+            or timestamp_utc(evidence.published_at) > timestamp_utc(cutoff_at)
         )
     ):
         raise QuantAuxiliaryInputError("native_quant_pit_violation")
@@ -342,11 +335,11 @@ def collect_quant_auxiliary_inputs(
 ):
     """Explicit collection only. Current sources cannot backfill a past response."""
     supplied_now = now
-    now = _utc(now or (clock() if clock else datetime.now(timezone.utc)))
+    now = timestamp_utc(now or (clock() if clock else utc_now()))
 
     def observed_now():
         return (
-            _utc(clock())
+            timestamp_utc(clock())
             if clock
             else now
             if supplied_now is not None
@@ -525,7 +518,7 @@ def load_quant_auxiliary_recording(repository, *, binding, raw, cutoff_at):
     )
     if (
         date.fromisoformat(receipt["as_of_date"])
-        != _utc(cutoff_at).astimezone(ZoneInfo("Asia/Shanghai")).date()
+        != timestamp_utc(cutoff_at).astimezone(ZoneInfo("Asia/Shanghai")).date()
     ):
         raise QuantAuxiliaryInputError("native_quant_pit_violation")
     responses = {
@@ -712,7 +705,7 @@ def _project_quant_input_row(
     transport = native_transport_facts(
         row,
         evidence=evidence,
-        cutoff_at=_utc(cutoff_at)
+        cutoff_at=timestamp_utc(cutoff_at)
         if cutoff_at
         else cutoff_at_for_date(row.as_of_date, row.exchange_timezone),
         projection_version=effective_version,
@@ -876,7 +869,7 @@ def raw_quant_inputs(
         transported = native_transport_facts(
             row,
             evidence=evidence,
-            cutoff_at=_utc(cutoff_at)
+            cutoff_at=timestamp_utc(cutoff_at)
             if cutoff_at
             else cutoff_at_for_date(row.as_of_date, row.exchange_timezone),
             **(

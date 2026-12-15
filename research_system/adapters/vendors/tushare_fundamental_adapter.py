@@ -10,6 +10,8 @@ from research_system.adapters.vendors.tushare_client import create_tushare_clien
 from research_system.adapters.vendors.tushare_numeric_enrichment import financial_extra_projection, visible_dividends
 from research_system.adapters.vendors.tushare_utils import frame_records, tushare_code
 
+from research_system.common.timeutil import parse_numeric_date_key
+
 
 class TuShareFundamentalAdapter:
     vendor_name = "tushare"
@@ -89,11 +91,6 @@ class TuShareFundamentalAdapter:
             "unavailable_interfaces": unavailable,
         }
 
-    @staticmethod
-    def _date(value: Any) -> str:
-        text = str(value or "").replace("-", "")[:8]
-        return text if len(text) == 8 and text.isdigit() else ""
-
     @classmethod
     def _basic_rows(cls, rows: list[dict[str, Any]], as_of_date: date | None):
         if as_of_date is None:
@@ -103,7 +100,7 @@ class TuShareFundamentalAdapter:
         # semantics even in historical reports. Other identity fields still
         # require dated records; listing eligibility remains cutoff-bounded.
         fields = ("ts_code", "symbol", "list_date", "fullname", "act_name")
-        return [{key: row[key] for key in fields if key in row} for row in rows if cls._date(row.get("list_date")) and cls._date(row["list_date"]) <= cutoff]
+        return [{key: row[key] for key in fields if key in row} for row in rows if parse_numeric_date_key(row.get("list_date")) and parse_numeric_date_key(row["list_date"]) <= cutoff]
 
     @classmethod
     def _visible_rows(cls, rows: list[dict[str, Any]], target: date, *, daily: bool = False):
@@ -111,26 +108,26 @@ class TuShareFundamentalAdapter:
         visible = []
         for row in rows:
             if daily:
-                published = cls._date(row.get("trade_date"))
+                published = parse_numeric_date_key(row.get("trade_date"))
                 if published and published <= cutoff:
                     visible.append(row)
                 continue
-            period = cls._date(row.get("end_date"))
-            published = max(cls._date(row.get("ann_date")), cls._date(row.get("f_ann_date")))
+            period = parse_numeric_date_key(row.get("end_date"))
+            published = max(parse_numeric_date_key(row.get("ann_date")), parse_numeric_date_key(row.get("f_ann_date")))
             report_type = str(row.get("report_type") or "").removesuffix(".0")
             # Single-quarter / parent-only / superseded statement variants are
             # not interchangeable with consolidated cumulative annual figures.
             if period and period <= cutoff and published and published <= cutoff and report_type in ("", "1", "4"):
                 visible.append(row)
-        visible.sort(key=lambda row: (cls._date(row.get("trade_date" if daily else "end_date")), max(cls._date(row.get("ann_date")), cls._date(row.get("f_ann_date"))), str(row.get("update_flag") or "")), reverse=True)
+        visible.sort(key=lambda row: (parse_numeric_date_key(row.get("trade_date" if daily else "end_date")), max(parse_numeric_date_key(row.get("ann_date")), parse_numeric_date_key(row.get("f_ann_date"))), str(row.get("update_flag") or "")), reverse=True)
         unique = {}
         for row in visible:
-            unique.setdefault(cls._date(row.get("trade_date" if daily else "end_date")), row)
+            unique.setdefault(parse_numeric_date_key(row.get("trade_date" if daily else "end_date")), row)
         return list(unique.values())
 
     @classmethod
     def _financial_projection(cls, rows: dict[str, list[dict[str, Any]]]):
-        by_period = {name: {cls._date(row.get("end_date")): row for row in rows[name]} for name in ("income", "balance", "cash_flow", "indicator")}
+        by_period = {name: {parse_numeric_date_key(row.get("end_date")): row for row in rows[name]} for name in ("income", "balance", "cash_flow", "indicator")}
         annual_periods = sorted({period for items in by_period.values() for period in items if period.endswith("1231")})[-6:]
         history, periods = [], []
         for period in annual_periods:
@@ -148,7 +145,7 @@ class TuShareFundamentalAdapter:
             if any(annual[key] is not None for key in ("revenue", "net_profit", "operating_cash_flow")):
                 periods.append(annual)
         latest = (rows["indicator"] or [{}])[0]
-        annual = next((row for row in rows["indicator"] if cls._date(row.get("end_date")).endswith("1231")), {})
+        annual = next((row for row in rows["indicator"] if parse_numeric_date_key(row.get("end_date")).endswith("1231")), {})
         balance = (rows["balance"] or [{}])[0]
         health = {}
         for source, dest, row in (("current_ratio", "current_ratio", latest), ("debt_to_assets", "debt_ratio", latest), ("npta", "roic", annual), ("netprofit_margin", "net_margin_pct", annual)):
@@ -168,15 +165,15 @@ class TuShareFundamentalAdapter:
             # Keep gaps explicit rather than shifting years or inventing zero.
             native[dest] = [coerce_numeric(str(row[source]).removesuffix("元")) / 1e8 if row[source] is not None else None for row in history]
         native["roe_history"] = [row["roe"] for row in history]
-        native["financial_period"] = cls._date(annual.get("end_date")) or None
-        native["revenue_growth_period"] = cls._date(latest.get("end_date")) or None
+        native["financial_period"] = parse_numeric_date_key(annual.get("end_date")) or None
+        native["revenue_growth_period"] = parse_numeric_date_key(latest.get("end_date")) or None
         growth = coerce_numeric(latest.get("or_yoy"))
         if growth is not None:
             native.update(revenue_growth_yoy=growth, revenue_growth_basis="reported_yoy", revenue_growth_source="fina_indicator.or_yoy")
         cash_rows = [row for row in rows["cash_flow"] if coerce_numeric(row.get("n_cashflow_act")) is not None]
         if cash_rows:
             latest_cash = cash_rows[0]
-            cash_period = cls._date(latest_cash.get("end_date"))
+            cash_period = parse_numeric_date_key(latest_cash.get("end_date"))
             cash_value = coerce_numeric(latest_cash["n_cashflow_act"])
             native.update(ocf=f"{cash_value / 1e8:.1f}亿", operating_cash_flow=f"{cash_value / 1e8:.1f}亿", operating_cash_flow_yi=cash_value / 1e8, ocf_period=cash_period, ocf_history=[coerce_numeric(row["n_cashflow_act"]) / 1e8 for row in cash_rows[:6]])
             profit = coerce_numeric(by_period["income"].get(cash_period, {}).get("n_income_attr_p"))

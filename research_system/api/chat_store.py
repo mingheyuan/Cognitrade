@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import re
 import uuid
-from datetime import datetime, timezone
 from typing import Any
 
 from research_system.runtime.platform.settings import Settings
@@ -14,13 +13,11 @@ from research_system.runtime.storage.jsonl import (
     write_json,
 )
 
+from research_system.common.timeutil import utc_now_iso
+
 
 _CONTEXT_TURN_LIMIT = 6
 _COMPACT_RETAIN_TURNS = 8
-
-
-def _now() -> str:
-    return datetime.now(timezone.utc).isoformat()
 
 
 def _thread_id() -> str:
@@ -294,7 +291,7 @@ class ChatThreadStore:
         return child_id
 
     def archive_thread(self, thread_id: str) -> dict[str, Any]:
-        archived_at = _now()
+        archived_at = utc_now_iso()
         metadata = self.load_thread_metadata(thread_id=thread_id) or {}
         metadata.update(
             {
@@ -315,7 +312,7 @@ class ChatThreadStore:
         }
 
     def unarchive_thread(self, thread_id: str) -> dict[str, Any]:
-        unarchived_at = _now()
+        unarchived_at = utc_now_iso()
         metadata = self.load_thread_metadata(thread_id=thread_id) or {}
         metadata.update(
             {

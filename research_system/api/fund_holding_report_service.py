@@ -6,7 +6,7 @@ from collections import Counter, OrderedDict
 from collections.abc import Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
 from copy import deepcopy
-from datetime import date, datetime, timezone
+from datetime import date, datetime
 from io import BytesIO
 from pathlib import Path
 from threading import RLock
@@ -37,6 +37,8 @@ from research_system.runtime.presentation.display import (
 from research_system.runtime.storage.jsonl import append_jsonl, read_json, write_json
 from research_system.schemas.artifacts import ArtifactProducer, ArtifactRecord
 from research_system.schemas.protocol import RequestEnvelope
+
+from research_system.common.timeutil import utc_now_iso
 
 _BATCH_FILE = "fund_holding_batch.json"
 _TERMINAL_ITEM_STATUSES = {
@@ -516,7 +518,7 @@ class FundHoldingReportService:
                 "fund_holding_research",
                 run_id=batch_id,
             )
-            now = self._now()
+            now = utc_now_iso()
             state: dict[str, Any] = {
                 "batch_id": batch_id,
                 "request_id": request.request_id,
@@ -851,7 +853,7 @@ class FundHoldingReportService:
             for item in state["holdings"]:
                 if item["status"] == "queued":
                     item["status"] = "cancelled"
-                    item["completed_at"] = self._now()
+                    item["completed_at"] = utc_now_iso()
                     future = self._futures.get(self._future_key(batch_id, item["symbol"], item.get("child_run_id")))
                     if future is not None:
                         future.cancel()
@@ -1138,7 +1140,7 @@ class FundHoldingReportService:
                 return
             if state.get("cancel_requested") and item["status"] in {"queued", "running"}:
                 item["status"] = "cancelled"
-                item["completed_at"] = self._now()
+                item["completed_at"] = utc_now_iso()
                 self._refresh_parent_status(state)
                 self._write_batch(state, event_type="fund_holding_child_cancelled")
                 return
@@ -1146,7 +1148,7 @@ class FundHoldingReportService:
                 preflight = self._holding_input_preflight(state, symbol)
             except ReportInputError as exc:
                 item.update({
-                    "status": "failed", "report_available": False, "completed_at": self._now(),
+                    "status": "failed", "report_available": False, "completed_at": utc_now_iso(),
                     "error": str(exc), "data_gap": [exc.code], "failure_reason_code": exc.code,
                     "recovery": {"schema_version": "uzi-recovery-v1", "kind": "input_integrity",
                                  "action": "restore_frozen_input", "retryable": False, "manual_retryable": False,
@@ -1170,7 +1172,7 @@ class FundHoldingReportService:
                 reasons = [str(row.get("reason_code") or "frozen_input_invalid") for row in blockers]
                 dimensions = sorted({str(row.get("dimension") or row.get("dim") or "") for row in blockers} - {""})
                 item.update({
-                    "status": "failed", "report_available": False, "completed_at": self._now(),
+                    "status": "failed", "report_available": False, "completed_at": utc_now_iso(),
                     "data_gap": ["input_preflight_blocked", *dimensions],
                     "failure_reason_code": reasons[0] if reasons else "input_preflight_blocked",
                     "error": "冻结报告输入不可安全读取，请修复输入引用：" + "、".join(reasons),
@@ -1184,7 +1186,7 @@ class FundHoldingReportService:
                 self._write_batch(state, event_type="fund_holding_input_preflight_blocked")
                 return
             item["status"] = "running"
-            item["started_at"] = item.get("started_at") or self._now()
+            item["started_at"] = item.get("started_at") or utc_now_iso()
             retry_count = max(0, int(item.get("retry_count") or 0))
             max_auto_retries = max(
                 0,
@@ -1357,7 +1359,7 @@ class FundHoldingReportService:
                     terminal_detail, item["recovery"]
                 )
                 item["error"] = item["error"] or f"子运行以 {final_status} 状态结束，未生成完整报告"
-            item["completed_at"] = self._now()
+            item["completed_at"] = utc_now_iso()
             self._refresh_parent_status(state)
             self._write_batch(state, event_type="fund_holding_child_finished")
 
@@ -1445,12 +1447,12 @@ class FundHoldingReportService:
             state["status"] = "completed_partial"
             gaps.append("holding_child_reports_incomplete")
         if state["status"] != "running":
-            state["completed_at"] = state.get("completed_at") or self._now()
+            state["completed_at"] = state.get("completed_at") or utc_now_iso()
         state["data_gap"] = list(dict.fromkeys(gaps))
 
     def _write_batch(self, state: dict[str, Any], *, event_type: str) -> None:
         self._externalize_batch_manifest(state)
-        state["updated_at"] = self._now()
+        state["updated_at"] = utc_now_iso()
         root = self.agent_os.run_store.load_run_paths(str(state["batch_id"])).root
         write_json(
             root / "run_state.json",
@@ -2070,10 +2072,6 @@ class FundHoldingReportService:
                 continue
             item["error"] = self._terminal_report_error(detail, "gated")
         return localize_public_error_fields(payload)
-
-    @staticmethod
-    def _now() -> str:
-        return datetime.now(timezone.utc).isoformat()
 
     @staticmethod
     def _future_key(batch_id: str, symbol: object, child_run_id: object) -> str:

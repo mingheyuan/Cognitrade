@@ -9,16 +9,16 @@ from datetime import timedelta
 from typing import Any
 
 from research_system.common.numbers import scaled_float, to_float
+from research_system.common.timeutil import parse_date_prefix_iso
 
 
 def _helpers():
     # Imported only while the router is executing, avoiding a module cycle.
     from research_system.adapters.vendors.tushare_dimension_router import (
         _compact_date,
-        _iso,
         _visible,
     )
-    return _compact_date, _iso, to_float, _visible
+    return _compact_date, parse_date_prefix_iso, to_float, _visible
 
 
 def _published(rows, target):

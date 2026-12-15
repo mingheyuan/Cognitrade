@@ -1,0 +1,133 @@
+"""Clock, database timestamp and provider date conversions."""
+
+from __future__ import annotations
+
+from datetime import UTC, date, datetime
+from typing import overload
+
+
+def utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def utc_now_iso() -> str:
+    return utc_now().isoformat()
+
+
+def as_aware_utc(value: datetime) -> datetime:
+    """Treat an absent UTC offset as UTC, including tzinfo without an offset."""
+    if value.tzinfo is None or value.utcoffset() is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+def timestamp_utc(value: datetime) -> datetime:
+    """Restore UTC on naive SQLite timestamps, respecting explicit tzinfo."""
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+def optional_timestamp_utc(value: datetime | None) -> datetime | None:
+    return None if value is None else timestamp_utc(value)
+
+
+def to_iso(value: datetime | None) -> str | None:
+    return None if value is None else as_aware_utc(value).isoformat()
+
+
+@overload
+def timestamp_iso(value: datetime) -> str: ...
+
+
+@overload
+def timestamp_iso(value: None) -> None: ...
+
+
+def timestamp_iso(value: datetime | None) -> str | None:
+    return None if value is None else timestamp_utc(value).isoformat()
+
+
+def parse_date(value: object) -> date:
+    """Require the entire input to be a date, excluding datetimes."""
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value
+    return date.fromisoformat(str(value or ""))
+
+
+def parse_report_date(value: object) -> date:
+    """Keep date objects intact and accept the date prefix of report text."""
+    if isinstance(value, date):
+        return value
+    return date.fromisoformat(str(value or "")[:10])
+
+
+def parse_optional_date(value: object) -> date | None:
+    if value is None or value == "":
+        return None
+    try:
+        return date.fromisoformat(str(value)[:10])
+    except ValueError:
+        # An invalid optional report field cannot supply an event date.
+        return None
+
+
+def parse_calendar_date(value: object) -> date | None:
+    """Use the local calendar day of a holdings disclosure."""
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    return parse_optional_date(value)
+
+
+def parse_digit_date(value: object) -> date | None:
+    """Read the first eight digits, including dates with Chinese separators."""
+    digits = "".join(char for char in str(value or "") if char.isdigit())
+    if len(digits) < 8:
+        return None
+    try:
+        return date(int(digits[:4]), int(digits[4:6]), int(digits[6:8]))
+    except ValueError:
+        # Unparseable text in a research note supplies no date evidence.
+        return None
+
+
+def parse_compact_iso_date(value: str) -> str:
+    return datetime.strptime(str(value), "%Y%m%d").strftime("%Y-%m-%d")
+
+
+def parse_date_prefix(value: object) -> str:
+    return str(value or "").replace("-", "")[:8]
+
+
+def parse_numeric_date_key(value: object) -> str:
+    """TuShare uses an empty sort key outside the eight-digit domain."""
+    text = parse_date_prefix(value)
+    return text if len(text) == 8 and text.isdigit() else ""
+
+
+def parse_calendar_key(value: object) -> str:
+    """Only real calendar days participate in the feed's lexical comparisons."""
+    raw = parse_date_prefix(value)
+    try:
+        day = date.fromisoformat(f"{raw[:4]}-{raw[4:6]}-{raw[6:]}")
+    except ValueError:
+        # The empty sort key sorts before every valid day in the provider feed.
+        return ""
+    return day.strftime("%Y%m%d")
+
+
+def parse_calendar_iso(value: object) -> str | None:
+    key = parse_calendar_key(value)
+    return f"{key[:4]}-{key[4:6]}-{key[6:]}" if key else None
+
+
+def parse_market_date_text(value: object) -> str:
+    """Format eight-character fields without validating or truncating labels."""
+    text = str(value or "")
+    return f"{text[:4]}-{text[4:6]}-{text[6:]}" if len(text) == 8 else text
+
+
+def parse_date_prefix_iso(value: object) -> str:
+    return parse_market_date_text(parse_date_prefix(value))

@@ -3,10 +3,11 @@ from datetime import datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from research_system.common.numbers import scaled_float, to_float
+from research_system.common.timeutil import parse_date_prefix_iso
 
 
 def enrich_kline(q, ticker, data):
-    from .tushare_dimension_router import _compact_date, _iso, _visible
+    from .tushare_dimension_router import _compact_date, _visible
     rows = q.rows("cyq_perf", ts_code=ticker, start_date=(q.target - timedelta(days=60)).strftime("%Y%m%d"),
                   end_date=q.target.strftime("%Y%m%d"), optional=True)
     start = (q.target - timedelta(days=60)).strftime("%Y%m%d")
@@ -23,7 +24,7 @@ def enrich_kline(q, ticker, data):
         return data
     history = []
     for row in rows:
-        point = {"日期": _iso(row["trade_date"])}
+        point = {"日期": parse_date_prefix_iso(row["trade_date"])}
         for key, field, scale in (("获利比例", "winner_rate", .01), ("平均成本", "cost_50pct", 1),
                                  ("70成本-低", "cost_15pct", 1), ("70成本-高", "cost_85pct", 1),
                                  ("90成本-低", "cost_5pct", 1), ("90成本-高", "cost_95pct", 1)):

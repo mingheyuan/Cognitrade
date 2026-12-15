@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import select, update
 
+from research_system.common.timeutil import timestamp_iso
 from research_system.market_data.collection import (
     DEFAULT_COLLECTION_CONCURRENCY,
     MAX_COLLECTION_CONCURRENCY,
@@ -396,22 +397,13 @@ class MarketDataSubscriptionService:
                 MIN_COLLECTION_CONCURRENCY,
                 min(int(row.max_concurrency), MAX_COLLECTION_CONCURRENCY),
             ),
-            "next_run_at": self._iso(row.next_run_at),
+            "next_run_at": timestamp_iso(row.next_run_at),
             "last_job_id": row.last_job_id,
             "last_status": row.last_status,
             "last_error": row.last_error,
             "scheduler_enabled": self.automatic_collection_enabled,
-            "updated_at": self._iso(row.updated_at),
+            "updated_at": timestamp_iso(row.updated_at),
         }
-
-    @staticmethod
-    def _iso(value: datetime | None) -> str | None:
-        if value is None:
-            return None
-        if value.tzinfo is None:
-            value = value.replace(tzinfo=timezone.utc)
-        return value.astimezone(timezone.utc).isoformat()
-
 
 class MarketDataSubscriptionScheduler:
     """Small lifecycle-owned poller for explicitly enabled subscriptions."""

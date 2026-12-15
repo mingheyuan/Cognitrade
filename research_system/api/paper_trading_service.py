@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import contextmanager
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time
 from decimal import Decimal, ROUND_HALF_UP
 import json
 from pathlib import Path
@@ -15,6 +15,8 @@ from research_system.api.trading_calendar import AShareTradingCalendar
 from research_system.api.veighna_paper_adapter import VeighNaPaperAdapter
 from research_system.runtime.core.id_utils import generate_ulid
 from research_system.runtime.presentation.display import localize_runtime_error
+
+from research_system.common.timeutil import timestamp_iso
 
 
 _CENT = Decimal("0.01")
@@ -118,7 +120,7 @@ class PaperTradingService:
                 "invalid_initial_cash",
                 "初始资金必须在 1 万元到 10 亿元之间",
             )
-        now = self._now()
+        now = timestamp_iso(self.clock())
         with self._lock, self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             existing = self._find_active_account(connection, tenant_id=tenant_id, user_id=user_id)
@@ -275,7 +277,7 @@ class PaperTradingService:
             execution_profile=normalized_profile,
         )
         fees = commission + transfer_fee + stamp_duty
-        now = self._format_moment(trade_moment)
+        now = timestamp_iso(trade_moment)
         trade_date = self.trading_calendar.trading_date(trade_moment)
         next_available_date = self.trading_calendar.next_trading_day(trade_date)
 
@@ -626,7 +628,7 @@ class PaperTradingService:
         unrealized_pnl_cents = total_market_value_cents - total_cost_basis_cents
         total_pnl_cents = equity_cents - initial_cash_cents
         total_return_pct = self._percentage(total_pnl_cents, initial_cash_cents)
-        now_iso = self._now()
+        now_iso = timestamp_iso(self.clock())
 
         equity_curve = self._record_and_list_equity_curve(
             account_id=str(account["account_id"]),
@@ -710,7 +712,7 @@ class PaperTradingService:
         user_id: str,
         order_id: str,
     ) -> dict[str, Any]:
-        now = self._now()
+        now = timestamp_iso(self.clock())
         with self._lock, self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             account = self._active_account(connection, tenant_id=tenant_id, user_id=user_id)
@@ -872,7 +874,7 @@ class PaperTradingService:
         if side == "buy" and quantity % board_lot != 0:
             raise PaperTradingError("invalid_board_lot", f"买入数量必须是 {board_lot} 份的整数倍")
 
-        now = self._format_moment(trade_moment)
+        now = timestamp_iso(trade_moment)
         trade_date = self.trading_calendar.trading_date(trade_moment).isoformat()
         reserved_cash_cents = 0
         reserved_quantity = 0
@@ -995,7 +997,7 @@ class PaperTradingService:
         trade_moment: datetime,
         engine: str,
     ) -> dict[str, Any]:
-        now = self._format_moment(trade_moment)
+        now = timestamp_iso(trade_moment)
         trade_date = self.trading_calendar.trading_date(trade_moment)
         next_available_date = self.trading_calendar.next_trading_day(trade_date)
         with self._lock, self._connection() as connection:
@@ -1319,7 +1321,7 @@ class PaperTradingService:
             user_id=user_id,
             generation=int(generation_row["generation"]) + 1,
             initial_cash_cents=self._to_cents(_DEFAULT_INITIAL_CASH),
-            now=self._now(),
+            now=timestamp_iso(self.clock()),
         )
 
     @staticmethod
@@ -1773,15 +1775,6 @@ class PaperTradingService:
             return str(source.get("provider_id") or source.get("vendor") or "finance_pack")
         return str(source or "finance_pack")
 
-    def _now(self) -> str:
-        return self._format_moment(self.clock())
-
-    @staticmethod
-    def _format_moment(moment: datetime) -> str:
-        if moment.tzinfo is None:
-            moment = moment.replace(tzinfo=UTC)
-        return moment.astimezone(UTC).isoformat()
-
     def _resolve_asset_type(
         self,
         *,
@@ -1898,7 +1891,7 @@ class PaperTradingService:
             else int(profile.get("redemption_confirmation_days", 2))
         )
         confirm_date = self._add_trading_days(trade_date, confirm_days)
-        now = self._format_moment(trade_moment)
+        now = timestamp_iso(trade_moment)
 
         with self._lock, self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -1995,7 +1988,7 @@ class PaperTradingService:
     ) -> dict[str, Any]:
         trade_moment = self.clock()
         today_iso = self.trading_calendar.trading_date(trade_moment).isoformat()
-        now = self._format_moment(trade_moment)
+        now = timestamp_iso(trade_moment)
         with self._lock, self._connection() as connection:
             account = self._active_account(connection, tenant_id=tenant_id, user_id=user_id)
             pending = connection.execute(

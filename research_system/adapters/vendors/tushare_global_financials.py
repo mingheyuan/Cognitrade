@@ -13,6 +13,8 @@ from research_system.common.numbers import to_float
 
 from .tushare_client import create_tushare_client
 
+from research_system.common.timeutil import parse_date_prefix_iso
+
 
 def merge_annual_facts(primary, secondary, *, provider):
     """Fill identified (fiscal period, field) holes, only in the same currency."""
@@ -59,7 +61,7 @@ def merge_annual_facts(primary, secondary, *, provider):
 def collect_preferred_global_financials(symbol, years=6, *, settings=None, as_of_date=None, trace=None, deadline=None):
     from research_system.runtime.platform.settings import Settings
 
-    from .tushare_dimension_router import _iso, _Queries, _visible
+    from .tushare_dimension_router import _Queries, _visible
     from .tushare_foreign_equity_adapter import (
         _annual,
         _currency,
@@ -110,7 +112,7 @@ def collect_preferred_global_financials(symbol, years=6, *, settings=None, as_of
                     if not currency or data.get("currency") and data["currency"] != currency:
                         continue
                     data.setdefault("currency", currency)
-                    period = _iso(row.get("financial_date") or row["end_date"])
+                    period = parse_date_prefix_iso(row.get("financial_date") or row["end_date"])
                     for source, field in mapping.items():
                         value = to_float(row.get(source))
                         if value is None:

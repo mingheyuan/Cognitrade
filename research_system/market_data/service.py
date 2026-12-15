@@ -11,6 +11,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from research_system.common.timeutil import as_aware_utc, parse_date, to_iso, utc_now_iso
 from research_system.strategies.trading_calendar import trading_dates
 
 from pydantic import ValidationError
@@ -185,7 +186,7 @@ class MarketDataCenterService:
             {**item, "id": item["dimension"], "order": item["ordinal"]}
             for item in payload["dimensions"]
         ]
-        payload["server_time"] = _iso(datetime.now(timezone.utc))
+        payload["server_time"] = utc_now_iso()
         payload["collector_count"] = registry.expected_dimension_count
         payload["asset_family"] = "fund" if registry is self.fund_registry else "equity"
         payload["market"] = str(market or "CN_EQUITY").strip().upper()
@@ -356,9 +357,9 @@ class MarketDataCenterService:
             return {
                 "symbol": bundle.symbol,
                 "name": str(market_facts.get("name") or bundle.symbol),
-                "retrieved_at": _iso(datetime.now(timezone.utc)),
+                "retrieved_at": utc_now_iso(),
                 "as_of_date": bundle.as_of_date.isoformat(),
-                "cutoff_at": _iso(bundle.cutoff_at),
+                "cutoff_at": to_iso(bundle.cutoff_at),
                 "quality_status": "available",
                 "data_source_mode": "bundle_only",
                 "bundle_id": bundle.id,
@@ -448,8 +449,8 @@ class MarketDataCenterService:
                     f"请求声明为 {asset_family}，但标的解析为 {resolved_family}",
                     status_code=422,
                 )
-            start_date = _date(request["start_date"])
-            end_date = _date(request["end_date"])
+            start_date = parse_market_date(request["start_date"])
+            end_date = parse_market_date(request["end_date"])
             requested_concurrency = request.get("max_concurrency")
             concurrency = int(
                 getattr(self.settings, "market_data_collection_concurrency", 5)
@@ -694,7 +695,7 @@ class MarketDataCenterService:
             if kwargs.get("status"):
                 filters.append(MarketDataCollectionJob.status == str(kwargs["status"]))
             if as_of_date is not None:
-                resolved_date = _date(as_of_date)
+                resolved_date = parse_market_date(as_of_date)
                 filters.extend(
                     (
                         MarketDataCollectionJob.start_date <= resolved_date,
@@ -909,9 +910,9 @@ class MarketDataCenterService:
                and isinstance(checkpoint["publication"].get("company_profile_dependencies"), Mapping) else {}),
             "cancel_requested": bool(job.cancel_requested),
             "error_summary": job.error_summary,
-            "created_at": _iso(job.created_at),
-            "started_at": _iso(job.started_at),
-            "completed_at": _iso(job.completed_at),
+            "created_at": to_iso(job.created_at),
+            "started_at": to_iso(job.started_at),
+            "completed_at": to_iso(job.completed_at),
             "expanded_holdings": (
                 expanded_holdings
                 if job.job_type == FUND_HOLDING_JOB_TYPE
@@ -1100,7 +1101,7 @@ class MarketDataCenterService:
                 exchange_timezone=exchange_timezone,
                 dimension=str(request.get("dimension_id") or ""),
                 contract_version=registry.contract_version,
-                as_of_date=_date(request.get("as_of_date")),
+                as_of_date=parse_market_date(request.get("as_of_date")),
                 status=str(request.get("status") or ""),
                 payload=dict(request.get("payload") or {}),
                 effective_at=(
@@ -1407,7 +1408,7 @@ class MarketDataCenterService:
                 ).publish(
                     symbol=symbol,
                     market=market,
-                    as_of_date=_date(request.get("as_of_date")),
+                    as_of_date=parse_market_date(request.get("as_of_date")),
                     cutoff_at=(
                         _datetime(request.get("cutoff_at"), "cutoff_at")
                         if request.get("cutoff_at")
@@ -1522,7 +1523,7 @@ class MarketDataCenterService:
             "weights": dict(request.get("weights") or {}),
             "requested_by": actor_id,
             "requested_evaluation_at": (
-                _iso(_datetime(request.get("evaluation_at"), "evaluation_at"))
+                to_iso(_datetime(request.get("evaluation_at"), "evaluation_at"))
                 if request.get("evaluation_at")
                 else None
             ),
@@ -1538,7 +1539,7 @@ class MarketDataCenterService:
             symbols, fund_context = self._fund_report_inputs(
                 fund_symbols=symbols,
                 fund_bundle_id=str(request.get("fund_bundle_id") or "").strip(),
-                as_of_date=_date(request.get("as_of_date")),
+                as_of_date=parse_market_date(request.get("as_of_date")),
             )
             context.update(fund_context)
         elif asset_family != "equity":
@@ -1557,7 +1558,7 @@ class MarketDataCenterService:
             return dict(
                 self.report_gateway.freeze_report_manifest(
                     symbols=symbols,
-                    as_of_date=_date(request.get("as_of_date")),
+                    as_of_date=parse_market_date(request.get("as_of_date")),
                     tenant_id=tenant_id,
                     user_id=user_id,
                     workflow_pins=dict(request.get("workflow_pins") or {}),
@@ -1797,8 +1798,8 @@ class MarketDataCenterService:
                         "grade": evidence.grade,
                         "immutable_proof": evidence.immutable_proof,
                         "is_manual": evidence.is_manual,
-                        "published_at": _iso(evidence.published_at),
-                        "observed_at": _iso(evidence.observed_at),
+                        "published_at": to_iso(evidence.published_at),
+                        "observed_at": to_iso(evidence.observed_at),
                         "field_paths": [association.field_path],
                         "purpose": association.purpose,
                         "metadata": dict(evidence.metadata_json or {}),
@@ -1829,11 +1830,11 @@ class MarketDataCenterService:
             "status": "revoked" if row.revoked_at is not None else row.status,
             "evidence_grade": row.evidence_grade,
             "content_hash": row.content_hash,
-            "effective_at": _iso(row.effective_at),
-            "published_at": _iso(row.published_at),
-            "observed_at": _iso(row.observed_at),
-            "ingested_at": _iso(row.ingested_at),
-            "revoked_at": _iso(row.revoked_at),
+            "effective_at": to_iso(row.effective_at),
+            "published_at": to_iso(row.published_at),
+            "observed_at": to_iso(row.observed_at),
+            "ingested_at": to_iso(row.ingested_at),
+            "revoked_at": to_iso(row.revoked_at),
             "revoke_reason": row.revoke_reason,
             "superseded_by_id": row.superseded_by_id,
             "origin": row.origin,
@@ -1877,7 +1878,7 @@ class MarketDataCenterService:
             "market": row.market,
             "exchange_timezone": row.exchange_timezone,
             "as_of_date": row.as_of_date.isoformat(),
-            "cutoff_at": _iso(row.cutoff_at),
+            "cutoff_at": to_iso(row.cutoff_at),
             "contract_version": row.contract_version,
             "status": row.status,
             "revision": row.revision,
@@ -1887,8 +1888,8 @@ class MarketDataCenterService:
             "verified_empty_count": row.verified_empty_count,
             "manifest_hash": row.manifest_hash,
             "supersedes_bundle_id": row.supersedes_bundle_id,
-            "published_at": _iso(row.published_at),
-            "invalidated_at": _iso(row.invalidated_at),
+            "published_at": to_iso(row.published_at),
+            "invalidated_at": to_iso(row.invalidated_at),
             "invalidation_reason": row.invalidation_reason,
             "report_reference_count": report_references,
             **dict(row.coverage_json or {}),
@@ -1950,7 +1951,7 @@ class MarketDataCenterService:
             "market": row.market,
             "dimension_id": row.dimension,
             "as_of_date": row.as_of_date.isoformat(),
-            "cutoff_at": _iso(row.cutoff_at),
+            "cutoff_at": to_iso(row.cutoff_at),
             "field_path": row.field_path,
             "status": row.status,
             "candidates": list(row.candidate_values_json or []),
@@ -1959,7 +1960,7 @@ class MarketDataCenterService:
             "resolved_candidate_id": resolution.get("selected_snapshot_id"),
             "resolution_reason": resolution.get("reason"),
             "resolved_by": row.resolved_by,
-            "resolved_at": _iso(row.resolved_at),
+            "resolved_at": to_iso(row.resolved_at),
         }
 
 
@@ -2027,11 +2028,9 @@ def _asset_type_for_family(value: str) -> AssetType | None:
     )
 
 
-def _date(value: Any) -> date:
-    if isinstance(value, date) and not isinstance(value, datetime):
-        return value
+def parse_market_date(value: object) -> date:
     try:
-        return date.fromisoformat(str(value or ""))
+        return parse_date(value)
     except ValueError as exc:
         raise MarketDataServiceError("market_data_date_invalid", "日期格式必须为 YYYY-MM-DD") from exc
 
@@ -2051,20 +2050,6 @@ def _datetime(value: Any, field_name: str) -> datetime:
             "market_data_datetime_naive", f"{field_name} 必须包含时区"
         )
     return parsed.astimezone(timezone.utc)
-
-
-def _iso(value: datetime | None) -> str | None:
-    if value is None:
-        return None
-    if value.tzinfo is None or value.utcoffset() is None:
-        value = value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc).isoformat()
-
-
-def _database_utc(value: datetime) -> datetime:
-    if value.tzinfo is None or value.utcoffset() is None:
-        return value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc)
 
 
 def _conflict_candidate_ids(row: MarketDataConflict) -> set[str]:
@@ -2104,7 +2089,7 @@ def _conflict_candidate_snapshots(
         conflict.as_of_date,
         first.contract_version,
         first.source_priority,
-        _database_utc(first.effective_at),
+        as_aware_utc(first.effective_at),
     )
     for candidate in candidates.values():
         candidate_scope = (
@@ -2114,7 +2099,7 @@ def _conflict_candidate_snapshots(
             candidate.as_of_date,
             candidate.contract_version,
             candidate.source_priority,
-            _database_utc(candidate.effective_at),
+            as_aware_utc(candidate.effective_at),
         )
         if candidate_scope != fact_scope:
             raise ValueError("conflict candidates do not describe the same effective fact")

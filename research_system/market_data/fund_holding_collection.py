@@ -34,6 +34,7 @@ from research_system.market_data.contracts import (
     CollectionStatus,
     SnapshotStatus,
     canonical_hash,
+    require_aware_utc,
 )
 from research_system.market_data.dimension_contracts import DimensionRegistry
 from research_system.market_data.ingestion import SnapshotIngestionService
@@ -58,6 +59,8 @@ from research_system.market_data.research_collection import (
 from research_system.market_data.resolver import SnapshotResolver
 from research_system.runtime.core.id_utils import generate_ulid
 from research_system.strategies.database import StrategyDatabase
+
+from research_system.common.timeutil import utc_now
 
 FUND_HOLDING_JOB_TYPE = "fund_holding_expansion"
 FUND_MARKET = "CN_FUND"
@@ -179,7 +182,7 @@ class FundHoldingCollectionCoordinator:
         self.equity_collection = equity_collection or MarketDataCollectionCoordinator(
             database
         )
-        self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._clock = clock or utc_now
         self._executor = ThreadPoolExecutor(
             max_workers=max(1, int(max_background_jobs)),
             thread_name_prefix="fund-holding-job",
@@ -319,7 +322,7 @@ class FundHoldingCollectionCoordinator:
                                 == normalized_claim_until,
                                 MarketDataSubscription.last_status == "authorized",
                             )
-                            .values(last_status="launching", updated_at=self._now())
+                            .values(last_status="launching", updated_at=self._collection_time())
                         )
                         if launch.rowcount != 1:
                             raise CollectionJobError(
@@ -646,10 +649,10 @@ class FundHoldingCollectionCoordinator:
                 "status": "blocked",
                 "error_code": "collection_retry_pending",
                 "error_message": "重试完成并重新计算组合候选前不能冻结",
-                "updated_at": iso(self._now()),
+                "updated_at": iso(self._collection_time()),
             }
             job.checkpoint_json = checkpoint
-            now = self._now()
+            now = self._collection_time()
             task.status = CollectionStatus.QUEUED.value
             task.retryable = True
             task.next_retry_at = None
@@ -766,7 +769,7 @@ class FundHoldingCollectionCoordinator:
                 )
             recovery = dict(checkpoint.get("agent_recovery") or {})
             if recovery.get("status") not in {"queued", "running", "cancelling"}:
-                now = self._now()
+                now = self._collection_time()
                 checkpoint.pop("publication_candidate", None)
                 checkpoint["publication"] = {
                     "status": "blocked",
@@ -886,7 +889,7 @@ class FundHoldingCollectionCoordinator:
                 checkpoint = dict(job.checkpoint_json or {})
                 recovery = dict(checkpoint.get("agent_recovery") or {})
                 if recovery.get("status") in {"queued", "running"}:
-                    now = self._now()
+                    now = self._collection_time()
                     recovery.update(
                         {
                             "status": "cancelling",
@@ -932,7 +935,7 @@ class FundHoldingCollectionCoordinator:
                         )
                     )
                     job.cancel_requested = True
-                    job.updated_at = self._now()
+                    job.updated_at = self._collection_time()
             # Final success is persisted under the same lock, so setting this
             # event linearizes cancellation ahead of any later completion.
             self._cancellations.setdefault(job_id, Event()).set()
@@ -956,7 +959,7 @@ class FundHoldingCollectionCoordinator:
             self._cancel_linked_active_children(
                 session,
                 parent_job_id=job_id,
-                now=self._now(),
+                now=self._collection_time(),
                 reason="parent fund holding collection was cancelled",
             )
         return self.get_job(job_id, tenant_id=tenant_id, user_id=user_id)
@@ -964,7 +967,7 @@ class FundHoldingCollectionCoordinator:
     def resume_pending(self, *, resume_subscription_jobs: bool = True) -> list[str]:
         with self._lock:
             with self.database.session() as session:
-                now = self._now()
+                now = self._collection_time()
                 cancelled_jobs = list(
                     session.scalars(
                         select(MarketDataCollectionJob).where(
@@ -1341,7 +1344,7 @@ class FundHoldingCollectionCoordinator:
         task_id: str,
         lease_owner: str,
     ) -> str:
-        now = self._now()
+        now = self._collection_time()
         with self.database.session() as session:
             job = self._lock_fund_job(session, job_id)
             task = session.get(MarketDataCollectionTask, task_id)
@@ -1372,7 +1375,7 @@ class FundHoldingCollectionCoordinator:
         task_id: str,
         lease_owner: str,
     ) -> str:
-        now = self._now()
+        now = self._collection_time()
         with self.database.session() as session:
             job = session.get(MarketDataCollectionJob, job_id)
             task = session.get(MarketDataCollectionTask, task_id)
@@ -1400,10 +1403,10 @@ class FundHoldingCollectionCoordinator:
         lost: Event,
         durable_cancel: Event,
     ) -> None:
-        lease_deadline = self._aware_datetime(initial_lease_until, fallback=self._now())
+        lease_deadline = self._aware_datetime(initial_lease_until, fallback=self._collection_time())
         renew_at = monotonic() + _FUND_LEASE_RENEW_INTERVAL_SECONDS
         while True:
-            remaining = (lease_deadline - self._now()).total_seconds()
+            remaining = (lease_deadline - self._collection_time()).total_seconds()
             if remaining <= 0:
                 lost.set()
                 return
@@ -1435,16 +1438,16 @@ class FundHoldingCollectionCoordinator:
                     durable_cancel.set()
                     return
                 if renewed == "renewed":
-                    lease_deadline = self._now() + _FUND_LEASE_DURATION
+                    lease_deadline = self._collection_time() + _FUND_LEASE_DURATION
                     renew_at = monotonic() + _FUND_LEASE_RENEW_INTERVAL_SECONDS
                     continue
             except Exception:  # noqa: BLE001 - retry transient DB failures
-                if self._now() >= lease_deadline:
+                if self._collection_time() >= lease_deadline:
                     lost.set()
                     return
                 renew_at = monotonic() + min(
                     _FUND_DURABLE_SIGNAL_POLL_SECONDS,
-                    max((lease_deadline - self._now()).total_seconds(), 0.0),
+                    max((lease_deadline - self._collection_time()).total_seconds(), 0.0),
                 )
                 continue
             lost.set()
@@ -1512,7 +1515,7 @@ class FundHoldingCollectionCoordinator:
         child_ids: list[str],
         cancellation: Event,
     ) -> None:
-        started_at = self._now()
+        started_at = self._collection_time()
         worker_id = f"fund-holding-agent:{generate_ulid()}"
         lease_state = {"until": started_at + _FUND_LEASE_DURATION}
         child_summaries: list[dict[str, Any]] = []
@@ -1644,7 +1647,7 @@ class FundHoldingCollectionCoordinator:
                 lease_state=lease_state,
             ):
                 raise _FundAgentRecoveryLeaseLost()
-            completed_at = self._now()
+            completed_at = self._collection_time()
             portfolio_state = self._portfolio_state_after_agent_recovery(job_id)
             failure_count = sum(
                 max(
@@ -1842,7 +1845,7 @@ class FundHoldingCollectionCoordinator:
             ):
                 self._cancel_agent_recovery(job_id, lease_owner=worker_id)
                 return
-            now = self._now()
+            now = self._collection_time()
             with self.database.session() as session:
                 job = self._lock_fund_job(session, job_id)
                 if job is None:
@@ -1881,7 +1884,7 @@ class FundHoldingCollectionCoordinator:
         lease_owner: str,
         lease_state: dict[str, datetime],
     ) -> bool:
-        now = self._now()
+        now = self._collection_time()
         with self.database.session() as session:
             job = self._lock_fund_job(session, job_id)
             if job is None:
@@ -1949,7 +1952,7 @@ class FundHoldingCollectionCoordinator:
                     or recovery.get("lease_owner") != lease_owner
                     or self._lease_expired(
                         self._optional_datetime(recovery.get("lease_until")),
-                        now=self._now(),
+                        now=self._collection_time(),
                     )
                 )
             )
@@ -1968,7 +1971,7 @@ class FundHoldingCollectionCoordinator:
 
         if cancellation.is_set():
             return False
-        now = self._now()
+        now = self._collection_time()
         with self.database.session() as session:
             job = self._lock_fund_job(session, job_id)
             if job is None or job.job_type != FUND_HOLDING_JOB_TYPE:
@@ -2006,7 +2009,7 @@ class FundHoldingCollectionCoordinator:
 
         deadline = self._aware_datetime(
             lease_state.get("until"),
-            fallback=self._now(),
+            fallback=self._collection_time(),
         )
         try:
             renewed = self._renew_agent_recovery_lease(
@@ -2015,13 +2018,13 @@ class FundHoldingCollectionCoordinator:
                 cancellation=cancellation,
             )
         except Exception:  # noqa: BLE001 - deadline fences transient DB failures
-            if self._now() < deadline:
+            if self._collection_time() < deadline:
                 return True
             cancellation.set()
             return False
         if not renewed:
             return False
-        lease_state["until"] = self._now() + _FUND_LEASE_DURATION
+        lease_state["until"] = self._collection_time() + _FUND_LEASE_DURATION
         return True
 
     @staticmethod
@@ -2060,7 +2063,7 @@ class FundHoldingCollectionCoordinator:
         *,
         lease_owner: str | None = None,
     ) -> None:
-        now = self._now()
+        now = self._collection_time()
         with self.database.session() as session:
             job = self._lock_fund_job(session, job_id)
             if job is None or job.job_type != FUND_HOLDING_JOB_TYPE:
@@ -2112,7 +2115,7 @@ class FundHoldingCollectionCoordinator:
         renew_at = monotonic() + min(
             _FUND_LEASE_RENEW_INTERVAL_SECONDS,
             max(
-                (parent_lease_state["until"] - self._now()).total_seconds(),
+                (parent_lease_state["until"] - self._collection_time()).total_seconds(),
                 0.0,
             ),
         )
@@ -2126,7 +2129,7 @@ class FundHoldingCollectionCoordinator:
                 ):
                     raise _FundAgentRecoveryLeaseLost()
                 remaining = max(
-                    (parent_lease_state["until"] - self._now()).total_seconds(),
+                    (parent_lease_state["until"] - self._collection_time()).total_seconds(),
                     0.0,
                 )
                 renew_at = monotonic() + min(
@@ -2146,7 +2149,7 @@ class FundHoldingCollectionCoordinator:
                 status == "running"
                 and self._lease_expired(
                     self._optional_datetime(recovery.get("lease_until")),
-                    now=self._now(),
+                    now=self._collection_time(),
                 )
             ):
                 self._resume_equity_agent_children([job_id])
@@ -2409,7 +2412,7 @@ class FundHoldingCollectionCoordinator:
             task = self._parent_task(session, job.id)
             if task.status != CollectionStatus.QUEUED.value:
                 return None
-            now = self._now()
+            now = self._collection_time()
             worker_id = f"fund-holding:{generate_ulid()}"
             lease_until = now + _FUND_LEASE_DURATION
             job.status = CollectionStatus.RUNNING.value
@@ -2470,7 +2473,7 @@ class FundHoldingCollectionCoordinator:
         allow_existing = claimed["mode"] == "missing_or_stale"
         if allow_existing:
             with self.database.session() as session:
-                now = self._now()
+                now = self._collection_time()
                 repository = MarketDataRepository(session)
                 snapshot = SnapshotResolver(
                     repository, registry=self.registry
@@ -2491,7 +2494,7 @@ class FundHoldingCollectionCoordinator:
         if cancellation.is_set():
             raise _FundExpansionCancelled()
         try:
-            collection_started_at = self._now()
+            collection_started_at = self._collection_time()
             raw = (
                 self._collect_historical_fund_snapshot(
                     claimed,
@@ -2508,7 +2511,7 @@ class FundHoldingCollectionCoordinator:
                 cancellation,
                 lease_owner=claimed["lease_owner"],
             )
-            observed_at = self._now()
+            observed_at = self._collection_time()
             if observed_at < collection_started_at:
                 raise _FundExpansionFailure(
                     "fund_collection_clock_invalid",
@@ -2544,7 +2547,7 @@ class FundHoldingCollectionCoordinator:
                         job,
                         task,
                         lease_owner=claimed["lease_owner"],
-                        now=self._now(),
+                        now=self._collection_time(),
                     )
                 ):
                     if job is not None and job.cancel_requested:
@@ -2734,7 +2737,7 @@ class FundHoldingCollectionCoordinator:
                     and items[0].snapshot_id == snapshot.id
                 ):
                     return bundle
-        now = self._now()
+        now = self._collection_time()
         try:
             with self.database.session() as session:
                 return BundlePublisher(
@@ -2993,7 +2996,7 @@ class FundHoldingCollectionCoordinator:
                 MarketDataCollectionTask,
                 claimed["task_id"],
             )
-            now = self._now()
+            now = self._collection_time()
             if (
                 parent is None
                 or parent_task is None
@@ -3186,7 +3189,7 @@ class FundHoldingCollectionCoordinator:
                 elif child.status == CollectionStatus.QUEUED.value:
                     should_run = True
                 else:
-                    now = self._now()
+                    now = self._collection_time()
                     child_tasks = list(
                         session.scalars(
                             select(MarketDataCollectionTask).where(
@@ -3257,7 +3260,7 @@ class FundHoldingCollectionCoordinator:
                         parent,
                         task,
                         lease_owner=lease_owner,
-                        now=self._now(),
+                        now=self._collection_time(),
                         allow_cancel_requested=True,
                     ):
                         raise _FundExpansionLeaseLost()
@@ -3271,7 +3274,7 @@ class FundHoldingCollectionCoordinator:
                 parent,
                 task,
                 lease_owner=lease_owner,
-                now=self._now(),
+                now=self._collection_time(),
                 allow_cancel_requested=True,
             ):
                 raise _FundExpansionLeaseLost()
@@ -3285,7 +3288,7 @@ class FundHoldingCollectionCoordinator:
         as_of_date: date,
         requested_dimensions: list[str],
     ) -> list[str]:
-        now = self._now()
+        now = self._collection_time()
         return self.equity_collection.dimensions_needing_collection(
             symbol=symbol,
             market="CN_EQUITY",
@@ -3299,7 +3302,7 @@ class FundHoldingCollectionCoordinator:
     def _ensure_equity_bundle(self, symbol: str, as_of_date: date):
         """Return a verified stock Bundle, publishing from complete DB data if needed."""
 
-        now = self._now()
+        now = self._collection_time()
         registry = self.equity_collection.registry
         with self.database.session() as session:
             repository = MarketDataRepository(session)
@@ -3354,7 +3357,7 @@ class FundHoldingCollectionCoordinator:
         stock_bundles: dict[str, dict[str, str]],
     ) -> bool:
         complete = completed_count == len(holdings) == 10
-        now = self._now()
+        now = self._collection_time()
         with self.database.session() as session:
             job = self._lock_fund_job(session, claimed["job_id"])
             task = session.get(MarketDataCollectionTask, claimed["task_id"])
@@ -3473,7 +3476,7 @@ class FundHoldingCollectionCoordinator:
         *,
         lease_owner: str | None = None,
     ) -> bool:
-        now = self._now()
+        now = self._collection_time()
         with self.database.session() as session:
             job = self._lock_fund_job(session, job_id)
             if job is None:
@@ -3557,7 +3560,7 @@ class FundHoldingCollectionCoordinator:
         *,
         lease_owner: str | None = None,
     ) -> bool:
-        now = self._now()
+        now = self._collection_time()
         with self._lock, self.database.session() as session:
             job = self._lock_fund_job(session, job_id)
             if job is None:
@@ -3656,7 +3659,7 @@ class FundHoldingCollectionCoordinator:
         *,
         lease_owner: str,
     ) -> bool:
-        now = self._now()
+        now = self._collection_time()
         with self.database.session() as session:
             job = self._lock_fund_job(session, job_id)
             task = session.get(MarketDataCollectionTask, task_id)
@@ -3699,7 +3702,7 @@ class FundHoldingCollectionCoordinator:
         *,
         lease_owner: str,
     ) -> bool:
-        now = self._now()
+        now = self._collection_time()
         with self.database.session() as session:
             job = self._lock_fund_job(session, job_id)
             task = session.get(MarketDataCollectionTask, task_id)
@@ -3733,7 +3736,7 @@ class FundHoldingCollectionCoordinator:
         *,
         lease_owner: str,
     ) -> bool:
-        now = self._now()
+        now = self._collection_time()
         with self.database.session() as session:
             job = self._lock_fund_job(session, job_id)
             task = session.get(MarketDataCollectionTask, task_id)
@@ -3832,7 +3835,7 @@ class FundHoldingCollectionCoordinator:
                 "status": "blocked",
                 "error_code": "collection_freeze_candidate_incomplete",
                 "error_message": str(exc),
-                "updated_at": iso(self._now()),
+                "updated_at": iso(self._collection_time()),
             }
             job.checkpoint_json = checkpoint
             return None
@@ -3842,7 +3845,7 @@ class FundHoldingCollectionCoordinator:
             checkpoint["publication"] = {
                 "status": "pending_confirmation",
                 "proposal_hash": candidate["proposal_hash"],
-                "updated_at": iso(self._now()),
+                "updated_at": iso(self._collection_time()),
             }
         job.checkpoint_json = checkpoint
         return candidate
@@ -4115,7 +4118,7 @@ class FundHoldingCollectionCoordinator:
                 for item in published
                 if item["asset_role"] == "holding"
             }
-            confirmed_at = self._now()
+            confirmed_at = self._collection_time()
             publication = {
                 "status": "published",
                 "proposal_hash": candidate["proposal_hash"],
@@ -4513,14 +4516,11 @@ class FundHoldingCollectionCoordinator:
                 "基金持仓父任务只允许 fund_top_holdings 单槽",
             )
 
-    def _now(self) -> datetime:
-        value = self._clock()
-        if value.tzinfo is None or value.utcoffset() is None:
-            raise ValueError("fund holding collection clock must be timezone-aware")
-        return value.astimezone(timezone.utc)
+    def _collection_time(self) -> datetime:
+        return require_aware_utc(self._clock(), field_name="fund holding collection clock")
 
     def _local_today(self) -> date:
-        return self._now().astimezone(ZoneInfo(FUND_EXCHANGE_TIMEZONE)).date()
+        return self._collection_time().astimezone(ZoneInfo(FUND_EXCHANGE_TIMEZONE)).date()
 
 
 __all__ = [

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date
 from typing import Any
 
 from research_system.adapters.vendors.akshare_utils import (
@@ -10,6 +10,7 @@ from research_system.adapters.vendors.akshare_utils import (
 from research_system.adapters.vendors.baostock_socket_safety import (
     baostock_session,
 )
+from research_system.common.timeutil import parse_compact_iso_date
 
 
 class BaoStockMarketAdapter:
@@ -30,8 +31,8 @@ class BaoStockMarketAdapter:
             result = bs.query_history_k_data_plus(
                 code,
                 "date,code,open,high,low,close,preclose,volume,amount,adjustflag",
-                start_date=self._date(start_date),
-                end_date=self._date(end_date),
+                start_date=parse_compact_iso_date(start_date),
+                end_date=parse_compact_iso_date(end_date),
                 frequency="d",
                 adjustflag={"qfq": "2", "hfq": "1"}.get(adjust, "3"),
             )
@@ -91,7 +92,3 @@ class BaoStockMarketAdapter:
         )
         exchange = "sh" if raw.startswith(("5", "6", "9")) else "sz"
         return f"{exchange}.{raw}"
-
-    @staticmethod
-    def _date(value: str) -> str:
-        return datetime.strptime(str(value), "%Y%m%d").strftime("%Y-%m-%d")

@@ -19,6 +19,7 @@ from threading import RLock
 from typing import Any, Protocol, runtime_checkable
 from zoneinfo import ZoneInfo
 
+from research_system.common.timeutil import as_aware_utc, parse_report_date
 from research_system.market_data.commodity_pit import commodity_empty_query_errors, commodity_fact_date_errors
 from research_system.market_data.contracts import is_supported_uzi_contract_version
 from research_system.market_data.evidence_bindings import freeze_evidence_bindings
@@ -91,19 +92,19 @@ def _materialize_quant_auxiliary(repository, item, *, bundle, projection_version
         symbol=bundle.symbol,
         bundle_items=bundle_items,
         projection_version=projection_version,
-        cutoff_at=_aware_utc(bundle.cutoff_at),
+        cutoff_at=as_aware_utc(bundle.cutoff_at),
         evidence_bindings=item["context"].get("evidence_bindings"),
     )
     if freeze:
         binding = find_quant_auxiliary_binding(repository, raw=raw,
-            as_of_date=bundle.as_of_date, cutoff_at=_aware_utc(bundle.cutoff_at))
+            as_of_date=bundle.as_of_date, cutoff_at=as_aware_utc(bundle.cutoff_at))
         item["context"]["native_quant_auxiliary"] = binding
     else:
         binding = item["context"].get("native_quant_auxiliary")
         if not isinstance(binding, Mapping):
             raise ReportInputError("native_quant_binding_missing", "冻结辅助输入绑定缺失")
     item["native_quant_auxiliary_recording"] = load_quant_auxiliary_recording(
-        repository, binding=binding, raw=raw, cutoff_at=_aware_utc(bundle.cutoff_at),
+        repository, binding=binding, raw=raw, cutoff_at=as_aware_utc(bundle.cutoff_at),
     )
 
 
@@ -340,7 +341,7 @@ class DatabaseReportInputGateway:
         report Manifest created from them, exactly as in the existing gateway.
         """
         bundle, payload, item = self._resolve_fund_report_parent(
-            fund_code=fund_code, as_of_date=_parse_date(as_of_date),
+            fund_code=fund_code, as_of_date=parse_report_date(as_of_date),
             fund_bundle_id=fund_bundle_id,
         )
         return {
@@ -513,7 +514,7 @@ class DatabaseReportInputGateway:
                 "contract_version": manifest.contract_version,
                 "report_kind": manifest.report_kind,
                 "as_of_date": manifest.as_of_date.isoformat(),
-                "evaluation_at": _aware_utc(manifest.evaluation_at).isoformat(),
+                "evaluation_at": as_aware_utc(manifest.evaluation_at).isoformat(),
                 "workflow_pins": dict(manifest.workflow_pins_json or {}),
                 "items": [
                     {
@@ -582,7 +583,7 @@ class DatabaseReportInputGateway:
             manifest_report_kind = manifest.report_kind
             manifest_status = manifest.status
             manifest_contract_version = manifest.contract_version
-            manifest_evaluation_at = _aware_utc(manifest.evaluation_at).isoformat()
+            manifest_evaluation_at = as_aware_utc(manifest.evaluation_at).isoformat()
             manifest_as_of_date = manifest.as_of_date.isoformat()
             manifest_frozen_at = manifest.frozen_at
             workflow_pins = dict(manifest.workflow_pins_json or {})
@@ -624,7 +625,7 @@ class DatabaseReportInputGateway:
                             "symbol": bundle.symbol,
                             "market": bundle.market,
                             "as_of_date": bundle.as_of_date.isoformat(),
-                            "cutoff_at": _aware_utc(bundle.cutoff_at).isoformat(),
+                            "cutoff_at": as_aware_utc(bundle.cutoff_at).isoformat(),
                             "contract_version": bundle.contract_version,
                             "status": bundle.status,
                             "report_ready": bool(bundle_coverage.get("report_ready")),
@@ -776,7 +777,7 @@ class DatabaseReportInputGateway:
             }
             return self._freeze_report_manifest(
                 symbols=[row["symbol"] for row in original["items"]],
-                as_of_date=_parse_date(original["as_of_date"]),
+                as_of_date=parse_report_date(original["as_of_date"]),
                 tenant_id=tenant_id, user_id=user_id, workflow_pins=pins,
                 context=context, _base_manifest=original, _refresh_symbols=selected,
             )
@@ -826,7 +827,7 @@ class DatabaseReportInputGateway:
         if mismatches:
             workflow_pins["runtime_pin_mismatches"] = mismatches
         normalized_symbols = _unique_symbols(symbols)
-        current_time = _aware_utc(self.clock())
+        current_time = as_aware_utc(self.clock())
         requested_evaluation_at = _optional_context_datetime(
             context.get("requested_evaluation_at"),
             field_name="requested_evaluation_at",
@@ -847,7 +848,7 @@ class DatabaseReportInputGateway:
                                               if _symbol_key(row["symbol"]) == _symbol_key(symbol)))
                     preserved["ordinal"] = ordinal
                     frozen_items.append(preserved)
-                    evaluation_times.append(_aware_utc(datetime.fromisoformat(preserved["bundle"]["cutoff_at"])))
+                    evaluation_times.append(as_aware_utc(datetime.fromisoformat(preserved["bundle"]["cutoff_at"])))
                     continue
                 market = _market_for_symbol(
                     symbol,
@@ -881,14 +882,14 @@ class DatabaseReportInputGateway:
                         "published_bundle_invalidated",
                         f"{symbol} 在 {as_of_date.isoformat()} 的最新 Bundle 已失效",
                     )
-                if current_time < _aware_utc(bundle.cutoff_at):
+                if current_time < as_aware_utc(bundle.cutoff_at):
                     raise ReportInputError(
                         "bundle_cutoff_not_reached",
                         f"{symbol} Bundle 的冻结 cutoff 尚未到达，不能提前生成 EOD 报告",
                     )
                 if (
                     requested_evaluation_at is not None
-                    and _aware_utc(bundle.cutoff_at) > requested_evaluation_at
+                    and as_aware_utc(bundle.cutoff_at) > requested_evaluation_at
                 ):
                     raise ReportInputError(
                         "bundle_after_report_evaluation",
@@ -913,7 +914,7 @@ class DatabaseReportInputGateway:
                         "bundle_dimension_count_mismatch",
                         f"{symbol} Bundle item 数量不完整",
                     )
-                evaluation_times.append(_aware_utc(bundle.cutoff_at))
+                evaluation_times.append(as_aware_utc(bundle.cutoff_at))
                 bundle_coverage = dict(bundle.coverage_json or {})
                 frozen_items.append(
                     {
@@ -932,7 +933,7 @@ class DatabaseReportInputGateway:
                             "symbol": bundle.symbol,
                             "market": bundle.market,
                             "as_of_date": bundle.as_of_date.isoformat(),
-                            "cutoff_at": _aware_utc(bundle.cutoff_at).isoformat(),
+                            "cutoff_at": as_aware_utc(bundle.cutoff_at).isoformat(),
                             "contract_version": bundle.contract_version,
                             "status": bundle.status,
                             "report_ready": bool(bundle_coverage.get("report_ready")),
@@ -996,7 +997,7 @@ class DatabaseReportInputGateway:
                        for row in frozen_items):
                     raise ReportInputError("report_revision_inputs_unchanged", "选定股票没有新的已冻结数据或证据；请先在数据中心补采并确认冻结，或使用原输入重试分析")
             evaluation_times.extend(
-                _aware_utc(datetime.fromisoformat(item["cutoff_at"]))
+                as_aware_utc(datetime.fromisoformat(item["cutoff_at"]))
                 for item in frozen_dependencies
             )
             evaluation_at = requested_evaluation_at or max(evaluation_times)
@@ -1180,10 +1181,10 @@ class ReportInputService:
                         "固定历史商品空结果缺少实际合约查询证明，需补采并创建修订，不能恢复旧缓存。",
                     )
 
-        as_of = _parse_date(manifest.get("as_of_date"))
+        as_of = parse_report_date(manifest.get("as_of_date"))
         for item in manifest.get("items") or []:
             bundle = item.get("bundle") or {}
-            item_date = _parse_date(bundle.get("as_of_date") or as_of)
+            item_date = parse_report_date(bundle.get("as_of_date") or as_of)
             validate_rows(item.get("snapshots") or [], min(item_date, as_of))
         # Legacy requests can keep actual frozen rows outside the compact
         # Manifest. Check that fixed slot as well, never live repository rows.
@@ -1197,7 +1198,7 @@ class ReportInputService:
         resolver = getattr(self.gateway, "resolve_fund_report_parent", None)
         if not callable(resolver):
             raise ReportInputError("fund_bundle_gateway_unavailable", "当前报告入口不支持基金 Bundle")
-        return dict(resolver(fund_code=fund_code, as_of_date=_parse_date(as_of_date),
+        return dict(resolver(fund_code=fund_code, as_of_date=parse_report_date(as_of_date),
             fund_bundle_id=fund_bundle_id, tenant_id=tenant_id, user_id=user_id))
 
     def validate_pinned_manifest_reference(self, request: RequestEnvelope) -> bool:
@@ -1462,7 +1463,7 @@ class ReportInputService:
         normalized_symbols = _unique_symbols(symbols)
         if not normalized_symbols:
             raise ReportInputError("report_symbols_missing", "正式报告缺少标的，无法冻结 Bundle")
-        resolved_date = _parse_date(as_of_date)
+        resolved_date = parse_report_date(as_of_date)
         payload = self.gateway.freeze_report_manifest(
             symbols=normalized_symbols,
             as_of_date=resolved_date,
@@ -1519,7 +1520,7 @@ class ReportInputService:
             )
         payload = freezer(
             fund_code=fund_code,
-            as_of_date=_parse_date(as_of_date),
+            as_of_date=parse_report_date(as_of_date),
             tenant_id=tenant_id,
             user_id=user_id,
             workflow_pins=dict(workflow_pins or {}),
@@ -1629,7 +1630,7 @@ def normalize_manifest(
             f"报告输入 manifest 状态不可用：{status or 'unknown'}",
         )
     try:
-        as_of = _parse_date(manifest.get("as_of_date"))
+        as_of = parse_report_date(manifest.get("as_of_date"))
     except (TypeError, ValueError) as exc:
         raise ReportInputError("report_manifest_as_of_invalid", "报告输入 manifest 缺少有效日期") from exc
     items = [dict(row) for row in manifest.get("items") or [] if isinstance(row, Mapping)]
@@ -1896,7 +1897,7 @@ def _validate_manifest_item(item: Mapping[str, Any], all_rows: Sequence[Mapping[
         # do not truncate or relabel the immutable historical input.
         price_errors = commodity_fact_date_errors(
             row.get("facts") or {}, dimension=dimension,
-            as_of_date=_parse_date(bundle.get("as_of_date")),
+            as_of_date=parse_report_date(bundle.get("as_of_date")),
         )
         if price_errors:
             raise ReportInputError(
@@ -1911,7 +1912,7 @@ def _validate_manifest_item(item: Mapping[str, Any], all_rows: Sequence[Mapping[
             else {}
         )
         empty_errors = commodity_empty_query_errors(
-            query_manifest, dimension=dimension, as_of_date=_parse_date(bundle.get("as_of_date")),
+            query_manifest, dimension=dimension, as_of_date=parse_report_date(bundle.get("as_of_date")),
         )
         if empty_errors:
             raise ReportInputError(
@@ -2008,8 +2009,8 @@ def _verify_bundle_manifest(
         calculated = bundle_manifest_hash(
             symbol=str(bundle.get("symbol") or symbol),
             market=str(bundle.get("market") or ""),
-            as_of_date=_parse_date(bundle.get("as_of_date")),
-            cutoff_at=_aware_utc(cutoff),
+            as_of_date=parse_report_date(bundle.get("as_of_date")),
+            cutoff_at=as_aware_utc(cutoff),
             contract_version=str(bundle.get("contract_version") or ""),
             items=[
                 {
@@ -2238,7 +2239,7 @@ def _materialize_fund_dependency(repository, bundle):
         payload.fund_code != bundle.symbol
         or payload.market != bundle.market
         or payload.analysis_as_of_date != bundle.as_of_date
-        or _aware_utc(payload.cutoff_at) > _aware_utc(bundle.cutoff_at)
+        or as_aware_utc(payload.cutoff_at) > as_aware_utc(bundle.cutoff_at)
     ):
         raise ReportInputError(
             "fund_holding_bundle_scope_mismatch",
@@ -2324,7 +2325,7 @@ def _freeze_manifest_dependencies(
             "fund_holding_bundle_date_mismatch",
             "基金持仓 Bundle 与报告日期不一致",
         )
-    cutoff = _aware_utc(bundle.cutoff_at)
+    cutoff = as_aware_utc(bundle.cutoff_at)
     if current_time < cutoff:
         raise ReportInputError(
             "fund_holding_cutoff_not_reached",
@@ -2436,7 +2437,7 @@ def _load_manifest_dependencies(*, repository, manifest, stock_items, reference_
             "bundle_manifest_hash": dependency.bundle_manifest_hash,
             "snapshot_id": dependency.snapshot_id,
             "snapshot_content_hash": dependency.snapshot_content_hash,
-            "cutoff_at": _aware_utc(bundle.cutoff_at).isoformat(),
+            "cutoff_at": as_aware_utc(bundle.cutoff_at).isoformat(),
             "context": canonical_context,
         }
     ]
@@ -2452,13 +2453,7 @@ def _request_as_of_date(
         or (request.slots or {}).get("as_of_date")
         or datetime.now(ZoneInfo(exchange_timezone)).date()
     )
-    return _parse_date(value)
-
-
-def _aware_utc(value: datetime) -> datetime:
-    if value.tzinfo is None or value.utcoffset() is None:
-        return value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc)
+    return parse_report_date(value)
 
 
 def _optional_context_datetime(value: Any, *, field_name: str) -> datetime | None:
@@ -2538,12 +2533,6 @@ def _item_context(symbol: str, context: Mapping[str, Any]) -> dict[str, Any]:
         if isinstance(value, Mapping):
             return dict(value)
     return {}
-
-
-def _parse_date(value: Any) -> date:
-    if isinstance(value, date):
-        return value
-    return date.fromisoformat(str(value or "")[:10])
 
 
 def _research_profile(request: RequestEnvelope) -> str | None:

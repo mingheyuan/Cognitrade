@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy import select
 
+from research_system.common.timeutil import timestamp_utc
 from research_system.market_data.models import (
     MarketDataEvidence,
     MarketDataSnapshotEvidence,
@@ -47,8 +48,8 @@ def freeze_evidence_bindings(
         for use, proof in rows
         if known_at is None
         or (
-            _utc(use.created_at) <= _utc(known_at)
-            and _utc(proof.created_at) <= _utc(known_at)
+            timestamp_utc(use.created_at) <= timestamp_utc(known_at)
+            and timestamp_utc(proof.created_at) <= timestamp_utc(known_at)
         )
     ]
 
@@ -80,11 +81,3 @@ def load_bound_evidence(
             )
         evidence[proof.id] = proof
     return list(evidence.values())
-
-
-def _utc(value: datetime) -> datetime:
-    return (
-        value.replace(tzinfo=timezone.utc)
-        if value.tzinfo is None
-        else value.astimezone(timezone.utc)
-    )

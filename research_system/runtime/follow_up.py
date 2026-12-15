@@ -18,6 +18,8 @@ from research_system.schemas.turn_runtime import (
     TaskSnapshot,
 )
 
+from research_system.common.timeutil import utc_now
+
 
 @contextmanager
 def mailbox_lease(
@@ -128,7 +130,7 @@ class FollowUpRuntime:
             return self._persist_unlocked()
 
     def _persist_unlocked(self) -> TaskSnapshot:
-        self.state = self.state.model_copy(update={"updated_at": _now()})
+        self.state = self.state.model_copy(update={"updated_at": utc_now()})
         write_json(self.path, self.state.model_dump(mode="json"))
         self._baseline = self.state.model_copy(deep=True)
         return self.state
@@ -318,7 +320,7 @@ class FollowUpRuntime:
                 "kind": "followup_task",
                 "status": "completed",
                 "result": result.model_dump(mode="json"),
-                "updated_at": _now().isoformat(),
+                "updated_at": utc_now().isoformat(),
             }
             self.state = self.state.model_copy(update={"operation_receipts": receipts})
             return self._persist_unlocked()
@@ -578,7 +580,7 @@ class FollowUpRuntime:
             "kind": kind,
             "status": "queued",
             "result": result.model_dump(mode="json"),
-            "updated_at": _now().isoformat(),
+            "updated_at": utc_now().isoformat(),
         }
         self.state = self.state.model_copy(update={"operation_receipts": receipts})
         self._persist_unlocked()
@@ -591,19 +593,15 @@ class FollowUpRuntime:
                 **dict(existing),
                 "delivery_status": "delivered",
                 "delivered_input_id": item.input_id,
-                "updated_at": _now().isoformat(),
+                "updated_at": utc_now().isoformat(),
             }
         return {
             "kind": "pending_input",
             "status": "delivered",
             "item": item.model_dump(mode="json"),
             "delivery_phase": item.delivery_phase,
-            "updated_at": _now().isoformat(),
+            "updated_at": utc_now().isoformat(),
         }
-
-
-def _now() -> datetime:
-    return datetime.now(timezone.utc)
 
 
 __all__ = ["FollowUpRuntime", "mailbox_lease"]

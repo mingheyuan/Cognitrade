@@ -15,6 +15,7 @@ from research_system.adapters.vendors.tushare_utils import tushare_code
 from research_system.adapters.vendors.lhb_semantics import classify_lhb
 
 from research_system.common.numbers import to_float
+from research_system.common.timeutil import parse_date_prefix_iso
 
 
 class TuShareCapitalFlowAdapter:
@@ -132,7 +133,7 @@ def _lhb_cached_rows(q, cache_name: str, ttl_seconds: float, api: str, *, retrie
 
 def collect_lhb(q, code: str) -> dict[str, Any]:
     """Use the documented daily LHB interfaces, with verifiable window coverage."""
-    from .tushare_dimension_router import _compact_date, _iso
+    from .tushare_dimension_router import _compact_date
 
     # Thirty calendar dates, including the requested as-of date.
     start = q.target - timedelta(days=29)
@@ -202,7 +203,7 @@ def collect_lhb(q, code: str) -> dict[str, Any]:
             continue
         day = _compact_date(row["trade_date"])
         buy, sell = to_float(row.get("buy")), to_float(row.get("sell"))
-        value = {**row, "营业部名称": name, "上榜日": _iso(day),
+        value = {**row, "营业部名称": name, "上榜日": parse_date_prefix_iso(day),
                  "source_interface": "top_inst", "amount_unit": "CNY"}
         if buy is not None:
             value["买入金额"] = buy

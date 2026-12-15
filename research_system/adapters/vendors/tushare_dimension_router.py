@@ -21,6 +21,8 @@ from research_system.runtime.platform.settings import Settings
 
 from research_system.common.numbers import scaled_float, to_float
 
+from research_system.common.timeutil import parse_date_prefix_iso
+
 # Every collection dimension passes through the same source policy. A source
 # may contribute only some fields; the existing lower sources fill the rest.
 SUPPORTED_DIMENSIONS = {
@@ -79,11 +81,6 @@ def _compact_date(value) -> str:
     return str(value or "").replace("-", "")[:8]
 
 
-def _iso(value) -> str:
-    raw = _compact_date(value)
-    return f"{raw[:4]}-{raw[4:6]}-{raw[6:]}" if len(raw) == 8 else raw
-
-
 def _visible(rows: list[dict], cutoff: date, date_field: str, *, published=False) -> list[dict]:
     end = cutoff.strftime("%Y%m%d")
     result = []
@@ -134,10 +131,10 @@ class _Queries:
                     "api": api, "result_count": len(page),
                     "offset": offset if paginate else None,
                     "query_window": {
-                        "start": _iso(params.get("start_date")),
-                        "end": _iso(params.get("end_date")),
+                        "start": parse_date_prefix_iso(params.get("start_date")),
+                        "end": parse_date_prefix_iso(params.get("end_date")),
                     } if params.get("start_date") and params.get("end_date") else None,
-                    "period": _iso(params.get("period")) if params.get("period") else None,
+                    "period": parse_date_prefix_iso(params.get("period")) if params.get("period") else None,
                     "publication_cutoff": self.target.isoformat(),
                 })
                 fingerprint = repr(page)
@@ -201,10 +198,10 @@ def _industry(q: _Queries, ticker: str) -> dict:
         if valuations:
             latest = max(valuations, key=lambda value: value["trade_date"])
             data.update(industry_pe=to_float(latest.get("pe")), industry_pb=to_float(latest.get("pb")),
-                        industry_valuation_date=_iso(latest.get("trade_date")),
+                        industry_valuation_date=parse_date_prefix_iso(latest.get("trade_date")),
                         industry_valuation_basis={"classification_system": "SW2021",
                             "industry_code": industry_code, "industry_name": latest.get("name") or data["industry"],
-                            "data_date": _iso(latest.get("trade_date")), "source_interface": "sw_daily"})
+                            "data_date": parse_date_prefix_iso(latest.get("trade_date")), "source_interface": "sw_daily"})
             data["_field_provenance"].update({field: {
                 "origin": "direct", "source_interface": "sw_daily", "source_fields": [source_field],
                 **data["industry_valuation_basis"],
@@ -225,10 +222,10 @@ def _basic(q: _Queries, ticker: str, historical: bool) -> dict:
             "market_cap_raw": scaled_float(latest.get("total_mv"), 10000),
             "circulating_cap_raw": scaled_float(latest.get("circ_mv"), 10000),
             "total_shares": scaled_float(latest.get("total_share"), 10000),
-            "observed_at": _iso(latest["trade_date"]) + "T15:00:00+08:00" if latest else None, "currency": "CNY"}
+            "observed_at": parse_date_prefix_iso(latest["trade_date"]) + "T15:00:00+08:00" if latest else None, "currency": "CNY"}
     basic = q.rows("stock_basic", ts_code=ticker, fields="ts_code,name,fullname,enname,list_date,act_name", optional=True)
     if basic:
-        data["listed_date"] = _iso(basic[0].get("list_date"))
+        data["listed_date"] = parse_date_prefix_iso(basic[0].get("list_date"))
         # Keep these low-frequency profile fields, as the native UZI fetcher
         # does. Historical quote/name/classification filtering is unchanged.
         data.update(full_name=basic[0].get("fullname"),
@@ -269,7 +266,7 @@ def _valuation(q: _Queries, ticker: str) -> dict:
     # An unavailable PE/PB history must not suppress independently available
     # industry valuations or the income input for native DCF.
     latest = rows[-1] if rows else {}
-    history = [{"date": _iso(r["trade_date"]), "pe_ttm": to_float(r.get("pe_ttm")), "pb": to_float(r.get("pb"))} for r in rows]
+    history = [{"date": parse_date_prefix_iso(r["trade_date"]), "pe_ttm": to_float(r.get("pe_ttm")), "pb": to_float(r.get("pb"))} for r in rows]
     pe, pb = to_float(latest.get("pe_ttm")), to_float(latest.get("pb"))
     def percentile(key, current):
         values = [r[key] for r in history if r[key] is not None and r[key] > 0]
@@ -306,7 +303,7 @@ def _research(q: _Queries, ticker: str) -> dict:
         return round(sum(values) / len(values), digits) if values else None
     forecast_year = q.target.year
     eps, pe = mean("eps", f"{forecast_year}Q4", 2), mean("pe", f"{forecast_year}Q4", 1)
-    recent = [{"date": _iso(r["report_date"]), "title": r.get("report_title"), "broker": r.get("org_name"),
+    recent = [{"date": parse_date_prefix_iso(r["report_date"]), "title": r.get("report_title"), "broker": r.get("org_name"),
                "rating": r.get("rating"), "author": r.get("author_name")} for r in reports[:10]]
     data = {"report_count": len(reports), "coverage": f"{len(brokers)} 家", "coverage_count": len(brokers),
             "rating_distribution": dict(ratings), "brokers": brokers, "recent_reports": recent,
@@ -370,7 +367,7 @@ def _governance(q: _Queries, ticker: str, historical: bool) -> dict:
             "policy": "executive_holder_type_g_v1",
             "source_interface": "stk_holdertrade",
             "filter": "holder_type == 'G'",
-            "start": _iso(start),
+            "start": parse_date_prefix_iso(start),
             "end": q.target.isoformat(),
             "query_status": trades_status,
             "total_holder_trades_count": len(raw_trades),
@@ -405,8 +402,8 @@ def _fund_holders(q: _Queries, ticker: str, historical: bool = False) -> dict:
     # fabricate manager/NAV statistics without those independent source queries.
     funds = [{"fund_code": str(row.get("ts_code") or ""), "holding_value": to_float(row.get("mkv")),
               "holding_amount": to_float(row.get("amount")), "position_pct": to_float(row.get("stk_mkv_ratio")),
-              "reporting_period": _iso(row.get("end_date")), "ann_date": _iso(row.get("ann_date"))} for row in holdings]
-    data = {"reporting_period": _iso(period), "total_funds_holding": len(funds), "funds": funds,
+              "reporting_period": parse_date_prefix_iso(row.get("end_date")), "ann_date": parse_date_prefix_iso(row.get("ann_date"))} for row in holdings]
+    data = {"reporting_period": parse_date_prefix_iso(period), "total_funds_holding": len(funds), "funds": funds,
             "holdings_scope": "all reported funds, active/passive classification not established",
             "fund_portfolio_raw": holdings}
     from .tushare_fund_holders_enrichment import enrich_fund_holders
@@ -434,7 +431,7 @@ def _capital_flow(q: _Queries, ticker: str) -> dict:
             main_amount = ((components[0] + components[1] - components[2] - components[3]) * 10000
                            if all(value is not None for value in components) else None)
         if main_amount is not None:
-            flows.append({"日期": _iso(row["trade_date"]), "date": _iso(row["trade_date"]),
+            flows.append({"日期": parse_date_prefix_iso(row["trade_date"]), "date": parse_date_prefix_iso(row["trade_date"]),
                           "主力净流入": main_amount, "main_net_inflow": main_amount,
                           "amount_unit": "CNY", "source_metric": flow_source})
     flows = sorted({row["date"]: row for row in flows}.values(), key=lambda row: row["date"])[-20:]
@@ -448,7 +445,7 @@ def _capital_flow(q: _Queries, ticker: str) -> dict:
     data.update(holder_data)
     data["_field_provenance"] = provenance
     if data:
-        data["query_window"] = {"start": _iso(start), "end": q.target.isoformat()}
+        data["query_window"] = {"start": parse_date_prefix_iso(start), "end": q.target.isoformat()}
     from .tushare_capital_enrichment import enrich_capital_flow
     enriched = enrich_capital_flow(q, ticker, data)
     diagnostics = {"margin_coverage", "holder_count_coverage", "capital_flow_coverage", "query_window", "_field_provenance"}

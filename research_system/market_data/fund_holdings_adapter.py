@@ -13,6 +13,7 @@ from domain_packs.finance_ashare.holding_reports import (
     freeze_fund_holdings,
 )
 from research_system.common.numbers import parse_non_boolean_float
+from research_system.common.timeutil import parse_calendar_date
 from research_system.market_data.contracts import (
     EvidenceGrade,
     EvidenceInput,
@@ -94,7 +95,7 @@ class FundTopHoldingsSnapshotAdapter:
                 "fund_timezone_invalid",
                 "中国公募基金持仓合同必须使用 Asia/Shanghai",
             )
-        resolved_as_of = self._date(as_of_date, field_name="as_of_date")
+        resolved_as_of = parse_holdings_date(as_of_date)
         envelope, content = self._artifact(artifact_or_skill_output)
         observed = self._observed_at(envelope, content, override=observed_at)
         ingested = max(datetime.now(timezone.utc), observed)
@@ -147,7 +148,7 @@ class FundTopHoldingsSnapshotAdapter:
                 "data_gap": [str(exc)],
             }
 
-        disclosure_date = self._optional_date(frozen.get("disclosure_date"))
+        disclosure_date = parse_calendar_date(frozen.get("disclosure_date"))
         if disclosure_date is None:
             semantic_errors.append("holding_disclosure_date_missing")
         elif disclosure_date > resolved_as_of:
@@ -403,7 +404,7 @@ class FundTopHoldingsSnapshotAdapter:
             instrument_code = fund_code
             period_end = disclosure_date
             if role == "parent_target_allocation":
-                period_end = self._optional_date((candidate or {}).get("target_fund_period"))
+                period_end = parse_calendar_date((candidate or {}).get("target_fund_period"))
             elif role == "target_holdings":
                 target_rows = list((candidate or {}).get("target_fund_holdings") or [])
                 target = target_rows[0] if target_rows and isinstance(target_rows[0], Mapping) else {}
@@ -776,28 +777,13 @@ class FundTopHoldingsSnapshotAdapter:
             )
         return raw
 
-    @staticmethod
-    def _date(value: Any, *, field_name: str) -> date:
-        resolved = FundTopHoldingsSnapshotAdapter._optional_date(value)
-        if resolved is None:
-            raise FundHoldingsAdapterError(
-                f"{field_name}_invalid",
-                f"{field_name} 必须是有效日期",
-            )
-        return resolved
 
-    @staticmethod
-    def _optional_date(value: Any) -> date | None:
-        if isinstance(value, datetime):
-            return value.date()
-        if isinstance(value, date):
-            return value
-        if value is None or value == "":
-            return None
-        try:
-            return date.fromisoformat(str(value)[:10])
-        except ValueError:
-            return None
+def parse_holdings_date(value: object) -> date:
+    resolved = parse_calendar_date(value)
+    if resolved is None:
+        raise FundHoldingsAdapterError("as_of_date_invalid", "as_of_date 必须是有效日期")
+    return resolved
+
 
 # Short alias for callers that model the slot as a disclosure rather than a
 # report child fan-out.  The canonical class name remains explicit above.

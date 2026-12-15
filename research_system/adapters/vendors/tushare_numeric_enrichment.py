@@ -14,19 +14,7 @@ import math
 from pathlib import Path
 
 from research_system.common.numbers import to_float
-
-
-def _day(value):
-    text = str(value or "").replace("-", "")[:8]
-    try:
-        return date.fromisoformat(f"{text[:4]}-{text[4:6]}-{text[6:8]}").strftime("%Y%m%d")
-    except ValueError:
-        return ""
-
-
-def _iso(value):
-    value = _day(value)
-    return f"{value[:4]}-{value[4:6]}-{value[6:]}" if value else None
+from research_system.common.timeutil import parse_calendar_iso, parse_calendar_key
 
 
 def _present(value):
@@ -65,12 +53,12 @@ def _visible_financial(rows, target):
     cutoff = target.strftime("%Y%m%d")
     visible = []
     for row in rows:
-        period = _day(row.get("end_date"))
-        published = max(_day(row.get("ann_date")), _day(row.get("f_ann_date")))
+        period = parse_calendar_key(row.get("end_date"))
+        published = max(parse_calendar_key(row.get("ann_date")), parse_calendar_key(row.get("f_ann_date")))
         report_type = str(row.get("report_type") or "").removesuffix(".0")
         if period and period <= cutoff and published and published <= cutoff and report_type in {"", "1", "4"}:
             visible.append(row)
-    return sorted(visible, key=lambda r: (_day(r.get("end_date")), max(_day(r.get("ann_date")), _day(r.get("f_ann_date")))), reverse=True)
+    return sorted(visible, key=lambda r: (parse_calendar_key(r.get("end_date")), max(parse_calendar_key(r.get("ann_date")), parse_calendar_key(r.get("f_ann_date")))), reverse=True)
 
 
 def enrich_basic(q, code, historical, data):
@@ -84,10 +72,10 @@ def enrich_basic(q, code, historical, data):
         quotes = _rows(q, "daily_basic", ts_code=code,
                        start_date=(q.target - timedelta(days=15)).strftime("%Y%m%d"),
                        end_date=q.target.strftime("%Y%m%d"))
-        quotes = [r for r in quotes if _day(r.get("trade_date")) and _day(r["trade_date"]) <= q.target.strftime("%Y%m%d")]
-        latest = max(quotes, key=lambda r: _day(r["trade_date"])) if quotes else {}
-    selected_day = _day(latest.get("trade_date"))
-    observed_day = _day(result.get("observed_at"))
+        quotes = [r for r in quotes if parse_calendar_key(r.get("trade_date")) and parse_calendar_key(r["trade_date"]) <= q.target.strftime("%Y%m%d")]
+        latest = max(quotes, key=lambda r: parse_calendar_key(r["trade_date"])) if quotes else {}
+    selected_day = parse_calendar_key(latest.get("trade_date"))
+    observed_day = parse_calendar_key(result.get("observed_at"))
     if selected_day and selected_day <= q.target.strftime("%Y%m%d") and (not observed_day or selected_day == observed_day):
         for source, field, scale in (
             ("total_share", "total_shares", 10000),
@@ -107,7 +95,7 @@ def enrich_basic(q, code, historical, data):
                      api="daily_basic", inputs=[source, "trade_date"], method="wan_cny_to_cny")
 
         bars = _rows(q, "daily", ts_code=code, trade_date=selected_day)
-        bar = next((r for r in bars if _day(r.get("trade_date")) == selected_day), {})
+        bar = next((r for r in bars if parse_calendar_key(r.get("trade_date")) == selected_day), {})
         for source, field, scale in (
             ("open", "open", 1), ("high", "high", 1), ("low", "low", 1),
             ("pre_close", "prev_close", 1), ("pct_chg", "change_pct", 1),
@@ -149,7 +137,7 @@ def enrich_basic(q, code, historical, data):
                          fields="ts_code,ann_date,name,title,begin_date,end_date", paginate=True)
         candidates = []
         for row in managers:
-            announced, begin, end = (_day(row.get(key)) for key in ("ann_date", "begin_date", "end_date"))
+            announced, begin, end = (parse_calendar_key(row.get(key)) for key in ("ann_date", "begin_date", "end_date"))
             if (str(row.get("ts_code") or code) == code and row.get("name") and _chairman_role(row.get("title"))
                     and announced and announced <= cutoff and begin and begin <= cutoff
                     and (not end or end >= cutoff)):
@@ -179,7 +167,7 @@ def _apply_realtime_quote(result, rows, code, target):
             continue  # no timestamp: do not label an undated price realtime
         if observed.date() > target or observed > datetime.now(shanghai):
             continue
-        if _day(result.get("observed_at")) > observed.strftime("%Y%m%d"):
+        if parse_calendar_key(result.get("observed_at")) > observed.strftime("%Y%m%d"):
             continue
         candidates.append((observed, row))
     if not candidates:
@@ -231,7 +219,7 @@ def _enrich_basic_history(q, code, result):
             _put(result, source, to_float(indicators[0].get(source)), api="fina_indicator", inputs=[source, "end_date", "ann_date"])
     if all(_present(result.get(field)) for field in ("high_52w", "low_52w", "ytd_return_pct")):
         return
-    observed = _iso(result.get("observed_at"))
+    observed = parse_calendar_iso(result.get("observed_at"))
     end = date.fromisoformat(observed) if observed else q.target
     if end > q.target:
         return
@@ -239,25 +227,25 @@ def _enrich_basic_history(q, code, result):
     week_start = end - timedelta(weeks=52)
     start = min(week_start, year_start - timedelta(days=15))
     quotes = _rows(q, "daily", ts_code=code, start_date=start.strftime("%Y%m%d"), end_date=end.strftime("%Y%m%d"), limit=1000)
-    quotes = sorted((r for r in quotes if start.strftime("%Y%m%d") <= _day(r.get("trade_date")) <= end.strftime("%Y%m%d")), key=lambda r: _day(r["trade_date"]))
+    quotes = sorted((r for r in quotes if start.strftime("%Y%m%d") <= parse_calendar_key(r.get("trade_date")) <= end.strftime("%Y%m%d")), key=lambda r: parse_calendar_key(r["trade_date"]))
     if not quotes:
         return
     factors = _rows(q, "adj_factor", ts_code=code, start_date=start.strftime("%Y%m%d"), end_date=end.strftime("%Y%m%d"), limit=1000)
-    factors = {_day(r.get("trade_date")): to_float(r.get("adj_factor")) for r in factors if _day(r.get("trade_date")) <= end.strftime("%Y%m%d")}
-    anchor = factors.get(_day(quotes[-1]["trade_date"]))
+    factors = {parse_calendar_key(r.get("trade_date")): to_float(r.get("adj_factor")) for r in factors if parse_calendar_key(r.get("trade_date")) <= end.strftime("%Y%m%d")}
+    anchor = factors.get(parse_calendar_key(quotes[-1]["trade_date"]))
     if anchor is None or anchor <= 0:
         return  # raw-price jumps across splits are not investment returns
-    window = [r for r in quotes if _day(r["trade_date"]) >= week_start.strftime("%Y%m%d")]
+    window = [r for r in quotes if parse_calendar_key(r["trade_date"]) >= week_start.strftime("%Y%m%d")]
     def adjusted(row, field):
-        value, factor = to_float(row.get(field)), factors.get(_day(row["trade_date"]))
+        value, factor = to_float(row.get(field)), factors.get(parse_calendar_key(row["trade_date"]))
         return value * factor / anchor if value is not None and factor is not None and factor > 0 else None
     if window:
         for source, field, reducer in (("high", "high_52w", max), ("low", "low_52w", min)):
             values = [adjusted(row, source) for row in window]
             if all(v is not None for v in values):
                 _put(result, field, reducer(values), api="daily+adj_factor", inputs=[f"daily.{source}", "adj_factor.adj_factor", "trade_date"], method="observed_52_calendar_week_extreme_adjusted_to_latest_visible_factor")
-    baseline = [r for r in quotes if _day(r["trade_date"]) < year_start.strftime("%Y%m%d")]
-    if baseline and _day(quotes[-1]["trade_date"]) >= year_start.strftime("%Y%m%d"):
+    baseline = [r for r in quotes if parse_calendar_key(r["trade_date"]) < year_start.strftime("%Y%m%d")]
+    if baseline and parse_calendar_key(quotes[-1]["trade_date"]) >= year_start.strftime("%Y%m%d"):
         prior, latest = adjusted(baseline[-1], "close"), adjusted(quotes[-1], "close")
         if prior is not None and prior > 0 and latest is not None:
             _put(result, "ytd_return_pct", (latest / prior - 1) * 100, api="daily+adj_factor", inputs=["daily.close", "adj_factor.adj_factor", "trade_date"], method="adjusted_price_return_since_last_observed_close_before_calendar_year")
@@ -283,7 +271,7 @@ def _compute_ttm_fcf(cashflow_rows, target):
     visible = _visible_financial(cashflow_rows, target)
     by_period = {}
     for row in visible:
-        period = _day(row.get("end_date"))
+        period = parse_calendar_key(row.get("end_date"))
         if not period:
             continue
         ocf = to_float(row.get("n_cashflow_act"))
@@ -294,7 +282,7 @@ def _compute_ttm_fcf(cashflow_rows, target):
         if period not in by_period:
             by_period[period] = {
                 "end_date": period,
-                "published_at": max(_day(row.get("ann_date")), _day(row.get("f_ann_date"))),
+                "published_at": max(parse_calendar_key(row.get("ann_date")), parse_calendar_key(row.get("f_ann_date"))),
                 "ocf": ocf,
                 "capex": abs(capex),
                 "fcf": ocf - abs(capex),
@@ -309,9 +297,9 @@ def _compute_ttm_fcf(cashflow_rows, target):
             "ocf_ttm": latest["ocf"],
             "capex_ttm": latest["capex"],
             "formula": "annual_ocf_minus_capex",
-            "financial_period": _iso(latest_period),
-            "published_at": _iso(latest["published_at"]),
-            "periods_used": [_iso(latest_period)],
+            "financial_period": parse_calendar_iso(latest_period),
+            "published_at": parse_calendar_iso(latest["published_at"]),
+            "periods_used": [parse_calendar_iso(latest_period)],
         }
     prev_year = str(int(latest_period[:4]) - 1)
     prev_annual = by_period.get(f"{prev_year}1231")
@@ -325,9 +313,9 @@ def _compute_ttm_fcf(cashflow_rows, target):
             "ocf_ttm": ocf_ttm,
             "capex_ttm": capex_ttm,
             "formula": "ttm_ytd_plus_prev_annual_minus_prev_ytd",
-            "financial_period": _iso(latest_period),
-            "published_at": _iso(latest["published_at"]),
-            "periods_used": [_iso(latest_period), _iso(prev_annual["end_date"]), _iso(prev_same["end_date"])],
+            "financial_period": parse_calendar_iso(latest_period),
+            "published_at": parse_calendar_iso(latest["published_at"]),
+            "periods_used": [parse_calendar_iso(latest_period), parse_calendar_iso(prev_annual["end_date"]), parse_calendar_iso(prev_same["end_date"])],
         }
     if prev_annual:
         return {
@@ -335,9 +323,9 @@ def _compute_ttm_fcf(cashflow_rows, target):
             "ocf_ttm": prev_annual["ocf"],
             "capex_ttm": prev_annual["capex"],
             "formula": "latest_annual_ocf_minus_capex",
-            "financial_period": _iso(prev_annual["end_date"]),
-            "published_at": _iso(prev_annual["published_at"]),
-            "periods_used": [_iso(prev_annual["end_date"])],
+            "financial_period": parse_calendar_iso(prev_annual["end_date"]),
+            "published_at": parse_calendar_iso(prev_annual["published_at"]),
+            "periods_used": [parse_calendar_iso(prev_annual["end_date"])],
         }
     return None
 
@@ -383,7 +371,7 @@ def enrich_valuation(q, code, data):
         income = _visible_financial(_rows(q, "income", ts_code=code,
             start_date=f"{q.target.year - 7}0101", end_date=q.target.strftime("%Y%m%d"),
             fields="ts_code,ann_date,f_ann_date,end_date,report_type,n_income_attr_p"), q.target)
-        annual = next((r for r in income if _day(r.get("end_date")).endswith("1231")), {})
+        annual = next((r for r in income if parse_calendar_key(r.get("end_date")).endswith("1231")), {})
         profit = to_float(annual.get("n_income_attr_p"))
         if profit is None or profit <= 0:
             return result
@@ -394,8 +382,8 @@ def enrich_valuation(q, code, data):
         basis = {
             "model": "native UZI simple_dcf",
             "cash_flow_input": "annual parent net profit × 0.8 proxy; not reported FCF",
-            "financial_period": _iso(annual.get("end_date")),
-            "published_at": _iso(max(_day(annual.get("ann_date")), _day(annual.get("f_ann_date")))),
+            "financial_period": parse_calendar_iso(annual.get("end_date")),
+            "published_at": parse_calendar_iso(max(parse_calendar_key(annual.get("ann_date")), parse_calendar_key(annual.get("f_ann_date")))),
             "fallback_reason": (
                 "reported_ttm_fcf_non_positive" if ttm_fcf else "cashflow_unavailable"
             ),
@@ -411,7 +399,7 @@ def enrich_valuation(q, code, data):
     price = to_float(result.get("price"))
     # Router's valuation history contains PE/PB, not a stock price. Never use
     # PE as price or assume native's historical 1e9-share convenience default.
-    if isinstance(cached, dict) and _day(cached.get("trade_date")) and _day(cached["trade_date"]) <= q.target.strftime("%Y%m%d"):
+    if isinstance(cached, dict) and parse_calendar_key(cached.get("trade_date")) and parse_calendar_key(cached["trade_date"]) <= q.target.strftime("%Y%m%d"):
         price = price if price is not None else to_float(cached.get("close"))
         raw_shares = to_float(cached.get("total_share"))
         shares = shares if shares is not None else raw_shares * 10000 if raw_shares is not None else None
@@ -443,19 +431,19 @@ def enrich_governance(q, code, historical, data):
     for raw in managers:
         if str(raw.get("ts_code") or code) != code:
             continue
-        announced, begin = _day(raw.get("ann_date")), _day(raw.get("begin_date"))
+        announced, begin = parse_calendar_key(raw.get("ann_date")), parse_calendar_key(raw.get("begin_date"))
         name = str(raw.get("name") or "").strip()
         if not name or not _chairman_role(raw.get("title")) or not announced or announced > cutoff or not begin or begin > cutoff:
             continue
-        end = _day(raw.get("end_date"))
+        end = parse_calendar_key(raw.get("end_date"))
         # A future end date can be a planned term expiry; don't expose it as
         # an already observed resignation or use it to create a future change.
-        term = {"name": name, "title": str(raw["title"]), "begin_date": _iso(begin),
-                "ann_date": _iso(announced), "end_date": _iso(end) if end and end <= cutoff else None}
+        term = {"name": name, "title": str(raw["title"]), "begin_date": parse_calendar_iso(begin),
+                "ann_date": parse_calendar_iso(announced), "end_date": parse_calendar_iso(end) if end and end <= cutoff else None}
         key = (name, begin)
-        if key not in terms or announced > _day(terms[key]["ann_date"]):
+        if key not in terms or announced > parse_calendar_key(terms[key]["ann_date"]):
             terms[key] = term
-    ordered = sorted(terms.values(), key=lambda r: (_day(r["begin_date"]), _day(r["ann_date"]), r["name"]))
+    ordered = sorted(terms.values(), key=lambda r: (parse_calendar_key(r["begin_date"]), parse_calendar_key(r["ann_date"]), r["name"]))
     _put(result, "chairman_terms", ordered, api="stk_managers", inputs=["name", "title", "ann_date", "begin_date", "end_date"], method="visible_chairman_terms")
     transitions = []
     names_by_start = {}
@@ -464,13 +452,13 @@ def enrich_governance(q, code, historical, data):
     ambiguous_starts = sorted(day for day, names in names_by_start.items() if len(names) > 1)
     lower = (q.target - timedelta(days=365)).strftime("%Y%m%d")
     for prior, current in zip(ordered, ordered[1:]):
-        start = _day(current["begin_date"])
-        if current["name"] != prior["name"] and _day(prior["begin_date"]) < start and lower <= start <= cutoff:
+        start = parse_calendar_key(current["begin_date"])
+        if current["name"] != prior["name"] and parse_calendar_key(prior["begin_date"]) < start and lower <= start <= cutoff:
             transitions.append({"from": prior["name"], "to": current["name"], "effective_date": current["begin_date"], "ann_date": current["ann_date"]})
     if not ambiguous_starts:
         _put(result, "chairman_turnover", transitions, api="stk_managers", inputs=["name", "title", "ann_date", "begin_date", "end_date"], method="distinct_chairman_succession_observed_in_trailing_365_days")
     if ordered:
-        result["chairman_coverage"] = {"start": _iso(lower), "end": q.target.isoformat(), "complete_history_claimed": False,
+        result["chairman_coverage"] = {"start": parse_calendar_iso(lower), "end": q.target.isoformat(), "complete_history_claimed": False,
             "ambiguous_term_starts": ambiguous_starts,
             "empty_changes_mean": "no confirmed transition in returned terms; not proof of no turnover"}
     return result
@@ -483,7 +471,7 @@ def enrich_research(q, code, data):
     cutoff = q.target.strftime("%Y%m%d")
     by_report = {}
     for row in records:
-        report_day = _day(row.get("report_date"))
+        report_day = parse_calendar_key(row.get("report_date"))
         if not report_day or report_day > cutoff:
             continue
         key = tuple(str(row.get(k) or "") for k in ("report_date", "org_name", "report_title", "author_name"))
@@ -492,7 +480,7 @@ def enrich_research(q, code, data):
             continue
         if minimum is None and maximum is None or minimum is not None and maximum is not None and minimum > maximum:
             continue
-        candidate = {"date": _iso(report_day), "broker": row.get("org_name"), "title": row.get("report_title"),
+        candidate = {"date": parse_calendar_iso(report_day), "broker": row.get("org_name"), "title": row.get("report_title"),
                      "author": row.get("author_name"), "minimum": minimum, "maximum": maximum,
                      "currency": "CNY", "basis": "report_rc quoted target bounds; not EPS × PE"}
         if key not in by_report:
@@ -509,17 +497,17 @@ def enrich_research(q, code, data):
         _put(result, "target_avg", f"¥{target}", api="report_rc", inputs=["eps", "pe", "quarter"], method="native_implied_target_display")
         if not _present(result.get("upside")):
             quotes = _rows(q, "daily", ts_code=code, start_date=(q.target - timedelta(days=15)).strftime("%Y%m%d"), end_date=cutoff)
-            quotes = sorted((r for r in quotes if _day(r.get("trade_date")) and _day(r["trade_date"]) <= cutoff), key=lambda r: _day(r["trade_date"]), reverse=True)
+            quotes = sorted((r for r in quotes if parse_calendar_key(r.get("trade_date")) and parse_calendar_key(r["trade_date"]) <= cutoff), key=lambda r: parse_calendar_key(r["trade_date"]), reverse=True)
             price = to_float(quotes[0].get("close")) if quotes else None
             if price is not None and price > 0:
                 _put(result, "upside", f"{(target / price - 1) * 100:+.1f}%", api="report_rc+daily", inputs=["report_rc.eps", "report_rc.pe", "daily.close", "daily.trade_date"], method="native_implied_target_to_latest_visible_close_return")
-                result["upside_basis"] = {"price": price, "price_date": _iso(quotes[0]["trade_date"]), "target_basis": "native EPS × PE implied target, not a broker quoted target"}
+                result["upside_basis"] = {"price": price, "price_date": parse_calendar_iso(quotes[0]["trade_date"]), "target_basis": "native EPS × PE implied target, not a broker quoted target"}
     for recent in result.get("recent_reports", []):
-        matches = [row for row in records if _day(row.get("report_date")) == _day(recent.get("date"))
+        matches = [row for row in records if parse_calendar_key(row.get("report_date")) == parse_calendar_key(recent.get("date"))
                    and str(row.get("org_name") or "") == str(recent.get("broker") or "")
                    and str(row.get("report_title") or "") == str(recent.get("title") or "")
                    and (not recent.get("author") or row.get("author_name") == recent["author"])
-                   and _day(row.get("report_date")) <= cutoff and str(row.get("quarter")) == f"{q.target.year}Q4"]
+                   and parse_calendar_key(row.get("report_date")) <= cutoff and str(row.get("quarter")) == f"{q.target.year}Q4"]
         for source in ("eps", "pe"):
             values = {to_float(row.get(source)) for row in matches if to_float(row.get(source)) is not None}
             field = f"{source}_{q.target.year}"
@@ -541,13 +529,13 @@ def _enrich_research_documents(q, code, result):
                  fields="trade_date,title,abstr,author,ts_code,inst_csname,url,report_type")
     documents = []
     for row in rows:
-        day = _day(row.get("trade_date"))
+        day = parse_calendar_key(row.get("trade_date"))
         if str(row.get("ts_code")) != code or not day or not start <= day <= cutoff:
             continue
         title, broker = str(row.get("title") or "").strip(), str(row.get("inst_csname") or "").strip()
         if not title or not broker:
             continue
-        record = {"date": _iso(day), "title": title, "broker": broker, "author": row.get("author"),
+        record = {"date": parse_calendar_iso(day), "title": title, "broker": broker, "author": row.get("author"),
                   "summary": row.get("abstr"), "source_interface": "research_report"}
         url = str(row.get("url") or "").strip()
         try:
@@ -579,9 +567,9 @@ def _enrich_research_documents(q, code, result):
 
 def financial_extra_projection(rows, native):
     """Pure same-period native accounting additions; inputs already PIT-filtered."""
-    annual = next((r for r in rows.get("indicator", []) if _day(r.get("end_date")).endswith("1231")), {})
+    annual = next((r for r in rows.get("indicator", []) if parse_calendar_key(r.get("end_date")).endswith("1231")), {})
     periods = [str(y) + "1231" for y in native.get("financial_years", [])]
-    by_period = {_day(r.get("end_date")): r for r in rows.get("indicator", [])}
+    by_period = {parse_calendar_key(r.get("end_date")): r for r in rows.get("indicator", [])}
     for field, source in (("gross_margin_history", "grossprofit_margin"), ("net_margin_history", "netprofit_margin")):
         values = [to_float(by_period.get(period, {}).get(source)) for period in periods]
         if any(v is not None for v in values):
@@ -599,7 +587,7 @@ def financial_extra_projection(rows, native):
         amount = to_float(row.get("cash_div_tax"))
         # Native UZI groups cash distributions by announcement year, not the
         # financial year to which the dividend is attributed.
-        announced = _day(row.get("ann_date")) or _day(row.get("imp_ann_date"))
+        announced = parse_calendar_key(row.get("ann_date")) or parse_calendar_key(row.get("imp_ann_date"))
         if amount is not None and amount > 0 and announced:
             by_year[announced[:4]] = by_year.get(announced[:4], 0) + amount * 10
     if by_year:
@@ -619,13 +607,13 @@ def visible_dividends(rows, target):
     cutoff = target.strftime("%Y%m%d")
     unique = {}
     for row in rows:
-        period = _day(row.get("end_date"))
-        announced = max(_day(row.get("ann_date")), _day(row.get("imp_ann_date")))
-        ex_date = _day(row.get("ex_date"))
+        period = parse_calendar_key(row.get("end_date"))
+        announced = max(parse_calendar_key(row.get("ann_date")), parse_calendar_key(row.get("imp_ann_date")))
+        ex_date = parse_calendar_key(row.get("ex_date"))
         if not period or period > cutoff or not announced or announced > cutoff or not ex_date or ex_date > cutoff or str(row.get("div_proc") or "") != "实施":
             continue
         key = (str(row.get("ts_code") or ""), period, ex_date)
-        if key not in unique or announced > max(_day(unique[key].get("ann_date")), _day(unique[key].get("imp_ann_date"))):
+        if key not in unique or announced > max(parse_calendar_key(unique[key].get("ann_date")), parse_calendar_key(unique[key].get("imp_ann_date"))):
             unique[key] = row
     return list(unique.values())
 
@@ -638,9 +626,9 @@ def enrich_peers(q, code, data):
     result.pop("_tushare_peer_members", None)
     if isinstance(raw, list):
         cutoff = q.target.strftime("%Y%m%d")
-        day = _day(result.get("valuation_date"))
-        raw = [r for r in raw if isinstance(r, dict) and _day(r.get("trade_date")) and _day(r["trade_date"]) <= cutoff
-               and (not day or _day(r["trade_date"]) == day)]
+        day = parse_calendar_key(result.get("valuation_date"))
+        raw = [r for r in raw if isinstance(r, dict) and parse_calendar_key(r.get("trade_date")) and parse_calendar_key(r["trade_date"]) <= cutoff
+               and (not day or parse_calendar_key(r["trade_date"]) == day)]
         _put(result, "peers_top20_raw", raw[:20], api="index_member_all+daily_basic",
              inputs=["index_member_all.ts_code", "daily_basic.ts_code", "daily_basic.total_mv", "daily_basic.trade_date"],
              method="same_industry_members_sorted_by_same_day_market_cap_top20")
@@ -664,7 +652,7 @@ def enrich_peers(q, code, data):
                          end_date=q.target.strftime("%Y%m%d"), fields="ts_code,ann_date,end_date,roe_waa,grossprofit_margin,or_yoy", limit=500)
         annual = {}
         for row in _visible_financial(rows, q.target):
-            period = _day(row.get("end_date"))
+            period = parse_calendar_key(row.get("end_date"))
             if period.endswith("1231"):
                 annual.setdefault(period, row)
         by_company[ticker] = annual
@@ -688,20 +676,20 @@ def enrich_peers(q, code, data):
             _put(result, field, f"{self_value - average:+.1f}pp", api="fina_indicator+index_member_all",
                  inputs=[source, "end_date", "ann_date", "index_member_all.ts_code"], method="same_annual_period_self_minus_observed_peer_mean_percentage_points")
             result.setdefault("peer_comparison_basis", {})[field] = {"self": self_value, "peer_mean": average,
-                "sample_size": len(observations), "selected_peer_count": len(peers), "financial_period": _iso(period), "unit": "percentage_points"}
+                "sample_size": len(observations), "selected_peer_count": len(peers), "financial_period": parse_calendar_iso(period), "unit": "percentage_points"}
             for item, value in [(own, self_value), *observations]:
                 # A table row has one period label: do not place a different
                 # year's metric under that label when only the comparison is available.
-                item_period = _day(item.get("financial_period") or item.get("reporting_period"))
+                item_period = parse_calendar_key(item.get("financial_period") or item.get("reporting_period"))
                 if (not item_period or item_period == period) and not _present(item.get(column)):
                     item[column] = value
-                    item["financial_period"] = _iso(period)
+                    item["financial_period"] = parse_calendar_iso(period)
                     result.setdefault("_field_provenance", {})[f"peer_table[].{column}"] = {
                         "origin": "direct", "source_interface": "fina_indicator", "source_fields": [source, "end_date", "ann_date"]}
             comparisons = result.setdefault("peer_comparison", [])
             if not any(row.get("name") == label for row in comparisons):
                 comparisons.append({"name": label, "self": self_value, "peer": average,
-                    "sample_size": len(observations), "financial_period": _iso(period)})
+                    "sample_size": len(observations), "financial_period": parse_calendar_iso(period)})
             break
     return result
 
@@ -751,11 +739,11 @@ def enrich_chain(q, code, historical, data):
     if historical and not upstream:
         if not _present(industry):
             members = _rows(q, "index_member_all", ts_code=code)
-            members = [r for r in members if str(r.get("ts_code")) == code and _day(r.get("in_date"))
-                       and _day(r["in_date"]) <= q.target.strftime("%Y%m%d")
-                       and (not _day(r.get("out_date")) or _day(r["out_date"]) > q.target.strftime("%Y%m%d"))]
+            members = [r for r in members if str(r.get("ts_code")) == code and parse_calendar_key(r.get("in_date"))
+                       and parse_calendar_key(r["in_date"]) <= q.target.strftime("%Y%m%d")
+                       and (not parse_calendar_key(r.get("out_date")) or parse_calendar_key(r["out_date"]) > q.target.strftime("%Y%m%d"))]
             if members:
-                member = max(members, key=lambda row: _day(row["in_date"]))
+                member = max(members, key=lambda row: parse_calendar_key(row["in_date"]))
                 industry = member.get("l3_name") or member.get("l2_name") or member.get("l1_name")
         if _present(industry):
             hint = next((value for keyword, value in _native_upstream_hints().items() if keyword in str(industry)), None)

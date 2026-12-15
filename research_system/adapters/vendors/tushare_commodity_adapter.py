@@ -10,6 +10,7 @@ from time import monotonic
 from typing import Any
 
 from research_system.common.numbers import to_float
+from research_system.common.timeutil import parse_date_prefix_iso
 
 
 _EXCHANGE = {
@@ -222,7 +223,7 @@ def _cached_commodity_rows(
 
 def _weekly_inventory(q, product, exchange):
     """SHFE's reported inventory is not the separate warehouse-receipt API."""
-    from .tushare_dimension_router import _compact_date, _iso
+    from .tushare_dimension_router import _compact_date
 
     # Official fut_inv_weekly documentation only covers SHFE disclosures.
     if exchange != "SHF":
@@ -241,7 +242,7 @@ def _weekly_inventory(q, product, exchange):
     rows = [r for r in rows if _compact_date(r["trade_date"]) == latest]
     # Preserve the original table for the shared subtotal validator. It must
     # not sum warehouse rows, regional subtotals and the grand total together.
-    result = {"inventory_detail": {"trade_date": _iso(latest), "ts_code": product,
+    result = {"inventory_detail": {"trade_date": parse_date_prefix_iso(latest), "ts_code": product,
                                    "exchange": "SHFE", "records": rows,
                                    "source_interface": "fut_inv_weekly",
                                    "provider": getattr(getattr(q, "client", None), "source_id", "tushare") + "_futures",
@@ -256,7 +257,7 @@ def _weekly_inventory(q, product, exchange):
 
 
 def collect_commodity_dimension(dimension, q, code, dependencies=None, historical=False, *, _coverage_out=None):
-    from .tushare_dimension_router import _iso, _visible
+    from .tushare_dimension_router import _visible
 
     industry = _industry(q, code, dependencies, historical)
     candidates = _materials(industry, dependencies, q.target, historical)
@@ -286,7 +287,7 @@ def collect_commodity_dimension(dimension, q, code, dependencies=None, historica
                 return {"linked_contract": name, "contract_code": native_code, "ts_code": continuous,
                         **inventory}
             continue
-        series = [{"date": _iso(r["trade_date"]), "price": to_float(r["close"]), "contract": continuous,
+        series = [{"date": parse_date_prefix_iso(r["trade_date"]), "price": to_float(r["close"]), "contract": continuous,
                    "name": name, "price_kind": "futures_main_continuous"} for r in rows]
         closes = [r["price"] for r in series]
         # One futures quote cannot establish an interval return. Keep the
@@ -319,7 +320,7 @@ def collect_commodity_dimension(dimension, q, code, dependencies=None, historica
                     "contract_trend": f"区间 {trend:+.1f}%" if trend is not None else None,
                     "price_trend": f"区间 {trend:+.1f}%" if trend is not None else None,
                     "contract_mapping": mappings[continuous],
-                    "query_window": {"start": _iso(start), "end": _iso(end)},
+                    "query_window": {"start": parse_date_prefix_iso(start), "end": parse_date_prefix_iso(end)},
                     "source_note": "UZI 原料映射；期货主连价格，不代表公司实际采购价"}
     if not details:
         return {}

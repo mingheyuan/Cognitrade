@@ -34,6 +34,8 @@ from research_system.market_data.models import (
 from research_system.market_data.repository import MarketDataRepository
 from research_system.runtime.event_store import observe_data_fields, telemetry_enabled, telemetry_event
 
+from research_system.common.timeutil import as_aware_utc
+
 
 class SnapshotIngestionError(ValueError):
     pass
@@ -225,12 +227,6 @@ def _minimum_grade(evidence: list[EvidenceInput]) -> EvidenceGrade:
         return EvidenceGrade.C
     rank = {EvidenceGrade.C: 0, EvidenceGrade.B: 1, EvidenceGrade.A: 2}
     return min((item.grade for item in evidence), key=rank.__getitem__)
-
-
-def _utc(value: datetime) -> datetime:
-    if value.tzinfo is None or value.utcoffset() is None:
-        return value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc)
 
 
 def _json_value(value: Any) -> Any:
@@ -1132,7 +1128,7 @@ class SnapshotIngestionService:
                 or other.contract_version != snapshot.contract_version
                 or other.status != SnapshotStatus.AVAILABLE.value
                 or other.source_priority != snapshot.source_priority
-                or _utc(other.effective_at) != _utc(snapshot.effective_at)
+                or as_aware_utc(other.effective_at) != as_aware_utc(snapshot.effective_at)
             ):
                 continue
             left_payload, right_payload = snapshot.payload_json, other.payload_json

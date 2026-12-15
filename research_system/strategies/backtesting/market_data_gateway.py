@@ -6,6 +6,7 @@ from datetime import date
 from typing import Any, Callable, Iterable
 
 from research_system.common.numbers import first_float
+from research_system.common.timeutil import parse_optional_date
 from research_system.strategies.backtesting.instruments import (
     AssetType,
     TradableInstrument,
@@ -74,7 +75,7 @@ class MarketDataGateway:
         for row in rows:
             if not isinstance(row, dict):
                 continue
-            day = _date(row.get("date") or row.get("datetime") or row.get("as_of") or row.get("日期"))
+            day = parse_optional_date(row.get("date") or row.get("datetime") or row.get("as_of") or row.get("日期"))
             if day is None or not start_date <= day <= end_date:
                 continue
             close = _finite_positive(row.get("close"), row.get("收盘"))
@@ -169,7 +170,7 @@ class MarketDataGateway:
         for raw in rows:
             if not isinstance(raw, dict):
                 continue
-            day = _date(
+            day = parse_optional_date(
                 raw.get("date")
                 or raw.get("datetime")
                 or raw.get("as_of")
@@ -227,7 +228,7 @@ class MarketDataGateway:
         for entry in fund_sources:
             if not isinstance(entry, dict):
                 continue
-            report_as_of = _date(entry.get("report_as_of"))
+            report_as_of = parse_optional_date(entry.get("report_as_of"))
             if report_as_of is None or report_as_of > as_of_date:
                 continue
             source = entry.get("source") if isinstance(entry.get("source"), dict) else entry
@@ -236,7 +237,7 @@ class MarketDataGateway:
             for raw in source.get("nav_history") or []:
                 if not isinstance(raw, dict):
                     continue
-                nav_date = _date(raw.get("date") or raw.get("as_of") or raw.get("净值日期"))
+                nav_date = parse_optional_date(raw.get("date") or raw.get("as_of") or raw.get("净值日期"))
                 if nav_date is None or nav_date > report_as_of or nav_date > as_of_date:
                     continue
                 rows.append(
@@ -381,15 +382,6 @@ class MarketDataGateway:
             status_code=409,
             details={"provider_attempts": diagnostics},
         )
-
-
-def _date(value: Any) -> date | None:
-    if value is None or value == "":
-        return None
-    try:
-        return date.fromisoformat(str(value)[:10])
-    except ValueError:
-        return None
 
 
 def _finite_positive(*values: Any) -> float | None:

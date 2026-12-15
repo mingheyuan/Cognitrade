@@ -20,6 +20,7 @@ from domain_packs.finance_ashare.subagents.uzi_panel_rules import evaluate_inves
 from research_system.adapters.vendors.market_router import MarketRouter
 
 from research_system.common.numbers import parse_percentage_points
+from research_system.common.timeutil import parse_digit_date
 
 
 UZI_METHOD_VERSION = "3.9.4-adapted"
@@ -362,19 +363,6 @@ def _metric_amount_yi(mapping: dict[str, Any], keys: tuple[str, ...]) -> float |
     return None
 
 
-def _parse_date(value: Any) -> date | None:
-    text = str(value or "").strip()
-    if not text:
-        return None
-    digits = "".join(char for char in text if char.isdigit())
-    if len(digits) >= 8:
-        try:
-            return date(int(digits[:4]), int(digits[4:6]), int(digits[6:8]))
-        except ValueError:
-            return None
-    return None
-
-
 def _row_number(row: dict[str, Any], *keys: str) -> float | None:
     for key in keys:
         number = parse_percentage_points(row.get(key))
@@ -411,7 +399,7 @@ def _kline_rule_features(
         normalized.append(
             {
                 "index": index,
-                "date": _parse_date(raw.get("date") or raw.get("日期") or raw.get("Date")),
+                "date": parse_digit_date(raw.get("date") or raw.get("日期") or raw.get("Date")),
                 "close": close,
                 "high": high,
                 "low": low,
@@ -990,8 +978,8 @@ def build_features(snapshot_rows: list[dict[str, Any]], symbol: str) -> dict[str
     sentiment_items = _item_value_map(sentiment.get("hot_rank_latest"))
     sentiment_rank = parse_percentage_points(sentiment_items.get("rank"))
     sentiment_universe = parse_percentage_points(sentiment_items.get("marketAllCount"))
-    sentiment_calc_date = _parse_date(sentiment_items.get("calcTime"))
-    sentiment_snapshot_date = _parse_date((grouped.get("sentiment") or {}).get("snapshot_date"))
+    sentiment_calc_date = parse_digit_date(sentiment_items.get("calcTime"))
+    sentiment_snapshot_date = parse_digit_date((grouped.get("sentiment") or {}).get("snapshot_date"))
     sentiment_is_fresh = (
         sentiment_calc_date is not None
         and (sentiment_snapshot_date is None or abs((sentiment_snapshot_date - sentiment_calc_date).days) <= 7)
@@ -1013,11 +1001,11 @@ def build_features(snapshot_rows: list[dict[str, Any]], symbol: str) -> dict[str
     ]
     lhb_count_30d: float | None = max(lhb_count_values) if lhb_count_values else None
     if lhb_count_30d is None and lhb_statistics:
-        snapshot_day = _parse_date((grouped.get("lhb") or {}).get("snapshot_date")) or date.today()
+        snapshot_day = parse_digit_date((grouped.get("lhb") or {}).get("snapshot_date")) or date.today()
         parsed_dates = [
             row_date
             for row in lhb_statistics
-            if (row_date := _parse_date(row.get("trade_date") or row.get("上榜日期") or row.get("日期")))
+            if (row_date := parse_digit_date(row.get("trade_date") or row.get("上榜日期") or row.get("日期")))
         ]
         lhb_count_30d = float(
             sum(0 <= (snapshot_day - row_date).days <= 30 for row_date in parsed_dates)
@@ -1031,8 +1019,8 @@ def build_features(snapshot_rows: list[dict[str, Any]], symbol: str) -> dict[str
         and str(lhb.get("availability") or "available") == "available"
     )
     if lhb_count_30d is None and lhb_available and "lhb_statistics" in lhb:
-        latest_lhb_day = _parse_date(lhb.get("latest_lhb_date"))
-        snapshot_day = _parse_date(lhb_snapshot.get("snapshot_date")) or date.today()
+        latest_lhb_day = parse_digit_date(lhb.get("latest_lhb_date"))
+        snapshot_day = parse_digit_date(lhb_snapshot.get("snapshot_date")) or date.today()
         lhb_count_30d = 1.0 if latest_lhb_day and 0 <= (snapshot_day - latest_lhb_day).days <= 30 else 0.0
 
     event_rows = [

@@ -55,6 +55,7 @@ from research_system.strategies.service import OwnerScope
 from research_system.strategies.trading_calendar import is_trading_day, trading_dates
 
 from research_system.common.numbers import first_float
+from research_system.common.timeutil import optional_timestamp_utc, parse_optional_date
 
 
 class _JobControlRequested(RuntimeError):
@@ -1158,7 +1159,7 @@ class ReportOrchestrationService:
             attempt = session.get(JobAttempt, attempt_id)
             if job is None or attempt is None:
                 return None
-            lease_until = _aware_utc(job.lease_until)
+            lease_until = optional_timestamp_utc(job.lease_until)
             if (
                 job.lease_owner
                 and job.lease_owner != self._worker_id
@@ -1184,7 +1185,7 @@ class ReportOrchestrationService:
             if job.pause_requested:
                 return JobStatus.PAUSED.value
             if job.lease_owner not in {None, self._worker_id}:
-                lease_until = _aware_utc(job.lease_until)
+                lease_until = optional_timestamp_utc(job.lease_until)
                 if lease_until is not None and lease_until > datetime.now(UTC):
                     return JobStatus.CANCELLED.value
             job.lease_owner = self._worker_id
@@ -2203,7 +2204,7 @@ class ReportOrchestrationService:
                                 continue
                             if symbol not in requested:
                                 continue
-                            lease_until = _aware_utc(analysis.lease_until)
+                            lease_until = optional_timestamp_utc(analysis.lease_until)
                             can_claim = (
                                 analysis.producer_job_id == job_id
                                 or analysis.status == "failed"
@@ -2671,7 +2672,7 @@ class ReportOrchestrationService:
                     subject_type="fund",
                     subject_code=fund_code,
                     source=source,
-                    event_date=_date(fund_payload.get("as_of")),
+                    event_date=parse_optional_date(fund_payload.get("as_of")),
                     published_at=published,
                     first_seen_at=first_seen,
                     retrieved_at=retrieved,
@@ -3043,21 +3044,6 @@ def _datetime(value: Any) -> datetime | None:
     except ValueError:
         return None
     return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
-
-
-def _aware_utc(value: datetime | None) -> datetime | None:
-    if value is None:
-        return None
-    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
-
-
-def _date(value: Any) -> date | None:
-    if not value:
-        return None
-    try:
-        return date.fromisoformat(str(value)[:10])
-    except ValueError:
-        return None
 
 
 __all__ = ["ReportOrchestrationService"]

@@ -16,6 +16,8 @@ from research_system.adapters.vendors.akshare_utils import (
     normalize_value,
 )
 
+from research_system.common.timeutil import parse_market_date_text, parse_numeric_date_key
+
 
 class TuShareMarketAdapter:
     vendor_name = "tushare"
@@ -49,7 +51,7 @@ class TuShareMarketAdapter:
         def _to_bars(df) -> list[dict[str, Any]]:
             return [
                 {
-                    "date": self._date(row.get("trade_date")),
+                    "date": parse_market_date_text(row.get("trade_date")),
                     "open": normalize_value(row.get("open")),
                     "high": normalize_value(row.get("high")),
                     "low": normalize_value(row.get("low")),
@@ -144,7 +146,7 @@ class TuShareMarketAdapter:
             "security_name": name,
             "full_name": basic.get("fullname"),
             "actual_controller": basic.get("act_name"),
-            "listed_date": self._date(basic.get("list_date")) if basic.get("list_date") else None,
+            "listed_date": parse_market_date_text(basic.get("list_date")) if basic.get("list_date") else None,
             "industry": industry,
             "industry_membership": membership,
             "classification_version": "SW2021" if membership else None,
@@ -160,7 +162,7 @@ class TuShareMarketAdapter:
             "pe_static": coerce_numeric(valuation.get("pe")),
             "pb": coerce_numeric(valuation.get("pb")),
             "ps": coerce_numeric(valuation.get("ps_ttm")),
-            "valuation_date": self._date(valuation.get("trade_date")) if valuation.get("trade_date") else None,
+            "valuation_date": parse_market_date_text(valuation.get("trade_date")) if valuation.get("trade_date") else None,
             "spot": bar,
             "valuation": valuation,
             "spot_found": bool(bar),
@@ -174,7 +176,7 @@ class TuShareMarketAdapter:
         q = _Queries(pro, target)
         q.deadline = min(q.deadline, enrichment_deadline)
         seed = {**overview, "_tushare_daily_basic": valuation, "_tushare_stock_basic": basic, "_tushare_indicator_rows": indicators,
-                "observed_at": self._date(bar_date) if bar_date else overview["valuation_date"]}
+                "observed_at": parse_market_date_text(bar_date) if bar_date else overview["valuation_date"]}
         for source, field in (("open", "open"), ("high", "high"), ("low", "low"), ("pre_close", "prev_close"),
                               ("pct_change", "change_pct"), ("amount", "turnover")):
             value = coerce_numeric(bar.get(source))
@@ -194,7 +196,7 @@ class TuShareMarketAdapter:
 
     @staticmethod
     def _compact_date(value: Any) -> str:
-        return TuShareFundamentalAdapter._date(value)
+        return parse_numeric_date_key(value)
 
     @staticmethod
     def _amount_yuan(value: Any) -> float | None:
@@ -229,7 +231,7 @@ class TuShareMarketAdapter:
                 merged[column] = merged[column] * ratio
         merged.attrs["price_adjustment"] = {
             "type": adjust,
-            "anchor_date": TuShareMarketAdapter._date(anchor_row["trade_date"]),
+            "anchor_date": parse_market_date_text(anchor_row["trade_date"]),
             "anchor_factor": anchor,
             "factor_count": len(merged),
             "source_interface": "daily+adj_factor",
@@ -253,8 +255,3 @@ class TuShareMarketAdapter:
             else "SZ"
         )
         return f"{code}.{suffix}"
-
-    @staticmethod
-    def _date(value: Any) -> str:
-        text = str(value or "")
-        return f"{text[:4]}-{text[4:6]}-{text[6:8]}" if len(text) == 8 else text

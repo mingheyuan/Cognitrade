@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import date, timedelta
 
 from research_system.common.numbers import to_float
+from research_system.common.timeutil import parse_calendar_key, parse_date_prefix_iso
 
 
 def _read(q, api, **params):
@@ -14,16 +15,8 @@ def _read(q, api, **params):
         return [], False
 
 
-def _date(value):
-    raw = str(value or "").replace("-", "")[:8]
-    try:
-        return date.fromisoformat(f"{raw[:4]}-{raw[4:6]}-{raw[6:]}").strftime("%Y%m%d")
-    except ValueError:
-        return ""
-
-
 def _announced(row, cutoff):
-    dates = [_date(row[key]) for key in ("ann_date", "f_ann_date") if row.get(key)]
+    dates = [parse_calendar_key(row[key]) for key in ("ann_date", "f_ann_date") if row.get(key)]
     return bool(dates) and all(dates) and max(dates) <= cutoff
 
 
@@ -48,7 +41,7 @@ def enrich_capital_flow(q, ticker, data):
     and records source-local errors. Never create a numerical zero from an empty
     response, unavailable permission, missing ratio or unpublished disclosure.
     """
-    from .tushare_dimension_router import _iso, has_data
+    from .tushare_dimension_router import has_data
 
     result = dict(data)
     provenance = dict(result.get("_field_provenance") or {})
@@ -63,16 +56,16 @@ def enrich_capital_flow(q, ticker, data):
             provenance[field] = source
 
     north, north_ok = _read(q, "hsgt_top10", ts_code=ticker, start_date=recent_start, end_date=end)
-    north = [r for r in north if r.get("ts_code") == ticker and _date(r.get("trade_date"))
-             and recent_start <= _date(r["trade_date"]) <= end]
-    north = sorted({(_date(r["trade_date"]), str(r.get("market_type"))): r for r in north}.values(),
-                   key=lambda r: _date(r["trade_date"]))
+    north = [r for r in north if r.get("ts_code") == ticker and parse_calendar_key(r.get("trade_date"))
+             and recent_start <= parse_calendar_key(r["trade_date"]) <= end]
+    north = sorted({(parse_calendar_key(r["trade_date"]), str(r.get("market_type"))): r for r in north}.values(),
+                   key=lambda r: parse_calendar_key(r["trade_date"]))
     if north:
         put("northbound_top10", {"records": north, "coverage_scope": "top10_turnover_ranked_stock_days_only",
-            "observed_start": _iso(north[0]["trade_date"]), "observed_end": _iso(north[-1]["trade_date"]),
+            "observed_start": parse_date_prefix_iso(north[0]["trade_date"]), "observed_end": parse_date_prefix_iso(north[-1]["trade_date"]),
             "missing_dates_mean": "not_observed_not_zero_flow"},
             _provenance("hsgt_top10", ["rank", "trade_date", "buy", "sell", "net_amount"],
-                        _iso(north[-1]["trade_date"]), "top10_turnover_ranked_stock_days_only"))
+                        parse_date_prefix_iso(north[-1]["trade_date"]), "top10_turnover_ranked_stock_days_only"))
 
     # HKEX replaced daily Stock Connect holdings with quarterly holdings after
     # 2024-08-19 (disclosed on the 5th HK trading day after quarter-end, ~10d).
@@ -82,10 +75,10 @@ def enrich_capital_flow(q, ticker, data):
     for row in hk_rows:
         if row.get("ts_code") != ticker:
             continue
-        day_str = _date(row.get("trade_date"))
+        day_str = parse_calendar_key(row.get("trade_date"))
         if not day_str or not (hk_start <= day_str <= end):
             continue
-        row_day = date.fromisoformat(_iso(day_str))
+        row_day = date.fromisoformat(parse_date_prefix_iso(day_str))
         # Apply conservative 10-calendar-day post-quarter disclosure buffer for
         # post-reform quarterly snapshots so historical PIT never leaks ahead.
         if row_day > date(2024, 8, 19) and row_day + timedelta(days=10) > q.target:
@@ -95,7 +88,7 @@ def enrich_capital_flow(q, ticker, data):
         if vol is None and ratio is None:
             continue
         hk_visible.append({
-            "trade_date": _iso(day_str),
+            "trade_date": parse_date_prefix_iso(day_str),
             "vol": vol,
             "ratio_pct": ratio,
             "exchange": row.get("exchange"),
@@ -152,13 +145,13 @@ def enrich_capital_flow(q, ticker, data):
 
     holders, holders_ok = _read(q, "top10_floatholders", ts_code=ticker, start_date=history_start, end_date=end)
     holders = [r for r in holders if r.get("ts_code") == ticker
-               and _date(r.get("end_date")) and _date(r["end_date"]) <= end and _announced(r, end)]
+               and parse_calendar_key(r.get("end_date")) and parse_calendar_key(r["end_date"]) <= end and _announced(r, end)]
     # Keep the latest version known at cutoff for each reported holder/period.
-    holders = list({(_date(r["end_date"]), str(r.get("holder_name"))): r
-                    for r in sorted(holders, key=lambda r: _date(r.get("f_ann_date") or r.get("ann_date")))}.values())
-    holders.sort(key=lambda r: (_date(r["end_date"]), str(r.get("holder_name"))), reverse=True)
+    holders = list({(parse_calendar_key(r["end_date"]), str(r.get("holder_name"))): r
+                    for r in sorted(holders, key=lambda r: parse_calendar_key(r.get("f_ann_date") or r.get("ann_date")))}.values())
+    holders.sort(key=lambda r: (parse_calendar_key(r["end_date"]), str(r.get("holder_name"))), reverse=True)
     if holders:
-        observed = _iso(max(_date(r.get("f_ann_date") or r["ann_date"]) for r in holders))
+        observed = parse_date_prefix_iso(max(parse_calendar_key(r.get("f_ann_date") or r["ann_date"]) for r in holders))
         put("top10_float_holders", holders,
             _provenance("top10_floatholders", ["holder_name", "holder_type", "hold_amount", "hold_float_ratio", "ann_date", "end_date"],
                         observed, "reported_top10_float_holders_not_all_institutions"))
@@ -170,17 +163,17 @@ def enrich_capital_flow(q, ticker, data):
     coverage["top10_float_holders"] = {"status": "observed" if holders else "empty_or_unpublished" if holders_ok else "request_failed"}
 
     blocks, blocks_ok = _read(q, "block_trade", ts_code=ticker, start_date=recent_start, end_date=end, paginate=True)
-    blocks = [r for r in blocks if r.get("ts_code") == ticker and _date(r.get("trade_date"))
-              and recent_start <= _date(r["trade_date"]) <= end]
-    blocks.sort(key=lambda r: _date(r["trade_date"]), reverse=True)
+    blocks = [r for r in blocks if r.get("ts_code") == ticker and parse_calendar_key(r.get("trade_date"))
+              and recent_start <= parse_calendar_key(r["trade_date"]) <= end]
+    blocks.sort(key=lambda r: parse_calendar_key(r["trade_date"]), reverse=True)
     if blocks:
         # Official vol is 10,000 shares. Keep raw API amount unchanged; do not
         # turn its undocumented unit into CNY or conflate trade price/discount.
-        records = [{**r, "交易日期": _iso(r["trade_date"]), "证券代码": ticker.split(".")[0],
+        records = [{**r, "交易日期": parse_date_prefix_iso(r["trade_date"]), "证券代码": ticker.split(".")[0],
                     "成交价": to_float(r.get("price")), "volume_unit": "10000_shares"} for r in blocks[:20]]
         put("block_trades_recent", records,
             _provenance("block_trade", ["trade_date", "price", "vol", "amount", "buyer", "seller"],
-                        _iso(blocks[0]["trade_date"]), "observed_stock_block_trades_60_calendar_days_latest20"))
+                        parse_date_prefix_iso(blocks[0]["trade_date"]), "observed_stock_block_trades_60_calendar_days_latest20"))
     coverage["block_trades_recent"] = {"status": "observed" if blocks else "empty_or_unpublished" if blocks_ok else "request_failed"}
 
     # Future scheduled events are allowed only if their announcement was known
@@ -190,18 +183,18 @@ def enrich_capital_flow(q, ticker, data):
     unlocks, unlock_ok = _read(q, "share_float", ts_code=ticker, start_date=unlock_start, end_date=unlock_end)
     if len(unlocks) >= 6000:
         unlocks, unlock_ok = [], False
-    unlocks = [r for r in unlocks if r.get("ts_code") == ticker and _date(r.get("float_date"))
-               and unlock_start <= _date(r["float_date"]) <= unlock_end and _announced(r, end)]
-    unlocks = list({(_date(r["float_date"]), str(r.get("holder_name")), str(r.get("share_type"))): r
-                    for r in sorted(unlocks, key=lambda r: _date(r["ann_date"]))}.values())
-    unlocks.sort(key=lambda r: _date(r["float_date"]))
+    unlocks = [r for r in unlocks if r.get("ts_code") == ticker and parse_calendar_key(r.get("float_date"))
+               and unlock_start <= parse_calendar_key(r["float_date"]) <= unlock_end and _announced(r, end)]
+    unlocks = list({(parse_calendar_key(r["float_date"]), str(r.get("holder_name")), str(r.get("share_type"))): r
+                    for r in sorted(unlocks, key=lambda r: parse_calendar_key(r["ann_date"]))}.values())
+    unlocks.sort(key=lambda r: parse_calendar_key(r["float_date"]))
     if unlocks:
-        normalized = [{**r, "解禁日期": _iso(r["float_date"]), "公告日期": _iso(r["ann_date"]),
+        normalized = [{**r, "解禁日期": parse_date_prefix_iso(r["float_date"]), "公告日期": parse_date_prefix_iso(r["ann_date"]),
                        "解禁股份数量": to_float(r.get("float_share")), "share_unit": "shares"} for r in unlocks]
-        past = [r for r in normalized if _date(r["float_date"]) <= end]
-        future = [r for r in normalized if _date(r["float_date"]) > end]
+        past = [r for r in normalized if parse_calendar_key(r["float_date"]) <= end]
+        future = [r for r in normalized if parse_calendar_key(r["float_date"]) > end]
         meta = _provenance("share_float", ["ann_date", "float_date", "float_share", "float_ratio", "holder_name"],
-                           _iso(max(_date(r["ann_date"]) for r in unlocks)), "cutoff_visible_disclosed_unlock_events")
+                           parse_date_prefix_iso(max(parse_calendar_key(r["ann_date"]) for r in unlocks)), "cutoff_visible_disclosed_unlock_events")
         put("unlock_recent", past, meta)
         put("unlock_announced_schedule", future, meta)
     coverage["unlock_schedule"] = {"status": "not_equivalent", "reason": "share_float_has_shares_not_native_timeline_market_value_cny_100m",
@@ -214,10 +207,10 @@ def enrich_capital_flow(q, ticker, data):
         for period in _quarters(q.target):
             rows, query = read_fund_period(q, ticker, period)
             period_queries.append(query)
-            rows = [r for r in rows if r.get("symbol") == ticker and _date(r.get("end_date")) == period
+            rows = [r for r in rows if r.get("symbol") == ticker and parse_calendar_key(r.get("end_date")) == period
                     and r.get("ts_code") and _announced(r, end)]
             # Quarterly and half/yearly reports may duplicate the same fund/stock.
-            rows = list({r["ts_code"]: r for r in sorted(rows, key=lambda r: _date(r["ann_date"]))}.values())
+            rows = list({r["ts_code"]: r for r in sorted(rows, key=lambda r: parse_calendar_key(r["ann_date"]))}.values())
             query["visible_fund_codes"] = len(rows)
             if query["status"] == "query_success":
                 query["status"] = "observed" if rows else "no_cutoff_visible_data"
@@ -226,31 +219,31 @@ def enrich_capital_flow(q, ticker, data):
             if not rows or any(v is None or v < 0 for v in values) or sum(v for v in values if v is not None) > 100:
                 if rows:
                     query["status"] = "ratio_missing_or_ambiguous"
-                missing_periods.append({"period": _iso(period), "reason": query["status"]})
+                missing_periods.append({"period": parse_date_prefix_iso(period), "reason": query["status"]})
                 continue
             periods.append({"period": period, "label": f"{period[2:4]}Q{int(period[4:6]) // 3}",
                             "fund_pct": sum(values), "reported_fund_codes": len(rows),
-                            "latest_announcement": max(_date(r["ann_date"]) for r in rows)})
+                            "latest_announcement": max(parse_calendar_key(r["ann_date"]) for r in rows)})
     periods.sort(key=lambda r: r["period"])
     if fund_rows:
         put("institutional_fund_holdings", fund_rows,
             _provenance("fund_portfolio", ["ts_code", "symbol", "end_date", "ann_date", "amount", "stk_float_ratio"],
-                        _iso(max(_date(r["ann_date"]) for r in fund_rows)), "reported_public_fund_codes_only"))
+                        parse_date_prefix_iso(max(parse_calendar_key(r["ann_date"]) for r in fund_rows)), "reported_public_fund_codes_only"))
     if periods:
         # QFII/social-security are not provided by fund_portfolio. Omit those
         # arrays instead of filling them with the native fetcher's fake zeroes.
         history = {"quarters": [r["label"] for r in periods], "fund": [r["fund_pct"] for r in periods],
-                   "periods": [_iso(r["period"]) for r in periods], "unit": "percent_of_float_shares",
+                   "periods": [parse_date_prefix_iso(r["period"]) for r in periods], "unit": "percent_of_float_shares",
                    "coverage_scope": "cutoff_visible_public_fund_reports_by_fund_code",
                    "period_observations": periods}
         put("institutional_history", history,
             _provenance("fund_portfolio", ["ts_code", "symbol", "end_date", "ann_date", "stk_float_ratio"],
-                        _iso(max(r["latest_announcement"] for r in periods)),
+                        parse_date_prefix_iso(max(r["latest_announcement"] for r in periods)),
                         "public_fund_reports; qfii_and_social_security_not_provided",
                         "sum_float_share_pct_per_period_after_latest_known_fund_code_dedup"))
     coverage["institutional_history"] = {**query_budget, "period_queries": period_queries,
-        "publication_cutoff": q.target.isoformat(), "requested_periods": [_iso(p) for p in _quarters(q.target)],
-        "observed_fund_periods": [_iso(r["period"]) for r in periods], "missing_fund_periods": missing_periods,
+        "publication_cutoff": q.target.isoformat(), "requested_periods": [parse_date_prefix_iso(p) for p in _quarters(q.target)],
+        "observed_fund_periods": [parse_date_prefix_iso(r["period"]) for r in periods], "missing_fund_periods": missing_periods,
         "qfii_reason": "no_equivalent_full_holdings_api_verified", "shehui_reason": "no_equivalent_full_holdings_api_verified"}
     q.institutional_coverage = coverage["institutional_history"]
     if result:
