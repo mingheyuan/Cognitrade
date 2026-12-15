@@ -13,7 +13,7 @@ from research_system.adapters.vendors.provider_registry import (
     ProviderSpec,
     VendorProviderRegistry,
 )
-from research_system.adapters.vendors.tushare_signal_adapter import TuShareLHBAdapter
+from research_system.adapters.tushare.lhb import TuShareLHBAdapter
 from research_system.adapters.vendors.uzi_browser_adapter import UziBrowserAdapter
 from research_system.adapters.vendors.tushare_adapter_config import configured_tushare_adapters
 from research_system.schemas.snapshots import SnapshotSource, VerifiedSnapshot

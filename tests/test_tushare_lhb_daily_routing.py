@@ -1,10 +1,11 @@
 from copy import deepcopy
 from datetime import date, timedelta
+from time import monotonic
 from unittest.mock import patch
 
 import pytest
 
-from research_system.adapters.vendors.tushare_signal_adapter import collect_lhb, TuShareLHBAdapter
+from research_system.adapters.tushare.lhb import collect_lhb, TuShareLHBAdapter
 
 
 CODE = "002371.SZ"
@@ -14,6 +15,7 @@ TARGET = date(2026, 9, 24)
 class Queries:
     def __init__(self, responses=None, target=TARGET):
         self.target, self.responses, self.calls = target, responses or {}, []
+        self.deadline = monotonic() + 22
 
     def rows(self, api, **params):
         self.calls.append((api, params))
@@ -132,7 +134,7 @@ def test_buy_and_sell_inputs_keep_both_lists_and_anonymous_institutions():
 
 def test_adapter_entrypoint_uses_daily_collection_and_chosen_client():
     q = Queries()
-    with patch("research_system.adapters.vendors.tushare_signal_adapter.create_tushare_client") as create, \
+    with patch("research_system.adapters.tushare.lhb.create_tushare_client") as create, \
          patch("research_system.adapters.vendors.tushare_dimension_router.DimensionQueries", return_value=q) as query:
         data = TuShareLHBAdapter("test-token", endpoint="https://example.invalid", source_id="tushare_proxy").get_lhb_snapshot(symbol=CODE, as_of_date=TARGET)
     assert data["observation_status"] == "verified_empty"
@@ -143,10 +145,12 @@ def test_adapter_entrypoint_uses_daily_collection_and_chosen_client():
 def test_adapter_partial_window_raises_for_both_native_and_skill_fallback():
     q = Queries({"top_list": lambda p: listed(p) if p["trade_date"] == "20260924" else TimeoutError(),
                  "top_inst": [seat()]})
-    with patch("research_system.adapters.vendors.tushare_signal_adapter.create_tushare_client"), \
-         patch("research_system.adapters.vendors.tushare_dimension_router.DimensionQueries", return_value=q):
-        with pytest.raises(ValueError, match="coverage is incomplete"):
-            TuShareLHBAdapter("test-token").get_lhb_snapshot(symbol=CODE, as_of_date=TARGET)
+    with (
+        patch("research_system.adapters.tushare.lhb.create_tushare_client"),
+        patch("research_system.adapters.vendors.tushare_dimension_router.DimensionQueries", return_value=q),
+        pytest.raises(ValueError, match="coverage is incomplete"),
+    ):
+        TuShareLHBAdapter("test-token").get_lhb_snapshot(symbol=CODE, as_of_date=TARGET)
 
 
 def test_multiple_reasons_and_ten_seats_still_count_one_listing_day():

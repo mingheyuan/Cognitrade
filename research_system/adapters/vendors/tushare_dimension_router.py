@@ -506,7 +506,7 @@ def _core(dimension: str, ticker: str, token: str, endpoint: str | None, timeout
             data["_unadjusted_ohlcv"] = history["unadjusted_bars"]
         return data
     if dimension == "16_lhb":
-        from research_system.adapters.vendors.tushare_signal_adapter import TuShareLHBAdapter
+        from research_system.adapters.tushare.lhb import TuShareLHBAdapter
         facts = TuShareLHBAdapter(token, **kwargs).get_lhb_snapshot(symbol=ticker, as_of_date=target)
         return facts
     return {}
