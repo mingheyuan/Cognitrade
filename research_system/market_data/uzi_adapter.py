@@ -6,7 +6,6 @@ from datetime import date, datetime, timezone
 from typing import Any, cast
 from zoneinfo import ZoneInfo
 
-from research_system.common.numbers import first_yi_float
 from research_system.market_data.contracts import (
     EvidenceGrade,
     EvidenceInput,
@@ -21,7 +20,6 @@ from research_system.market_data.dimension_contracts import (
 )
 from research_system.market_data.native_field_contracts import (
     native_empty_value,
-    native_field_quality,
 )
 from research_system.market_data.native_projection import EMPTY_INPUT_VERSION
 from research_system.market_data.uzi_snapshot_evidence import SnapshotEvidence
@@ -30,6 +28,7 @@ from research_system.market_data.uzi_snapshot_history import (
     live_query_manifest,
     parse_source_trace,
 )
+from research_system.market_data.uzi_snapshot_payload import SnapshotPayload
 
 _NATIVE_UNAVAILABLE_STATUSES = frozenset(
     {
@@ -149,15 +148,11 @@ class UziSnapshotAdapter:
             reconstruction.get("safe") is True
             and reconstruction.get("requested_as_of_date") == as_of_date.isoformat()
         )
-        payload, semantic_errors = self._normalize_payload(
-            dimension,
-            raw,
-            facts=facts,
-            snapshot=dict(snapshot),
-            symbol=symbol,
-            market=market,
-            observed_at=observed_at,
+        contract = self.registry.get(dimension)
+        projection = SnapshotPayload.from_provider(
+            contract, raw, facts=facts, symbol=symbol, market=market, observed_at=observed_at,
         )
+        payload, semantic_errors = projection.fields, projection.errors
         declared_status = (
             str(
                 snapshot.get("quality_status")
@@ -168,9 +163,8 @@ class UziSnapshotAdapter:
             .strip()
             .lower()
         )
-        contract = self.registry.get(dimension)
-        native_contract = contract.field_contract_basis == "native_uzi"
-        field_quality = native_field_quality(dimension, {"raw": raw}) if native_contract else None
+        field_quality = projection.native_quality
+        native_contract = field_quality is not None
         envelope_error = native_contract and _native_envelope_error(snapshot)
         if field_quality is not None:
             envelope = facts.get("_uzi_raw_result")
@@ -235,10 +229,9 @@ class UziSnapshotAdapter:
         if field_quality is not None:
             query_manifest["native_field_contract"] = field_quality
         if dimension == "2_kline":
-            unadjusted_ohlcv = self._unadjusted_kline_ohlcv(facts, raw)
             adjustment = (
                 "unadjusted"
-                if unadjusted_ohlcv
+                if projection.unadjusted
                 else str(raw.get("ohlcv_adjustment") or "").strip().lower()
             )
             if adjustment:
@@ -589,24 +582,6 @@ class UziSnapshotAdapter:
             resolved = resolved.replace(tzinfo=timezone.utc)
         return resolved.astimezone(timezone.utc)
 
-    @staticmethod
-    def _unadjusted_kline_ohlcv(
-        facts: Mapping[str, Any],
-        raw: Mapping[str, Any],
-    ) -> list[dict[str, Any]]:
-        native_result = facts.get("_uzi_raw_result")
-        candidates = (
-            native_result.get("_unadjusted_ohlcv")
-            if isinstance(native_result, Mapping)
-            else None,
-            facts.get("_unadjusted_ohlcv"),
-            raw.get("_unadjusted_ohlcv"),
-        )
-        for candidate in candidates:
-            if isinstance(candidate, list) and candidate:
-                return deepcopy(candidate)
-        return []
-
     def _normalize_payload(
         self,
         dimension: str,
@@ -617,445 +592,11 @@ class UziSnapshotAdapter:
         symbol: str,
         market: str,
         observed_at: datetime,
-    ) -> tuple[dict[str, Any], list[str]]:
-        payload: dict[str, Any] = {"raw": raw}
-        native_result = facts.get("_uzi_raw_result")
-        if isinstance(native_result, Mapping):
-            # Preserve the exact DimResult envelope (including the distinction
-            # between legacy top-level error and pipeline _pipeline.error).
-            # UZI self-review reads those locations differently.
-            payload["_uzi_raw_result"] = {
-                key: value
-                for key, value in native_result.items()
-                if key != "_unadjusted_ohlcv"
-            }
-        execution = facts.get("_uzi_execution")
-        if isinstance(execution, Mapping) and execution.get("input_contract"):
-            # Version the collection boundary in audit metadata, not native data.
-            payload["_uzi_execution"] = {
-                key: execution[key] for key in ("lane", "input_contract") if key in execution
-            }
-            if isinstance(execution.get("search_budget"), Mapping):
-                payload["_uzi_execution"]["search_budget"] = deepcopy(dict(execution["search_budget"]))
-        if dimension == "0_basic":
-            price = first_yi_float(raw.get("price"))
-            market_cap = first_yi_float(raw.get("market_cap_raw"), raw.get("market_cap"))
-            shares = first_yi_float(
-                raw.get("shares_outstanding"), raw.get("total_shares")
-            )
-            if shares is None and price not in (None, 0) and market_cap is not None:
-                shares = market_cap / price
-            payload.update(
-                symbol=str(raw.get("code") or symbol),
-                market=market,
-                industry=raw.get("industry"),
-                currency=raw.get("currency")
-                or ("CNY" if market.upper().startswith("CN") else None),
-                price=price,
-                market_cap=market_cap,
-                shares_outstanding=shares,
-                observed_at=observed_at.isoformat(),
-            )
-        elif dimension == "1_financials":
-            years = list(raw.get("financial_years") or [])
-            histories = {
-                "revenue": list(raw.get("revenue_history") or []),
-                "net_profit": list(raw.get("net_profit_history") or []),
-                "roe": list(raw.get("roe_history") or []),
-            }
-            payload["periods"] = [
-                {
-                    "period": str(year),
-                    **{
-                        key: values[index]
-                        for key, values in histories.items()
-                        if index < len(values)
-                    },
-                }
-                for index, year in enumerate(years)
-            ]
-            payload["latest"] = raw
-        elif dimension == "2_kline":
-            history = (
-                facts.get("history")
-                if isinstance(facts.get("history"), Mapping)
-                else {}
-            )
-            full_history = history.get("bars") if isinstance(history, Mapping) else None
-            unadjusted_ohlcv = self._unadjusted_kline_ohlcv(facts, raw)
-            payload.update(
-                ohlcv=list(
-                    unadjusted_ohlcv
-                    or raw.get("ohlcv")
-                    or full_history
-                    or raw.get("bars")
-                    or raw.get("candles_60d")
-                    or []
-                ),
-                corporate_actions=list(raw.get("corporate_actions") or []),
-                adjustment_factors=list(raw.get("adjustment_factors") or []),
-                indicators=raw.get("indicators") or {},
-            )
-        elif dimension == "3_macro":
-            payload["observations"] = self._items(
-                raw.get("observations"),
-                raw.get("web_search_snippets"),
-                raw.get("macro_headlines_playwright"),
-            )
-        elif dimension == "4_peers":
-            comparison = raw.get("comparison")
-            nested_peers = (
-                comparison.get("peers") if isinstance(comparison, Mapping) else None
-            )
-            # Host peer snapshots wrap rows in comparison; retain the native
-            # top-level shapes' precedence and preserve each source row. This
-            # alias does not relax the comparable-count or evidence contract.
-            peers = list(
-                raw.get("peer_table")
-                or raw.get("peers")
-                or (nested_peers if isinstance(nested_peers, list) else [])
-            )
-            payload.update(
-                target=raw.get("self")
-                or (raw.get("global_peer_comparison") or {}).get("target")
-                or {},
-                peers=[
-                    row
-                    for row in peers
-                    if not isinstance(row, Mapping) or not row.get("is_self")
-                ],
-                classification_version=raw.get("classification_version")
-                or raw.get("industry"),
-            )
-        elif dimension == "5_chain":
-            payload.update(
-                segments=raw.get("main_business_raw")
-                or raw.get("main_business_breakdown")
-                or [],
-                upstream=raw.get("upstream"),
-                downstream=raw.get("downstream"),
-                concentration=raw.get("concentration")
-                or {
-                    "client": raw.get("client_concentration"),
-                    "supplier": raw.get("supplier_concentration"),
-                },
-            )
-        elif dimension == "6_research":
-            payload.update(
-                reports=list(raw.get("recent_reports") or raw.get("reports") or []),
-                query_status={
-                    "status": "success",
-                    "result_count": raw.get("report_count"),
-                },
-                summary=raw,
-            )
-        elif dimension == "7_industry":
-            payload.update(
-                classification=raw.get("classification") or raw.get("industry"),
-                valuation=raw.get("valuation") or raw.get("industry_pe"),
-                growth=raw.get("growth") or raw.get("industry_growth"),
-                tam=raw.get("tam") or raw.get("market_size"),
-                penetration=raw.get("penetration"),
-                cycle=raw.get("cycle") or raw.get("lifecycle"),
-            )
-        elif dimension == "8_materials":
-            payload.update(
-                exposure={
-                    "core_material": raw.get("core_material"),
-                    "cost_share": raw.get("cost_share"),
-                    "import_dependency": raw.get("import_dep"),
-                    "detail": raw.get("materials_detail"),
-                },
-                prices=list(raw.get("prices") or raw.get("price_history_12m") or []),
-            )
-        elif dimension == "9_futures":
-            payload.update(
-                contract_mapping=raw.get("contract_mapping")
-                or raw.get("linked_contract"),
-                prices=list(
-                    raw.get("prices")
-                    or raw.get("contract_prices")
-                    or raw.get("price_history_60d")
-                    or []
-                ),
-                trend=raw.get("contract_trend"),
-            )
-        elif dimension == "10_valuation":
-            valuation_history = (
-                raw.get("history")
-                or raw.get("valuation_history")
-                or facts.get("valuation_history")
-                or raw.get("pe_history")
-                or []
-            )
-            payload.update(
-                pe=raw.get("pe"),
-                pb=raw.get("pb"),
-                history=list(valuation_history)
-                if isinstance(valuation_history, (list, tuple))
-                else [],
-                percentiles={
-                    "pe": raw.get("pe_quantile"),
-                    "pb": raw.get("pb_quantile"),
-                },
-                industry_pe=raw.get("industry_pe"),
-                denominators=raw.get("denominators") or {},
-                shares_outstanding=raw.get("shares_outstanding")
-                or raw.get("total_shares"),
-            )
-        elif dimension == "11_governance":
-            payload.update(
-                controller=raw.get("controller") or raw.get("actual_controller"),
-                pledges=list(raw.get("pledge") or raw.get("pledges") or []),
-                ownership_changes=list(
-                    raw.get("insider_trades_1y") or raw.get("ownership_changes") or []
-                ),
-                penalties=list(raw.get("penalties") or raw.get("punishments") or []),
-            )
-        elif dimension == "12_capital_flow":
-            northbound = raw.get("northbound") or raw.get("hsgt") or []
-            if isinstance(northbound, Mapping):
-                northbound = (
-                    northbound.get("flow_history")
-                    or northbound.get("history")
-                    or northbound.get("rows")
-                    or []
-                )
-            institutions = raw.get("institutions") or raw.get("institution_holders")
-            if not institutions and isinstance(
-                raw.get("institutional_history"), Mapping
-            ):
-                history = raw["institutional_history"]
-                quarters = list(history.get("quarters") or [])
-                fund_values = list(history.get("fund") or [])
-                qfii_values = list(history.get("qfii") or [])
-                social_security_values = list(history.get("shehui") or [])
-                institutions = [
-                    {
-                        "period": period,
-                        "fund": fund_values[index]
-                        if index < len(fund_values)
-                        else None,
-                        "qfii": qfii_values[index]
-                        if index < len(qfii_values)
-                        else None,
-                        "social_security": social_security_values[index]
-                        if index < len(social_security_values)
-                        else None,
-                    }
-                    for index, period in enumerate(quarters)
-                ]
-            events = raw.get("events")
-            if not events:
-                events = [
-                    {"event_type": event_type, **dict(row)}
-                    for event_type, rows in (
-                        (
-                            "block_trade",
-                            raw.get("block_trades_recent")
-                            or raw.get("block_trades")
-                            or [],
-                        ),
-                        ("unlock", raw.get("unlock_recent") or raw.get("unlock") or []),
-                        ("unlock_schedule", raw.get("unlock_schedule") or []),
-                    )
-                    for row in rows
-                    if isinstance(row, Mapping)
-                ]
-            payload.update(
-                money_flow=raw.get("money_flow")
-                or raw.get("main_flow")
-                or raw.get("recent_flows")
-                or raw.get("main_fund_flow_20d"),
-                northbound=list(northbound),
-                margin=raw.get("margin")
-                or raw.get("margin_detail")
-                or raw.get("margin_recent"),
-                shareholder_counts=raw.get("shareholder_counts")
-                or raw.get("holder_counts")
-                or raw.get("holder_count_history"),
-                institutions=institutions or [],
-                events=events or [],
-            )
-        elif dimension == "13_policy":
-            payload["policies"] = self._items(
-                raw.get("policies"),
-                raw.get("snippets"),
-                {
-                    key: raw.get(key)
-                    for key in ("policy_dir", "subsidy", "monitoring", "anti_trust")
-                },
-            )
-        elif dimension == "14_moat":
-            payload.update(
-                factors=raw.get("factors")
-                or raw.get("scores")
-                or {
-                    key: raw.get(key)
-                    for key in ("intangible", "switching", "network", "scale")
-                },
-                research_and_development=raw.get("research_and_development")
-                or raw.get("rd_summary"),
-            )
-        elif dimension == "15_events":
-            events = self._items(
-                raw.get("events"),
-                raw.get("event_timeline"),
-                raw.get("recent_notices"),
-                raw.get("recent_news"),
-            )
-            payload.update(
-                events=events,
-                query_status={
-                    "status": "success" if raw else "unknown",
-                    "notice_count": raw.get("disclosures_count"),
-                    "news_count": raw.get("news_count"),
-                },
-                truncation=raw.get("truncation") or {"latest_policy_cap": 30},
-            )
-        elif dimension == "16_lhb":
-            payload.update(
-                records=list(raw.get("lhb_records") or raw.get("records") or []),
-                query_status={
-                    "status": "success" if "lhb_count_30d" in raw else "unknown",
-                    "result_count": len(raw.get("lhb_records") or raw.get("records") or []),
-                    "listing_days": raw.get("lhb_count_30d"),
-                },
-            )
-        elif dimension == "17_sentiment":
-            payload.update(
-                items=self._items(
-                    raw.get("items"),
-                    raw.get("news_samples"),
-                    raw.get("platform_snippets"),
-                    raw.get("news_multi_source"),
-                ),
-                query_status={
-                    "platforms": raw.get("platform_hits"),
-                    "news_sources_ok": raw.get("news_sources_ok"),
-                    "data_available": raw.get("sentiment_data_available"),
-                },
-            )
-        elif dimension == "18_trap":
-            signals = list(raw.get("signals") or [])
-            if not signals:
-                hits = {
-                    str(row.get("signal") or row.get("id") or index): row
-                    for index, row in enumerate(raw.get("signals_hit_detail") or [])
-                    if isinstance(row, Mapping)
-                }
-                signals = [
-                    {
-                        "id": index,
-                        "status": "hit" if str(index) in hits else "insufficient",
-                        "evidence": hits.get(str(index)),
-                    }
-                    for index in range(1, 9)
-                ]
-            payload["signals"] = signals
-        elif dimension == "19_contests":
-            payload.update(
-                results=self._items(
-                    raw.get("results"),
-                    raw.get("xueqiu_cubes"),
-                    raw.get("tgb_mentions"),
-                    raw.get("ths_simu"),
-                ),
-                authorization_status=raw.get("authorization_status")
-                or (raw.get("xueqiu_meta") or {}).get("status")
-                or "unknown",
-                query_status=raw.get("query_status") or raw.get("summary") or {},
-            )
-        elif dimension == "6_fund_holders":
-            holder_data = raw.get("fund_managers") or raw
-            if not isinstance(holder_data, Mapping):
-                holder_data = {
-                    "funds": holder_data if isinstance(holder_data, list) else []
-                }
-            payload.update(
-                reporting_period=holder_data.get("reporting_period")
-                or holder_data.get("quarter")
-                or holder_data.get("period"),
-                funds=holder_data.get("funds")
-                or holder_data.get("holders")
-                or holder_data.get("fund_managers")
-                or [],
-                top_holders=holder_data.get("top_holders")
-                or holder_data.get("top100")
-                or holder_data.get("funds")
-                or [],
-                nav_history=holder_data.get("nav_history")
-                or holder_data.get("fund_stats")
-                or [],
-            )
-        elif dimension == "similar_stocks":
-            rows = raw.get("similar_stocks") or raw.get("stocks") or []
-            payload.update(
-                classification_version=raw.get("classification_version")
-                or raw.get("industry")
-                or "uzi-3.9.4-static-map",
-                stocks=list(rows) if isinstance(rows, list) else [],
-            )
-
-        contract = self.registry.get(dimension)
-        if contract.field_contract_basis == "native_uzi":
-            quality = native_field_quality(dimension, {"raw": raw})
-            return payload, [
-                f"native required field missing: {field}"
-                for field in quality["missing_required"]
-            ]
-        query_provable_empty_fields = {
-            requirement.path
-            for requirement in contract.field_query_requirements
-            if requirement.allow_empty
-        }
-        missing = [
-            field
-            for field in contract.required_fields
-            if not self._path_present(payload, field)
-            and field not in query_provable_empty_fields
-        ]
-        semantic_errors = [f"missing normalized field: {field}" for field in missing]
-        if dimension == "2_kline" and len(payload.get("ohlcv") or []) < 260:
-            semantic_errors.append("unadjusted OHLCV has fewer than 260 trading days")
-        if dimension == "4_peers" and len(payload.get("peers") or []) < 3:
-            semantic_errors.append("fewer than three valid comparable companies")
-        if dimension == "18_trap" and any(
-            row.get("status") == "insufficient"
-            for row in payload.get("signals") or []
-            if isinstance(row, Mapping)
-        ):
-            semantic_errors.append("one or more trap signals lack evidence")
-        return payload, list(dict.fromkeys(semantic_errors))
-
-    @classmethod
-    def _items(cls, *values: Any) -> list[Any]:
-        output: list[Any] = []
-        for value in values:
-            if value is None or value == "" or value == "—":
-                continue
-            if isinstance(value, list):
-                output.extend(item for item in value if item not in (None, "", "—"))
-            elif isinstance(value, Mapping):
-                for key, item in value.items():
-                    if isinstance(item, list):
-                        output.extend(item)
-                    elif item not in (None, "", "—", []):
-                        output.append({"category": key, "value": item})
-            else:
-                output.append(value)
-        return output
-
-    @staticmethod
-    def _path_present(payload: Mapping[str, Any], path: str) -> bool:
-        value: Any = payload
-        for token in path.split("."):
-            if not isinstance(value, Mapping) or token not in value:
-                return False
-            value = value[token]
-        if value is None or value == "":
-            return False
-        return not (isinstance(value, (list, dict, tuple)) and not value)
+    ) -> tuple[dict[str, object], list[str]]:
+        projection = SnapshotPayload.from_provider(
+            self.registry.get(dimension), raw, facts=facts, symbol=symbol, market=market, observed_at=observed_at,
+        )
+        return projection.fields, projection.errors
 
 
 __all__ = ["UziSnapshotAdapter"]
