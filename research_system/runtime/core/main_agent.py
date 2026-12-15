@@ -290,7 +290,7 @@ class _RequestRoute:
 class _BlockedTurn:
     agent: MainAgent
     state: MainAgentState
-    message: str
+    message: str | None
     root: Path
     callback: _EventCallback | None
 
@@ -785,7 +785,7 @@ class MainAgent:
     def _apply_stop_hook_candidate(
         self,
         *,
-        message: str,
+        message: str | None,
         state: MainAgentState,
         root: Path,
         hook_runtime: HookRuntime | None,
@@ -1102,7 +1102,7 @@ class MainAgent:
         decision: RequestIntakeDecision,
         run_id: str,
         thread_id: str,
-        message: str,
+        message: str | None,
         tool_results: list[CoreToolResult],
     ) -> ArtifactRecord:
         return ArtifactRecord(

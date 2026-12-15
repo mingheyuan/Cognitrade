@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Event
 from time import monotonic
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 from pydantic import ValidationError
 
@@ -14,16 +15,19 @@ from research_system.runtime.core.approvals import HumanApprovalStore
 from research_system.runtime.core.artifact_board import ArtifactBoard
 from research_system.runtime.core.tool_registry import CoreToolContext
 from research_system.runtime.event_store import record_runtime_failure
+from research_system.runtime.follow_up import FollowUpRuntime
 from research_system.runtime.presentation.display import localize_runtime_error
 from research_system.runtime.storage.jsonl import read_json, write_json
 from research_system.runtime.turn_context import TurnContext
 from research_system.schemas.core_runtime import (
+    AgentToolCallRequest,
     AgentTurnResponse,
     CoreToolResult,
     MainAgentRunResult,
     MainAgentState,
 )
-from research_system.schemas.turn_runtime import TaskOutcome
+from research_system.schemas.state_machine import RunStatus
+from research_system.schemas.turn_runtime import PendingInputItem, TaskOutcome
 
 if TYPE_CHECKING:
     from research_system.runtime.core.main_agent import MainAgent
@@ -195,7 +199,7 @@ class CoreLoopExecutor:
     provider turn or one deterministic completion, then persists a checkpoint.
     """
 
-    def __init__(self, main_agent: Any) -> None:
+    def __init__(self, main_agent: MainAgent) -> None:
         self.main_agent = main_agent
 
     def execute(self, context: TurnContext) -> TaskOutcome:
@@ -284,80 +288,13 @@ class CoreLoopExecutor:
         )
 
     def _step(self, context: TurnContext, session: _CoreLoopSession) -> TaskOutcome:
-        root = context.root
-        follow_up = context.follow_up_runtime
-        if follow_up is not None:
-            pending_inputs = follow_up.deliver_current()
-            for item in pending_inputs:
-                prompt_payload = {
-                    "run_id": context.run_id,
-                    "thread_id": context.thread_id,
-                    "request_id": context.request.request_id,
-                    "turn_id": context.turn.turn_id,
-                    "source": item.source,
-                    "kind": item.kind,
-                    "text": item.text,
-                    "operation_id": item.operation_id,
-                }
-                item_text = item.text
-                if context.hook_runtime is not None:
-                    allowed, rewritten = context.hook_runtime.run_event(
-                        "UserPromptSubmit",
-                        prompt_payload,
-                    )
-                    if not allowed:
-                        reason = str(
-                            rewritten.get("_hook_block_reason")
-                            or "UserPromptSubmit hook blocked pending input."
-                        )
-                        continuation = {
-                            "source": "user_prompt_submit_hook",
-                            "operation_id": f"user-prompt-submit:{item.operation_id}",
-                            "reason": reason,
-                            "input_id": item.input_id,
-                        }
-                        session.state = session.state.model_copy(
-                            update={
-                                "status": "gated",
-                                "error": reason,
-                                "continuation": continuation,
-                                "updated_at": _utc_now(),
-                            }
-                        )
-                        self._persist(context, session)
-                        self._emit(
-                            context,
-                            "user_prompt_submit_blocked",
-                            reason=reason,
-                            input_id=item.input_id,
-                            operation_id=item.operation_id,
-                        )
-                        return self._result(context, session, "gated", reason)
-                    if (
-                        context.config.hook_config is not None
-                        and context.config.hook_config.policy.allow_input_rewrite
-                    ):
-                        item_text = str(rewritten.get("text") or item.text)
-                session.transcript.append(
-                    {
-                        "role": "user",
-                        "content": item_text,
-                        "source": item.source,
-                        "hook_originated": item.source == "hook",
-                        "operation_id": item.operation_id,
-                    }
-                )
-            if pending_inputs:
-                session.state = session.state.model_copy(
-                    update={
-                        "follow_up_count": follow_up.follow_up_count,
-                        "transcript": self._trim(session.transcript),
-                        "updated_at": _utc_now(),
-                    }
-                )
-                self._persist(context, session)
+        turn = _CoreTurn(self, context, session, context.root, context.follow_up_runtime)
+        if turn.follow_up is not None:
+            blocked = turn.deliver_inputs(turn.follow_up)
+            if blocked is not None:
+                return blocked
 
-        control_status = self._control_status(root)
+        control_status = self._control_status(turn.root)
         if control_status is not None:
             return self._control(context, session, control_status)
 
@@ -385,478 +322,16 @@ class CoreLoopExecutor:
                 current_action="RegularExecutor entered the deterministic Core path",
                 next_action="Execute the Core path and collect its result",
             )
-            message = self.main_agent._answer(
-                request=context.request,
-                decision=context.decision,
-                context=session.context,
-                tool_results=session.tool_results,
-            )
-            return self._complete_answer(context, session, message)
-
-        provider_checkpoint = read_json(context.root / "provider_checkpoint.json") or {}
-        checkpoint_status = str(provider_checkpoint.get("status") or "")
-        recoverable_checkpoint = checkpoint_status in {"running", "response_ready"}
-        limit = session.state.tool_loop_limit or self.main_agent._tool_loop_limit()
-        if context.role_contract is not None:
-            limit = min(limit, context.role_contract.max_model_turns)
-        if session.state.turn_count >= limit and not recoverable_checkpoint:
-            message = "Agent OS Core Agent Loop 已达到 Tool 循环上限，未能生成完整答复。"
-            return self._complete_answer(context, session, message, status="completed_partial")
-
-        recovered_response = None
-        if provider_checkpoint.get("status") == "response_ready" and isinstance(
-            provider_checkpoint.get("response"), dict
-        ):
-            recovered_response = AgentTurnResponse.model_validate(provider_checkpoint["response"])
-            turn_index = int(provider_checkpoint.get("turn_index") or session.state.turn_count or 1)
-        elif provider_checkpoint.get("status") == "running":
-            turn_index = int(provider_checkpoint.get("turn_index") or session.state.turn_count or 1)
-        else:
-            turn_index = session.state.turn_count + 1
-        session.state = session.state.model_copy(
-            update={
-                "turn_count": turn_index,
-                "transcript": self._trim(session.transcript),
-                "updated_at": _utc_now(),
-            }
-        )
-        self._persist(context, session)
-        self._emit(context, "main_agent_turn_started", turn=turn_index, mode=session.state.mode)
-        self._emit_progress(
-            context,
-            phase="model_turn",
-            turn=turn_index,
-            current_action=f"RegularExecutor model call {turn_index} started",
-            next_action="Wait for the model response",
-        )
-        operation_id = f"model:{context.run_id}:{turn_index}"
-        if recovered_response is not None:
-            response = recovered_response
-            self._emit(
-                context,
-                "model_call_recovered",
-                turn=turn_index,
-                mode=session.state.mode,
-                operation_id=operation_id,
-                response_kind=response.kind,
-            )
-        else:
-            self._write_provider_checkpoint(
-                context,
-                status="running",
-                turn_index=turn_index,
-                operation_id=operation_id,
-                transcript=session.transcript,
-            )
-            self._emit(context, "model_call_started", turn=turn_index, mode=session.state.mode, operation_id=operation_id)
-            try:
-                response = self.main_agent._provider_tool_turn(
-                    provider=provider,
-                    request=context.request,
-                    decision=context.decision,
-                    transcript=session.transcript,
-                    native_turn=native_turn,
-                    definitions=[
-                        item
-                        for item in self.main_agent.tools.definitions()
-                        if item.name.startswith("core.")
-                    ],
-                )
-                self._write_provider_checkpoint(
-                    context,
-                    status="response_ready",
-                    turn_index=turn_index,
-                    operation_id=operation_id,
-                    transcript=session.transcript,
-                    response=response,
-                )
-                self._emit(
-                    context,
-                    "model_call_completed",
-                    turn=turn_index,
-                    mode=session.state.mode,
-                    operation_id=operation_id,
-                    response_kind=response.kind,
-                )
-            except Exception as exc:  # noqa: BLE001 - Keep provider failure isolated to the current turn checkpoint.
-                record_runtime_failure("core.model_turn", exc)
-                self._write_provider_checkpoint(
-                    context,
-                    status="failed",
-                    turn_index=turn_index,
-                    operation_id=operation_id,
-                    transcript=session.transcript,
-                    error=f"{exc.__class__.__name__}: {exc}",
-                )
-                self._emit(
-                    context,
-                    "main_agent_model_turn_failed",
-                    turn=turn_index,
-                    mode=session.state.mode,
-                    operation_id=operation_id,
-                    error=f"{exc.__class__.__name__}: {exc}",
-                )
-                message = self.main_agent._answer(
-                    request=context.request,
-                    decision=context.decision,
-                    context=session.context,
-                    tool_results=session.tool_results,
-                )
-                return self._complete_answer(context, session, message)
-
-        if response.kind == "clarification":
-            question = str(response.question or response.message or "").strip()
-            question = question or "请补充请求信息后再继续。"
-            session.transcript.append({"role": "assistant", "content": question})
-            composed = self._invoke_tool(
-                context,
-                session,
-                "core.message.compose",
-                {"message": question},
-                operation_id=f"compose:{operation_id}",
-            )
-            self._record_tool_result(context, session, composed)
-            if composed.status == "completed":
-                question = str(composed.output.get("message") or question)
-            artifact = self.main_agent._assistant_artifact(
-                request=context.request,
-                decision=context.decision,
-                run_id=context.run_id,
-                thread_id=context.thread_id,
-                message=question,
-                tool_results=session.tool_results,
-            )
-            artifact = session.board.add(artifact)
-            session.state = session.state.model_copy(
-                update={
-                    "status": "paused",
-                    "clarification_question": question,
-                    "missing_fields": list(response.missing_fields),
-                    "assistant_message": question,
-                    "artifact_ids": [artifact.artifact_id],
-                    "tool_call_ids": [item.call_id for item in session.tool_results],
-                    "transcript": self._trim(session.transcript),
-                    "updated_at": _utc_now(),
-                }
-            )
-            self._persist(context, session)
-            self._emit(
-                context,
-                "assistant_message_ready",
-                mode=session.state.mode,
-                delivery_status="paused",
-                message=question,
-                artifact_ids=[artifact.artifact_id],
-            )
-            self._emit(
-                context,
-                "main_agent_clarification_requested",
-                question=question,
-                missing_fields=list(response.missing_fields),
-            )
-            self._emit_progress(
-                context,
-                phase="clarification",
-                turn=turn_index,
-                current_action=f"模型请求补充信息：{question[:240]}",
-                next_action="等待用户回复后恢复当前 Turn",
-                status="paused",
-            )
-            self._write_provider_checkpoint(
-                context,
-                status="handled",
-                turn_index=turn_index,
-                operation_id=operation_id,
-                transcript=session.transcript,
-            )
-            return self._result(context, session, "paused", question)
-
-        if response.kind != "tool_calls" or not response.tool_calls:
-            message = response.message or response.question
-            if message:
-                session.transcript.append({"role": "assistant", "content": message})
-                session.state = session.state.model_copy(
-                    update={
-                        "assistant_message": message,
-                        "stop_hook_active": False,
-                        "transcript": self._trim(session.transcript),
-                        "updated_at": _utc_now(),
-                    }
-                )
-            pending_inputs = follow_up.current_inputs() if follow_up is not None else []
-            model_needs_follow_up = bool(
-                response.needs_follow_up or response.model_needs_follow_up
-            )
-            if pending_inputs or model_needs_follow_up:
-                if model_needs_follow_up and follow_up is not None:
-                    follow_up.record_model_follow_up()
-                    session.state = session.state.model_copy(
-                        update={"follow_up_count": follow_up.follow_up_count}
-                    )
-                session.state = session.state.model_copy(
-                    update={
-                        "status": "running",
-                        "continuation": {
-                            "source": "model_follow_up"
-                            if model_needs_follow_up
-                            else "pending_input",
-                            "operation_id": f"model-follow-up:{context.run_id}:{session.state.turn_count}",
-                        },
-                    }
-                )
-                self._persist(context, session)
-                self._emit(
-                    context,
-                    "main_agent_follow_up_requested",
-                    turn=session.state.turn_count,
-                    model_needs_follow_up=model_needs_follow_up,
-                    pending_input_ids=[item.input_id for item in pending_inputs],
-                )
-                self._write_provider_checkpoint(
-                    context,
-                    status="handled",
-                    turn_index=session.state.turn_count,
-                    operation_id=operation_id,
-                    transcript=session.transcript,
-                )
-                return TaskOutcome(
-                    execution_mode=context.config.execution_mode,
-                    status="running",
-                    result=None,
-                    continuation=session.state.continuation,
-                )
-            session.state, should_continue = self.main_agent._apply_stop_hook_candidate(
-                message=message,
-                state=session.state,
-                root=root,
-                hook_runtime=context.hook_runtime,
-                follow_up_runtime=follow_up,
-                turn_config=context.config,
-                event_callback=context.event_callback,
-                stop_target=("subagent_stop" if context.parent_turn_id else "stop"),
-                parent_turn_id=context.parent_turn_id,
-                agent_id=context.child_role_id,
-                agent_type=context.child_role_id,
-                agent_transcript_ref=(
-                    str(root / "task_state.json") if context.parent_turn_id else None
-                ),
-            )
-            self._persist(context, session)
-            if should_continue:
-                session.transcript = list(session.state.transcript)
-                return TaskOutcome(
-                    execution_mode=context.config.execution_mode,
-                    status="running",
-                    result=None,
-                    continuation=session.state.continuation,
-                )
-            if session.state.status == "gated":
-                return self._result(context, session, "gated", message)
-            return self._complete_answer(context, session, message)
-
-        current_action, next_action = self.main_agent._response_progress(
-            response,
-            fallback_current=(
-                "Model requested Tool(s): "
-                + ", ".join(item.tool_name for item in response.tool_calls)
-            ),
-            fallback_next=(
-                "Execute Tool(s): "
-                + ", ".join(item.tool_name for item in response.tool_calls)
-            ),
-        )
-        self._emit_progress(
-            context,
-            phase="tool_dispatch",
-            turn=turn_index,
-            current_action=current_action,
-            next_action=next_action,
-        )
-        self._emit(
-            context,
-            "main_agent_tool_calls_requested",
-            turn=turn_index,
-            mode=session.state.mode,
-            tool_names=[item.tool_name for item in response.tool_calls],
-            tool_call_ids=[item.call_id for item in response.tool_calls],
-        )
-        session.transcript.append(
-            {
-                "role": "assistant",
-                "tool_calls": [
-                    {
-                        "tool_name": item.tool_name,
-                        "arguments": item.arguments,
-                        "call_id": item.call_id,
-                    }
-                    for item in response.tool_calls
-                ],
-            }
-        )
-        for requested in response.tool_calls:
-            approval_id = requested.approval_id
-            result = self._invoke_tool(
-                context,
-                session,
-                requested.tool_name,
-                requested.arguments,
-                operation_id=requested.call_id,
-                approval_id=approval_id,
-            )
-            approval_id = str(result.metadata.get("approval_id") or approval_id or "") or None
-            self._record_tool_result(context, session, result)
-            session.transcript.append(
-                {
-                    "role": "tool",
-                    "tool_name": result.tool_name,
-                    "call_id": result.call_id,
-                    "status": result.status,
-                    "output": self.main_agent._trim_tool_output(result.output),
-                    "error": result.error,
-                }
-            )
-            session.state = session.state.model_copy(
-                update={
-                    "tool_call_ids": [item.call_id for item in session.tool_results],
-                    "pending_approval_ids": (
-                        [str(result.metadata.get("approval_id"))]
-                        if result.status == "waiting_approval"
-                        and result.metadata.get("approval_id")
-                        else [
-                            item
-                            for item in session.state.pending_approval_ids
-                            if item != result.metadata.get("approval_id")
-                        ]
-                    ),
-                    "transcript": self._trim(session.transcript),
-                    "updated_at": _utc_now(),
-                }
-            )
-            self._persist(context, session)
-            self._emit(
-                context,
-                "main_agent_tool_loop_result",
-                turn=turn_index,
-                mode=session.state.mode,
-                tool_name=result.tool_name,
-                call_id=result.call_id,
-                status=result.status,
-                output_summary=self.main_agent._tool_output_summary(result),
-            )
-            if result.status == "rejected" and approval_id:
-                approval = (
-                    session.context.approval_store.get(approval_id)
-                    if session.context.approval_store is not None
-                    else None
-                )
-                if approval is not None and approval.status in {
-                    "rejected",
-                    "revoked",
-                    "expired",
-                }:
-                    session.state = session.state.model_copy(
-                        update={
-                            "status": "gated",
-                            "pending_approval_ids": [],
-                            "continuation": {
-                                "source": "tool_approval",
-                                "approval_id": approval_id,
-                                "tool_name": result.tool_name,
-                                "decision": approval.status,
-                            },
-                            "error": result.error,
-                            "updated_at": _utc_now(),
-                        }
-                    )
-                    self._persist(context, session)
-                    self._emit(
-                        context,
-                        "main_agent_tool_approval_rejected",
-                        tool_name=result.tool_name,
-                        approval_id=approval_id,
-                        decision=approval.status,
-                    )
-                    return self._result(
-                        context,
-                        session,
-                        "gated",
-                        result.error or "Tool 审批已被拒绝。",
-                    )
-            if result.status == "waiting_approval":
-                approval_id = str(result.metadata.get("approval_id") or "")
-                session.state = session.state.model_copy(
-                    update={
-                        "status": "waiting_approval",
-                        "continuation": {
-                            "source": "tool_approval",
-                            "approval_id": approval_id,
-                            "tool_name": result.tool_name,
-                            "operation_id": requested.call_id,
-                        },
-                        "pending_approval_ids": [approval_id] if approval_id else [],
-                        "updated_at": _utc_now(),
-                    }
-                )
-                self._persist(context, session)
-                self._emit(
-                    context,
-                    "main_agent_waiting_approval",
-                    tool_name=result.tool_name,
-                    approval_id=approval_id,
-                    operation_id=requested.call_id,
-                )
-                return self._result(context, session, "waiting_approval", result.error or "当前 Tool 调用需要审批。")
-            self._emit_progress(
-                context,
-                phase="tool_result",
-                turn=turn_index,
-                current_action=(
-                    f"Tool {result.tool_name} returned {result.status}"
-                    + (
-                        f": {self.main_agent._tool_output_summary(result)[:240]}"
-                        if result.status == "completed"
-                        else f"：{localize_runtime_error(result.error, fallback='Tool 执行失败。')}"
-                    )
-                ),
-                next_action=f"将 Tool {result.tool_name} 的结果写入 Main Agent 下一轮",
-                status=result.status,
-            )
-        if follow_up is not None:
-            try:
-                follow_up.record_model_follow_up()
-                session.state = session.state.model_copy(
-                    update={
-                        "follow_up_count": follow_up.follow_up_count,
-                        "updated_at": _utc_now(),
-                    }
-                )
-                self._persist(context, session)
-            except RuntimeError as exc:
-                session.state = session.state.model_copy(
-                    update={"status": "gated", "error": str(exc), "updated_at": _utc_now()}
-                )
-                self._persist(context, session)
-                return self._result(context, session, "gated", "Agent OS follow-up 次数已达到上限。")
-        self._write_provider_checkpoint(
-            context,
-            status="handled",
-            turn_index=turn_index,
-            operation_id=operation_id,
-            transcript=session.transcript,
-        )
-        return TaskOutcome(
-            execution_mode=context.config.execution_mode,
-            status="running",
-            result=None,
-        )
+            return turn.answer_directly()
+        return turn.start_model(provider, native_turn)
 
     def _complete_answer(
         self,
         context: TurnContext,
         session: _CoreLoopSession,
-        message: str,
+        message: str | None,
         *,
-        status: str = "completed",
+        status: RunStatus = "completed",
     ) -> TaskOutcome:
         compose_allowed = (
             session.context.allowed_tools is None
@@ -872,7 +347,9 @@ class CoreLoopExecutor:
             )
             self._record_tool_result(context, session, composed)
             if composed.status != "completed":
-                return self._failed(context, session, RuntimeError(composed.error or "core.message.compose failed"))
+                return self._failed(
+                    context, session, RuntimeError(composed.error or "core.message.compose failed")
+                )
             message = str(composed.output.get("message") or message)
         artifact = self.main_agent._assistant_artifact(
             request=context.request,
@@ -883,7 +360,10 @@ class CoreLoopExecutor:
             tool_results=session.tool_results,
         )
         artifact = session.board.add(artifact)
-        if not session.transcript or session.transcript[-1] != {"role": "assistant", "content": message}:
+        if not session.transcript or session.transcript[-1] != {
+            "role": "assistant",
+            "content": message,
+        }:
             session.transcript.append({"role": "assistant", "content": message})
         session.state = session.state.model_copy(
             update={
@@ -911,25 +391,34 @@ class CoreLoopExecutor:
             message=message,
             artifact_ids=[artifact.artifact_id],
         )
-        self._emit(context, "main_agent_completed", mode=session.state.mode, artifact_ids=[artifact.artifact_id])
+        self._emit(
+            context,
+            "main_agent_completed",
+            mode=session.state.mode,
+            artifact_ids=[artifact.artifact_id],
+        )
         return self._result(context, session, status, message)
 
-    def _result(self, context: TurnContext, session: _CoreLoopSession, status: str, message: str) -> TaskOutcome:
-        result = MainAgentRunResult(
-            run_id=context.run_id,
-            thread_id=context.thread_id,
-            request_id=context.request.request_id,
-            status=status,
-            mode=session.state.mode,
-            intent=context.decision.intent,
-            message=message,
-            clarification_question=session.state.clarification_question,
-            missing_fields=list(session.state.missing_fields),
-            artifact_ids=list(session.state.artifact_ids),
-            continuation=session.state.continuation,
-            pending_approval_ids=list(session.state.pending_approval_ids),
-            tool_calls=list(session.tool_results),
-            state=session.state,
+    def _result(
+        self, context: TurnContext, session: _CoreLoopSession, status: RunStatus, message: str | None
+    ) -> TaskOutcome:
+        result = MainAgentRunResult.model_validate(
+            {
+                "run_id": context.run_id,
+                "thread_id": context.thread_id,
+                "request_id": context.request.request_id,
+                "status": status,
+                "mode": session.state.mode,
+                "intent": context.decision.intent,
+                "message": message,
+                "clarification_question": session.state.clarification_question,
+                "missing_fields": list(session.state.missing_fields),
+                "artifact_ids": list(session.state.artifact_ids),
+                "continuation": session.state.continuation,
+                "pending_approval_ids": list(session.state.pending_approval_ids),
+                "tool_calls": list(session.tool_results),
+                "state": session.state,
+            }
         )
         return TaskOutcome(
             execution_mode=context.config.execution_mode,
@@ -942,7 +431,7 @@ class CoreLoopExecutor:
         )
 
     @staticmethod
-    def _usage(session: _CoreLoopSession) -> dict[str, Any]:
+    def _usage(session: _CoreLoopSession) -> dict[str, int]:
         return {
             "model_turns": int(session.state.turn_count),
             "tool_calls": len(session.tool_results),
@@ -983,7 +472,9 @@ class CoreLoopExecutor:
                 }
             )
             self._persist(context, session)
-            return self._result(context, session, "gated", session.state.error or "子角色审批已被拒绝。")
+            return self._result(
+                context, session, "gated", session.state.error or "子角色审批已被拒绝。"
+            )
         if approval_id in session.state.pending_approval_ids:
             session.state = session.state.model_copy(
                 update={
@@ -995,7 +486,9 @@ class CoreLoopExecutor:
             self._persist(context, session)
         return None
 
-    def _control(self, context: TurnContext, session: _CoreLoopSession, status: str) -> TaskOutcome:
+    def _control(
+        self, context: TurnContext, session: _CoreLoopSession, status: RunStatus
+    ) -> TaskOutcome:
         result = self.main_agent._control_result(
             root=context.root,
             state=session.state,
@@ -1169,11 +662,11 @@ class CoreLoopExecutor:
         status: str,
         turn_index: int,
         operation_id: str,
-        transcript: list[dict[str, Any]],
+        transcript: list[dict[str, object]],
         response: AgentTurnResponse | None = None,
         error: str | None = None,
     ) -> None:
-        payload: dict[str, Any] = {
+        payload: dict[str, object] = {
             "status": status,
             "turn_index": turn_index,
             "operation_id": operation_id,
@@ -1191,11 +684,11 @@ class CoreLoopExecutor:
         context: TurnContext,
         session: _CoreLoopSession,
         tool_name: str,
-        arguments: dict[str, Any],
+        arguments: dict[str, object],
         *,
-        operation_id: str,
+        operation_id: str | None,
         approval_id: str | None = None,
-    ):
+    ) -> CoreToolResult:
         tool_arguments = dict(arguments)
         approval_id = approval_id or str(tool_arguments.pop("approval_id", "") or "") or None
         if approval_id is None:
@@ -1215,16 +708,18 @@ class CoreLoopExecutor:
             idempotency_key=f"{context.run_id}:{operation_id}:{tool_name}",
             approval_id=approval_id,
             authorize_approval=(
-                lambda candidate: session.context.approval_store.validate(
-                    approval_id=candidate,
-                    run_id=context.run_id,
-                    node_id=f"core_tool:{tool_name}",
-                    capability=tool_name,
-                    user_id=context.request.user_id,
-                    tenant_id=context.request.tenant_id,
+                lambda candidate: (
+                    session.context.approval_store.validate(
+                        approval_id=candidate,
+                        run_id=context.run_id,
+                        node_id=f"core_tool:{tool_name}",
+                        capability=tool_name,
+                        user_id=context.request.user_id,
+                        tenant_id=context.request.tenant_id,
+                    )
+                    if session.context.approval_store is not None
+                    else False
                 )
-                if session.context.approval_store is not None
-                else False
             ),
         )
         result = self.main_agent.tools.invoke(
@@ -1268,20 +763,625 @@ class CoreLoopExecutor:
             **payload,
         )
 
-    def _state_for_progress(self, context: TurnContext):
+    def _state_for_progress(self, context: TurnContext) -> MainAgentState:
         payload = read_json(context.root / "main_agent_state.json")
         return MainAgentState.model_validate(payload)
 
-    def _trim(self, transcript: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _trim(self, transcript: list[dict[str, object]]) -> list[dict[str, object]]:
         return self.main_agent._trim_transcript(transcript)
 
     @staticmethod
-    def _control_status(root: Path) -> str | None:
-        control = read_json(root / "execution_control.json") or {}
+    def _control_status(root: Path) -> RunStatus | None:
+        control = cast(dict[str, object] | None, read_json(root / "execution_control.json"))
+        if not control:
+            return None
         if control.get("cancel_requested"):
             return "cancelled"
         if control.get("pause_requested"):
             return "paused"
+        return None
+
+
+class _ProviderCheckpoint(TypedDict, total=False):
+    status: str
+    turn_index: int | str
+    response: object
+
+
+@dataclass(frozen=True)
+class _CoreTurn:
+    loop: CoreLoopExecutor
+    context: TurnContext
+    session: _CoreLoopSession
+    root: Path
+    follow_up: FollowUpRuntime | None
+
+    def deliver_inputs(self, follow_up: FollowUpRuntime) -> TaskOutcome | None:
+        context, session = self.context, self.session
+        pending_inputs = follow_up.deliver_current()
+        for item in pending_inputs:
+            prompt_payload = {
+                "run_id": context.run_id,
+                "thread_id": context.thread_id,
+                "request_id": context.request.request_id,
+                "turn_id": context.turn.turn_id,
+                "source": item.source,
+                "kind": item.kind,
+                "text": item.text,
+                "operation_id": item.operation_id,
+            }
+            item_text = item.text
+            if context.hook_runtime is not None:
+                allowed, rewritten = context.hook_runtime.run_event(
+                    "UserPromptSubmit",
+                    prompt_payload,
+                )
+                if not allowed:
+                    reason = str(
+                        rewritten.get("_hook_block_reason")
+                        or "UserPromptSubmit hook blocked pending input."
+                    )
+                    return self.block_input(item, reason)
+                if (
+                    context.config.hook_config is not None
+                    and context.config.hook_config.policy.allow_input_rewrite
+                ):
+                    item_text = str(rewritten.get("text") or item.text)
+            session.transcript.append(
+                {
+                    "role": "user",
+                    "content": item_text,
+                    "source": item.source,
+                    "hook_originated": item.source == "hook",
+                    "operation_id": item.operation_id,
+                }
+            )
+        if pending_inputs:
+            session.state = session.state.model_copy(
+                update={
+                    "follow_up_count": follow_up.follow_up_count,
+                    "transcript": self.loop._trim(session.transcript),
+                    "updated_at": _utc_now(),
+                }
+            )
+            self.loop._persist(context, session)
+        return None
+
+    def block_input(self, item: PendingInputItem, reason: str) -> TaskOutcome:
+        context, session = self.context, self.session
+        continuation = {
+            "source": "user_prompt_submit_hook",
+            "operation_id": f"user-prompt-submit:{item.operation_id}",
+            "reason": reason,
+            "input_id": item.input_id,
+        }
+        session.state = session.state.model_copy(
+            update={
+                "status": "gated",
+                "error": reason,
+                "continuation": continuation,
+                "updated_at": _utc_now(),
+            }
+        )
+        self.loop._persist(context, session)
+        self.loop._emit(
+            context,
+            "user_prompt_submit_blocked",
+            reason=reason,
+            input_id=item.input_id,
+            operation_id=item.operation_id,
+        )
+        return self.loop._result(context, session, "gated", reason)
+
+    def answer_directly(self) -> TaskOutcome:
+        context, session = self.context, self.session
+        message = self.loop.main_agent._answer(
+            request=context.request,
+            decision=context.decision,
+            context=session.context,
+            tool_results=session.tool_results,
+        )
+        return self.loop._complete_answer(context, session, message)
+
+    def start_model(self, provider: object, native_turn: Callable[..., object]) -> TaskOutcome:
+        context, session = self.context, self.session
+        provider_checkpoint = cast(
+            _ProviderCheckpoint | None, read_json(context.root / "provider_checkpoint.json")
+        )
+        checkpoint_status = provider_checkpoint.get("status") if provider_checkpoint else None
+        recoverable_checkpoint = checkpoint_status in ("running", "response_ready")
+        limit = session.state.tool_loop_limit
+        if context.role_contract is not None:
+            limit = min(limit, context.role_contract.max_model_turns)
+        if session.state.turn_count >= limit and not recoverable_checkpoint:
+            message = "Agent OS Core Agent Loop 已达到 Tool 循环上限，未能生成完整答复。"
+            return self.loop._complete_answer(context, session, message, status="completed_partial")
+
+        recovered_response = None
+        if provider_checkpoint and checkpoint_status == "response_ready":
+            saved = provider_checkpoint.get("response")
+            if isinstance(saved, dict):
+                recovered_response = AgentTurnResponse.model_validate(saved)
+        if provider_checkpoint and (recovered_response is not None or checkpoint_status == "running"):
+            turn_index = int(provider_checkpoint.get("turn_index") or session.state.turn_count or 1)
+        else:
+            turn_index = session.state.turn_count + 1
+        session.state = session.state.model_copy(
+            update={
+                "turn_count": turn_index,
+                "transcript": self.loop._trim(session.transcript),
+                "updated_at": _utc_now(),
+            }
+        )
+        self.loop._persist(context, session)
+        self.loop._emit(context, "main_agent_turn_started", turn=turn_index, mode=session.state.mode)
+        self.loop._emit_progress(
+            context,
+            phase="model_turn",
+            turn=turn_index,
+            current_action=f"RegularExecutor model call {turn_index} started",
+            next_action="Wait for the model response",
+        )
+        operation_id = f"model:{context.run_id}:{turn_index}"
+        if recovered_response is None:
+            return self.request_model(provider, native_turn, turn_index, operation_id)
+        self.loop._emit(
+            context,
+            "model_call_recovered",
+            turn=turn_index,
+            mode=session.state.mode,
+            operation_id=operation_id,
+            response_kind=recovered_response.kind,
+        )
+        return self.dispatch(recovered_response, turn_index, operation_id)
+
+    def request_model(
+        self, provider: object, native_turn: Callable[..., object], turn_index: int, operation_id: str
+    ) -> TaskOutcome:
+        context, session = self.context, self.session
+        self.loop._write_provider_checkpoint(
+            context,
+            status="running",
+            turn_index=turn_index,
+            operation_id=operation_id,
+            transcript=session.transcript,
+        )
+        self.loop._emit(
+            context,
+            "model_call_started",
+            turn=turn_index,
+            mode=session.state.mode,
+            operation_id=operation_id,
+        )
+        try:
+            response = self.loop.main_agent._provider_tool_turn(
+                provider=provider,
+                request=context.request,
+                decision=context.decision,
+                transcript=session.transcript,
+                native_turn=native_turn,
+                definitions=[
+                    item
+                    for item in self.loop.main_agent.tools.definitions()
+                    if item.name.startswith("core.")
+                ],
+            )
+            self.loop._write_provider_checkpoint(
+                context,
+                status="response_ready",
+                turn_index=turn_index,
+                operation_id=operation_id,
+                transcript=session.transcript,
+                response=response,
+            )
+            self.loop._emit(
+                context,
+                "model_call_completed",
+                turn=turn_index,
+                mode=session.state.mode,
+                operation_id=operation_id,
+                response_kind=response.kind,
+            )
+        except Exception as exc:  # noqa: BLE001 - Keep provider failure isolated to the current turn checkpoint.
+            record_runtime_failure("core.model_turn", exc)
+            self.loop._write_provider_checkpoint(
+                context,
+                status="failed",
+                turn_index=turn_index,
+                operation_id=operation_id,
+                transcript=session.transcript,
+                error=f"{exc.__class__.__name__}: {exc}",
+            )
+            self.loop._emit(
+                context,
+                "main_agent_model_turn_failed",
+                turn=turn_index,
+                mode=session.state.mode,
+                operation_id=operation_id,
+                error=f"{exc.__class__.__name__}: {exc}",
+            )
+            return self.answer_directly()
+        return self.dispatch(response, turn_index, operation_id)
+
+    def dispatch(self, response: AgentTurnResponse, turn_index: int, operation_id: str) -> TaskOutcome:
+        if response.kind == "clarification":
+            return self.ask_for_clarification(response, turn_index, operation_id)
+        if response.kind == "tool_calls" and response.tool_calls:
+            return self.dispatch_tools(response, turn_index, operation_id)
+        return self.finish_message(response, operation_id)
+
+    def ask_for_clarification(
+        self, response: AgentTurnResponse, turn_index: int, operation_id: str
+    ) -> TaskOutcome:
+        context, session = self.context, self.session
+        question = str(response.question or response.message or "").strip()
+        question = question or "请补充请求信息后再继续。"
+        session.transcript.append({"role": "assistant", "content": question})
+        composed = self.loop._invoke_tool(
+            context,
+            session,
+            "core.message.compose",
+            {"message": question},
+            operation_id=f"compose:{operation_id}",
+        )
+        self.loop._record_tool_result(context, session, composed)
+        if composed.status == "completed":
+            question = str(composed.output.get("message") or question)
+        artifact = self.loop.main_agent._assistant_artifact(
+            request=context.request,
+            decision=context.decision,
+            run_id=context.run_id,
+            thread_id=context.thread_id,
+            message=question,
+            tool_results=session.tool_results,
+        )
+        artifact = session.board.add(artifact)
+        session.state = session.state.model_copy(
+            update={
+                "status": "paused",
+                "clarification_question": question,
+                "missing_fields": list(response.missing_fields),
+                "assistant_message": question,
+                "artifact_ids": [artifact.artifact_id],
+                "tool_call_ids": [item.call_id for item in session.tool_results],
+                "transcript": self.loop._trim(session.transcript),
+                "updated_at": _utc_now(),
+            }
+        )
+        self.loop._persist(context, session)
+        self.loop._emit(
+            context,
+            "assistant_message_ready",
+            mode=session.state.mode,
+            delivery_status="paused",
+            message=question,
+            artifact_ids=[artifact.artifact_id],
+        )
+        self.loop._emit(
+            context,
+            "main_agent_clarification_requested",
+            question=question,
+            missing_fields=list(response.missing_fields),
+        )
+        self.loop._emit_progress(
+            context,
+            phase="clarification",
+            turn=turn_index,
+            current_action=f"模型请求补充信息：{question[:240]}",
+            next_action="等待用户回复后恢复当前 Turn",
+            status="paused",
+        )
+        self.loop._write_provider_checkpoint(
+            context,
+            status="handled",
+            turn_index=turn_index,
+            operation_id=operation_id,
+            transcript=session.transcript,
+        )
+        return self.loop._result(context, session, "paused", question)
+
+    def finish_message(self, response: AgentTurnResponse, operation_id: str) -> TaskOutcome:
+        context, session, follow_up = self.context, self.session, self.follow_up
+        message = response.message or response.question
+        if message:
+            session.transcript.append({"role": "assistant", "content": message})
+            session.state = session.state.model_copy(
+                update={
+                    "assistant_message": message,
+                    "stop_hook_active": False,
+                    "transcript": self.loop._trim(session.transcript),
+                    "updated_at": _utc_now(),
+                }
+            )
+        pending_inputs = follow_up.current_inputs() if follow_up is not None else []
+        model_needs_follow_up = bool(response.needs_follow_up or response.model_needs_follow_up)
+        if pending_inputs or model_needs_follow_up:
+            return self.request_follow_up(operation_id, pending_inputs, model_needs_follow_up)
+        session.state, should_continue = self.loop.main_agent._apply_stop_hook_candidate(
+            message=message,
+            state=session.state,
+            root=self.root,
+            hook_runtime=context.hook_runtime,
+            follow_up_runtime=follow_up,
+            turn_config=context.config,
+            event_callback=context.event_callback,
+            stop_target=("subagent_stop" if context.parent_turn_id else "stop"),
+            parent_turn_id=context.parent_turn_id,
+            agent_id=context.child_role_id,
+            agent_type=context.child_role_id,
+            agent_transcript_ref=(
+                str(self.root / "task_state.json") if context.parent_turn_id else None
+            ),
+        )
+        self.loop._persist(context, session)
+        if should_continue:
+            session.transcript = list(session.state.transcript)
+            return TaskOutcome(
+                execution_mode=context.config.execution_mode,
+                status="running",
+                result=None,
+                continuation=session.state.continuation,
+            )
+        if session.state.status == "gated":
+            return self.loop._result(context, session, "gated", message)
+        return self.loop._complete_answer(context, session, message)
+
+    def request_follow_up(
+        self, operation_id: str, pending_inputs: list[PendingInputItem], model_needs_follow_up: bool
+    ) -> TaskOutcome:
+        context, session, follow_up = self.context, self.session, self.follow_up
+        if model_needs_follow_up and follow_up is not None:
+            follow_up.record_model_follow_up()
+            session.state = session.state.model_copy(
+                update={"follow_up_count": follow_up.follow_up_count}
+            )
+        session.state = session.state.model_copy(
+            update={
+                "status": "running",
+                "continuation": {
+                    "source": "model_follow_up" if model_needs_follow_up else "pending_input",
+                    "operation_id": f"model-follow-up:{context.run_id}:{session.state.turn_count}",
+                },
+            }
+        )
+        self.loop._persist(context, session)
+        self.loop._emit(
+            context,
+            "main_agent_follow_up_requested",
+            turn=session.state.turn_count,
+            model_needs_follow_up=model_needs_follow_up,
+            pending_input_ids=[item.input_id for item in pending_inputs],
+        )
+        self.loop._write_provider_checkpoint(
+            context,
+            status="handled",
+            turn_index=session.state.turn_count,
+            operation_id=operation_id,
+            transcript=session.transcript,
+        )
+        return TaskOutcome(
+            execution_mode=context.config.execution_mode,
+            status="running",
+            result=None,
+            continuation=session.state.continuation,
+        )
+
+    def announce_tools(self, response: AgentTurnResponse, turn_index: int) -> None:
+        context, session = self.context, self.session
+        current_action, next_action = self.loop.main_agent._response_progress(
+            response,
+            fallback_current=(
+                "Model requested Tool(s): " + ", ".join(item.tool_name for item in response.tool_calls)
+            ),
+            fallback_next=(
+                "Execute Tool(s): " + ", ".join(item.tool_name for item in response.tool_calls)
+            ),
+        )
+        self.loop._emit_progress(
+            context,
+            phase="tool_dispatch",
+            turn=turn_index,
+            current_action=current_action,
+            next_action=next_action,
+        )
+        self.loop._emit(
+            context,
+            "main_agent_tool_calls_requested",
+            turn=turn_index,
+            mode=session.state.mode,
+            tool_names=[item.tool_name for item in response.tool_calls],
+            tool_call_ids=[item.call_id for item in response.tool_calls],
+        )
+        session.transcript.append(
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "tool_name": item.tool_name,
+                        "arguments": item.arguments,
+                        "call_id": item.call_id,
+                    }
+                    for item in response.tool_calls
+                ],
+            }
+        )
+
+    def dispatch_tools(
+        self, response: AgentTurnResponse, turn_index: int, operation_id: str
+    ) -> TaskOutcome:
+        context, session, follow_up = self.context, self.session, self.follow_up
+        self.announce_tools(response, turn_index)
+        for requested in response.tool_calls:
+            approval_id = requested.approval_id
+            result = self.loop._invoke_tool(
+                context,
+                session,
+                requested.tool_name,
+                requested.arguments,
+                operation_id=requested.call_id,
+                approval_id=approval_id,
+            )
+            approval_id = str(result.metadata.get("approval_id") or approval_id or "") or None
+            self.record_result(result, turn_index)
+            outcome = self.tool_approval(requested, result, approval_id)
+            if outcome is not None:
+                return outcome
+            self.loop._emit_progress(
+                context,
+                phase="tool_result",
+                turn=turn_index,
+                current_action=(
+                    f"Tool {result.tool_name} returned {result.status}"
+                    + (
+                        f": {self.loop.main_agent._tool_output_summary(result)[:240]}"
+                        if result.status == "completed"
+                        else f"：{localize_runtime_error(result.error, fallback='Tool 执行失败。')}"
+                    )
+                ),
+                next_action=f"将 Tool {result.tool_name} 的结果写入 Main Agent 下一轮",
+                status=result.status,
+            )
+        if follow_up is not None:
+            try:
+                follow_up.record_model_follow_up()
+                session.state = session.state.model_copy(
+                    update={
+                        "follow_up_count": follow_up.follow_up_count,
+                        "updated_at": _utc_now(),
+                    }
+                )
+                self.loop._persist(context, session)
+            except RuntimeError as exc:
+                session.state = session.state.model_copy(
+                    update={"status": "gated", "error": str(exc), "updated_at": _utc_now()}
+                )
+                self.loop._persist(context, session)
+                return self.loop._result(
+                    context, session, "gated", "Agent OS follow-up 次数已达到上限。"
+                )
+        self.loop._write_provider_checkpoint(
+            context,
+            status="handled",
+            turn_index=turn_index,
+            operation_id=operation_id,
+            transcript=session.transcript,
+        )
+        return TaskOutcome(
+            execution_mode=context.config.execution_mode,
+            status="running",
+            result=None,
+        )
+
+    def record_result(self, result: CoreToolResult, turn_index: int) -> None:
+        context, session = self.context, self.session
+        self.loop._record_tool_result(context, session, result)
+        session.transcript.append(
+            {
+                "role": "tool",
+                "tool_name": result.tool_name,
+                "call_id": result.call_id,
+                "status": result.status,
+                "output": self.loop.main_agent._trim_tool_output(result.output),
+                "error": result.error,
+            }
+        )
+        session.state = session.state.model_copy(
+            update={
+                "tool_call_ids": [item.call_id for item in session.tool_results],
+                "pending_approval_ids": (
+                    [str(result.metadata.get("approval_id"))]
+                    if result.status == "waiting_approval" and result.metadata.get("approval_id")
+                    else [
+                        item
+                        for item in session.state.pending_approval_ids
+                        if item != result.metadata.get("approval_id")
+                    ]
+                ),
+                "transcript": self.loop._trim(session.transcript),
+                "updated_at": _utc_now(),
+            }
+        )
+        self.loop._persist(context, session)
+        self.loop._emit(
+            context,
+            "main_agent_tool_loop_result",
+            turn=turn_index,
+            mode=session.state.mode,
+            tool_name=result.tool_name,
+            call_id=result.call_id,
+            status=result.status,
+            output_summary=self.loop.main_agent._tool_output_summary(result),
+        )
+
+    def tool_approval(
+        self, requested: AgentToolCallRequest, result: CoreToolResult, approval_id: str | None
+    ) -> TaskOutcome | None:
+        context, session = self.context, self.session
+        if result.status == "rejected" and approval_id:
+            approval = (
+                session.context.approval_store.get(approval_id)
+                if session.context.approval_store is not None
+                else None
+            )
+            if approval is not None and approval.status in {
+                "rejected",
+                "revoked",
+                "expired",
+            }:
+                session.state = session.state.model_copy(
+                    update={
+                        "status": "gated",
+                        "pending_approval_ids": [],
+                        "continuation": {
+                            "source": "tool_approval",
+                            "approval_id": approval_id,
+                            "tool_name": result.tool_name,
+                            "decision": approval.status,
+                        },
+                        "error": result.error,
+                        "updated_at": _utc_now(),
+                    }
+                )
+                self.loop._persist(context, session)
+                self.loop._emit(
+                    context,
+                    "main_agent_tool_approval_rejected",
+                    tool_name=result.tool_name,
+                    approval_id=approval_id,
+                    decision=approval.status,
+                )
+                return self.loop._result(
+                    context,
+                    session,
+                    "gated",
+                    result.error or "Tool 审批已被拒绝。",
+                )
+        if result.status == "waiting_approval":
+            approval_id = str(result.metadata.get("approval_id") or "")
+            session.state = session.state.model_copy(
+                update={
+                    "status": "waiting_approval",
+                    "continuation": {
+                        "source": "tool_approval",
+                        "approval_id": approval_id,
+                        "tool_name": result.tool_name,
+                        "operation_id": requested.call_id,
+                    },
+                    "pending_approval_ids": [approval_id] if approval_id else [],
+                    "updated_at": _utc_now(),
+                }
+            )
+            self.loop._persist(context, session)
+            self.loop._emit(
+                context,
+                "main_agent_waiting_approval",
+                tool_name=result.tool_name,
+                approval_id=approval_id,
+                operation_id=requested.call_id,
+            )
+            return self.loop._result(
+                context, session, "waiting_approval", result.error or "当前 Tool 调用需要审批。"
+            )
         return None
 
 
