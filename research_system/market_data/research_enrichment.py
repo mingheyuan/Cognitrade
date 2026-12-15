@@ -105,6 +105,7 @@ from research_system.market_data.resolver import (
     SnapshotResolver,
     snapshot_pit_visibility_errors,
 )
+from research_system.runtime.domain_packs.finance import finance
 from research_system.runtime.event_store import record_runtime_failure
 
 ENRICHMENT_VERSION = "uzi-research-facts-v2"
@@ -905,10 +906,7 @@ def recompute_native_facts(raw, *, profile, deadline_at, cancellation=None, nati
     if reason := _stop_reason(deadline_at, cancellation):
         return {"status": reason}
     if native_recompute is None:
-        from domain_packs.finance_ashare.subagents.uzi_392_analysis import (
-            prepare_native_computation,
-        )
-        native_recompute = prepare_native_computation
+        native_recompute = finance.analysis.prepare_native_computation
     before = canonical_hash(raw)
     result = native_recompute(deepcopy(raw), profile=profile, school=None)
     status = _stop_reason(deadline_at, cancellation) or "completed"
@@ -977,9 +975,7 @@ def run_research_enrichment(database, *, job_id, registry, provider, deadline_at
     the existing explicit whole-job direct-call contract; coordinator workers
     always supply their claimed wave IDs. An empty set grants no authority.
     """
-    from domain_packs.finance_ashare.subagents.uzi_392_native_methods import (
-        build_uzi_raw,
-    )
+    build_uzi_raw = finance.native_methods.build_uzi_raw
     if write_fence is not None:
         cancellation = _LocalCancellation(cancellation)
     result = {"version": ENRICHMENT_VERSION, "status": "running", "groups": [], "revisions": [], "rejected": [], "recomputations": [], "company_profile_rebuilds": [], "report_delivery_assessed": False}

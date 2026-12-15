@@ -879,10 +879,11 @@ class BundleMaterializer:
             V7_PROJECTION_VERSION,
             PROJECTION_VERSION,
         }:
-            from domain_packs.finance_ashare.subagents.uzi_bonus_inputs import (
-                BONUS_OWNERS,
-                read_owner_observation,
-            )
+            from research_system.runtime.domain_packs.finance import finance
+
+            bonus_inputs = finance.bonus_inputs
+            BONUS_OWNERS = bonus_inputs.BONUS_OWNERS
+            read_owner_observation = bonus_inputs.read_owner_observation
 
             for bonus_key, owner_kind in BONUS_OWNERS.items():
                 has_owner_obs = any(

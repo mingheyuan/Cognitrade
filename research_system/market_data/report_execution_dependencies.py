@@ -42,14 +42,15 @@ def report_execution_dependencies(
 
     # Reuse the actual production computation and replay boundaries, not a
     # second copy of style selection, quant formulas, or source requirements.
-    from domain_packs.finance_ashare.subagents import uzi_392_analysis as native
     from research_system.market_data.quant_auxiliary import QuantAuxiliaryInputError
+    from research_system.runtime.domain_packs.finance import finance
 
+    native = finance.analysis
     try:
         raw = native.build_uzi_raw(list(item["snapshots"]), str(item["symbol"]))
         prepared = native.prepare_native_computation(raw, profile=profile, school=school)
         diagnostics: dict[str, Any] = {}
-        native._synthesize_native(
+        finance.synthesize_native(
             prepared["raw_after_derivation"], prepared["dimensions"], prepared["panel"],
             agent_analysis=None, profile=profile, school=school,
             auxiliary_input={"binding": binding or {}, "recording": recording or {}},

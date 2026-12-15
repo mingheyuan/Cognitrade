@@ -4183,6 +4183,7 @@ __all__ = [
     "agent_repairable",
     "align_feature_identity",
     "apply_scoring_exclusions",
+    "build_uzi_raw",
     "canonical_evidence_path",
     "compact_analysis_value",
     "compact_raw_for_agent",

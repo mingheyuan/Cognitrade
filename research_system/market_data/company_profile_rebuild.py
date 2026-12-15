@@ -239,13 +239,13 @@ def _upstream_issues(native, basic):
 
 def _recompute_fixed(database, *, registry, scope, job_id, expected_basic, cancellation,
                      write_fence, native_recompute=None):
-    from domain_packs.finance_ashare.subagents.uzi_392_native_methods import (
-        build_uzi_raw,
-    )
     from research_system.market_data.research_enrichment import (
         build_native_input_row,
         recompute_native_facts,
     )
+    from research_system.runtime.domain_packs.finance import finance
+
+    build_uzi_raw = finance.native_methods.build_uzi_raw
     cutoff = cutoff_at_for_date(scope[3], scope[2])
     with database.session() as session:
         _job(session, job_id, write_fence, cancellation)

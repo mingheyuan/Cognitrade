@@ -36,6 +36,7 @@ from research_system.market_data.models import (
     MarketDataEvidence,
 )
 from research_system.market_data.repository import MarketDataRepository
+from research_system.runtime.domain_packs.finance import finance
 from research_system.runtime.event_store import record_runtime_failure
 
 VERSION = "native-quant-aux-v1"
@@ -71,8 +72,6 @@ def _request(operation, **parameters):
 
 
 def load_native_quant_module():
-    from research_system.runtime.domain_packs.finance import finance
-
     Uzi392FetcherRuntime = finance.methodology.Uzi392FetcherRuntime
 
     if "lib.quant_signal" not in sys.modules:
@@ -98,7 +97,6 @@ class NativeQuantSource:
         from research_system.adapters.vendors.uzi_request_timeout import (
             uzi_request_timeout_scope,
         )
-        from research_system.runtime.domain_packs.finance import finance
 
         UZI_ENVIRONMENT_LOCK = finance.methodology.UZI_ENVIRONMENT_LOCK
 
@@ -586,8 +584,6 @@ def replay_quant_auxiliary_recording(recording, *, raw, binding=None):
     an empty fund universe. Preserve that control flow, disclose unavailable
     requests separately, and never weaken validation of the frozen recording.
     """
-    from research_system.runtime.domain_packs.finance import finance
-
     UZI_ENVIRONMENT_LOCK = finance.methodology.UZI_ENVIRONMENT_LOCK
 
     validate_quant_auxiliary_recording(recording, raw=raw, binding=binding)
@@ -750,9 +746,7 @@ def raw_quant_inputs_from_bundle(
     effective_version = projection_version or PROJECTION_VERSION
     items = [item for item in bundle_items if getattr(item, "snapshot_id", None)]
     if effective_version in _OWNED_BONUS_PROJECTIONS:
-        from domain_packs.finance_ashare.subagents.uzi_bonus_inputs import (
-            select_bonus_inputs,
-        )
+        select_bonus_inputs = finance.bonus_inputs.select_bonus_inputs
 
         owner_items = [item for item in items if item.dimension == "6_fund_holders"]
         if owner_items:
@@ -827,9 +821,7 @@ def raw_quant_inputs(
         else []
     )
     if (projection_version or PROJECTION_VERSION) in _OWNED_BONUS_PROJECTIONS:
-        from domain_packs.finance_ashare.subagents.uzi_bonus_inputs import (
-            select_bonus_inputs,
-        )
+        select_bonus_inputs = finance.bonus_inputs.select_bonus_inputs
 
         owner_rows = [row for row in rows if row.dimension == "6_fund_holders"]
         owner_materialized = [

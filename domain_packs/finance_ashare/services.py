@@ -3,6 +3,7 @@
 from collections.abc import Callable, Mapping
 
 from research_system.runtime.domain_packs.providers import (
+    BonusInputs,
     CapitalFlowFactory,
     DimensionSkills,
     DraftRecovery,
@@ -14,8 +15,10 @@ from research_system.runtime.domain_packs.providers import (
     HoldingReports,
     LhbFactory,
     MaterialContracts,
+    NativeMethods,
     NativeRuntime,
     NativeSources,
+    NativeSynthesis,
     Postfetch,
     PublicationProvider,
     ReportRecovery,
@@ -25,6 +28,7 @@ from research_system.runtime.domain_packs.providers import (
     SecurityMaster,
     SnapshotCollector,
     SourcePolicy,
+    UziAnalysisProvider,
 )
 
 
@@ -73,7 +77,31 @@ class AShareDimensions(DimensionSkills):
 
 
 class AShareServices(FinanceProvider):
+    @property
+    def analysis(self) -> UziAnalysisProvider:
+        from .subagents import uzi_392_analysis
+
+        return uzi_392_analysis
+
+    @property
+    def native_methods(self) -> NativeMethods:
+        from .subagents import uzi_392_native_methods
+
+        return uzi_392_native_methods
+
+    @property
+    def bonus_inputs(self) -> BonusInputs:
+        from .subagents import uzi_bonus_inputs
+
+        return uzi_bonus_inputs
+
     dimensions: DimensionSkills = AShareDimensions()
+
+    @property
+    def synthesize_native(self) -> NativeSynthesis:
+        from .subagents import uzi_392_analysis
+
+        return uzi_392_analysis._synthesize_native
 
     @property
     def native_sources(self) -> NativeSources:

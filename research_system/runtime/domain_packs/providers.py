@@ -7,7 +7,7 @@ from contextlib import AbstractContextManager
 from contextvars import ContextVar
 from datetime import date, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, TypedDict
+from typing import TYPE_CHECKING, NotRequired, Protocol, TypedDict
 
 if TYPE_CHECKING:
     from research_system.adapters.vendors.provider_registry import (
@@ -321,8 +321,67 @@ class DimensionSkills(Protocol):
     def lhb(self) -> LhbFactory: ...
 
 
+class BonusSelection(TypedDict):
+    present: bool
+    reason: str
+    snapshot_ids: list[str | None]
+    value: NotRequired[object]
+
+
+class BonusInputs(Protocol):
+    @property
+    def BONUS_OWNERS(self) -> Mapping[str, str]: ...
+
+    def read_owner_observation(
+        self, row: Mapping[str, object], key: str,
+    ) -> BonusSelection | None: ...
+
+    def select_bonus_inputs(
+        self, rows: list[dict[str, object]],
+    ) -> dict[str, BonusSelection]: ...
+
+
+class NativeMethods(Protocol):
+    def build_uzi_raw(
+        self, snapshot_rows: list[dict[str, object]], symbol: str,
+    ) -> dict[str, object]: ...
+
+
+class UziAnalysisProvider(NativeMethods, Protocol):
+    def prepare_native_computation(
+        self, raw: dict[str, object], *, profile: str, school: str | None,
+    ) -> dict[str, object]: ...
+
+
+class NativeSynthesis(Protocol):
+    def __call__(
+        self,
+        raw: dict[str, object],
+        dimensions: dict[str, object],
+        panel: dict[str, object],
+        *,
+        agent_analysis: dict[str, object] | None,
+        profile: str,
+        school: str | None,
+        auxiliary_input: dict[str, object] | None = ...,
+        auxiliary_diagnostics: dict[str, object] | None = ...,
+    ) -> tuple[dict[str, object], dict[str, object]]: ...
+
+
 class FinanceProvider(Protocol):
+    @property
+    def analysis(self) -> UziAnalysisProvider: ...
+
+    @property
+    def native_methods(self) -> NativeMethods: ...
+
+    @property
+    def bonus_inputs(self) -> BonusInputs: ...
+
     dimensions: DimensionSkills
+
+    @property
+    def synthesize_native(self) -> NativeSynthesis: ...
 
     @property
     def native_sources(self) -> NativeSources: ...
