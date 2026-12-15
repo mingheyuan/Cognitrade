@@ -15,6 +15,7 @@ from research_system.contracts import (
     Snapshot,
     ValuationSnapshot,
 )
+from research_system.contracts.dimensions import ACQUISITION_DIMENSIONS, SNAPSHOT_TYPES
 from research_system.market_data.contracts import (
     CONTRACT_VERSION,
     LEGACY_UZI_CONTRACT_VERSIONS,
@@ -291,8 +292,6 @@ class DimensionRegistry(Sequence[DimensionContract]):
 
 def _contract(
     dimension: str,
-    ordinal: int,
-    snapshot_type: str,
     label: str,
     description: str,
     required_fields: tuple[str, ...],
@@ -313,8 +312,8 @@ def _contract(
 ) -> DimensionContract:
     return DimensionContract(
         dimension=dimension,
-        ordinal=ordinal,
-        snapshot_type=snapshot_type,
+        ordinal=ACQUISITION_DIMENSIONS.index(dimension),
+        snapshot_type=SNAPSHOT_TYPES[dimension],
         label=label,
         description=description,
         required_fields=required_fields,
@@ -361,8 +360,6 @@ def _value(
 LEGACY_DIMENSION_CONTRACTS: tuple[DimensionContract, ...] = (
     _contract(
         "0_basic",
-        0,
-        "market",
         "基础行情",
         "标的身份、行业、价格、币种、市值与股本。",
         (
@@ -391,8 +388,6 @@ LEGACY_DIMENSION_CONTRACTS: tuple[DimensionContract, ...] = (
     ),
     _contract(
         "1_financials",
-        1,
-        "fundamental",
         "财务报表",
         "已披露的三表、盈利和现金流历史。",
         ("periods",),
@@ -428,8 +423,6 @@ LEGACY_DIMENSION_CONTRACTS: tuple[DimensionContract, ...] = (
     ),
     _contract(
         "2_kline",
-        2,
-        "kline",
         "K 线与公司行动",
         "未复权 OHLCV、公司行动和独立复权因子。",
         ("ohlcv", "corporate_actions", "adjustment_factors"),
@@ -488,8 +481,6 @@ LEGACY_DIMENSION_CONTRACTS: tuple[DimensionContract, ...] = (
     ),
     _contract(
         "3_macro",
-        3,
-        "macro",
         "宏观环境",
         "截止日前一年宏观值和可追溯证据。",
         ("observations",),
@@ -510,8 +501,6 @@ LEGACY_DIMENSION_CONTRACTS: tuple[DimensionContract, ...] = (
     ),
     _contract(
         "4_peers",
-        4,
-        "peers",
         "可比公司",
         "目标公司和至少三家同口径可比公司。",
         ("target", "peers", "classification_version"),
@@ -540,8 +529,6 @@ LEGACY_DIMENSION_CONTRACTS: tuple[DimensionContract, ...] = (
     ),
     _contract(
         "5_chain",
-        5,
-        "chain",
         "产业链",
         "业务分部、上下游和集中度。",
         ("segments", "upstream", "downstream", "concentration"),
@@ -556,8 +543,6 @@ LEGACY_DIMENSION_CONTRACTS: tuple[DimensionContract, ...] = (
     ),
     _contract(
         "6_research",
-        6,
-        "research",
         "研究资料",
         "固定来源近十二个月研报。",
         ("reports", "query_status"),
@@ -583,8 +568,6 @@ LEGACY_DIMENSION_CONTRACTS: tuple[DimensionContract, ...] = (
     ),
     _contract(
         "7_industry",
-        7,
-        "industry",
         "行业研究",
         "行业分类、估值、增长、TAM、渗透率和周期。",
         ("classification", "valuation", "growth", "tam", "penetration", "cycle"),
@@ -602,8 +585,6 @@ LEGACY_DIMENSION_CONTRACTS: tuple[DimensionContract, ...] = (
     ),
     _contract(
         "8_materials",
-        8,
-        "materials",
         "原材料",
         "成本暴露与相关品种历史价格。",
         ("exposure", "prices"),
@@ -623,8 +604,6 @@ LEGACY_DIMENSION_CONTRACTS: tuple[DimensionContract, ...] = (
     ),
     _contract(
         "9_futures",
-        9,
-        "futures",
         "期货映射",
         "相关合约映射和价格历史。",
         ("contract_mapping", "prices"),
@@ -644,8 +623,6 @@ LEGACY_DIMENSION_CONTRACTS: tuple[DimensionContract, ...] = (
     ),
     _contract(
         "10_valuation",
-        10,
-        "valuation",
         "估值",
         "PE/PB、五年历史/分位、行业 PE、分母和股本。",
         (
@@ -679,8 +656,6 @@ LEGACY_DIMENSION_CONTRACTS: tuple[DimensionContract, ...] = (
     ),
     _contract(
         "11_governance",
-        11,
-        "governance",
         "治理",
         "质押、增减持、处罚和实控人。",
         ("controller", "pledges", "ownership_changes", "penalties"),
@@ -709,8 +684,6 @@ LEGACY_DIMENSION_CONTRACTS: tuple[DimensionContract, ...] = (
     ),
     _contract(
         "12_capital_flow",
-        12,
-        "capital_flow",
         "资金与持有人",
         "资金、北向、两融、户数、机构和事件。",
         (
@@ -752,8 +725,6 @@ LEGACY_DIMENSION_CONTRACTS: tuple[DimensionContract, ...] = (
     ),
     _contract(
         "13_policy",
-        13,
-        "policy",
         "政策",
         "有效的监管、扶持、补贴和反垄断政策。",
         ("policies",),
@@ -774,8 +745,6 @@ LEGACY_DIMENSION_CONTRACTS: tuple[DimensionContract, ...] = (
     ),
     _contract(
         "14_moat",
-        14,
-        "moat",
         "护城河",
         "四因子和研发强度的证据化输入。",
         ("factors", "research_and_development"),
@@ -790,8 +759,6 @@ LEGACY_DIMENSION_CONTRACTS: tuple[DimensionContract, ...] = (
     ),
     _contract(
         "15_events",
-        15,
-        "events",
         "事件",
         "公告与新闻完整来源及截断信息。",
         ("events", "query_status", "truncation"),
@@ -818,8 +785,6 @@ LEGACY_DIMENSION_CONTRACTS: tuple[DimensionContract, ...] = (
     ),
     _contract(
         "16_lhb",
-        16,
-        "lhb",
         "龙虎榜",
         "目标证券所有上榜日和席位。",
         ("records", "query_status"),
@@ -845,8 +810,6 @@ LEGACY_DIMENSION_CONTRACTS: tuple[DimensionContract, ...] = (
     ),
     _contract(
         "17_sentiment",
-        17,
-        "sentiment",
         "市场情绪",
         "固定来源帖子、新闻及原始查询命中。",
         ("items", "query_status"),
@@ -870,8 +833,6 @@ LEGACY_DIMENSION_CONTRACTS: tuple[DimensionContract, ...] = (
     ),
     _contract(
         "18_trap",
-        18,
-        "trap",
         "风险信号",
         "八个杀猪盘信号逐项事实状态。",
         ("signals",),
@@ -901,8 +862,6 @@ LEGACY_DIMENSION_CONTRACTS: tuple[DimensionContract, ...] = (
     ),
     _contract(
         "19_contests",
-        19,
-        "contests",
         "竞赛与榜单",
         "规定来源的比赛/榜单结果与授权状态。",
         ("results", "authorization_status", "query_status"),
@@ -924,8 +883,6 @@ LEGACY_DIMENSION_CONTRACTS: tuple[DimensionContract, ...] = (
     ),
     _contract(
         "6_fund_holders",
-        20,
-        "fund_holders",
         "主动基金持仓",
         "季度主动基金全量及 Top100/五年 NAV 数据超集。",
         ("reporting_period", "funds", "top_holders", "nav_history"),
@@ -967,8 +924,6 @@ LEGACY_DIMENSION_CONTRACTS: tuple[DimensionContract, ...] = (
         ),
     ),
     _contract(
-        "similar_stocks",
-        21,
         "similar_stocks",
         "相似股票",
         "版本化行业映射及 Top4 对标行情。",

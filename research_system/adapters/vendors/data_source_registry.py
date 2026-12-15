@@ -8,7 +8,7 @@ from research_system.adapters.vendors.uzi_source_catalog import (
     mapped_dimensions,
     mapped_markets,
 )
-
+from research_system.contracts.dimensions import SNAPSHOT_TYPES
 
 SourceAccess = Literal["sdk", "http", "browser", "official_disclosure", "search", "api"]
 SourceTier = Literal["tier1", "tier2", "tier3"]
@@ -47,10 +47,9 @@ class DataSourceRegistry:
         return list(self._sources.values())
 
     def _default_sources(self) -> list[DataSource]:
-        from research_system.market_data.dimension_contracts import DEFAULT_DIMENSION_REGISTRY
-
-        tushare_dims = tuple(contract.snapshot_type for contract in DEFAULT_DIMENSION_REGISTRY
-                             if contract.snapshot_type != "contests")
+        tushare_dims = tuple(
+            name for name in SNAPSHOT_TYPES.values() if name != "contests"
+        )
         sources = self._uzi_sources()
         local_sources = [
             DataSource(
