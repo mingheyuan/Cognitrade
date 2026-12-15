@@ -22,8 +22,8 @@ from zoneinfo import ZoneInfo
 import requests
 
 from research_system.adapters.vendors.akshare_events_adapter import (
-    _CNINFO_HEADERS,
-    _CNINFO_QUERY_URL,
+    CNINFO_HEADERS,
+    CNINFO_QUERY_URL,
     AkShareEventsAdapter,
 )
 from research_system.adapters.vendors.disclosure_cache import (
@@ -276,7 +276,7 @@ def fetch_latest_annual_report(
     try:
         org_id = AkShareEventsAdapter()._lookup_org_id(code, session)
         resp = session.post(
-            _CNINFO_QUERY_URL,
+            CNINFO_QUERY_URL,
             data={
                 "pageNum": 1,
                 "pageSize": 30,
@@ -293,7 +293,7 @@ def fetch_latest_annual_report(
                 "sortType": "",
                 "isHLtitle": "false",
             },
-            headers=_CNINFO_HEADERS,
+            headers=CNINFO_HEADERS,
             timeout=min(15.0, timeout),
             allow_redirects=False,
         )
@@ -360,7 +360,7 @@ def fetch_latest_annual_report(
                         _REPORT_CACHE[url] = dict(disk_hit)
                     return dict(disk_hit)
 
-            pdf_resp = session.get(url, headers=_CNINFO_HEADERS, timeout=timeout, allow_redirects=False)
+            pdf_resp = session.get(url, headers=CNINFO_HEADERS, timeout=timeout, allow_redirects=False)
             pdf_resp.raise_for_status()
             content = pdf_resp.content
             if not content.startswith(b"%PDF") or len(content) > 40 * 1024 * 1024:

@@ -3,7 +3,7 @@ import unittest
 from unittest.mock import patch
 
 from research_system.adapters.vendors.tushare_commodity_adapter import (
-    _material_trend_summary, collect_commodity_dimension, collect_trap_inputs,
+    summarize_material_trends, collect_commodity_dimension, collect_trap_inputs,
 )
 
 
@@ -66,10 +66,10 @@ class CommodityPriorityTests(unittest.TestCase):
     def test_material_trend_requires_observed_interval_and_keeps_valid_zero(self):
         base = {"name": "铜", "ts_code": "CU.SHF", "trend_pct_12m": 0,
                 "price_history_dates_12m": ["2026-09-23", "2026-09-24"]}
-        self.assertEqual(_material_trend_summary([base])["price_trend_details"]["value_pct"], 0)
+        self.assertEqual(summarize_material_trends([base])["price_trend_details"]["value_pct"], 0)
         for row in ({**base, "trend_pct_12m": None}, {**base, "trend_pct_12m": float("nan")},
                     {**base, "price_history_dates_12m": ["2026-09-24"]}):
-            self.assertEqual(_material_trend_summary([row]), {})
+            self.assertEqual(summarize_material_trends([row]), {})
         q = Queries({"fut_daily": [{"ts_code": "CU.SHF", "trade_date": "20260924", "close": 110}]})
         data = collect_commodity_dimension("8_materials", q, "002371.SZ", self.dependencies, True)
         self.assertNotIn("price_trend", data)

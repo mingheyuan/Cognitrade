@@ -51,7 +51,7 @@ def _record_date(value):
         return None
 
 
-def _year_observation(rows, pair, start, end, inverse):
+def select_year_observation(rows, pair, start, end, inverse):
     points = {}
     invalid = 0
     for row in rows:
@@ -157,7 +157,7 @@ def collect_preferred_fx_rates(source_currency, base_currency="USD", years=6, *,
                         fields="ts_code,trade_date,bid_close,ask_close,exchange",
                         start_date=window_start.strftime("%Y%m%d"), end_date=window_end.strftime("%Y%m%d"),
                         paginate=True)
-                    observation = _year_observation(rows, pair, window_start, window_end, inverse)
+                    observation = select_year_observation(rows, pair, window_start, window_end, inverse)
                 except QUERY_ERRORS as exc:
                     record_query_failure(exc)
                     attempt.update(status="provider_unavailable", error_type=type(exc).__name__)

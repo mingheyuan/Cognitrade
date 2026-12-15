@@ -89,7 +89,7 @@ def _close_socket(sock: Any) -> None:
         _LOGGER.warning("baostock.close failed type=%s", type(exc).__name__)
 
 
-def _receive_response(sock: Any) -> bytes:
+def receive_response(sock: Any) -> bytes:
     response = bytearray()
     while not response.endswith(_MESSAGE_TERMINATOR):
         chunk = sock.recv(8192)
@@ -186,7 +186,7 @@ def install_baostock_socket_safety(
                 try:
                     current.settimeout(float(state["timeout_seconds"]))
                     current.sendall((str(message) + "\n").encode("utf-8"))
-                    response = _receive_response(current)
+                    response = receive_response(current)
                     return _decode_response(response, constants)
                 except (
                     BaoStockTransportError,
@@ -213,4 +213,5 @@ __all__ = [
     "BaoStockTransportError",
     "baostock_session",
     "install_baostock_socket_safety",
+    "receive_response",
 ]

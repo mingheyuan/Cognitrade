@@ -255,7 +255,7 @@ class AkShareCatalystAdapter:
             except TABLE_ERRORS as exc:
                 record_table_failure("regulatory_disclosures", exc)
                 if diagnostics is not None:
-                    diagnostics.append({**diagnostic, "status": "provider_unavailable", **_safe_disclosure_error(exc)})
+                    diagnostics.append({**diagnostic, "status": "provider_unavailable", **describe_disclosure_error(exc)})
                 continue
             if df.empty:
                 if diagnostics is not None:
@@ -663,7 +663,7 @@ class AkShareCatalystAdapter:
         return re.sub(r"</?em>", "", str(value or ""))
 
 
-def _safe_disclosure_error(exc: Exception) -> dict[str, str]:
+def describe_disclosure_error(exc: Exception) -> dict[str, str]:
     """Keep useful failure details without query strings or credentials."""
     message = re.sub(r"https?://[^\s]+", "[upstream URL]", " ".join(str(exc).split()))
     message = re.sub(r"(?i)(api[_-]?key|token|authorization|cookie|password)[\"']*\s*[:=].*", r"\1=[redacted]", message)

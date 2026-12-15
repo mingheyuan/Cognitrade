@@ -36,7 +36,7 @@ def _error(q, api: str, kind: str) -> None:
         q.errors.append(item)
 
 
-def _bounded_rows(q, api: str, *, days: int, cap: int, timed: bool = False, **params) -> list[dict]:
+def fetch_bounded_rows(q, api: str, *, days: int, cap: int, timed: bool = False, **params) -> list[dict]:
     """Split saturated date windows, bounded by both q's deadline and 4 calls.
 
     These APIs document time-range iteration, not a common offset protocol.
@@ -126,7 +126,7 @@ def _matches_stock(row: dict, code: str) -> bool:
 
 
 def _news(q, code: str, names: list[str]) -> list[dict]:
-    rows = _bounded_rows(q, "news", days=7, cap=1500, timed=True, src="cls",
+    rows = fetch_bounded_rows(q, "news", days=7, cap=1500, timed=True, src="cls",
                          fields="datetime,title,content,channels")
     rows = _visible(rows, q, date_fields=("datetime",), days=7)
     code_pattern = re.compile(r"(?<!\d)" + re.escape(code.split(".")[0]) + r"(?!\d)")
@@ -140,7 +140,7 @@ def _news(q, code: str, names: list[str]) -> list[dict]:
 
 
 def _policy(q, dependencies) -> dict:
-    rows = _bounded_rows(q, "npr", days=365, cap=500, timed=True,
+    rows = fetch_bounded_rows(q, "npr", days=365, cap=500, timed=True,
                          fields="pubtime,title,url,content_html,pcode,puborg,ptype")
     rows = _visible(rows, q, date_fields=("pubtime",), days=365)
     industry = _context(dependencies).get("industry")
@@ -179,7 +179,7 @@ def _policy(q, dependencies) -> dict:
 
 
 def _events(q, code: str, dependencies) -> dict:
-    rows = _bounded_rows(q, "anns_d", days=180, cap=2000, ts_code=code,
+    rows = fetch_bounded_rows(q, "anns_d", days=180, cap=2000, ts_code=code,
                          fields="ts_code,ann_date,rec_time,name,title,url")
     rows = _visible(rows, q, date_fields=("ann_date", "rec_time"), days=180)
     rows = [row for row in rows if _matches_stock(row, code) and row.get("title")]
@@ -235,7 +235,7 @@ def collect_macro_evidence(q, dependencies=None):
     snippets = {}
     for api, date_field, fields in (("monetary_policy", "pub_date", "pub_date,title,url,pdf_url,content_html"),
                                     ("npr", "pubtime", "pubtime,title,url,content_html,pcode,puborg,ptype")):
-        rows = _bounded_rows(q, api, days=365, cap=1000 if api == "monetary_policy" else 500,
+        rows = fetch_bounded_rows(q, api, days=365, cap=1000 if api == "monetary_policy" else 500,
                              timed=api == "npr", fields=fields)
         rows = _visible(rows, q, date_fields=(date_field,), days=365)
         for row in rows:
@@ -292,7 +292,7 @@ def _sentiment(q, code: str, dependencies) -> dict:
     suffix = code.upper().rsplit(".", 1)[-1]
     if suffix in {"SH", "SZ"}:
         qa_api = "irm_qa_sh" if suffix == "SH" else "irm_qa_sz"
-        rows = _bounded_rows(q, qa_api, days=90, cap=3000, ts_code=code,
+        rows = fetch_bounded_rows(q, qa_api, days=90, cap=3000, ts_code=code,
                              fields="ts_code,name,trade_date,q,a,pub_time")
         # Require an actual answer publication timestamp, not only question day.
         rows = _visible([row for row in rows if row.get("pub_time")], q,
@@ -512,4 +512,4 @@ def collect_text_dimension(dimension: str, q, code: str, dependencies=None, hist
     return {}
 
 
-__all__ = ["collect_text_dimension"]
+__all__ = ["collect_text_dimension", "fetch_bounded_rows"]

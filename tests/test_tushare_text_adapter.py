@@ -4,8 +4,8 @@ import unittest
 from datetime import date
 
 from research_system.adapters.vendors.tushare_text_adapter import (
-    _bounded_rows,
     collect_text_dimension,
+    fetch_bounded_rows,
 )
 
 
@@ -108,7 +108,7 @@ class TushareTextAdapterTests(unittest.TestCase):
 
     def test_saturated_windows_split_with_fixed_query_bound_and_partial_marker(self):
         q = Queries({"npr": [{"pubtime": "2026-09-24", "title": "半导体设备政策"}] * 500})
-        rows = _bounded_rows(q, "npr", days=365, cap=500, timed=True)
+        rows = fetch_bounded_rows(q, "npr", days=365, cap=500, timed=True)
         self.assertEqual(len(q.calls), 4)
         self.assertEqual(len(rows), 1)
         self.assertTrue(any(error["error_type"] == "ResponseTruncated" for error in q.errors))

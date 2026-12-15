@@ -6,8 +6,8 @@ from unittest.mock import Mock, patch
 
 from research_system.adapters.vendors.baostock_socket_safety import (
     BaoStockTransportError,
-    _receive_response,
     install_baostock_socket_safety,
+    receive_response,
 )
 
 
@@ -25,7 +25,7 @@ class BaoStockSocketSafetyTests(unittest.TestCase):
         sock = _ClosedPeerSocket()
 
         with self.assertRaisesRegex(BaoStockTransportError, "closed"):
-            _receive_response(sock)
+            receive_response(sock)
 
         self.assertEqual(sock.recv_calls, 1)
 

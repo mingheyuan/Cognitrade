@@ -63,9 +63,10 @@ def _industry(q, code, dependencies, historical):
 def _materials(industry, dependencies, target, historical):
     # Reuse the host's existing UZI industry mapping. This is a derived
     # industry exposure, not a claim about a company's disclosed cost share.
-    from domain_packs.finance_ashare.skills.uzi_source_snapshot.skill import _UZI_INDUSTRY_MATERIALS
-
-    from domain_packs.finance_ashare.skills.uzi_source_snapshot.skill import UziSourceSnapshotSkill
+    from domain_packs.finance_ashare.skills.uzi_source_snapshot.skill import (
+        UZI_INDUSTRY_MATERIALS,
+        UziSourceSnapshotSkill,
+    )
     material = _safe_dependency(dependencies, ("8_materials", "materials"), target, historical)
     rows = material.get("materials_detail") or []
     if historical:
@@ -75,14 +76,14 @@ def _materials(industry, dependencies, target, historical):
     candidates = [(r.get("name"), r.get("code")) for r in rows if isinstance(r, dict)]
     if candidates:
         return candidates[:3]
-    candidates = _UZI_INDUSTRY_MATERIALS.get(industry)
+    candidates = UZI_INDUSTRY_MATERIALS.get(industry)
     if candidates is None and industry:
-        candidates = next((value for key, value in _UZI_INDUSTRY_MATERIALS.items()
+        candidates = next((value for key, value in UZI_INDUSTRY_MATERIALS.items()
                            if key in industry or industry in key), ())
     return list(candidates or ())[:3]
 
 
-def _material_trend_summary(details):
+def summarize_material_trends(details):
     """Match native equal-weight averaging using only observed input trends."""
     observations = []
     for row in details:
@@ -221,7 +222,7 @@ def _cached_commodity_rows(
                 owner_event.set()
 
 
-def _weekly_inventory(q, product, exchange):
+def fetch_weekly_inventory(q, product, exchange):
     """SHFE's reported inventory is not the separate warehouse-receipt API."""
     from .tushare_dimension_router import _compact_date
 
@@ -281,7 +282,7 @@ def collect_commodity_dimension(dimension, q, code, dependencies=None, historica
                 if r.get("ts_code") == continuous and to_float(r.get("close")) is not None and to_float(r["close"]) > 0]
         rows = sorted({r["trade_date"]: r for r in rows}.values(), key=lambda r: r["trade_date"])
         rows = rows[-(250 if dimension == "8_materials" else 60):]
-        inventory = _weekly_inventory(q, product, exchange) if dimension == "9_futures" else {}
+        inventory = fetch_weekly_inventory(q, product, exchange) if dimension == "9_futures" else {}
         if not rows:
             if inventory:
                 return {"linked_contract": name, "contract_code": native_code, "ts_code": continuous,
@@ -327,7 +328,7 @@ def collect_commodity_dimension(dimension, q, code, dependencies=None, historica
     if isinstance(_coverage_out, dict):
         _coverage_out["all_covered"] = bool(expected_contracts) and len(details) >= len(expected_contracts)
     return {"core_material": " / ".join(r["name"] for r in details), "materials_detail": details,
-            **_material_trend_summary(details),
+            **summarize_material_trends(details),
             "price_history_12m": details[0]["price_history_12m"], "prices": prices,
             "price_history_dates_12m": details[0]["price_history_dates_12m"],
             "latest_record_date": details[0]["latest_record_date"],

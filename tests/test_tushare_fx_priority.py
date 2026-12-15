@@ -6,9 +6,14 @@ from unittest.mock import patch
 import pytest
 
 from research_system.adapters.vendors.tushare_fx_adapter import (
-    FxRates, _year_observation, collect_preferred_fx_rates, fx_window,
+    FxRates,
+    collect_preferred_fx_rates,
+    select_year_observation,
 )
-from research_system.adapters.vendors.uzi_global_peer_adapter import YahooFxProvider, apply_yearly_fx
+from research_system.adapters.vendors.uzi_global_peer_adapter import (
+    YahooFxProvider,
+    apply_yearly_fx,
+)
 
 TARGET = date(2026, 9, 24)
 
@@ -73,7 +78,7 @@ def test_proxy_wins_every_year_and_each_query_is_bounded_to_one_year():
 
 def test_inverse_matches_native_reciprocal_of_annual_mean_not_mean_reciprocals():
     rows = [quote("USDEUR.FXCM", "20250101", 2), quote("USDEUR.FXCM", "20250102", 4)]
-    rate, metadata = _year_observation(rows, "USDEUR.FXCM", date(2025, 1, 1), date(2025, 12, 31), True)
+    rate, metadata = select_year_observation(rows, "USDEUR.FXCM", date(2025, 1, 1), date(2025, 12, 31), True)
     assert rate == round(1 / 3, 8)
     assert rate != (1 / 2 + 1 / 4) / 2
     assert metadata["method"] == "reciprocal_of_yearly_mean_bid_ask_close_midpoint"
@@ -141,8 +146,8 @@ def test_future_wrong_pair_and_one_sided_quotes_cannot_fill_gap():
     rows = [quote(pair, "20260924", 999), quote("USDCNH.FXCM", "20260923", 999),
             quote(pair, "20260922", 2, -1), quote(pair, "20260921", None),
             quote(pair, "20260920", 4, 2), quote(pair, "20260919", 2, exchange="OTHER")]
-    assert _year_observation(rows, pair, date(2026, 1, 1), date(2026, 9, 23), False) is None
-    assert _year_observation([quote(pair, "20260101", 2), quote(pair, "20260101", 4)],
+    assert select_year_observation(rows, pair, date(2026, 1, 1), date(2026, 9, 23), False) is None
+    assert select_year_observation([quote(pair, "20260101", 2), quote(pair, "20260101", 4)],
                              pair, date(2026, 1, 1), date(2026, 9, 23), False) is None
 
 

@@ -11,8 +11,8 @@ import requests
 
 _CHINA_TZ = ZoneInfo("Asia/Shanghai")
 _CNINFO_STOCK_LIST_URL = "https://www.cninfo.com.cn/new/data/szse_stock.json"
-_CNINFO_QUERY_URL = "https://www.cninfo.com.cn/new/hisAnnouncement/query"
-_CNINFO_HEADERS = {
+CNINFO_QUERY_URL = "https://www.cninfo.com.cn/new/hisAnnouncement/query"
+CNINFO_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
     "Accept": "application/json",
     "Origin": "https://www.cninfo.com.cn",
@@ -123,7 +123,7 @@ class AkShareEventsAdapter:
                 return cached
         response = session.get(
             _CNINFO_STOCK_LIST_URL,
-            headers=_CNINFO_HEADERS,
+            headers=CNINFO_HEADERS,
             timeout=15,
             allow_redirects=False,
         )
@@ -188,7 +188,7 @@ class AkShareEventsAdapter:
             complete = False
             for page in range(1, self._MAX_PAGES + 1):
                 response = session.post(
-                    _CNINFO_QUERY_URL,
+                    CNINFO_QUERY_URL,
                     data={
                         "pageNum": page,
                         "pageSize": self._PAGE_SIZE,
@@ -205,7 +205,7 @@ class AkShareEventsAdapter:
                         "sortType": "",
                         "isHLtitle": "false",
                     },
-                    headers=_CNINFO_HEADERS,
+                    headers=CNINFO_HEADERS,
                     timeout=15,
                     allow_redirects=False,
                 )

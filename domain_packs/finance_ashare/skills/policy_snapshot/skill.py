@@ -5,7 +5,7 @@ from datetime import date, datetime
 from typing import Any
 
 from research_system.adapters.vendors.akshare_catalyst_adapter import (
-    _safe_disclosure_error,
+    describe_disclosure_error,
 )
 from research_system.adapters.vendors.akshare_policy_adapter import AkSharePolicyAdapter
 from research_system.adapters.vendors.provider_execution import failure_facts
@@ -210,7 +210,7 @@ class PolicySnapshotSkill:
                     "provider_id": "akshare_policy",
                     "source_id": "em_data",
                     "status": "provider_unavailable",
-                    **_safe_disclosure_error(exc),
+                    **describe_disclosure_error(exc),
                 }
             )
         try:

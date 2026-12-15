@@ -14,7 +14,7 @@ from research_system.adapters.akshare.queries import call_with_retry, table_erro
 from research_system.adapters.vendors import akshare_utils
 from research_system.adapters.vendors.akshare_catalyst_adapter import (
     AkShareCatalystAdapter,
-    _safe_disclosure_error,
+    describe_disclosure_error,
 )
 from research_system.adapters.vendors.akshare_pit_context_adapter import (
     AkSharePitContextAdapter,
@@ -44,7 +44,7 @@ from research_system.runtime.event_store import record_runtime_failure
 from research_system.schemas.snapshots import SnapshotSource, VerifiedSnapshot
 from research_system.market_data.instruments import SecurityIdentityResolver
 
-_UZI_INDUSTRY_MATERIALS: dict[str, tuple[tuple[str, str], ...]] = {
+UZI_INDUSTRY_MATERIALS: dict[str, tuple[tuple[str, str], ...]] = {
     "光学光电子": (("玻璃", "FG0"), ("铜", "CU0")),
     "半导体": (("铜", "CU0"), ("黄金", "AU0"), ("白银", "AG0")),
     "半导体设备": (("铜", "CU0"), ("黄金", "AU0"), ("白银", "AG0")),
@@ -566,7 +566,7 @@ class UziSourceSnapshotSkill:
                     {
                         **attempt,
                         "status": "provider_unavailable",
-                        **_safe_disclosure_error(exc),
+                        **describe_disclosure_error(exc),
                     }
                 ]
             search = (
@@ -1831,9 +1831,9 @@ class UziSourceSnapshotSkill:
         industry = str(industry or "").strip()
         if not industry:
             return ()
-        if industry in _UZI_INDUSTRY_MATERIALS:
-            return tuple(row for row in _UZI_INDUSTRY_MATERIALS[industry] if row[1])
-        for key, rows in _UZI_INDUSTRY_MATERIALS.items():
+        if industry in UZI_INDUSTRY_MATERIALS:
+            return tuple(row for row in UZI_INDUSTRY_MATERIALS[industry] if row[1])
+        for key, rows in UZI_INDUSTRY_MATERIALS.items():
             if key[:2] in industry or industry[:2] in key:
                 return tuple(row for row in rows if row[1])
         return ()
@@ -1947,7 +1947,7 @@ class UziSourceSnapshotSkill:
             except Exception as exc:  # noqa: BLE001 - Each contract series has its own external request and trace.
                 record_runtime_failure("snapshots.futures", exc)
                 attempt.update(
-                    status="provider_unavailable", **_safe_disclosure_error(exc)
+                    status="provider_unavailable", **describe_disclosure_error(exc)
                 )
                 continue
             if frame is None:
@@ -2307,4 +2307,5 @@ __all__ = [
     "ChainSnapshotSkill",
     "FundHoldersSnapshotSkill",
     "SimilarStocksSnapshotSkill",
+    "UZI_INDUSTRY_MATERIALS",
 ]
