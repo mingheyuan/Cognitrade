@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from research_system.runtime.core.id_utils import generate_ulid
+from research_system.common.identifiers import generate_ulid
 
 
 def utc_now() -> datetime:

@@ -5,7 +5,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from research_system.runtime.core.id_utils import generate_ulid
+from research_system.common.identifiers import generate_ulid
 from research_system.schemas.state_machine import NodeStatus
 
 
