@@ -89,3 +89,36 @@ def parse_snapshot_quality(snapshot: Mapping[str, object]) -> str:
     if declared in UNAVAILABLE_QUALITY_STATUSES:
         return declared
     return "degraded" if snapshot.get("degraded") else "available"
+
+
+def missing_dimension_value(value: object) -> bool:
+    """Return whether a provider value carries no usable observation.
+
+    Zero is deliberately not treated as missing here: a verified zero can be
+    a valid percentage, balance or event count.  Callers that require a
+    positive metric (for example price or PE) apply that rule separately.
+    """
+
+    if value is None:
+        return True
+    if isinstance(value, float) and not math.isfinite(value):
+        return True
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        return normalized in {
+            "",
+            "-",
+            "--",
+            "—",
+            "n/a",
+            "na",
+            "none",
+            "null",
+            "nan",
+            "暂无",
+            "暂无数据",
+            "无数据",
+        }
+    if isinstance(value, (list, tuple, set, frozenset, dict)):
+        return not value
+    return False

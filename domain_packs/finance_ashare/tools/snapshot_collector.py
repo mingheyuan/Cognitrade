@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import importlib
 import inspect
-import math
 import os
 from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
@@ -52,7 +51,15 @@ from domain_packs.finance_ashare.skills.uzi_source_snapshot.skill import (
 )
 from domain_packs.finance_ashare.tools.security_master import AShareSecurityMaster
 from domain_packs.finance_ashare.tools.snapshots.cache import SnapshotCache
+from domain_packs.finance_ashare.tools.snapshots.pit import (
+    calculate_kline_indicators,
+    declared_ohlcv_adjustment,
+    parse_financial_facts,
+    parse_historical_facts as _point_in_time_uzi_projection,
+    project_native_aliases,
+)
 from domain_packs.finance_ashare.tools.snapshots.quality import (
+    missing_dimension_value,
     UNAVAILABLE_QUALITY_STATUSES,
     normalize_json_value,
 )
@@ -85,6 +92,7 @@ from research_system.adapters.vendors.tushare_client import TushareClientError
 from research_system.adapters.vendors.uzi_request_timeout import (
     uzi_request_timeout_scope,
 )
+from research_system.common.numbers import parse_finite_float_with_flags
 from research_system.runtime.platform.settings import Settings
 
 
@@ -166,6 +174,7 @@ _UZI_FETCHER_BY_SNAPSHOT_TYPE = {
     "fund_holders": "6_fund_holders",
     "similar_stocks": "similar_stocks",
 }
+_point_in_time_financial_projection = parse_financial_facts
 _SCREEN_BASE_TYPES = ("market", "fundamental", "notice")
 _SCREEN_ENRICHMENT_TYPES = ("capital_flow", "sentiment", "events", "lhb")
 _UZI_MINI_RACER_FETCHERS = frozenset({"7_industry", "10_valuation", "12_capital_flow"})
@@ -1773,12 +1782,12 @@ def _annotate_point_in_time_snapshot(
     elif snapshot_type in {"market", "kline"}:
         # Keep the public native envelope in step with compatibility aliases;
         # the original provider facts remain available beside this projection.
-        native_data = _native_contract_aliases(
+        native_data = project_native_aliases(
             snapshot_type, dict(existing_envelope.get("data") or {})
         )
         if snapshot_type == "market":
             for field in projected:
-                if _missing_dimension_value(native_data.get(field)) and not _missing_dimension_value(projected.get(field)):
+                if missing_dimension_value(native_data.get(field)) and not missing_dimension_value(projected.get(field)):
                     native_data[field] = projected[field]
         facts["_uzi_raw_result"] = {**existing_envelope, "data": native_data}
     field_sources = dict(prepared.get("field_sources") or {})
@@ -1797,7 +1806,7 @@ def _annotate_point_in_time_snapshot(
         projection_aliases.update({key: "market_overview." + names.get(key, key) for key in projected
                                    if key not in projection_aliases and key not in {"open", "high", "low", "prev_close"}})
     for field, original_path in projection_aliases.items():
-        if _missing_dimension_value(projected.get(field)):
+        if missing_dimension_value(projected.get(field)):
             continue
         source_path = original_path
         inherited = native_sources.get(field) or field_sources.get(field)
@@ -1816,7 +1825,7 @@ def _annotate_point_in_time_snapshot(
         provider = inherited.get("provider", provider_id) if isinstance(inherited, dict) else inherited
         for field in ("indicators", "stage", "ma_align", "macd", "rsi", "ma5", "ma20", "ma60", "ma200",
                       "candles_60d", "ma20_60d", "ma60_60d", "close_60d", "kline_stats"):
-            if not _missing_dimension_value(projected.get(field)):
+            if not missing_dimension_value(projected.get(field)):
                 native_sources.setdefault(field, {"provider": provider, "origin": "derived",
                     "method": "pinned_uzi_kline_calculation", "source_fields": ["history.bars"]})
                 field_sources.setdefault(field, native_sources[field])
@@ -1891,295 +1900,12 @@ def _annotate_point_in_time_snapshot(
                 "present_fields": sorted(
                     field
                     for field in capability.recoverable_fields
-                    if not _missing_dimension_value(projected.get(field))
+                    if not missing_dimension_value(projected.get(field))
                 ),
             },
         }
     )
     return _apply_dimension_quality_contract(prepared)
-
-
-def _declared_ohlcv_adjustment(history: dict[str, Any]) -> str | None:
-    """Only an explicit raw request proves raw prices; absence proves nothing."""
-    adjustment = history.get("adjust")
-    if adjustment is None:
-        return None
-    return "none" if adjustment == "" else str(adjustment)
-
-
-def _native_contract_aliases(
-    snapshot_type: str, data: dict[str, Any]
-) -> dict[str, Any]:
-    """Expose native names for observations already present, without refetching."""
-    projected = dict(data)
-    if snapshot_type == "market" and _missing_dimension_value(projected.get("market_cap")):
-        market_cap = _finite_float(projected.get("market_cap_raw"))
-        if market_cap is not None:
-            # Native basic uses 亿 for display and retains full CNY precision
-            # separately in market_cap_raw. Never alias raw yuan as plain 亿.
-            projected["market_cap"] = f"{market_cap / 1e8:.2f}亿"
-    if snapshot_type == "kline" and _missing_dimension_value(projected.get("kline_daily")):
-        bars = projected.get("ohlcv")
-        if isinstance(bars, list) and bars:
-            projected["kline_daily"] = deepcopy(bars)
-    return projected
-
-
-def _point_in_time_uzi_projection(
-    snapshot_type: str, facts: dict[str, Any]
-) -> dict[str, Any]:
-    """Project provider facts into UZI's public per-dimension data shape."""
-
-    preferred = facts.get("_uzi_raw_result")
-    if isinstance(preferred, dict) and isinstance(preferred.get("_source"), dict):
-        if preferred["_source"].get("source_id") in {"tushare", "tushare_proxy"} or (
-            snapshot_type == "valuation" and preferred.get("_valuation_source_policy")
-        ):
-            return _native_contract_aliases(snapshot_type, dict(preferred.get("data") or {}))
-
-    if snapshot_type == "market":
-        overview = dict(facts.get("market_overview") or {})
-        history = dict(facts.get("market_hist") or {})
-        latest = dict(history.get("latest_bar") or {})
-        return _native_contract_aliases(snapshot_type, {
-            **{key: overview[key] for key in (
-                "full_name", "actual_controller", "chairman", "legal_rep", "reg_asset",
-                "office", "website", "province", "city", "employees", "main_business", "business_scope",
-                "turnover_rate", "amplitude", "volume", "turnover", "free_shares", "dividend_yield_ttm",
-                "name_en", "staff_num", "intro", "office_address", "float_shares", "bps",
-                "high_52w", "low_52w", "ytd_return_pct", "volume_unit", "legal_rep", "registered_capital_cny",
-            ) if overview.get(key) is not None},
-            "code": facts.get("symbol") or overview.get("symbol"),
-            "name": overview.get("security_name") or latest.get("name"),
-            "price": overview.get("latest_price") or latest.get("close"),
-            "change_pct": overview.get("pct_change") or latest.get("pct_change"),
-            "industry": overview.get("industry"),
-            "market_cap_raw": overview.get("market_cap"),
-            "circulating_cap_raw": overview.get("float_market_cap"),
-            "pe_ttm": overview.get("pe_ttm"),
-            "pe_dynamic": overview.get("pe_dynamic"),
-            "pb": overview.get("pb"),
-            "total_shares": overview.get("total_shares"),
-            "eps": overview.get("eps"),
-            "listed_date": overview.get("listed_date"),
-            "open": latest.get("open"),
-            "high": latest.get("high"),
-            "low": latest.get("low"),
-            "prev_close": latest.get("pre_close"),
-        })
-    if snapshot_type == "fundamental":
-        return _point_in_time_financial_projection(facts)
-    if snapshot_type == "kline":
-        from research_system.adapters.vendors.uzi_kline_projection import native_kline_data
-        history = dict(facts.get("history") or facts.get("market_hist") or {})
-        bars = [
-            dict(row)
-            for row in list(history.get("bars") or [])
-            if isinstance(row, dict)
-        ]
-        return _native_contract_aliases(snapshot_type, {
-            **_point_in_time_kline_indicators(bars),
-            **native_kline_data(bars),
-            "ohlcv": bars,
-            "ohlcv_adjustment": _declared_ohlcv_adjustment(history),
-        })
-    if snapshot_type == "valuation":
-        valuation = dict(facts.get("valuation") or {})
-        history = list(
-            valuation.get("history")
-            or valuation.get("valuation_history")
-            or facts.get("valuation_history")
-            or []
-        )
-        pe = valuation.get("pe") or valuation.get("pe_ttm") or valuation.get("PE(TTM)")
-        pb = valuation.get("pb") or valuation.get("市净率")
-        return {
-            **valuation,
-            "pe": pe,
-            "pb": pb,
-            "pe_history": history,
-            "history": history,
-            "pe_quantile": _historical_percentile(history, pe, "pe_ttm"),
-            "pb_quantile": _historical_percentile(history, pb, "pb"),
-        }
-    return {
-        key: value
-        for key, value in facts.items()
-        if not str(key).startswith("_") and key != "availability"
-    }
-
-
-def _point_in_time_financial_projection(facts: dict[str, Any]) -> dict[str, Any]:
-    history = [
-        dict(row)
-        for row in list(facts.get("financial_abstract_history") or [])
-        if isinstance(row, dict)
-    ]
-    years: list[str] = []
-    revenue: list[Any] = []
-    profit: list[Any] = []
-    roe: list[Any] = []
-    aliases = {
-        "year": ("报告期", "报告日期", "report_date", "period", "年份"),
-        "revenue": ("营业总收入", "营业收入", "revenue"),
-        "profit": ("归母净利润", "净利润", "net_profit"),
-        "roe": ("净资产收益率", "加权净资产收益率", "roe"),
-    }
-
-    def first(row: dict[str, Any], keys: tuple[str, ...]) -> Any:
-        return next(
-            (row.get(key) for key in keys if row.get(key) not in (None, "")), None
-        )
-
-    for row in history:
-        period = first(row, aliases["year"])
-        if period is None:
-            continue
-        years.append(str(period)[:10])
-        # The historical THS endpoint returns display strings such as
-        # ``123.85亿``/``2991.87万``/``9.97%``.  UZI's fetch_financials contract,
-        # however, exposes the two monetary histories in 亿 and ROE as plain
-        # floats; its score_dimensions implementation performs arithmetic on
-        # those lists without coercion.  Normalize at the PIT projection
-        # boundary while retaining the untouched provider rows in ``facts``.
-        revenue.append(
-            _point_in_time_financial_number(
-                first(row, aliases["revenue"]),
-                monetary_yi=True,
-            )
-        )
-        profit.append(
-            _point_in_time_financial_number(
-                first(row, aliases["profit"]),
-                monetary_yi=True,
-            )
-        )
-        roe.append(_point_in_time_financial_number(first(row, aliases["roe"])))
-    return {
-        "financial_years": years,
-        "revenue_history": revenue,
-        "net_profit_history": profit,
-        "roe_history": roe,
-        "financial_health": facts.get("financial_health") or {},
-        "raw": facts.get("financial_abstract") or {},
-        **dict(facts.get("financial_data") or {}),
-    }
-
-
-def _point_in_time_financial_number(
-    value: Any,
-    *,
-    monetary_yi: bool = False,
-) -> float:
-    """Project a provider display value into UZI's numeric history contract."""
-
-    if value in (None, "", "--", "—", "-") or isinstance(value, bool):
-        return 0.0
-    text = str(value).strip().replace(",", "").replace("%", "")
-    multiplier = 1.0
-    if monetary_yi:
-        if "万亿" in text or "兆" in text:
-            multiplier = 10_000.0
-            text = text.replace("万亿", "").replace("兆", "")
-        elif "亿" in text:
-            text = text.replace("亿", "")
-        elif "万" in text:
-            multiplier = 0.0001
-            text = text.replace("万", "")
-        elif "元" in text:
-            multiplier = 1e-8
-            text = text.replace("元", "")
-    try:
-        parsed = float(text) * multiplier
-    except (TypeError, ValueError):
-        return 0.0
-    return parsed if math.isfinite(parsed) else 0.0
-
-
-def _point_in_time_kline_indicators(bars: list[dict[str, Any]]) -> dict[str, Any]:
-    closes = [
-        value
-        for row in bars
-        if (value := _finite_float(row.get("close") or row.get("收盘"))) is not None
-    ]
-    if not closes:
-        return {"stage": None, "ma_align": None, "macd": None}
-
-    def average(size: int, *, offset: int = 0) -> float | None:
-        end = len(closes) - offset
-        start = end - size
-        if start < 0 or end <= 0:
-            return None
-        return sum(closes[start:end]) / size
-
-    ma20, ma60, ma200 = average(20), average(60), average(200)
-    ma200_previous = average(200, offset=60)
-    latest = closes[-1]
-    if ma200 is None or ma200_previous is None:
-        stage = "insufficient_history"
-    elif latest > ma200 and ma200 > ma200_previous:
-        stage = "Stage 2"
-    elif latest < ma200 and ma200 < ma200_previous:
-        stage = "Stage 4"
-    elif ma200 >= ma200_previous:
-        stage = "Stage 1"
-    else:
-        stage = "Stage 3"
-    if ma20 is None or ma60 is None or ma200 is None:
-        alignment = "insufficient_history"
-    elif ma20 > ma60 > ma200:
-        alignment = "bullish"
-    elif ma20 < ma60 < ma200:
-        alignment = "bearish"
-    else:
-        alignment = "mixed"
-
-    def ema(values: list[float], period: int) -> list[float]:
-        multiplier = 2 / (period + 1)
-        output = [values[0]]
-        for value in values[1:]:
-            output.append(value * multiplier + output[-1] * (1 - multiplier))
-        return output
-
-    ema12, ema26 = ema(closes, 12), ema(closes, 26)
-    dif = [left - right for left, right in zip(ema12, ema26, strict=True)]
-    signal = ema(dif, 9)
-    return {
-        "stage": stage,
-        "ma_align": alignment,
-        "ma20": ma20,
-        "ma60": ma60,
-        "ma200": ma200,
-        "macd": {
-            "dif": dif[-1],
-            "dea": signal[-1],
-            "histogram": (dif[-1] - signal[-1]) * 2,
-        },
-    }
-
-
-def _finite_float(value: Any) -> float | None:
-    try:
-        parsed = float(value)
-    except (TypeError, ValueError):
-        return None
-    return parsed if math.isfinite(parsed) else None
-
-
-def _historical_percentile(rows: list[Any], current: Any, field: str) -> float | None:
-    current_value = _finite_float(current)
-    if current_value is None:
-        return None
-    values = [
-        parsed
-        for row in rows
-        if isinstance(row, dict)
-        and (parsed := _finite_float(row.get(field))) is not None
-        and parsed > 0
-    ]
-    if not values:
-        return None
-    return round(100 * sum(value <= current_value for value in values) / len(values), 2)
 
 
 def _uses_uzi_fetcher(snapshot_type: str) -> bool:
@@ -3249,7 +2975,7 @@ def _recover_market_snapshot(
         latest_day = _parse_recovery_date(
             latest_bar.get("date") or latest_bar.get("trade_date")
         )
-        latest_close = _finite_float(latest_bar.get("close"))
+        latest_close = parse_finite_float_with_flags(latest_bar.get("close"))
         if (
             latest_day is None
             or latest_day > as_of_date
@@ -3314,7 +3040,7 @@ def _recover_market_snapshot(
                 "pe_dynamic": overview.get("pe_dynamic"),
             }
             for key, value in overview_fields.items():
-                if not _missing_dimension_value(value):
+                if not missing_dimension_value(value):
                     projected[key] = value
             for key in (
                 "security_name",
@@ -3325,7 +3051,7 @@ def _recover_market_snapshot(
                 "pe_ttm",
                 "pe_dynamic",
             ):
-                if not _missing_dimension_value(overview.get(key)):
+                if not missing_dimension_value(overview.get(key)):
                     sanitized_overview[key] = overview.get(key)
         else:
             for key in (
@@ -3340,14 +3066,14 @@ def _recover_market_snapshot(
                 "pct_change",
                 "turnover_rate",
             ):
-                if not _missing_dimension_value(overview.get(key)):
+                if not missing_dimension_value(overview.get(key)):
                     dropped_fields.append(
                         {
                             "field": f"market_overview.{key}",
                             "reason": "undated_live_overview_field_dropped",
                         }
                     )
-            if not _missing_dimension_value(latest_bar.get("name")):
+            if not missing_dimension_value(latest_bar.get("name")):
                 sanitized_overview["security_name"] = latest_bar.get("name")
         projected["market_overview"] = sanitized_overview
 
@@ -3376,7 +3102,7 @@ def _recover_market_snapshot(
                 "pe_ttm",
                 "pe_dynamic",
             )
-            if key in merged["facts"] and not _missing_dimension_value(merged["facts"][key])
+            if key in merged["facts"] and not missing_dimension_value(merged["facts"][key])
         }
         swapped = _swap_timeout_raw_result(
             merged,
@@ -3389,7 +3115,7 @@ def _recover_market_snapshot(
         accepted = [
             key
             for key, value in projected.items()
-            if not _missing_dimension_value(value)
+            if not missing_dimension_value(value)
         ]
         receipt = _build_historical_recovery_receipt(
             status="passed",
@@ -3416,7 +3142,7 @@ def _recover_market_snapshot(
         "high": (overview.get("spot") or {}).get("最高") or latest_bar.get("high"),
         "low": (overview.get("spot") or {}).get("最低") or latest_bar.get("low"),
     }
-    if not any(not _missing_dimension_value(value) for value in projected.values()):
+    if not any(not missing_dimension_value(value) for value in projected.values()):
         return _append_recovery_trace(snapshot, recovery)
     projected["market_overview"] = {
         "security_name": projected["name"],
@@ -3459,7 +3185,7 @@ def _recover_market_snapshot(
                 **{
                     k: v
                     for k, v in projected.items()
-                    if k != "market_overview" and k != "market_hist" and not _missing_dimension_value(v)
+                    if k != "market_overview" and k != "market_hist" and not missing_dimension_value(v)
                 },
             },
             recovery_source=recovery_source,
@@ -3673,23 +3399,23 @@ def _recover_kline_snapshot(
                 value = recovery_facts.get(field)
                 if value is None:
                     value = indicator_source.get(field)
-                if not _missing_dimension_value(value):
+                if not missing_dimension_value(value):
                     projected_kline[field] = value
             from research_system.adapters.vendors.uzi_kline_projection import native_kline_data
 
             derived_kline = {
-                **_point_in_time_kline_indicators(dual_ohlcv),
+                **calculate_kline_indicators(dual_ohlcv),
                 **native_kline_data(dual_ohlcv),
             }
             for field, derived_val in derived_kline.items():
-                if _missing_dimension_value(projected_kline.get(field)) and not _missing_dimension_value(derived_val):
+                if missing_dimension_value(projected_kline.get(field)) and not missing_dimension_value(derived_val):
                     projected_kline[field] = derived_val
         else:
             from research_system.adapters.vendors.uzi_kline_projection import native_kline_data
 
-            adj = _declared_ohlcv_adjustment(history) or "none"
+            adj = declared_ohlcv_adjustment(history) or "none"
             projected_kline = {
-                **_point_in_time_kline_indicators(history_bars),
+                **calculate_kline_indicators(history_bars),
                 **native_kline_data(history_bars),
                 "ohlcv": history_bars,
                 "kline_daily": deepcopy(history_bars),
@@ -3755,7 +3481,7 @@ def _recover_kline_snapshot(
         projected_live = {
             "ohlcv": history_bars,
             "history": history,
-            "ohlcv_adjustment": _declared_ohlcv_adjustment(history),
+            "ohlcv_adjustment": declared_ohlcv_adjustment(history),
         }
     merged_live = _merge_recovered_fields(
         snapshot,
@@ -3809,20 +3535,20 @@ def _recover_valuation_snapshot(
             )
     pe = basic.get("pe_ttm")
     pe_basis = "ttm"
-    if _missing_dimension_value(pe):
+    if missing_dimension_value(pe):
         pe = basic.get("pe_dynamic")
         pe_basis = "dynamic"
     projected = {
-        "pe": str(pe) if not _missing_dimension_value(pe) else None,
+        "pe": str(pe) if not missing_dimension_value(pe) else None,
         "pb": str(basic.get("pb"))
-        if not _missing_dimension_value(basic.get("pb"))
+        if not missing_dimension_value(basic.get("pb"))
         else None,
         "current_price": basic.get("price"),
         "market_cap_raw": basic.get("market_cap_raw"),
         "industry": basic.get("industry"),
-        "pe_basis": pe_basis if not _missing_dimension_value(pe) else None,
+        "pe_basis": pe_basis if not missing_dimension_value(pe) else None,
     }
-    if not any(not _missing_dimension_value(value) for value in projected.values()):
+    if not any(not missing_dimension_value(value) for value in projected.values()):
         if as_of_date is not None:
             return _reject_historical_recovery(
                 snapshot,
@@ -3831,7 +3557,7 @@ def _recover_valuation_snapshot(
                 rejection_reason="dependency_0_basic_no_valuation_fields",
             )
         return snapshot
-    if as_of_date is not None and _missing_dimension_value(projected["pe"]) and _missing_dimension_value(projected["pb"]):
+    if as_of_date is not None and missing_dimension_value(projected["pe"]) and missing_dimension_value(projected["pb"]):
         return _reject_historical_recovery(
             snapshot,
             dimension="10_valuation",
@@ -3871,7 +3597,7 @@ def _recover_valuation_snapshot(
             recovered_data={
                 key: value
                 for key, value in projected.items()
-                if not _missing_dimension_value(value)
+                if not missing_dimension_value(value)
             },
             recovery_source=dependency_source,
             recovery_provider_id="dependency.0_basic",
@@ -3879,7 +3605,7 @@ def _recover_valuation_snapshot(
             always_update_source=True,
         )
         accepted = [
-            key for key, value in projected.items() if not _missing_dimension_value(value)
+            key for key, value in projected.items() if not missing_dimension_value(value)
         ]
         receipt = _build_historical_recovery_receipt(
             status="passed",
@@ -4045,7 +3771,7 @@ def _recover_lhb_snapshot(
         accepted = [
             key
             for key, value in projected.items()
-            if not _missing_dimension_value(value) or key == "lhb_count_30d"
+            if not missing_dimension_value(value) or key == "lhb_count_30d"
         ]
         receipt = _build_historical_recovery_receipt(
             status="passed",
@@ -4131,7 +3857,7 @@ def _recover_governance_snapshot(
         facts = {key: value for key, value in (snapshot.get("facts") or {}).items()
                  if key not in controller_fields}
         snapshot = {**snapshot, "facts": facts}
-    if not any(not _missing_dimension_value(value) for value in projected.values()):
+    if not any(not missing_dimension_value(value) for value in projected.values()):
         return _append_recovery_trace(snapshot, recovery)
     return _merge_recovered_fields(
         snapshot,
@@ -4317,7 +4043,7 @@ def _recover_capital_flow_snapshot(
     for field in recovered_fields:
         if field in recovery_facts:
             facts[field] = recovery_facts[field]
-            if not _missing_dimension_value(recovery_facts[field]):
+            if not missing_dimension_value(recovery_facts[field]):
                 accepted_fields.append(field)
     facts["availability"] = "available"
 
@@ -4377,41 +4103,8 @@ def _recover_capital_flow_snapshot(
     return recovered
 
 
-def _missing_dimension_value(value: Any) -> bool:
-    """Return whether a provider value carries no usable observation.
-
-    Zero is deliberately not treated as missing here: a verified zero can be
-    a valid percentage, balance or event count.  Callers that require a
-    positive metric (for example price or PE) apply that rule separately.
-    """
-
-    if value is None:
-        return True
-    if isinstance(value, float) and not math.isfinite(value):
-        return True
-    if isinstance(value, str):
-        normalized = value.strip().lower()
-        return normalized in {
-            "",
-            "-",
-            "--",
-            "—",
-            "n/a",
-            "na",
-            "none",
-            "null",
-            "nan",
-            "暂无",
-            "暂无数据",
-            "无数据",
-        }
-    if isinstance(value, (list, tuple, set, frozenset, dict)):
-        return not value
-    return False
-
-
 def _positive_dimension_value(value: Any) -> bool:
-    if _missing_dimension_value(value) or isinstance(value, bool):
+    if missing_dimension_value(value) or isinstance(value, bool):
         return False
     try:
         return float(str(value).replace(",", "")) > 0
@@ -4484,11 +4177,11 @@ def _merge_missing_values(current: Any, incoming: Any) -> tuple[Any, bool]:
                 if field_changed:
                     merged[key] = merged_value
                     changed = True
-            elif not _missing_dimension_value(value):
+            elif not missing_dimension_value(value):
                 merged[key] = value
                 changed = True
         return merged, changed
-    if _missing_dimension_value(current) and not _missing_dimension_value(incoming):
+    if missing_dimension_value(current) and not missing_dimension_value(incoming):
         return incoming, True
     return current, False
 
@@ -4509,7 +4202,7 @@ def _merge_recovered_fields(
         current = facts.get(field)
         if field in (allowed_empty_fields or ()) and (field not in facts or current != value):
             merged, changed = value, True
-        elif field in forced and not _missing_dimension_value(value) and current != value:
+        elif field in forced and not missing_dimension_value(value) and current != value:
             merged, changed = value, True
         else:
             merged, changed = _merge_missing_values(current, value)
