@@ -133,7 +133,6 @@ max-statements = 60
 "research_system/market_data/quant_auxiliary.py" = ["C901", "UP017"]
 "research_system/market_data/reference_validation.py" = ["C901"]
 "research_system/market_data/report_inputs.py" = ["C420", "FURB162", "UP017"]
-"research_system/market_data/repository.py" = ["UP017"]
 "research_system/market_data/research_archive.py" = ["C901", "I001", "PLR0912", "PLR0915", "UP017"]
 "research_system/market_data/research_collection.py" = ["C901", "PLR0912", "PLR0915", "UP017"]
 "research_system/market_data/research_enrichment.py" = ["C901", "PLR0912", "PLR0915", "TRY300", "UP017"]

@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from datetime import date, datetime, timezone
-from typing import Any
+from datetime import UTC, date, datetime
+from typing import Any, cast
 
 from sqlalchemy import Select, and_, func, or_, select, update
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
 
 from research_system.market_data.contracts import ConflictStatus, require_aware_utc
@@ -25,19 +26,10 @@ from research_system.market_data.models import (
 )
 
 
-class MarketDataRepository:
-    """Transactional persistence/query boundary for PIT market data.
+class _SnapshotRecords:
+    """Evidence, observations and series share the owning repository's transaction."""
 
-    The repository deliberately owns no provider or network code.  The caller
-    controls the Session transaction so one acquisition result can atomically
-    persist evidence, snapshot, observations and an optional Bundle publication.
-    """
-
-    def __init__(self, session: Session) -> None:
-        self.session = session
-
-    def flush(self) -> None:
-        self.session.flush()
+    session: Session
 
     # Evidence and immutable snapshots -------------------------------------------------
     def get_evidence(self, evidence_id: str) -> MarketDataEvidence | None:
@@ -256,54 +248,6 @@ class MarketDataRepository:
             )
         )
 
-    def revoke_snapshot(
-        self,
-        snapshot_id: str,
-        *,
-        reason: str,
-        revoked_by: str,
-        superseded_by_id: str | None = None,
-        revoked_at: datetime | None = None,
-    ) -> MarketDataSnapshot:
-        snapshot = self.lock_snapshot_for_update(snapshot_id)
-        if snapshot.revoked_at is not None:
-            return snapshot
-        if not reason.strip():
-            raise ValueError("snapshot revocation requires a reason")
-        if superseded_by_id:
-            replacement = self.require_snapshot(superseded_by_id)
-            if replacement.id == snapshot.id:
-                raise ValueError("a snapshot cannot supersede itself")
-            if (replacement.symbol, replacement.market, replacement.dimension) != (
-                snapshot.symbol, snapshot.market, snapshot.dimension
-            ):
-                raise ValueError("superseding snapshot must have the same symbol/market/dimension")
-        snapshot.revoked_at = require_aware_utc(
-            revoked_at or datetime.now(timezone.utc), field_name="revoked_at"
-        )
-        snapshot.revoke_reason = reason.strip()
-        snapshot.revoked_by = revoked_by.strip()
-        snapshot.superseded_by_id = superseded_by_id
-        affected_bundles = list(
-            self.session.scalars(
-                select(MarketDataBundle)
-                .join(
-                    MarketDataBundleItem,
-                    MarketDataBundleItem.bundle_id == MarketDataBundle.id,
-                )
-                .where(MarketDataBundleItem.snapshot_id == snapshot.id)
-            )
-        )
-        invalidation_reason = f"snapshot {snapshot.id} revoked: {reason.strip()}"
-        for bundle in affected_bundles:
-            self.invalidate_bundle(
-                bundle.id,
-                reason=invalidation_reason,
-                invalidated_at=snapshot.revoked_at,
-            )
-        self.session.flush()
-        return snapshot
-
     # Incremental series ---------------------------------------------------------------
     def find_series_point_by_hash(self, content_hash: str) -> MarketDataSeriesPoint | None:
         return self.session.scalar(
@@ -349,134 +293,11 @@ class MarketDataRepository:
             )
         )
 
-    # Conflicts ------------------------------------------------------------------------
-    def add_conflict(self, conflict: MarketDataConflict) -> MarketDataConflict:
-        self.session.add(conflict)
-        self.session.flush()
-        return conflict
 
-    def list_open_conflicts(
-        self,
-        *,
-        symbol: str,
-        market: str,
-        dimension: str,
-        as_of_date: date,
-        snapshot_id: str | None = None,
-    ) -> list[MarketDataConflict]:
-        scope = and_(
-            MarketDataConflict.symbol == symbol.strip().upper(),
-            MarketDataConflict.market == market.strip().upper(),
-            MarketDataConflict.dimension == dimension,
-            MarketDataConflict.as_of_date == as_of_date,
-        )
-        if snapshot_id:
-            scope = or_(MarketDataConflict.snapshot_id == snapshot_id, scope)
-        return list(
-            self.session.scalars(
-                select(MarketDataConflict)
-                .where(MarketDataConflict.status == ConflictStatus.OPEN.value, scope)
-                .order_by(MarketDataConflict.created_at)
-            )
-        )
+class _BundleRecords:
+    """Published bundles and manifests are invalidated together."""
 
-    def resolve_conflict(
-        self,
-        conflict_id: str,
-        *,
-        resolution: dict[str, Any],
-        resolved_by: str,
-        automatic: bool = False,
-        resolved_at: datetime | None = None,
-    ) -> MarketDataConflict:
-        conflict = self.session.get(MarketDataConflict, conflict_id)
-        if conflict is None:
-            raise KeyError(f"market-data conflict not found: {conflict_id}")
-        if conflict.status != ConflictStatus.OPEN.value:
-            return conflict
-        conflict.status = (
-            ConflictStatus.AUTO_RESOLVED.value
-            if automatic
-            else ConflictStatus.MANUALLY_RESOLVED.value
-        )
-        conflict.resolution_json = dict(resolution)
-        conflict.resolved_by = resolved_by
-        conflict.resolved_at = require_aware_utc(
-            resolved_at or datetime.now(timezone.utc), field_name="resolved_at"
-        )
-        self.session.flush()
-        return conflict
-
-    def resolve_conflicts_atomically(
-        self,
-        conflict_ids: list[str],
-        *,
-        resolution: dict[str, Any],
-        resolved_by: str,
-        resolved_at: datetime | None = None,
-    ) -> list[MarketDataConflict]:
-        """Claim one whole-fact decision with a status compare-and-set.
-
-        ``FOR UPDATE`` serializes PostgreSQL callers.  This additional CAS is
-        required for SQLite (which ignores ``FOR UPDATE``) and protects against
-        stale sessions or another process that committed between the read and
-        write.  Callers must perform this before revoking any candidate.
-        """
-
-        normalized_ids = sorted({str(item or "").strip() for item in conflict_ids})
-        if not normalized_ids:
-            raise ValueError("atomic conflict resolution requires conflict IDs")
-        decided_at = require_aware_utc(
-            resolved_at or datetime.now(timezone.utc), field_name="resolved_at"
-        )
-        result = self.session.execute(
-            update(MarketDataConflict)
-            .where(
-                MarketDataConflict.id.in_(normalized_ids),
-                MarketDataConflict.status == ConflictStatus.OPEN.value,
-            )
-            .values(
-                status=ConflictStatus.MANUALLY_RESOLVED.value,
-                resolution_json=dict(resolution),
-                resolved_by=resolved_by,
-                resolved_at=decided_at,
-            )
-            .execution_options(synchronize_session=False)
-        )
-        if int(result.rowcount or 0) != len(normalized_ids):
-            raise ValueError("conflict decision lost a concurrent compare-and-set")
-        return list(
-            self.session.scalars(
-                select(MarketDataConflict)
-                .where(MarketDataConflict.id.in_(normalized_ids))
-                .order_by(MarketDataConflict.id)
-                .execution_options(populate_existing=True)
-            )
-        )
-
-    # Collection jobs (read primitives; orchestration lives elsewhere) -----------------
-    def get_collection_job(self, job_id: str) -> MarketDataCollectionJob | None:
-        return self.session.get(MarketDataCollectionJob, job_id)
-
-    def list_collection_jobs(
-        self,
-        *,
-        tenant_id: str | None = None,
-        user_id: str | None = None,
-        status: str | None = None,
-        limit: int = 100,
-    ) -> list[MarketDataCollectionJob]:
-        statement = select(MarketDataCollectionJob)
-        if tenant_id:
-            statement = statement.where(MarketDataCollectionJob.tenant_id == tenant_id)
-        if user_id:
-            statement = statement.where(MarketDataCollectionJob.user_id == user_id)
-        if status:
-            statement = statement.where(MarketDataCollectionJob.status == status)
-        statement = statement.order_by(MarketDataCollectionJob.created_at.desc()).limit(
-            max(1, min(limit, 1000))
-        )
-        return list(self.session.scalars(statement))
+    session: Session
 
     # Bundles --------------------------------------------------------------------------
     def get_bundle(self, bundle_id: str) -> MarketDataBundle | None:
@@ -562,7 +383,7 @@ class MarketDataRepository:
         if not reason.strip():
             raise ValueError("bundle invalidation requires a reason")
         timestamp = require_aware_utc(
-            invalidated_at or datetime.now(timezone.utc), field_name="invalidated_at"
+            invalidated_at or datetime.now(UTC), field_name="invalidated_at"
         )
         bundle.status = "invalidated"
         bundle.invalidated_at = timestamp
@@ -661,6 +482,198 @@ class MarketDataRepository:
                 .order_by(ReportDataManifestDependency.ordinal)
             )
         )
+
+
+class MarketDataRepository(_SnapshotRecords, _BundleRecords):
+    """Transactional persistence/query boundary for PIT market data.
+
+    The repository deliberately owns no provider or network code.  The caller
+    controls the Session transaction so one acquisition result can atomically
+    persist evidence, snapshot, observations and an optional Bundle publication.
+    """
+
+    def __init__(self, session: Session) -> None:
+        self.session = session
+
+    def flush(self) -> None:
+        self.session.flush()
+
+    def revoke_snapshot(
+        self,
+        snapshot_id: str,
+        *,
+        reason: str,
+        revoked_by: str,
+        superseded_by_id: str | None = None,
+        revoked_at: datetime | None = None,
+    ) -> MarketDataSnapshot:
+        snapshot = self.lock_snapshot_for_update(snapshot_id)
+        if snapshot.revoked_at is not None:
+            return snapshot
+        if not reason.strip():
+            raise ValueError("snapshot revocation requires a reason")
+        if superseded_by_id:
+            replacement = self.require_snapshot(superseded_by_id)
+            if replacement.id == snapshot.id:
+                raise ValueError("a snapshot cannot supersede itself")
+            if (replacement.symbol, replacement.market, replacement.dimension) != (
+                snapshot.symbol, snapshot.market, snapshot.dimension
+            ):
+                raise ValueError("superseding snapshot must have the same symbol/market/dimension")
+        snapshot.revoked_at = require_aware_utc(
+            revoked_at or datetime.now(UTC), field_name="revoked_at"
+        )
+        snapshot.revoke_reason = reason.strip()
+        snapshot.revoked_by = revoked_by.strip()
+        snapshot.superseded_by_id = superseded_by_id
+        affected_bundles = list(
+            self.session.scalars(
+                select(MarketDataBundle)
+                .join(
+                    MarketDataBundleItem,
+                    MarketDataBundleItem.bundle_id == MarketDataBundle.id,
+                )
+                .where(MarketDataBundleItem.snapshot_id == snapshot.id)
+            )
+        )
+        invalidation_reason = f"snapshot {snapshot.id} revoked: {reason.strip()}"
+        for bundle in affected_bundles:
+            self.invalidate_bundle(
+                bundle.id,
+                reason=invalidation_reason,
+                invalidated_at=snapshot.revoked_at,
+            )
+        self.session.flush()
+        return snapshot
+
+    # Conflicts ------------------------------------------------------------------------
+    def add_conflict(self, conflict: MarketDataConflict) -> MarketDataConflict:
+        self.session.add(conflict)
+        self.session.flush()
+        return conflict
+
+    def list_open_conflicts(
+        self,
+        *,
+        symbol: str,
+        market: str,
+        dimension: str,
+        as_of_date: date,
+        snapshot_id: str | None = None,
+    ) -> list[MarketDataConflict]:
+        scope = and_(
+            MarketDataConflict.symbol == symbol.strip().upper(),
+            MarketDataConflict.market == market.strip().upper(),
+            MarketDataConflict.dimension == dimension,
+            MarketDataConflict.as_of_date == as_of_date,
+        )
+        if snapshot_id:
+            scope = or_(MarketDataConflict.snapshot_id == snapshot_id, scope)
+        return list(
+            self.session.scalars(
+                select(MarketDataConflict)
+                .where(MarketDataConflict.status == ConflictStatus.OPEN.value, scope)
+                .order_by(MarketDataConflict.created_at)
+            )
+        )
+
+    def resolve_conflict(
+        self,
+        conflict_id: str,
+        *,
+        resolution: dict[str, Any],
+        resolved_by: str,
+        automatic: bool = False,
+        resolved_at: datetime | None = None,
+    ) -> MarketDataConflict:
+        conflict = self.session.get(MarketDataConflict, conflict_id)
+        if conflict is None:
+            raise KeyError(f"market-data conflict not found: {conflict_id}")
+        if conflict.status != ConflictStatus.OPEN.value:
+            return conflict
+        conflict.status = (
+            ConflictStatus.AUTO_RESOLVED.value
+            if automatic
+            else ConflictStatus.MANUALLY_RESOLVED.value
+        )
+        conflict.resolution_json = dict(resolution)
+        conflict.resolved_by = resolved_by
+        conflict.resolved_at = require_aware_utc(
+            resolved_at or datetime.now(UTC), field_name="resolved_at"
+        )
+        self.session.flush()
+        return conflict
+
+    def resolve_conflicts_atomically(
+        self,
+        conflict_ids: list[str],
+        *,
+        resolution: dict[str, Any],
+        resolved_by: str,
+        resolved_at: datetime | None = None,
+    ) -> list[MarketDataConflict]:
+        """Claim one whole-fact decision with a status compare-and-set.
+
+        ``FOR UPDATE`` serializes PostgreSQL callers.  This additional CAS is
+        required for SQLite (which ignores ``FOR UPDATE``) and protects against
+        stale sessions or another process that committed between the read and
+        write.  Callers must perform this before revoking any candidate.
+        """
+
+        normalized_ids = sorted({str(item or "").strip() for item in conflict_ids})
+        if not normalized_ids:
+            raise ValueError("atomic conflict resolution requires conflict IDs")
+        decided_at = require_aware_utc(
+            resolved_at or datetime.now(UTC), field_name="resolved_at"
+        )
+        result = self.session.execute(
+            update(MarketDataConflict)
+            .where(
+                MarketDataConflict.id.in_(normalized_ids),
+                MarketDataConflict.status == ConflictStatus.OPEN.value,
+            )
+            .values(
+                status=ConflictStatus.MANUALLY_RESOLVED.value,
+                resolution_json=dict(resolution),
+                resolved_by=resolved_by,
+                resolved_at=decided_at,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        if cast(CursorResult[tuple[()]], result).rowcount != len(normalized_ids):
+            raise ValueError("conflict decision lost a concurrent compare-and-set")
+        return list(
+            self.session.scalars(
+                select(MarketDataConflict)
+                .where(MarketDataConflict.id.in_(normalized_ids))
+                .order_by(MarketDataConflict.id)
+                .execution_options(populate_existing=True)
+            )
+        )
+
+    # Collection jobs (read primitives; orchestration lives elsewhere) -----------------
+    def get_collection_job(self, job_id: str) -> MarketDataCollectionJob | None:
+        return self.session.get(MarketDataCollectionJob, job_id)
+
+    def list_collection_jobs(
+        self,
+        *,
+        tenant_id: str | None = None,
+        user_id: str | None = None,
+        status: str | None = None,
+        limit: int = 100,
+    ) -> list[MarketDataCollectionJob]:
+        statement = select(MarketDataCollectionJob)
+        if tenant_id:
+            statement = statement.where(MarketDataCollectionJob.tenant_id == tenant_id)
+        if user_id:
+            statement = statement.where(MarketDataCollectionJob.user_id == user_id)
+        if status:
+            statement = statement.where(MarketDataCollectionJob.status == status)
+        statement = statement.order_by(MarketDataCollectionJob.created_at.desc()).limit(
+            max(1, min(limit, 1000))
+        )
+        return list(self.session.scalars(statement))
 
 
 __all__ = ["MarketDataRepository"]
