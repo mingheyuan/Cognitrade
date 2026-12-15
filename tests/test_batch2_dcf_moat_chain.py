@@ -13,8 +13,8 @@ from research_system.adapters.vendors.moat_annual_report_policy import (
     sanitize_moat_scores,
 )
 from research_system.adapters.vendors.tushare_numeric_enrichment import enrich_valuation
-from domain_packs.finance_ashare.vendor.uzi_3_9_2.source_priority import (
-    _complete_chain_client_concentration,
+from domain_packs.finance_ashare.native_sources import (
+    complete_chain_client_concentration,
 )
 
 
@@ -132,7 +132,7 @@ def test_chain_client_concentration_helper_formats_and_attaches_provenance(monke
             "top1_sales_ratio_pct": 12.72, "related_party_sales_ratio_pct": 0.0, "page": 34,
         },
     })
-    out = _complete_chain_client_concentration({"data": {}}, "002371.SZ", as_of_date=date(2026, 9, 24))
+    out = complete_chain_client_concentration({"data": {}}, "002371.SZ", as_of_date=date(2026, 9, 24))
     assert "39.03%" in out["data"]["client_concentration"]
     assert "12.72%" in out["data"]["client_concentration"]
     assert out["field_sources"]["client_concentration"]["provider"] == "cninfo_annual_report_chain"

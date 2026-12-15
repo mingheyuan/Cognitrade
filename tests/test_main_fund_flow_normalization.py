@@ -10,7 +10,7 @@ from research_system.adapters.vendors.main_fund_flow import (
 )
 from domain_packs.finance_ashare.skills.capital_flow_snapshot.skill import CapitalFlowSnapshotSkill
 from domain_packs.finance_ashare.vendor.uzi_3_9_2.runtime import Uzi392FetcherRuntime
-from domain_packs.finance_ashare.vendor.uzi_3_9_2.source_priority import _merge_native_missing
+from domain_packs.finance_ashare.native_sources import merge_native_missing
 from research_system.adapters.vendors.provider_execution import merge_preferred_fields
 from research_system.adapters.vendors.provider_registry import VendorProviderRegistry
 from research_system.runtime.platform.settings import Settings
@@ -106,7 +106,7 @@ def test_lower_source_cannot_mix_series_or_summaries():
     for key in GROUP:
         assert merged[key] == first[key]
         assert sources[key] == "proxy"
-    result = _merge_native_missing({"data": first, "source": "proxy"}, {"data": second, "source": "native"})
+    result = merge_native_missing({"data": first, "source": "proxy"}, {"data": second, "source": "native"})
     for key in GROUP:
         assert result["data"][key] == first[key]
     missing = normalize_main_fund_flow({"recent_flows": []})

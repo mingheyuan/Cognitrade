@@ -160,7 +160,8 @@ def acquire_search_macro(
     they do not claim a historical version of today's search summaries.
     """
     import requests
-    from domain_packs.finance_ashare.vendor.uzi_3_9_2.source_priority import _bounded_enrichment
+
+    from domain_packs.finance_ashare.native_sources import bounded_enrichment
     from research_system.adapters.vendors.tushare_native_rules import (
         native_macro_signals,
     )
@@ -206,7 +207,7 @@ def acquire_search_macro(
             cancellation,
             http,
             search,
-            _bounded_enrichment,
+            bounded_enrichment,
         )
         topics.collect()
     finally:

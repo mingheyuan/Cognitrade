@@ -324,8 +324,8 @@ def complete_cninfo(data, field_sources, *, ticker, target, trace):
     remaining = remaining_request_budget()
     budget = min(90.0, max(0.0, remaining - 10.0)) if remaining is not None else 90.0
     try:
-        from domain_packs.finance_ashare.vendor.uzi_3_9_2.source_priority import _SOURCE_DEADLINE
-        worker_deadline = _SOURCE_DEADLINE.get()
+        from domain_packs.finance_ashare.native_sources import SOURCE_DEADLINE
+        worker_deadline = SOURCE_DEADLINE.get()
         if worker_deadline is not None:
             worker_rem = max(0.0, worker_deadline - time.monotonic() - 5.0)
             budget = min(budget, worker_rem)

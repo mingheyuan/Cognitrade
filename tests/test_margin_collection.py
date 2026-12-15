@@ -8,7 +8,7 @@ import pytest
 from research_system.adapters.vendors import tushare_margin as margin
 from research_system.adapters.vendors import tushare_dimension_router as router
 from research_system.adapters.vendors.provider_execution import merge_preferred_fields
-from domain_packs.finance_ashare.vendor.uzi_3_9_2.source_priority import _merge_native_missing
+from domain_packs.finance_ashare.native_sources import merge_native_missing
 
 CODE = "002371.SZ"
 
@@ -141,7 +141,7 @@ def test_lower_source_trend_cannot_be_joined_to_preferred_single_observation():
 
 def test_native_wrong_market_slice_and_placeholder_do_not_fill_preferred_margin_gap():
     primary = margin.collect_margin(Queries([], calendar_fail=True), CODE)
-    result = _merge_native_missing({"data": primary, "source": "proxy"},
+    result = merge_native_missing({"data": primary, "source": "proxy"},
         {"data": {"margin_recent": [{"证券代码": "000001", "融资余额": 999}], "margin_trend": "近5日1条"}, "source": "native"})
     assert not result["data"].get("margin_recent")
     assert not result["data"].get("margin_trend")

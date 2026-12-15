@@ -592,8 +592,8 @@ def collect_preferred_dimension(
         def _timing_meta() -> dict[str, Any]:
             meta: dict[str, Any] = {"elapsed_ms": round((monotonic() - source_started) * 1000.0, 1)}
             try:
-                from domain_packs.finance_ashare.vendor.uzi_3_9_2.source_priority import _SOURCE_DEADLINE
-                wd = _SOURCE_DEADLINE.get()
+                from domain_packs.finance_ashare.native_sources import SOURCE_DEADLINE
+                wd = SOURCE_DEADLINE.get()
                 if wd is not None:
                     meta["wave_deadline_remaining_s"] = round(float(wd) - monotonic(), 2)
             except (ImportError, LookupError, ValueError, TypeError, OverflowError) as exc:
@@ -615,8 +615,10 @@ def collect_preferred_dimension(
                 # the 120s worker process limit is never exceeded.
                 budget = min(source_limit, max(0.0, remaining - 100.0)) if remaining is not None else source_limit
                 try:
-                    from domain_packs.finance_ashare.vendor.uzi_3_9_2.source_priority import _SOURCE_DEADLINE
-                    worker_deadline = _SOURCE_DEADLINE.get()
+                    from domain_packs.finance_ashare.native_sources import (
+                        SOURCE_DEADLINE,
+                    )
+                    worker_deadline = SOURCE_DEADLINE.get()
                     if worker_deadline is not None:
                         budget = min(budget, 28.0 if source == "tushare_proxy" else 20.0, max(0.0, worker_deadline - monotonic() - 55.0))
                 except (ImportError, LookupError, ValueError, TypeError, OverflowError) as exc:

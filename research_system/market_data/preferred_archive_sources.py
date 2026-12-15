@@ -21,11 +21,11 @@ def acquire_preferred_archive_source(*, dimension, symbol, as_of_date, settings)
 
 def apply_macro_search_fallback(receipt, fallback):
     """Merge an already-acquired macro search result into a per-symbol receipt."""
-    from domain_packs.finance_ashare.vendor.uzi_3_9_2.source_priority import _merge_native_missing
+    from domain_packs.finance_ashare.native_sources import merge_native_missing
 
     value = {key: deepcopy(val) for key, val in receipt.items() if key != "binding_hash"}
     preferred, lower = value["result"], fallback["result"]
-    value["result"] = _merge_native_missing(preferred, lower) if preferred else deepcopy(lower)
+    value["result"] = merge_native_missing(preferred, lower) if preferred else deepcopy(lower)
     value["trace"] += deepcopy(fallback["trace"])
     if value["result"] is not None:
         value["result"]["_source_trace"] = deepcopy(value["trace"])
@@ -79,7 +79,7 @@ def _receipt(packet):
 
 
 def expected_native_result(packet):
-    from domain_packs.finance_ashare.vendor.uzi_3_9_2.source_priority import _merge_native_missing
+    from domain_packs.finance_ashare.native_sources import merge_native_missing
     receipt = _receipt(packet)
     native = (packet.get("replay") or {}).get("native_result") if packet["status"] == "completed" else None
     preferred = receipt.get("result") if receipt else None
@@ -87,7 +87,7 @@ def expected_native_result(packet):
     if is_macro:
         from research_system.adapters.vendors.tushare_native_rules import macro_evidence_status
         preferred, native = macro_evidence_status(preferred), macro_evidence_status(native)
-    result = native if not preferred else (_merge_native_missing(preferred, native) if native else deepcopy(preferred))
+    result = native if not preferred else (merge_native_missing(preferred, native) if native else deepcopy(preferred))
     if is_macro:
         result = macro_evidence_status(result, check_material=False)
     return result

@@ -406,7 +406,7 @@ def test_contest_adapter_emits_canonical_and_legacy_keys(monkeypatch):
 
 
 def test_events_recent_news_enrichment_respects_pit_and_prefers_exa(monkeypatch):
-    from domain_packs.finance_ashare.vendor.uzi_3_9_2.source_priority import _complete_events_recent_news
+    from domain_packs.finance_ashare.native_sources import complete_events_recent_news
 
     uws._MEM_CACHE.clear()
     monkeypatch.setenv("TAVILY_API_KEY", "tvly-test")
@@ -431,7 +431,7 @@ def test_events_recent_news_enrichment_respects_pit_and_prefers_exa(monkeypatch)
 
     monkeypatch.setattr(uws, "unified_search", fake_unified)
     base = {"data": {"recent_notices": [], "disclosures_count": 10}, "field_sources": {}, "_source_trace": []}
-    out = _complete_events_recent_news(
+    out = complete_events_recent_news(
         base, "002371.SZ",
         as_of_date=date(2026, 9, 24),
         dependencies={"0_basic": {"data": {"name": "北方华创"}}},

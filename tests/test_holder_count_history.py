@@ -7,7 +7,7 @@ from research_system.adapters.vendors import holder_count_history as holders
 from research_system.adapters.vendors import tushare_dimension_router as router
 from research_system.adapters.vendors.provider_execution import merge_preferred_fields
 from research_system.adapters.vendors.tushare_signal_adapter import TuShareCapitalFlowAdapter
-from domain_packs.finance_ashare.vendor.uzi_3_9_2.source_priority import _merge_native_missing
+from domain_packs.finance_ashare.native_sources import merge_native_missing
 
 CODE = "002371.SZ"
 
@@ -116,7 +116,7 @@ def test_lower_source_cannot_mix_history_and_signal_and_native_wrong_label_is_bl
         assert merged["holders_trend"].startswith("证据不足")
     native = {"data": {"holder_count_history": [row("20260918", 999)], "holders_trend": "3 季连降"}}
     for current in (primary, holders.collect_holder_history(Queries([]), CODE)):
-        merged = _merge_native_missing({"data": current, "source": "proxy"}, native)["data"]
+        merged = merge_native_missing({"data": current, "source": "proxy"}, native)["data"]
         assert merged.get("holders_trend") != "3 季连降"
         assert merged.get("holder_count_history") == current.get("holder_count_history")
 

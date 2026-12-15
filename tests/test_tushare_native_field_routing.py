@@ -7,7 +7,7 @@ import pytest
 
 from research_system.adapters.vendors.tushare_dimension_router import _merge_first, has_data
 from research_system.adapters.vendors.provider_execution import merge_preferred_fields
-from domain_packs.finance_ashare.vendor.uzi_3_9_2.source_priority import _merge_native_missing
+from domain_packs.finance_ashare.native_sources import merge_native_missing
 from domain_packs.finance_ashare.tools.snapshots.pit import parse_historical_facts
 
 
@@ -20,7 +20,7 @@ def test_native_empty_sentinels_allow_official_and_other_sources_to_fill(empty):
     sources = {}
     assert merge_preferred_fields(first, second, "official", sources) == expected
     assert sources == {"value": "official"}
-    result = _merge_native_missing({"data": first, "source": "proxy"}, {"data": second, "source": "other"})
+    result = merge_native_missing({"data": first, "source": "proxy"}, {"data": second, "source": "other"})
     assert result["data"] == expected
     assert result["field_sources"]["value"] == "other"
 

@@ -52,7 +52,8 @@ def collect_policy_search(
     bound admitted evidence and provenance records both remaining limitations.
     """
     import requests
-    from domain_packs.finance_ashare.vendor.uzi_3_9_2.source_priority import _bounded_enrichment
+
+    from domain_packs.finance_ashare.native_sources import bounded_enrichment
     from research_system.market_data.contracts import cutoff_at_for_date
     from research_system.market_data.native_macro import verify_search_publication
 
@@ -85,7 +86,7 @@ def collect_policy_search(
         cancellation,
         search,
         http,
-        _bounded_enrichment,
+        bounded_enrichment,
         verify_search_publication,
     )
     try:

@@ -76,7 +76,7 @@ class TuShareDimensionRouterTests(unittest.TestCase):
         from research_system.schemas.snapshots import VerifiedSnapshot
         from research_system.market_data.uzi_adapter import UziSnapshotAdapter
         from research_system.runtime import event_store as otel
-        from domain_packs.finance_ashare.vendor.uzi_3_9_2.source_priority import _merge_native_missing
+        from domain_packs.finance_ashare.native_sources import merge_native_missing
 
         proxy = _Client({"fut_daily": [
             {"ts_code": "CU.SHF", "trade_date": "20260923", "close": 100},
@@ -90,7 +90,7 @@ class TuShareDimensionRouterTests(unittest.TestCase):
             "_pit_context": {"safe": True, "requested_as_of_date": "2026-09-24"}}}
         with patch.object(router, "create_tushare_client", side_effect=[proxy, official]):
             result = self.collect("8_materials", dependencies=dependencies)
-        result = _merge_native_missing(result, {"data": {"price_trend": "错误后备值", "cost_share": "20%"},
+        result = merge_native_missing(result, {"data": {"price_trend": "错误后备值", "cost_share": "20%"},
                                                "source": "native"})
         source = result["field_sources"]["price_trend"]
         self.assertEqual(source["provider"], "tushare_proxy_materials")
