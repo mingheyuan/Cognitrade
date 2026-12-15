@@ -7,7 +7,7 @@ from types import MappingProxyType
 from typing import Literal
 
 from research_system.adapters.vendors.data_source_registry import DataSourceRegistry
-from research_system.runtime.platform.settings import Settings
+from research_system.configuration import Settings
 
 ProviderAccess = Literal["sdk", "http", "browser", "official_disclosure", "search", "api"]
 

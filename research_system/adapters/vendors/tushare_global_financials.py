@@ -59,7 +59,7 @@ def merge_annual_facts(primary, secondary, *, provider):
 
 
 def collect_preferred_global_financials(symbol, years=6, *, settings=None, as_of_date=None, trace=None, deadline=None):
-    from research_system.runtime.platform.settings import Settings
+    from research_system.configuration import Settings
 
     from .tushare_dimension_router import DimensionQueries, select_visible_rows
     from .tushare_foreign_equity_adapter import (

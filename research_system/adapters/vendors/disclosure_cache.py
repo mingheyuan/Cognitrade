@@ -15,7 +15,7 @@ def disclosure_cache_directory(name: Literal["cninfo_disclosures", "cninfo_annua
     if os.environ.get("PYTEST_CURRENT_TEST"):
         return None
     try:
-        from research_system.runtime.platform.settings import Settings
+        from research_system.configuration import Settings
 
         directory = Path(Settings.from_env().workspace_root) / "cache" / name
         directory.mkdir(parents=True, exist_ok=True)

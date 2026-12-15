@@ -7,7 +7,7 @@ from typing import Any
 from research_system.adapters.vendors.mx_api_adapter import MxApiAdapter
 from research_system.adapters.vendors.unified_web_search import SEARCH_ERRORS
 from research_system.adapters.vendors.uzi_web_search_adapter import UziWebSearchAdapter
-from research_system.runtime.platform.settings import Settings
+from research_system.configuration import Settings
 
 _LOGGER = logging.getLogger(__name__)
 _FAILURES = count(1)

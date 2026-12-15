@@ -97,7 +97,7 @@ def collect_preferred_fx_rates(source_currency, base_currency="USD", years=6, *,
     alias (especially CNH→CNY) is used. A failed page invalidates that year and
     lets the next direction/provider try it; successful other years survive.
     """
-    from research_system.runtime.platform.settings import Settings
+    from research_system.configuration import Settings
 
     from .tushare_dimension_router import DimensionQueries
 

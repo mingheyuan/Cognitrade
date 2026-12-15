@@ -20,7 +20,7 @@ from research_system.adapters.tushare.queries import QUERY_ERRORS, record_query_
 from research_system.adapters.vendors.provider_execution import safe_provider_error_type
 from research_system.adapters.vendors.tushare_client import create_tushare_client
 from research_system.adapters.vendors.tushare_utils import frame_records, tushare_code
-from research_system.runtime.platform.settings import Settings
+from research_system.configuration import Settings
 
 from research_system.common.numbers import scaled_float, to_float
 

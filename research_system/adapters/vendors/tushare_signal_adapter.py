@@ -65,7 +65,7 @@ def _lhb_disk_cache_dir() -> Path | None:
     if os.environ.get("PYTEST_CURRENT_TEST"):
         return None
     try:
-        from research_system.runtime.platform.settings import Settings
+        from research_system.configuration import Settings
 
         root = Path(Settings.from_env().workspace_root) / "cache" / "tushare_lhb"
         root.mkdir(parents=True, exist_ok=True)

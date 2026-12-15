@@ -344,7 +344,7 @@ def complete_materials_result(result, symbol, *, as_of_date=None, settings=None,
     if data.get("material_cost_evidence_policy") == marker:
         return result
     if settings is None:
-        from research_system.runtime.platform.settings import Settings
+        from research_system.configuration import Settings
         settings = Settings.from_env()
     from .uzi_request_timeout import remaining_request_budget
     remaining = remaining_request_budget(); now = time.monotonic()

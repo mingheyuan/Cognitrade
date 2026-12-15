@@ -14,7 +14,7 @@ from qdrant_client.http.exceptions import ApiException
 from qdrant_client.local.persistence import CollectionPersistence
 
 from research_system.common.failures import record_runtime_failure
-from research_system.runtime.platform.settings import Settings
+from research_system.configuration import Settings
 from research_system.schemas.artifacts import ArtifactRecord
 from research_system.schemas.memory import MemoryRecord
 

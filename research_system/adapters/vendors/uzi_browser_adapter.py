@@ -7,7 +7,7 @@ from typing import Any
 from urllib.parse import quote, urlparse
 
 from research_system.adapters.vendors.provider_execution import record_source_failure
-from research_system.runtime.platform.settings import Settings
+from research_system.configuration import Settings
 
 _LOGGER = logging.getLogger(__name__)
 _FAILURES = count(1)
