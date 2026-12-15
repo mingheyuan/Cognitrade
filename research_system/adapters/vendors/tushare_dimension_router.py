@@ -57,7 +57,7 @@ def merge_dimension_fields(primary: dict, secondary: dict) -> dict:
     from .provider_execution import observation_conflicts
     if observation_conflicts(primary, secondary):
         return dict(primary)
-    from .tushare_margin import select_margin_observation
+    from research_system.adapters.tushare.margin import select_margin_observation
     primary, secondary = select_margin_observation(primary, secondary)
     from .holder_count_history import select_holder_observation
     primary, secondary = select_holder_observation(primary, secondary)
@@ -103,7 +103,7 @@ def select_visible_rows(rows: list[dict], cutoff: date, date_field: str, *, publ
 
 
 class DimensionQueries:
-    cutoff_at: datetime | None
+    cutoff_at: datetime | str | None = None
     institutional_budget_seconds: float
     institutional_coverage: dict[str, object]
 
@@ -422,7 +422,7 @@ def collect_fund_holders(q: DimensionQueries, ticker: str, historical: bool = Fa
 
 
 def collect_capital_flow(q: DimensionQueries, ticker: str) -> dict:
-    from .tushare_margin import collect_margin
+    from research_system.adapters.tushare.margin import collect_margin
     margin_data = collect_margin(q, ticker)
     start = (q.target - timedelta(days=60)).strftime("%Y%m%d")
     end = q.target.strftime("%Y%m%d")

@@ -257,10 +257,11 @@ ObservationSelector = Callable[[Mapping[str, Any], Mapping[str, Any]], Observati
 
 
 def _select_observations(primary: Mapping[str, Any], secondary: Mapping[str, Any]) -> ObservationPair:
+    from research_system.adapters.tushare.margin import select_margin_observation
+
     from .holder_count_history import select_holder_observation
     from .institutional_query_budget import select_institutional_observation
     from .main_fund_flow import select_main_flow_observation
-    from .tushare_margin import select_margin_observation
 
     selectors: tuple[ObservationSelector, ...] = (
         select_margin_observation,

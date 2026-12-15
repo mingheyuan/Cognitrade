@@ -8,7 +8,7 @@ from domain_packs.finance_ashare.skills.capital_flow_snapshot import skill as ca
 from domain_packs.finance_ashare.tools import snapshot_collector as collector
 from research_system.adapters.vendors.provider_execution import execute_provider_chain
 from research_system.adapters.vendors.provider_registry import ProviderSpec, VendorProviderRegistry
-from research_system.adapters.vendors.tushare_margin import SHANGHAI
+from research_system.adapters.tushare.margin import SHANGHAI
 from research_system.adapters.tushare.capital_flow import TuShareCapitalFlowAdapter
 from research_system.adapters.vendors.uzi_request_timeout import uzi_request_timeout_scope
 from research_system.market_data.uzi_adapter import UziSnapshotAdapter

@@ -24,7 +24,7 @@ from research_system.adapters.tushare.capital_flow import (
 from research_system.adapters.vendors.tushare_adapter_config import configured_tushare_adapters
 from research_system.schemas.snapshots import SnapshotSource, VerifiedSnapshot
 from research_system.adapters.vendors.uzi_request_timeout import uzi_request_timeout_scope
-from research_system.adapters.vendors.akshare_margin_adapter import AkShareMarginAdapter
+from research_system.adapters.akshare.margin import AkShareMarginAdapter
 from research_system.adapters.vendors.provider_execution import load_remaining_source
 from research_system.adapters.vendors.main_fund_flow import normalize_main_fund_flow
 
@@ -159,7 +159,7 @@ class CapitalFlowSnapshotSkill:
         if not execution.facts.get("margin_coverage"):
             # Explicitly prevent the pinned native all-market slice from
             # reappearing if every valid target-stock source is unavailable.
-            from research_system.adapters.vendors.tushare_margin import POLICY
+            from research_system.adapters.tushare.margin import POLICY
             execution.facts["margin_coverage"] = {"policy": POLICY, "status": "sources_unavailable"}
         if not execution.facts.get("holder_count_coverage"):
             from research_system.adapters.vendors.holder_count_history import POLICY as HOLDER_POLICY

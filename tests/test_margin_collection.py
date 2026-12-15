@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import pytest
 
-from research_system.adapters.vendors import tushare_margin as margin
+from research_system.adapters.tushare import margin
 from research_system.adapters.vendors import tushare_dimension_router as router
 from research_system.adapters.vendors.provider_execution import merge_preferred_fields
 from domain_packs.finance_ashare.native_sources import merge_native_missing

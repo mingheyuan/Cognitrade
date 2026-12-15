@@ -6,7 +6,7 @@ from unittest.mock import patch
 import pandas as pd
 import pytest
 
-from research_system.adapters.vendors import akshare_margin_adapter as margin
+from research_system.adapters.akshare import margin
 from research_system.adapters.vendors import tushare_dimension_router as router
 from research_system.adapters.vendors.provider_registry import VendorProviderRegistry
 from research_system.adapters.tushare.capital_flow import TuShareCapitalFlowAdapter
