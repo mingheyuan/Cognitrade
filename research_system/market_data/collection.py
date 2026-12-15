@@ -26,6 +26,7 @@ from research_system.contracts.collection_jobs import (
 from research_system.market_data import (
     collection_leases,
     collection_queries,
+    collection_resume,
     collection_store,
     collection_tasks,
 )
@@ -85,7 +86,6 @@ from research_system.market_data.models import (
     MarketDataCollectionTask,
     MarketDataCollectionTaskResult,
     MarketDataSnapshot,
-    MarketDataSubscription,
 )
 from research_system.market_data.repository import MarketDataRepository
 from research_system.market_data.research_collection import recover_research_documents
@@ -792,176 +792,9 @@ class MarketDataCollectionCoordinator:
 
         with self.database.session() as session:
             now = datetime.now(timezone.utc)
-            self._reconcile_terminal_job_tasks(session, now=now)
-            cancelled_jobs = list(
-                session.scalars(
-                    select(MarketDataCollectionJob).where(
-                        MarketDataCollectionJob.job_type.in_(
-                            EQUITY_COLLECTION_JOB_TYPES
-                        ),
-                        MarketDataCollectionJob.parent_job_id.is_(None),
-                        MarketDataCollectionJob.status.in_(
-                            (
-                                CollectionStatus.QUEUED.value,
-                                CollectionStatus.RUNNING.value,
-                            )
-                        ),
-                        MarketDataCollectionJob.cancel_requested.is_(True),
-                    )
-                )
+            job_ids, recovery_candidates = collection_resume.prepare_resume(
+                session, now=now, resume_subscription_jobs=resume_subscription_jobs,
             )
-            for job in cancelled_jobs:
-                locked = session.execute(
-                    update(MarketDataCollectionJob)
-                    .where(
-                        MarketDataCollectionJob.id == job.id,
-                        MarketDataCollectionJob.job_type.in_(
-                            EQUITY_COLLECTION_JOB_TYPES
-                        ),
-                    )
-                    .values(updated_at=MarketDataCollectionJob.updated_at)
-                )
-                if locked.rowcount != 1:
-                    continue
-                session.refresh(job)
-                if (
-                    job.status
-                    not in {
-                        CollectionStatus.QUEUED.value,
-                        CollectionStatus.RUNNING.value,
-                    }
-                    or not job.cancel_requested
-                ):
-                    continue
-                self._finalize_cancelled_job(session, job, now=now)
-            jobs = list(
-                session.scalars(
-                    select(MarketDataCollectionJob).where(
-                        MarketDataCollectionJob.job_type.in_(
-                            EQUITY_COLLECTION_JOB_TYPES
-                        ),
-                        # Parented equity jobs are synchronously owned by their
-                        # fund expansion.  Resuming them here as well would race
-                        # the parent recovery worker and can execute one provider
-                        # wave twice after a process restart.
-                        MarketDataCollectionJob.parent_job_id.is_(None),
-                        MarketDataCollectionJob.status.in_(
-                            (
-                                CollectionStatus.QUEUED.value,
-                                CollectionStatus.RUNNING.value,
-                            )
-                        ),
-                        MarketDataCollectionJob.cancel_requested.is_(False),
-                    )
-                )
-            )
-            resumable_jobs: list[MarketDataCollectionJob] = []
-            for job in jobs:
-                locked = session.execute(
-                    update(MarketDataCollectionJob)
-                    .where(
-                        MarketDataCollectionJob.id == job.id,
-                        MarketDataCollectionJob.job_type.in_(
-                            EQUITY_COLLECTION_JOB_TYPES
-                        ),
-                    )
-                    .values(updated_at=MarketDataCollectionJob.updated_at)
-                )
-                if locked.rowcount != 1:
-                    continue
-                session.refresh(job)
-                if (
-                    job.status
-                    not in {
-                        CollectionStatus.QUEUED.value,
-                        CollectionStatus.RUNNING.value,
-                    }
-                    or job.cancel_requested
-                ):
-                    continue
-                if (
-                    job.status == CollectionStatus.RUNNING.value
-                    and not collection_leases.lease_expired(job.lease_until, now=now)
-                ):
-                    # Another worker still owns an unexpired durable lease.
-                    # Startup must not create a duplicate provider wave.
-                    continue
-                if job.origin == "subscription":
-                    subscription = (
-                        session.get(MarketDataSubscription, job.subscription_id)
-                        if job.subscription_id
-                        else None
-                    )
-                    subscription_valid = bool(
-                        resume_subscription_jobs
-                        and subscription is not None
-                        and subscription.enabled
-                        and subscription.tenant_id == job.tenant_id
-                        and subscription.user_id == job.user_id
-                    )
-                    if not subscription_valid:
-                        job.status = CollectionStatus.CANCELLED.value
-                        job.cancel_requested = True
-                        job.lease_owner = None
-                        job.lease_until = None
-                        job.error_summary = "subscription job not resumed because global or per-symbol opt-in is disabled"
-                        job.updated_at = now
-                        job.completed_at = now
-                        session.query(MarketDataCollectionTask).filter(
-                            MarketDataCollectionTask.job_id == job.id,
-                            MarketDataCollectionTask.status.in_(
-                                (
-                                    CollectionStatus.QUEUED.value,
-                                    CollectionStatus.RUNNING.value,
-                                )
-                            ),
-                        ).update(
-                            {
-                                "status": CollectionStatus.CANCELLED.value,
-                                "lease_owner": None,
-                                "lease_until": None,
-                                "updated_at": now,
-                                "completed_at": now,
-                            },
-                            synchronize_session=False,
-                        )
-                        continue
-                if job.status == CollectionStatus.RUNNING.value:
-                    job.status = CollectionStatus.QUEUED.value
-                    job.lease_owner = None
-                    job.lease_until = None
-                    job.updated_at = datetime.now(timezone.utc)
-                session.query(MarketDataCollectionTask).filter(
-                    MarketDataCollectionTask.job_id == job.id,
-                    MarketDataCollectionTask.status == CollectionStatus.RUNNING.value,
-                ).update(
-                    {
-                        "status": CollectionStatus.QUEUED.value,
-                        "lease_owner": None,
-                        "lease_until": None,
-                    },
-                    synchronize_session=False,
-                )
-                resumable_jobs.append(job)
-            job_ids = [job.id for job in resumable_jobs]
-            terminal_jobs = list(
-                session.scalars(
-                    select(MarketDataCollectionJob).where(
-                        MarketDataCollectionJob.job_type.in_(
-                            EQUITY_COLLECTION_JOB_TYPES
-                        ),
-                        MarketDataCollectionJob.parent_job_id.is_(None),
-                        MarketDataCollectionJob.status.in_(
-                            (
-                                CollectionStatus.SUCCEEDED.value,
-                                CollectionStatus.PARTIAL.value,
-                                CollectionStatus.FAILED.value,
-                            )
-                        ),
-                    )
-                )
-            )
-            recovery_candidates = [job.id for job in terminal_jobs]
         for job_id in job_ids:
             self.submit(job_id)
         recovery_ids = self._resume_agent_recovery_job_ids(recovery_candidates)
@@ -985,207 +818,13 @@ class MarketDataCollectionCoordinator:
         )
         if not normalized_ids:
             return []
-        resumed: list[str] = []
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         with self._lock:
             with self.database.session() as session:
-                jobs = list(
-                    session.scalars(
-                        select(MarketDataCollectionJob).where(
-                            MarketDataCollectionJob.id.in_(normalized_ids),
-                            MarketDataCollectionJob.job_type.in_(
-                                EQUITY_COLLECTION_JOB_TYPES
-                            ),
-                        )
-                    )
-                )
-                for job in jobs:
-                    locked = session.execute(
-                        update(MarketDataCollectionJob)
-                        .where(
-                            MarketDataCollectionJob.id == job.id,
-                            MarketDataCollectionJob.job_type.in_(
-                                EQUITY_COLLECTION_JOB_TYPES
-                            ),
-                        )
-                        .values(updated_at=MarketDataCollectionJob.updated_at)
-                    )
-                    if locked.rowcount != 1:
-                        continue
-                    session.refresh(job)
-                    checkpoint = dict(job.checkpoint_json or {})
-                    recovery = dict(checkpoint.get("agent_recovery") or {})
-                    status = str(recovery.get("status") or "")
-                    if job.cancel_requested or status == "cancelling":
-                        checkpoint.pop("publication_candidate", None)
-                        recovery.update(
-                            {
-                                "status": "cancelled",
-                                "lease_owner": None,
-                                "lease_until": None,
-                                "completed_at": iso(now),
-                                "message": "服务重启时完成 Agent 补采取消",
-                            }
-                        )
-                        checkpoint["agent_recovery"] = recovery
-                        checkpoint["publication"] = {
-                            "status": "blocked",
-                            "error_code": "agent_recovery_cancelled",
-                            "error_message": "Agent 补采已取消，可重新启动补采或重新采集后再冻结",
-                            "updated_at": iso(now),
-                        }
-                        job.checkpoint_json = checkpoint
-                        job.updated_at = now
-                        continue
-                    if (
-                        status not in {"queued", "running"}
-                        or dict(checkpoint.get("publication") or {}).get("status")
-                        == "published"
-                    ):
-                        continue
-                    if status == "running" and not collection_leases.lease_expired(
-                        recovery.get("lease_until"), now=now
-                    ):
-                        continue
-                    recovery.update(
-                        {
-                            "status": "queued",
-                            "lease_owner": None,
-                            "lease_until": None,
-                            "resumed_at": iso(now),
-                            "message": "服务重启后继续执行 UZI Agent 缺口补采",
-                        }
-                    )
-                    checkpoint["agent_recovery"] = recovery
-                    job.checkpoint_json = checkpoint
-                    job.updated_at = now
-                    resumed.append(job.id)
+                resumed = collection_resume.prepare_agent_resume(session, normalized_ids, now=now)
             for job_id in resumed:
                 self._submit_agent_recovery(job_id)
         return resumed
-
-    def _finalize_cancelled_job(
-        self,
-        session,
-        job: MarketDataCollectionJob,
-        *,
-        now: datetime,
-    ) -> None:
-        tasks = list(
-            session.scalars(
-                select(MarketDataCollectionTask).where(
-                    MarketDataCollectionTask.job_id == job.id
-                )
-            )
-        )
-        for task in tasks:
-            if task.status not in {
-                CollectionStatus.QUEUED.value,
-                CollectionStatus.RUNNING.value,
-            }:
-                continue
-            task.status = CollectionStatus.CANCELLED.value
-            task.retryable = False
-            task.next_retry_at = None
-            task.last_error_code = "collection_cancelled"
-            task.last_error_message = "采集任务已取消"
-            task.lease_owner = None
-            task.lease_until = None
-            task.updated_at = now
-            task.completed_at = now
-        job.status = CollectionStatus.CANCELLED.value
-        job.lease_owner = None
-        job.lease_until = None
-        job.updated_at = now
-        job.completed_at = now
-        collection_store.set_job_progress(job, tasks)
-
-    def _reconcile_terminal_job_tasks(self, session, *, now: datetime) -> None:
-        """Repair active task rows left behind by an older terminal job.
-
-        A terminal job is never resumed implicitly.  Its orphaned queued/running
-        tasks are instead made terminal so API progress and retry eligibility
-        reflect durable state after a service restart.
-        """
-
-        jobs = list(
-            session.scalars(
-                select(MarketDataCollectionJob).where(
-                    MarketDataCollectionJob.job_type.in_(EQUITY_COLLECTION_JOB_TYPES),
-                    MarketDataCollectionJob.status.in_(
-                        {
-                            CollectionStatus.FAILED.value,
-                            CollectionStatus.PARTIAL.value,
-                            CollectionStatus.CANCELLED.value,
-                        }
-                    ),
-                    MarketDataCollectionJob.id.in_(
-                        select(MarketDataCollectionTask.job_id).where(
-                            MarketDataCollectionTask.status.in_(
-                                {
-                                    CollectionStatus.QUEUED.value,
-                                    CollectionStatus.RUNNING.value,
-                                }
-                            )
-                        )
-                    ),
-                )
-            )
-        )
-        for job in jobs:
-            locked_job = collection_store.lock_equity_job(session, job.id)
-            if locked_job is None or locked_job.status not in {
-                CollectionStatus.FAILED.value,
-                CollectionStatus.PARTIAL.value,
-                CollectionStatus.CANCELLED.value,
-            }:
-                continue
-            job = locked_job
-            tasks = list(
-                session.scalars(
-                    select(MarketDataCollectionTask).where(
-                        MarketDataCollectionTask.job_id == job.id
-                    )
-                )
-            )
-            active_tasks = [
-                task
-                for task in tasks
-                if task.status
-                in {CollectionStatus.QUEUED.value, CollectionStatus.RUNNING.value}
-            ]
-            if not active_tasks:
-                continue
-            cancelled = job.status == CollectionStatus.CANCELLED.value
-            for task in active_tasks:
-                task.status = (
-                    CollectionStatus.CANCELLED.value
-                    if cancelled
-                    else CollectionStatus.FAILED.value
-                )
-                task.retryable = (
-                    not cancelled and task.attempt_count < task.max_attempts
-                )
-                task.next_retry_at = None
-                task.last_error_code = (
-                    "collection_cancelled"
-                    if cancelled
-                    else "terminal_job_task_reconciled"
-                )
-                task.last_error_message = (
-                    "采集任务已取消"
-                    if cancelled
-                    else "服务启动时发现所属作业已终态化，已将遗留活动任务标记为失败"
-                )
-                task.lease_owner = None
-                task.lease_until = None
-                task.updated_at = now
-                task.completed_at = now
-            job.lease_owner = None
-            job.lease_until = None
-            job.updated_at = now
-            job.completed_at = job.completed_at or now
-            collection_store.set_job_progress(job, tasks)
 
     def retry_failed(
         self,
@@ -1383,7 +1022,7 @@ class MarketDataCollectionCoordinator:
             if not cancelling_recovery:
                 now = datetime.now(timezone.utc)
                 job.cancel_requested = True
-                self._finalize_cancelled_job(session, job, now=now)
+                collection_resume.finalize_cancelled_job(session, job, now=now)
         self._cancellations.setdefault(job_id, Event()).set()
         return self.get_job(job_id, tenant_id=tenant_id, user_id=user_id)
 
