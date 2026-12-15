@@ -45,11 +45,11 @@ from research_system.api.routes import (
     system,
 )
 from research_system.api.sse import RunEventSource
-from research_system.market_data.report_inputs import (
+from research_system.market_data import (
     DatabaseReportInputGateway,
+    MarketDataCenterService,
     ReportInputService,
 )
-from research_system.market_data.service import MarketDataCenterService
 from research_system.runtime import (
     AgentOS,
     Settings,

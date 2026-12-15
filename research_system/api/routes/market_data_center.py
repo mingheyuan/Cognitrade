@@ -15,7 +15,7 @@ from research_system.api.dependencies import (
     require_role,
 )
 from research_system.api.errors import ApiError
-from research_system.market_data.service import MarketDataServiceError
+from research_system.market_data import MarketDataServiceError
 
 router = APIRouter(prefix="/finance/market-data", tags=["market data center"])
 _MARKET_DATA_CENTER_DEPENDENCY = Depends(get_market_data_center)

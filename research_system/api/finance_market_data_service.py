@@ -13,7 +13,7 @@ from domain_packs.finance_ashare.tools.fund_master import FundSecurityMaster
 from domain_packs.finance_ashare.tools.security_master import AShareSecurityMaster
 from domain_packs.finance_ashare.tools.snapshot_collector import collect_snapshots
 from research_system.common import first_float
-from research_system.market_data.service import MarketDataServiceError
+from research_system.market_data import MarketDataServiceError
 from research_system.runtime import record_runtime_failure
 
 _EXCHANGE_FUND_PREFIXES = ("50", "51", "52", "56", "58", "15", "16")

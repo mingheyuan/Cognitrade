@@ -23,7 +23,7 @@ from domain_packs.finance_ashare.reporting import (
     render_uzi_native_pdf,
 )
 from research_system.common import utc_now_iso
-from research_system.market_data.report_inputs import (
+from research_system.market_data import (
     ReportInputError,
     bundle_hashes_for_symbols,
     normalize_manifest,
@@ -1104,7 +1104,7 @@ class FundHoldingReportService:
         return {key: pins[key] for key in (*deployed, "research_profile") if key in pins}
 
     def _holding_input_preflight(self, state: dict[str, Any], symbol: str) -> dict[str, Any] | None:
-        from research_system.market_data.research_readiness import (
+        from research_system.market_data import (
             report_start_preflight,
         )
 

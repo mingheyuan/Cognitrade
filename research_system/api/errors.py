@@ -10,7 +10,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from research_system.market_data.report_inputs import ReportInputError
+from research_system.market_data import ReportInputError
 from research_system.runtime import (
     localize_public_error_fields,
     localize_runtime_error,

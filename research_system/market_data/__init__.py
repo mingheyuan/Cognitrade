@@ -1,5 +1,7 @@
 """Database-first Point-in-Time market-data contract and Bundle runtime."""
 
+from typing import TYPE_CHECKING
+
 from research_system.market_data.bundles import (
     BundleIntegrityError,
     BundleMaterializer,
@@ -97,6 +99,21 @@ from research_system.market_data.models import (
 from research_system.market_data.repository import MarketDataRepository
 from research_system.market_data.resolver import SnapshotResolver
 
+if TYPE_CHECKING:
+    from research_system.market_data.report_inputs import (
+        DatabaseReportInputGateway,
+        ReportInputError,
+        ReportInputService,
+        bundle_hashes_for_symbols,
+        normalize_manifest,
+        slots_for_manifest,
+    )
+    from research_system.market_data.research_readiness import report_start_preflight
+    from research_system.market_data.service import (
+        MarketDataCenterService,
+        MarketDataServiceError,
+    )
+
 __all__ = [
     "CONTRACT_VERSION",
     "DEFAULT_DIMENSION_CONTRACTS",
@@ -119,6 +136,7 @@ __all__ = [
     "ConflictStatus",
     "CoverageResult",
     "CoverageValueRequirement",
+    "DatabaseReportInputGateway",
     "DimensionContract",
     "DimensionCoverage",
     "DimensionRegistry",
@@ -141,6 +159,7 @@ __all__ = [
     "ManifestStatus",
     "MarketDataBundle",
     "MarketDataBundleItem",
+    "MarketDataCenterService",
     "MarketDataCollectionJob",
     "MarketDataCollectionTask",
     "MarketDataCollectionTaskResult",
@@ -149,6 +168,7 @@ __all__ = [
     "MarketDataObservation",
     "MarketDataRepository",
     "MarketDataSeriesPoint",
+    "MarketDataServiceError",
     "MarketDataSnapshot",
     "MarketDataSnapshotEvidence",
     "MarketDataSnapshotSeriesPoint",
@@ -157,6 +177,8 @@ __all__ = [
     "ReportDataManifest",
     "ReportDataManifestDependency",
     "ReportDataManifestItem",
+    "ReportInputError",
+    "ReportInputService",
     "SecurityIdentity",
     "SecurityIdentityError",
     "SecurityIdentityResolver",
@@ -166,11 +188,15 @@ __all__ = [
     "SnapshotIngestionService",
     "SnapshotResolver",
     "SnapshotStatus",
+    "bundle_hashes_for_symbols",
     "bundle_manifest_hash",
     "canonical_hash",
     "cutoff_at_for_date",
     "get_dimension_contract",
+    "normalize_manifest",
     "registry",
+    "report_start_preflight",
+    "slots_for_manifest",
     "snapshot_content_hash",
     "validate_available_snapshot_payload",
     "validate_fund_top_holdings_ingest",
@@ -179,3 +205,50 @@ __all__ = [
     "validate_persisted_snapshot_contract",
     "validate_snapshot_contract_payload",
 ]
+
+
+def __getattr__(name: str) -> object:
+    # Service construction depends on models imported from this package.
+    if name == "DatabaseReportInputGateway":
+        from research_system.market_data.report_inputs import DatabaseReportInputGateway
+
+        return DatabaseReportInputGateway
+    if name == "ReportInputError":
+        from research_system.market_data.report_inputs import ReportInputError
+
+        return ReportInputError
+    if name == "ReportInputService":
+        from research_system.market_data.report_inputs import ReportInputService
+
+        return ReportInputService
+    if name == "bundle_hashes_for_symbols":
+        from research_system.market_data.report_inputs import bundle_hashes_for_symbols
+
+        return bundle_hashes_for_symbols
+    if name == "normalize_manifest":
+        from research_system.market_data.report_inputs import normalize_manifest
+
+        return normalize_manifest
+    if name == "slots_for_manifest":
+        from research_system.market_data.report_inputs import slots_for_manifest
+
+        return slots_for_manifest
+    if name == "report_start_preflight":
+        from research_system.market_data.research_readiness import (
+            report_start_preflight,
+        )
+
+        return report_start_preflight
+    if name == "MarketDataCenterService":
+        from research_system.market_data.service import MarketDataCenterService
+
+        return MarketDataCenterService
+    if name == "MarketDataServiceError":
+        from research_system.market_data.service import MarketDataServiceError
+
+        return MarketDataServiceError
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
