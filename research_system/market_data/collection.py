@@ -39,6 +39,12 @@ from research_system.market_data.bundles import (
     CompanyProfileDependencyError,
     IncompleteBundleError,
 )
+from research_system.market_data.collection_queries import (
+    MAX_COLLECTION_CONCURRENCY,
+    MIN_COLLECTION_CONCURRENCY,
+    TERMINAL_COLLECTION_STATUSES,
+    collection_job_payload,
+)
 from research_system.market_data.contracts import (
     CollectionStatus,
     DimensionCoverage,
@@ -63,7 +69,6 @@ from research_system.market_data.ingestion import (
     SnapshotIngestionService,
     observe_snapshot,
 )
-from research_system.market_data.job_diagnostics import classify_collection_failure
 from research_system.market_data.kline_price_evidence import (
     BaoStockPriceEvidenceCollector,
     enrich_kline_snapshot,
@@ -90,8 +95,6 @@ from research_system.runtime.platform.settings import Settings
 from research_system.strategies.database import StrategyDatabase
 
 SnapshotCollector = Callable[..., list[dict[str, Any]]]
-MIN_COLLECTION_CONCURRENCY = 1
-MAX_COLLECTION_CONCURRENCY = 5
 DEFAULT_COLLECTION_CONCURRENCY = 5
 # Long provider calls keep ownership alive through a dedicated heartbeat. A
 # short lease bounds how long a crashed process can leave a task looking active.
@@ -101,14 +104,6 @@ UZI_BASIC_DEPENDENT_SNAPSHOT_TYPES = frozenset(
     {"macro", "industry", "futures", "policy"}
 )
 EQUITY_COLLECTION_JOB_TYPES = frozenset({"current_refresh", "historical_backfill"})
-TERMINAL_COLLECTION_STATUSES = frozenset(
-    {
-        CollectionStatus.SUCCEEDED.value,
-        CollectionStatus.PARTIAL.value,
-        CollectionStatus.FAILED.value,
-        CollectionStatus.CANCELLED.value,
-    }
-)
 
 
 class CollectionJobError(RuntimeError):
@@ -2065,7 +2060,7 @@ class MarketDataCollectionCoordinator:
                 }
                 and not cancelling_recovery
             ):
-                return self._job_payload(session, job)
+                return collection_job_payload(session, job, include_tasks=True)
             if not cancelling_recovery:
                 now = datetime.now(timezone.utc)
                 job.cancel_requested = True
@@ -2076,7 +2071,7 @@ class MarketDataCollectionCoordinator:
     def get_job(self, job_id: str, *, tenant_id: str, user_id: str) -> dict[str, Any]:
         with self.database.session() as session:
             job = self._owned_job(session, job_id, tenant_id=tenant_id, user_id=user_id)
-            return self._job_payload(session, job)
+            return collection_job_payload(session, job, include_tasks=True)
 
     def confirm_freeze(
         self,
@@ -2469,7 +2464,7 @@ class MarketDataCollectionCoordinator:
             )
             return {
                 "items": [
-                    self._job_payload(session, job, include_tasks=False) for job in jobs
+                    collection_job_payload(session, job, include_tasks=False) for job in jobs
                 ],
                 "total_count": total,
                 "limit": limit,
@@ -3908,278 +3903,6 @@ class MarketDataCollectionCoordinator:
         if resolved.tzinfo is None:
             resolved = resolved.replace(tzinfo=timezone.utc)
         return resolved.astimezone(timezone.utc) <= now.astimezone(timezone.utc)
-
-    @staticmethod
-    def _publication_fields(
-        job: MarketDataCollectionJob,
-        checkpoint: Mapping[str, Any],
-    ) -> dict[str, Any]:
-        publication = dict(checkpoint.get("publication") or {})
-        candidate = checkpoint.get("publication_candidate")
-        recovery = dict(checkpoint.get("agent_recovery") or {})
-        if publication.get("status") == "published":
-            return {
-                "publication_status": "published",
-                "freeze_status": "frozen",
-                "can_confirm_freeze": False,
-                "publication_candidate": candidate,
-            }
-        if recovery.get("status") in {"queued", "running", "cancelling"}:
-            return {
-                "publication_status": "recovering",
-                "freeze_status": "awaiting_recovery",
-                "can_confirm_freeze": False,
-                "publication_candidate": None,
-            }
-        if job.status not in TERMINAL_COLLECTION_STATUSES:
-            return {
-                "publication_status": "collecting",
-                "freeze_status": "collecting",
-                "can_confirm_freeze": False,
-                "publication_candidate": candidate,
-            }
-        if candidate:
-            degraded = bool(candidate.get("degraded"))
-            return {
-                "publication_status": "pending_confirmation",
-                "freeze_status": "ready_degraded" if degraded else "ready",
-                "can_confirm_freeze": True,
-                "publication_candidate": candidate,
-            }
-        return {
-            "publication_status": "blocked",
-            "freeze_status": "blocked",
-            "can_confirm_freeze": False,
-            "publication_candidate": None,
-        }
-
-    def _job_payload(
-        self,
-        session,
-        job: MarketDataCollectionJob,
-        *,
-        include_tasks: bool = True,
-    ) -> dict[str, Any]:
-        tasks = (
-            list(
-                session.scalars(
-                    select(MarketDataCollectionTask)
-                    .where(MarketDataCollectionTask.job_id == job.id)
-                    .order_by(
-                        MarketDataCollectionTask.symbol,
-                        MarketDataCollectionTask.dimension,
-                    )
-                )
-            )
-            if include_tasks
-            else []
-        )
-        result_rows = (
-            list(
-                session.scalars(
-                    select(MarketDataCollectionTaskResult)
-                    .where(
-                        MarketDataCollectionTaskResult.task_id.in_(
-                            [task.id for task in tasks]
-                        )
-                    )
-                    .order_by(
-                        MarketDataCollectionTaskResult.task_id,
-                        MarketDataCollectionTaskResult.as_of_date,
-                        MarketDataCollectionTaskResult.attempt.desc(),
-                    )
-                )
-            )
-            if tasks
-            else []
-        )
-        latest_results: dict[tuple[str, date], MarketDataCollectionTaskResult] = {}
-        for result in result_rows:
-            latest_results.setdefault((result.task_id, result.as_of_date), result)
-        snapshot_ids = {
-            result.snapshot_id
-            for result in latest_results.values()
-            if result.snapshot_id
-        }
-        snapshots_by_id = {
-            snapshot.id: snapshot
-            for snapshot in (
-                list(
-                    session.scalars(
-                        select(MarketDataSnapshot).where(
-                            MarketDataSnapshot.id.in_(snapshot_ids)
-                        )
-                    )
-                )
-                if snapshot_ids
-                else []
-            )
-        }
-        results_by_task: dict[str, list[MarketDataCollectionTaskResult]] = defaultdict(
-            list
-        )
-        latest_result_by_task: dict[str, MarketDataCollectionTaskResult] = {}
-        resolution_counts: dict[str, int] = defaultdict(int)
-        for result in latest_results.values():
-            results_by_task[result.task_id].append(result)
-            resolution_counts[result.status] += 1
-            current = latest_result_by_task.get(result.task_id)
-            if current is None or (result.as_of_date, result.attempt) > (
-                current.as_of_date,
-                current.attempt,
-            ):
-                latest_result_by_task[result.task_id] = result
-
-        def task_failure(task: MarketDataCollectionTask) -> dict[str, Any]:
-            result = latest_result_by_task.get(task.id)
-            metrics = dict(result.metrics_json or {}) if result is not None else {}
-            diagnostic_message = task.last_error_message
-            snapshot = (
-                snapshots_by_id.get(result.snapshot_id)
-                if result is not None and result.snapshot_id
-                else None
-            )
-            if snapshot is not None:
-                raw_payload = dict(snapshot.payload_json or {}).get("raw")
-                metrics["raw_data_present"] = bool(raw_payload)
-            if not task.last_error_code and not task.last_error_message:
-                return {
-                    "failure_kind": None,
-                    "failure_stage": None,
-                    "failure_label": None,
-                    "raw_data_present": bool(metrics.get("raw_data_present")),
-                }
-            if snapshot is not None:
-                validation = dict(snapshot.validation_json or {})
-                detailed_errors = list(validation.get("semantic_errors") or [])
-                if detailed_errors and diagnostic_message in {
-                    None,
-                    "",
-                    "collector reported data_gap",
-                }:
-                    diagnostic_message = "; ".join(
-                        str(item) for item in detailed_errors if str(item).strip()
-                    )[:4000]
-            return {
-                "error_message": diagnostic_message,
-                **classify_collection_failure(
-                    error_code=task.last_error_code,
-                    error_message=diagnostic_message,
-                    provider_status=(
-                        result.provider_status if result is not None else None
-                    ),
-                    metrics=metrics,
-                ),
-            }
-
-        def task_result_metadata(
-            task: MarketDataCollectionTask,
-        ) -> dict[str, Any]:
-            result = latest_result_by_task.get(task.id)
-            metrics = dict(result.metrics_json or {}) if result is not None else {}
-            return {
-                "collection_outcome": metrics.get("collection_outcome"),
-                "reason_code": metrics.get("reason_code"),
-                "result_message": metrics.get("message"),
-                "field_coverage": dict(metrics.get("field_coverage") or {}),
-                "source_trace": [
-                    dict(row)
-                    for row in list(metrics.get("source_trace") or [])
-                    if isinstance(row, Mapping)
-                ],
-                "provider_status": result.provider_status if result else None,
-            }
-
-        checkpoint = dict(job.checkpoint_json or {})
-        return {
-            "id": job.id,
-            "job_id": job.id,
-            "job_type": job.job_type,
-            "origin": job.origin,
-            "subscription_id": job.subscription_id,
-            "parent_job_id": job.parent_job_id,
-            "mode": job.mode,
-            "status": job.status,
-            "symbols": list(job.symbols_json or []),
-            "dimensions": list(job.dimensions_json or []),
-            "start_date": job.start_date.isoformat(),
-            "end_date": job.end_date.isoformat(),
-            "max_concurrency": max(
-                MIN_COLLECTION_CONCURRENCY,
-                min(int(job.max_concurrency), MAX_COLLECTION_CONCURRENCY),
-            ),
-            "publish_when_complete": job.publish_when_complete,
-            "progress": CollectionJobProgress.from_db(job.progress_json).public_payload(),
-            "checkpoint": checkpoint,
-            "agent_recovery": checkpoint.get("agent_recovery"),
-            "research_archive": checkpoint.get("research_archive"),
-            **({"company_profile_dependencies": checkpoint["publication"]["company_profile_dependencies"]}
-               if isinstance(checkpoint.get("publication"), Mapping)
-               and isinstance(checkpoint["publication"].get("company_profile_dependencies"), Mapping) else {}),
-            **self._publication_fields(job, checkpoint),
-            "cancel_requested": job.cancel_requested,
-            "error_summary": job.error_summary,
-            "created_at": iso(job.created_at),
-            "started_at": iso(job.started_at),
-            "completed_at": iso(job.completed_at),
-            "resolution_summary": {
-                "total": sum(resolution_counts.values()),
-                "strict": resolution_counts.get("succeeded", 0),
-                "degraded": resolution_counts.get("degraded", 0),
-                "skipped": resolution_counts.get("skipped", 0),
-                "failed": resolution_counts.get("failed", 0)
-                + resolution_counts.get("data_gap", 0),
-                "by_status": dict(resolution_counts),
-            },
-            "tasks": [
-                {
-                    "id": task.id,
-                    "symbol": task.symbol,
-                    "market": task.market,
-                    "dimension_id": task.dimension,
-                    "start_date": task.start_date.isoformat(),
-                    "end_date": task.end_date.isoformat(),
-                    "status": task.status,
-                    "attempt_count": task.attempt_count,
-                    "max_attempts": task.max_attempts,
-                    "retryable": task.retryable,
-                    "next_retry_at": iso(task.next_retry_at),
-                    "error_code": task.last_error_code,
-                    "error_message": task.last_error_message,
-                    **task_failure(task),
-                    **task_result_metadata(task),
-                    "resolution_status": (
-                        "audit_only"
-                        if task.last_error_code == "strict_contract_gap"
-                        else "degraded"
-                        if any(
-                            result.status == "degraded"
-                            for result in results_by_task.get(task.id, [])
-                        )
-                        else "strict"
-                        if results_by_task.get(task.id)
-                        and all(
-                            result.status in {"succeeded", "skipped"}
-                            for result in results_by_task[task.id]
-                        )
-                        else task.status
-                    ),
-                    "degraded_count": sum(
-                        result.status == "degraded"
-                        for result in results_by_task.get(task.id, [])
-                    ),
-                    "snapshot_id": next(
-                        (
-                            result.snapshot_id
-                            for result in reversed(results_by_task.get(task.id, []))
-                            if result.snapshot_id
-                        ),
-                        None,
-                    ),
-                }
-                for task in tasks
-            ],
-        }
 
     @staticmethod
     def _local_today(exchange_timezone: str) -> date:
