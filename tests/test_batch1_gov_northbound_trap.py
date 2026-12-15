@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from datetime import date
 
-from research_system.adapters.vendors.tushare_capital_enrichment import enrich_capital_flow
+from research_system.adapters.tushare.capital_enrichment import enrich_capital_flow
 from research_system.adapters.vendors.tushare_dimension_router import collect_governance
 from research_system.adapters.vendors.trap_signals_policy import normalize_trap_result
 from research_system.market_data.native_field_contracts import (

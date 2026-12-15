@@ -457,7 +457,7 @@ def collect_capital_flow(q: DimensionQueries, ticker: str) -> dict:
     data["_field_provenance"] = provenance
     if data:
         data["query_window"] = {"start": parse_date_prefix_iso(start), "end": q.target.isoformat()}
-    from .tushare_capital_enrichment import enrich_capital_flow
+    from research_system.adapters.tushare.capital_enrichment import enrich_capital_flow
     enriched = enrich_capital_flow(q, ticker, data)
     diagnostics = {"margin_coverage", "holder_count_coverage", "capital_flow_coverage", "query_window", "_field_provenance"}
     # Failure diagnostics alone must not select an endpoint as an available source.

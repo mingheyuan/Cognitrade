@@ -2,7 +2,7 @@ from copy import deepcopy
 from datetime import date
 from unittest.mock import patch
 
-from research_system.adapters.vendors.tushare_capital_enrichment import enrich_capital_flow
+from research_system.adapters.tushare.capital_enrichment import enrich_capital_flow
 from research_system.adapters.tushare.capital_flow import TuShareCapitalFlowAdapter
 
 CODE = "002371.SZ"

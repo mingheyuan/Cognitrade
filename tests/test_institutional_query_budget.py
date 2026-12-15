@@ -9,7 +9,7 @@ from research_system.adapters.vendors import tushare_dimension_router as router
 from research_system.adapters.vendors import uzi_request_timeout as outer
 from research_system.adapters.vendors.provider_execution import execute_provider_chain
 from research_system.adapters.vendors.provider_registry import ProviderSpec
-from research_system.adapters.vendors.tushare_capital_enrichment import enrich_capital_flow
+from research_system.adapters.tushare.capital_enrichment import enrich_capital_flow
 from research_system.adapters.tushare.capital_flow import TuShareCapitalFlowAdapter
 
 CODE = "002371.SZ"
