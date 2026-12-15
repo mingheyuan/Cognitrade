@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import math
 import time
 from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -87,6 +86,9 @@ from research_system.strategies.reports.effective_date import (
     report_effective_date,
     report_trading_dates,
 )
+from research_system.strategies.reports.price_evidence import (
+    frozen_reference_price_evidence,
+)
 from research_system.strategies.repository import StrategyRepository
 from research_system.strategies.service import OwnerScope
 
@@ -127,211 +129,6 @@ def frozen_analysis_input_hashes(manifest: dict | None, symbols: Iterable[str]) 
         }
         hashes[symbol] = hashing.content_hash(payload)
     return hashes
-
-
-def frozen_reference_price_evidence(
-    manifest: dict | None, symbol: str, native_content: dict
-) -> dict[str, Any]:
-    """Prove the actual native basic price from this batch's fixed input only."""
-    proof: dict[str, Any] = {
-        "status": "unavailable",
-        "subject_code": symbol.split(".")[0],
-        "source_field": "0_basic.data.price",
-        "suggested_collection": {
-            "symbol": symbol,
-            "dimensions": ["0_basic"],
-            "reason": "verify_native_reference_price",
-        },
-    }
-
-    def missing(reason):
-        return {**proof, "reason": reason}
-
-    def number(value):
-        if isinstance(value, bool):
-            return None
-        try:
-            parsed = float(value)
-            return parsed if math.isfinite(parsed) and parsed > 0 else None
-        except (TypeError, ValueError):
-            return None
-
-    def day(value):
-        text = str(value or "")
-        try:
-            if len(text) == 8 and text.isdigit():
-                return date(int(text[:4]), int(text[4:6]), int(text[6:]))
-            return date.fromisoformat(text[:10])
-        except ValueError:
-            return None
-
-    def digest(value):
-        return (
-            isinstance(value, str)
-            and len(value) == 64
-            and all(char in "0123456789abcdef" for char in value.lower())
-        )
-
-    # Input-preflight failures have no native analysis output to compare.
-    # Missing output is not evidence of a price mismatch or a 0_basic data gap.
-    native_rows = native_content.get("results") or [native_content]
-    native_rows = [
-        row
-        for row in native_rows
-        if isinstance(row, dict)
-        and (
-            not row.get("symbol")
-            or str(row["symbol"]).split(".")[0] == symbol.split(".")[0]
-        )
-    ]
-    if not any(row.get("raw") or row.get("synthesis") for row in native_rows):
-        proof.pop("suggested_collection", None)
-        return {**proof, "status": "not_evaluated", "reason": "missing_native_report"}
-
-    if not manifest:
-        return missing("frozen_report_manifest_missing")
-    selected = [
-        row
-        for row in manifest.get("items") or []
-        if str(row.get("symbol") or "").split(".")[0] == symbol.split(".")[0]
-    ]
-    if len(selected) != 1:
-        return missing("frozen_stock_bundle_missing")
-    item = selected[0]
-    bundle = dict(item.get("bundle") or {})
-    basic = next(
-        (
-            row
-            for row in item.get("snapshots") or []
-            if (row.get("dimension_id") or row.get("dimension")) == "0_basic"
-        ),
-        None,
-    )
-    if not basic:
-        return missing("frozen_basic_snapshot_missing")
-    proof.update(
-        bundle_id=item.get("bundle_id"),
-        bundle_manifest_hash=item.get("bundle_manifest_hash")
-        or bundle.get("manifest_hash"),
-        snapshot_id=basic.get("snapshot_id"),
-        snapshot_content_hash=basic.get("content_hash"),
-        report_manifest_id=manifest.get("manifest_id"),
-        report_manifest_hash=manifest.get("manifest_hash"),
-        as_of_date=manifest.get("as_of_date"),
-    )
-    binding = next(
-        (
-            row
-            for row in bundle.get("items") or []
-            if (row.get("dimension_id") or row.get("dimension")) == "0_basic"
-        ),
-        {},
-    )
-    if (
-        not proof["bundle_id"]
-        or not proof["snapshot_id"]
-        or not all(
-            digest(proof[key])
-            for key in (
-                "bundle_manifest_hash",
-                "snapshot_content_hash",
-                "report_manifest_hash",
-            )
-        )
-        or binding.get("snapshot_id") != proof["snapshot_id"]
-        or binding.get("content_hash") != proof["snapshot_content_hash"]
-    ):
-        return missing("frozen_reference_hash_or_binding_missing")
-    facts = dict(basic.get("facts") or {})
-    envelope = dict(facts.get("_uzi_raw_result") or {})
-    basic_data = dict(envelope.get("data") or {})
-    identities = [
-        bundle.get("symbol"),
-        basic.get("symbol"),
-        basic_data.get("code") or envelope.get("ticker"),
-    ]
-    if any(
-        not identity or str(identity).split(".")[0] != symbol.split(".")[0]
-        for identity in identities
-    ):
-        return missing("frozen_basic_stock_identity_mismatch")
-    if bundle.get("as_of_date") != manifest.get("as_of_date") or basic.get(
-        "snapshot_date"
-    ) != manifest.get("as_of_date"):
-        return missing("frozen_basic_as_of_date_mismatch")
-    frozen_price = number(basic_data.get("price"))
-    if len(native_rows) != 1:
-        return missing("native_basic_price_missing")
-    native_dimensions = dict((native_rows[0].get("raw") or {}).get("dimensions") or {})
-    native_basic = dict(native_dimensions.get("0_basic") or {})
-    native_price = number((native_basic.get("data") or {}).get("price"))
-    if native_price is None:
-        return missing("native_basic_price_missing")
-    if frozen_price is None:
-        return missing("frozen_basic_price_missing")
-    if abs(frozen_price - native_price) > 1e-9:
-        return missing("native_basic_price_differs_from_frozen_input")
-    proof.update(
-        price=native_price,
-        native_anchor_price=native_price,
-        native_source_path="results[].raw.dimensions.0_basic.data.price",
-    )
-    normalized = dict(
-        (facts.get("_market_data_audit") or {}).get("normalized_payload") or {}
-    )
-    raw = dict(normalized.get("raw") or facts)
-    history = dict(raw.get("market_hist") or {})
-    latest = dict(history.get("latest_bar") or {})
-    adjustment = history.get("adjust")
-    if adjustment is None or str(adjustment).strip().lower() not in {
-        "",
-        "none",
-        "raw",
-        "unadjusted",
-        "raw_unadjusted",
-    }:
-        return missing("basic_price_unadjusted_basis_unproven")
-    actual_day = day(latest.get("date") or latest.get("trade_date"))
-    as_of = day(manifest.get("as_of_date"))
-    if actual_day is None or as_of is None or actual_day > as_of:
-        return missing("basic_price_trade_date_unproven")
-    actual_close = number(latest.get("close"))
-    if actual_close is None or abs(actual_close - native_price) > 1e-9:
-        return missing("basic_native_price_not_backed_by_raw_bar")
-    query = dict(basic.get("query_manifest") or {})
-    provider = str(query.get("provider") or "")
-    refs = [
-        row
-        for row in basic.get("source_refs") or []
-        if row.get("provider") == provider
-        and row.get("id")
-        and digest(row.get("content_hash"))
-    ]
-    if not provider or not refs or query.get("pit_safe") is not True:
-        return missing("basic_price_provider_or_pit_proof_missing")
-    market = str(bundle.get("market") or item.get("market") or "").upper()
-    currency = str(raw.get("currency") or normalized.get("currency") or "").upper()
-    if market != "CN_EQUITY" or currency != "CNY":
-        return missing("basic_price_currency_or_share_unit_unproven")
-    proof.update(
-        status="verified",
-        trade_date=actual_day.isoformat(),
-        as_of_date=as_of.isoformat(),
-        provider=provider,
-        basis="raw_unadjusted",
-        currency=currency,
-        price_unit="per_share",
-        currency_basis="source_declared"
-        if raw.get("currency")
-        else "CN_EQUITY_instrument_contract",
-        price_unit_basis="CN_EQUITY.market_hist.close",
-        source_evidence=[
-            {"evidence_id": row["id"], "content_hash": row["content_hash"]}
-            for row in refs
-        ],
-    )
-    proof.pop("suggested_collection", None)
-    return proof
 
 
 class ReportOrchestrationService:
