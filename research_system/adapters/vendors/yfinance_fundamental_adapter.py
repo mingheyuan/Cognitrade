@@ -1,12 +1,16 @@
 from __future__ import annotations
 
-from importlib import import_module
+import logging
 from datetime import UTC, date, datetime
+from importlib import import_module
 from typing import Any
 
 from research_system.adapters.vendors.akshare_utils import normalize_value
-
+from research_system.adapters.vendors.provider_execution import query_provider
 from research_system.common.numbers import parse_finite_float_with_flags
+from research_system.contracts.providers import ProviderError
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class YFinanceFundamentalAdapter:
@@ -87,11 +91,19 @@ class YFinanceFundamentalAdapter:
         return result
 
     @staticmethod
-    def _safe_info(ticker) -> dict[str, Any]:
+    def _safe_info(ticker: Any) -> dict[str, Any]:
+        def read_info() -> dict[str, object]:
+            info = ticker.info
+            if not info:
+                return {}
+            return {str(key): normalize_value(value) for key, value in dict(info).items()}
+
         try:
-            return {str(key): normalize_value(value) for key, value in dict(ticker.info or {}).items()}
-        except Exception:
+            profile = query_provider("yahoo.ticker", read_info)
+        except ProviderError as exc:
+            _LOGGER.warning("yahoo.ticker unavailable reason=%s", exc.reason_code)
             return {}
+        return profile
 
     @staticmethod
     def _filter_frame_as_of(frame, as_of_date: date | None):

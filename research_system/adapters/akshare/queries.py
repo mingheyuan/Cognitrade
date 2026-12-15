@@ -8,11 +8,7 @@ from time import sleep
 from typing import TypeVar
 
 from research_system.adapters.akshare.client import run_attempts
-from research_system.adapters.vendors.provider_execution import (
-    SourceFailure,
-    classify_provider_exception,
-    safe_provider_error_type,
-)
+from research_system.adapters.vendors.provider_execution import SourceFailure
 from research_system.contracts.providers import ProviderError
 
 _LOGGER = logging.getLogger(__name__)
@@ -34,12 +30,7 @@ TABLE_ERRORS = (
 
 def table_failure(exc: Exception) -> ProviderError:
     if not isinstance(exc, ProviderError):
-        reason = classify_provider_exception(exc)
-        retryable = (
-            reason in {"provider_unavailable", "rate_limited"}
-            and safe_provider_error_type(exc) != "PermissionDenied"
-        )
-        exc = SourceFailure(reason, retryable, type(exc).__name__)
+        exc = SourceFailure.from_exception(exc, type(exc).__name__)
     return exc
 
 

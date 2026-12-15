@@ -9,21 +9,34 @@ only explicitly FX-normalized ``*_base`` fields.
 
 from __future__ import annotations
 
-from copy import deepcopy
-from datetime import datetime, time as day_time, timedelta, timezone
+import logging
 import math
 import os
 import re
 import statistics
-from threading import Lock
 import time
+from collections.abc import Mapping
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
+from datetime import time as day_time
+from threading import Lock
 from typing import Any
 
 import requests
 
 from research_system.adapters.vendors.market_router import MarketRouter
-
+from research_system.adapters.vendors.provider_execution import (
+    query_provider,
+    safe_provider_error_type,
+)
 from research_system.common.numbers import to_float
+from research_system.contracts.providers import ProviderError
+
+_LOGGER = logging.getLogger(__name__)
+# requests exceptions are OSErrors. Invalid time series can fail at the
+# object, field, timestamp or numeric conversion boundary.
+_SERIES_ERRORS = (OSError, RuntimeError, ValueError, TypeError, AttributeError, LookupError, OverflowError, ImportError)
+
 
 
 UZI_GLOBAL_PEER_SOURCE_COMMIT = "1306528f989987a79547d550f206ad93e48c5772"
@@ -250,9 +263,14 @@ class YahooGlobalPeerProvider:
         symbol = self.validate_symbol(symbol)
         if self.yf is None:
             return {"symbol": symbol}
+
+        def parse_profile() -> Mapping[str, Any]:
+            return self.yf.Ticker(symbol).info or {}
+
         try:
-            info = self.yf.Ticker(symbol).info or {}
-        except Exception:
+            info = query_provider("yahoo.profile", parse_profile)
+        except ProviderError as exc:
+            _LOGGER.warning("yahoo.profile unavailable reason=%s", exc.reason_code)
             return {"symbol": symbol}
         return {
             "symbol": symbol,
@@ -296,15 +314,22 @@ class YahooGlobalPeerProvider:
         industry = target.get("industry")
         if self.yf is None or not industry:
             return []
-        try:
+
+        def screen() -> Mapping[str, Any] | None:
             query = self.yf.EquityQuery("EQ", ["industry", industry])
-            result = self.yf.screen(
+            return self.yf.screen(
                 query,
                 size=max(20, min(100, limit * 5)),
                 sortField="intradaymarketcap",
                 sortAsc=False,
-            ) or {}
-        except Exception:
+            )
+
+        try:
+            result = query_provider("yahoo.screen", screen)
+        except ProviderError as exc:
+            _LOGGER.warning("yahoo.screen unavailable reason=%s", exc.reason_code)
+            return []
+        if not result:
             return []
         quotes = [row for row in result.get("quotes") or [] if isinstance(row, dict) and row.get("symbol")]
         quote_count = max(1, len(quotes))
@@ -319,7 +344,10 @@ class YahooGlobalPeerProvider:
 
     def financials(self, symbol: str, years: int = 6) -> dict[str, Any]:
         symbol = self.validate_symbol(symbol)
-        from .tushare_global_financials import collect_preferred_global_financials, merge_annual_facts
+        from .tushare_global_financials import (
+            collect_preferred_global_financials,
+            merge_annual_facts,
+        )
         preferred = collect_preferred_global_financials(symbol, years, settings=self.settings,
             as_of_date=self.as_of_date, trace=self.source_trace, deadline=self.deadline)
         if self.as_of_date is not None:
@@ -328,7 +356,8 @@ class YahooGlobalPeerProvider:
             return {**preferred, "source_trace": list(self.source_trace)}
         try:
             other = self._yahoo_financials(symbol, years)
-        except Exception as exc:
+        except _SERIES_ERRORS as exc:
+            _LOGGER.warning("yahoo.annual unavailable type=%s", safe_provider_error_type(exc))
             self.source_trace.append({"source_id": "yahoo", "symbol": symbol, "status": "provider_unavailable", "error_type": type(exc).__name__})
             if preferred.get("periods"):
                 return preferred
@@ -442,7 +471,12 @@ class YahooFxProvider:
         return FxRates(values, metadata=metadata)
 
     def rates(self, source_currency: str, base_currency: str = "USD", years: int = 6) -> dict[str, float]:
-        from .tushare_fx_adapter import FxRates, collect_preferred_fx_rates, currencies, fx_window
+        from .tushare_fx_adapter import (
+            FxRates,
+            collect_preferred_fx_rates,
+            currencies,
+            fx_window,
+        )
 
         source, base = currencies(source_currency, base_currency)
         start, end = fx_window(years, self.as_of_date)
@@ -456,7 +490,8 @@ class YahooFxProvider:
             symbol = f"{base}{source}=X" if inverse else f"{source}{base}=X"
             try:
                 observed = self._chart(symbol, years)
-            except Exception as exc:
+            except _SERIES_ERRORS as exc:
+                _LOGGER.warning("yahoo.chart unavailable type=%s", safe_provider_error_type(exc))
                 self.source_trace.append({"source_id": "yahoo", "source_interface": "yahoo_chart_fx",
                     "pair": symbol, "status": "provider_unavailable", "error_type": type(exc).__name__})
                 continue
@@ -559,7 +594,8 @@ def build_global_peer_comparison(
     failures: dict[str, str] = {}
     try:
         target_financials = provider.financials(target_symbol)
-    except Exception as exc:
+    except _SERIES_ERRORS as exc:
+        _LOGGER.warning("yahoo.target unavailable type=%s", safe_provider_error_type(exc))
         target_financials = {"symbol": target_symbol, "basis": "annual", "periods": {}}
         failures[target_symbol] = f"{type(exc).__name__}: {str(exc)[:160]}"
     peers = []
@@ -574,7 +610,8 @@ def build_global_peer_comparison(
             financials = provider.financials(symbol)
             if not financials.get("periods"):
                 raise ValueError("empty annual financial series")
-        except Exception as exc:
+        except _SERIES_ERRORS as exc:
+            _LOGGER.warning("yahoo.peer unavailable type=%s", safe_provider_error_type(exc))
             failures[symbol] = f"{type(exc).__name__}: {str(exc)[:160]}"
             continue
         peers.append({**candidate, "financials": financials})
@@ -607,7 +644,8 @@ def apply_comparison_fx(
         if currency not in rates_by_currency:
             try:
                 rates_by_currency[currency] = fx_provider.rates(currency, base_currency)
-            except Exception:
+            except _SERIES_ERRORS as exc:
+                _LOGGER.warning("yahoo.rates unavailable type=%s", safe_provider_error_type(exc))
                 rates_by_currency[currency] = {}
         rates = rates_by_currency[currency]
         return apply_yearly_fx(financials, rates, base_currency) if rates else financials
@@ -648,7 +686,9 @@ def fetch_global_peer_comparison(
     bounded_limit = max(3, min(int(limit), 12))
     # Existing cached Yahoo-only conversions must not bypass a newly enabled
     # preferred FX source. The policy fingerprint contains no credentials.
-    from domain_packs.finance_ashare.vendor.uzi_3_9_2.source_priority import source_policy_cache_key
+    from domain_packs.finance_ashare.vendor.uzi_3_9_2.source_priority import (
+        source_policy_cache_key,
+    )
     cache_key = (yahoo_symbol, bounded_limit, f"fx-priority-v1:{source_policy_cache_key() or 'yahoo'}")
     if provider is None and fx_provider is None and use_cache:
         with _CACHE_LOCK:

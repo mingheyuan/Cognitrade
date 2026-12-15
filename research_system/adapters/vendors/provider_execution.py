@@ -8,7 +8,7 @@ from collections.abc import Callable, Mapping, MutableMapping
 from contextvars import copy_context
 from dataclasses import dataclass, field
 from itertools import count
-from typing import Any, Literal, NotRequired, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict, TypeVar
 
 from research_system.adapters.vendors.provider_registry import ProviderSpec
 from research_system.contracts.providers import (
@@ -22,6 +22,7 @@ from research_system.contracts.providers import (
 
 _LOGGER = logging.getLogger(__name__)
 _FAILURES = count(1)
+T = TypeVar("T")
 
 
 class ProviderTrace(TypedDict):
@@ -42,6 +43,26 @@ class SourceFailure(ProviderError):
         super().__init__(reason_code, retryable)
         self.error_type = error_type
 
+    @classmethod
+    def from_exception(cls, exc: Exception, error_type: str) -> SourceFailure:
+        reason = classify_provider_exception(exc)
+        retryable = reason in {"rate_limited", "provider_unavailable"} and safe_provider_error_type(exc) != "PermissionDenied"
+        return cls(reason, retryable, error_type)
+
+
+def query_provider(operation: str, loader: Callable[[], T]) -> T:
+    """Isolate optional SDK errors without propagating credentials in their context."""
+    try:
+        result = loader()
+    except ProviderError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - third-party SDKs also raise plain Exception for permission errors
+        _LOGGER.error("provider.%s failed type=%s count=%d", operation, type(exc).__name__, next(_FAILURES))
+        failure = SourceFailure.from_exception(exc, safe_provider_error_type(exc))
+    else:
+        return result
+    raise failure
+
 
 @dataclass(frozen=True, slots=True)
 class RegisteredProvider:
@@ -52,21 +73,12 @@ class RegisteredProvider:
         loader = self.loaders.get(req.provider_id)
         if loader is None:
             raise SourceFailure("provider_unavailable", False, "adapter_not_installed")
-        try:
+
+        def load_facts() -> Mapping[str, Any]:
             raw = load_remaining_source(loader) if self.bounded else parse_provider_facts(loader())
-            facts = dict(raw)
-        except ProviderError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - third-party SDKs also raise plain Exception for permission errors
-            _LOGGER.error("provider.fetch failed type=%s count=%d", type(exc).__name__, next(_FAILURES))
-            reason = classify_provider_exception(exc)
-            category = safe_provider_error_type(exc)
-            retryable = reason in {"rate_limited", "provider_unavailable"} and category != "PermissionDenied"
-            failure = SourceFailure(reason, retryable, category)
-        else:
-            return ProviderResult(req, facts)
-        # Do not attach SDK exceptions with credentials to the public failure.
-        raise failure
+            return dict(raw)
+
+        return ProviderResult(req, query_provider("fetch", load_facts))
 
 
 @dataclass(frozen=True)

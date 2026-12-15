@@ -6,11 +6,7 @@ import logging
 from typing import Any, Protocol
 
 from research_system.adapters.tushare.client import TushareClientError
-from research_system.adapters.vendors.provider_execution import (
-    SourceFailure,
-    classify_provider_exception,
-    safe_provider_error_type,
-)
+from research_system.adapters.vendors.provider_execution import SourceFailure
 from research_system.contracts.providers import ProviderError
 
 _LOGGER = logging.getLogger(__name__)
@@ -39,25 +35,16 @@ def query_rows(source: RowSource, api: str, **params: Any) -> Rows:
     try:
         records = source.rows(api, **params)
     except _ROW_ERRORS as exc:
-        failure = _row_failure(exc)
+        failure = SourceFailure.from_exception(exc, type(exc).__name__)
     else:
         return records
     raise failure
 
 
-def _row_failure(exc: Exception) -> SourceFailure:
-    reason = classify_provider_exception(exc)
-    retryable = (
-        reason in {"provider_unavailable", "rate_limited"}
-        and safe_provider_error_type(exc) != "PermissionDenied"
-    )
-    return SourceFailure(reason, retryable, type(exc).__name__)
-
-
 def record_query_failure(error: Exception) -> None:
     # Project a failed optional query without replacing its caller's diagnostic type.
     if not isinstance(error, ProviderError):
-        error = _row_failure(error)
+        error = SourceFailure.from_exception(error, type(error).__name__)
     _LOGGER.warning(
         "tushare.query failed reason=%s retryable=%s",
         error.reason_code,
