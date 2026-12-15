@@ -55,7 +55,6 @@ packs research_system/runtime/diagnostics/status/uzi_provider_smoke.py -> domain
 packs research_system/strategies/contracts.py -> domain_packs.finance_ashare.vendor.uzi_3_9_2.runtime
 packs research_system/strategies/orchestration.py -> domain_packs.finance_ashare.holding_reports
 packs research_system/strategies/runtime_pins.py -> domain_packs.finance_ashare.prompt_contract
-api research_system.api.agent_os_admin_service -> research_system.adapters.storage.qdrant_adapter
 api research_system.api.agent_os_admin_service -> research_system.runtime.agent_os
 api research_system.api.agent_os_admin_service -> research_system.runtime.core.approvals
 api research_system.api.agent_os_admin_service -> research_system.runtime.core.artifact_board
@@ -79,7 +78,6 @@ api research_system.api.app -> research_system.runtime.agent_os
 api research_system.api.app -> research_system.runtime.core.id_utils
 api research_system.api.app -> research_system.runtime.event_store
 api research_system.api.app -> research_system.runtime.platform.settings
-api research_system.api.app -> research_system.services.memory.maintenance
 api research_system.api.app -> research_system.strategies.backtesting.market_data_gateway
 api research_system.api.app -> research_system.strategies.backtesting.service
 api research_system.api.app -> research_system.strategies.database

@@ -18,7 +18,6 @@ from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 
 from research_system.api.agent_os_run_service import AgentOSRunService
-from research_system.runtime.event_store import configure_telemetry, shutdown_telemetry
 from research_system.api.chat_service import ChatService
 from research_system.api.config import ApiConfig
 from research_system.api.dependencies import (
@@ -53,8 +52,9 @@ from research_system.market_data.report_inputs import (
 from research_system.market_data.service import MarketDataCenterService
 from research_system.runtime.agent_os import AgentOS
 from research_system.runtime.core.id_utils import generate_ulid
+from research_system.runtime.event_store import configure_telemetry, shutdown_telemetry
 from research_system.runtime.platform.settings import Settings, ensure_workspace_layout
-from research_system.services.memory.maintenance import MemoryExpirationScheduler
+from research_system.services import MemoryExpirationScheduler
 from research_system.strategies.backtesting.market_data_gateway import MarketDataGateway
 from research_system.strategies.backtesting.service import StrategyBacktestService
 from research_system.strategies.database import StrategyDatabase, resolve_database_url

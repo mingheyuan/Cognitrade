@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from research_system.adapters.storage.qdrant_adapter import (
+from research_system.adapters import (
     QdrantAdapter,
     QdrantUnavailableError,
 )

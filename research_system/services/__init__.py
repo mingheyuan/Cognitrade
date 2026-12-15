@@ -1,15 +1,28 @@
 from __future__ import annotations
 
 from importlib import import_module
+from types import ModuleType
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from . import memory
+    from .memory import MemoryExpirationScheduler
 
 __all__ = [
+    "MemoryExpirationScheduler",
     "memory",
 ]
 
-_EXPORTS = {name: f"research_system.services.{name}" for name in __all__}
+_EXPORTS = {
+    "memory": "research_system.services.memory",
+}
 
 
-def __getattr__(name: str):
+def __getattr__(name: str) -> ModuleType | type[MemoryExpirationScheduler]:
+    if name == "MemoryExpirationScheduler":
+        from .memory import MemoryExpirationScheduler
+
+        return MemoryExpirationScheduler
     try:
         module_name = _EXPORTS[name]
     except KeyError as exc:

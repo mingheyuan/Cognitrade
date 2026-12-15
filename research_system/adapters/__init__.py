@@ -1,16 +1,35 @@
 from __future__ import annotations
 
 from importlib import import_module
+from types import ModuleType
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from . import storage, vendors
+    from .storage import QdrantAdapter, QdrantUnavailableError
 
 __all__ = [
+    "QdrantAdapter",
+    "QdrantUnavailableError",
     "storage",
     "vendors",
 ]
 
-_EXPORTS = {name: f"research_system.adapters.{name}" for name in __all__}
+_EXPORTS = {
+    "storage": "research_system.adapters.storage",
+    "vendors": "research_system.adapters.vendors",
+}
 
 
-def __getattr__(name: str):
+def __getattr__(name: str) -> type[QdrantAdapter | QdrantUnavailableError] | ModuleType:
+    if name == "QdrantAdapter":
+        from .storage import QdrantAdapter
+
+        return QdrantAdapter
+    if name == "QdrantUnavailableError":
+        from .storage import QdrantUnavailableError
+
+        return QdrantUnavailableError
     try:
         module_name = _EXPORTS[name]
     except KeyError as exc:
