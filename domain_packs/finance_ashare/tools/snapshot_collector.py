@@ -398,7 +398,11 @@ def _parse_fixed_basic(
             raise ValueError("fixed_basic_dimresult_invalid")  # noqa: TRY004 - static dependency validation contract
         if as_of_date is not None:
             from research_system.market_data.fixed_pit_inputs import validate_pit_input
-            validate_pit_input(raw, symbol=symbol, dimension="0_basic", day=as_of_date, cutoff=cutoff_at)
+            # _parse_fixed_basic requires the historical day and cutoff as a pair.
+            validate_pit_input(
+                raw, symbol=symbol, dimension="0_basic", day=as_of_date,
+                cutoff=cast(datetime, cutoff_at),
+            )
         fixed[symbol] = deepcopy({**raw, "data": dict(raw["data"])})
     return fixed
 
@@ -467,7 +471,11 @@ def collect_snapshots(
     if fixed_materials is not None and as_of_date is not None:
         from research_system.market_data.fixed_pit_inputs import validate_pit_input
         for symbol, raw in fixed_materials.items():
-            validate_pit_input(raw, symbol=symbol, dimension="8_materials", day=as_of_date, cutoff=cutoff_at)
+            # _parse_fixed_basic requires the historical day and cutoff as a pair.
+            validate_pit_input(
+                raw, symbol=symbol, dimension="8_materials", day=as_of_date,
+                cutoff=cast(datetime, cutoff_at),
+            )
     scope = CollectionScope(
         query=query, symbols=resolved_symbols, snapshot_types=requested, sector=sector,
         cancellation=cancellation, cache_root=cache_root, research_profile=research_profile,
