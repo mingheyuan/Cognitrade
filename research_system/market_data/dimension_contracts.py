@@ -1,12 +1,31 @@
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from research_system.market_data.contracts import CONTRACT_VERSION, LEGACY_UZI_CONTRACT_VERSIONS
-from research_system.market_data.native_field_contracts import native_field_contracts
+from research_system.contracts import (
+    BasicSnapshot,
+    CapitalFlowSnapshot,
+    FinancialsSnapshot,
+    FuturesSnapshot,
+    KlineSnapshot,
+    Snapshot,
+    ValuationSnapshot,
+)
+from research_system.market_data.contracts import (
+    CONTRACT_VERSION,
+    LEGACY_UZI_CONTRACT_VERSIONS,
+    SnapshotIngestInput,
+    SnapshotStatus,
+)
+from research_system.market_data.native_field_contracts import (
+    native_contract_data,
+    native_field_contracts,
+    native_field_quality,
+)
 
 VerifiedEmptyPolicy = Literal[
     "never",
@@ -126,6 +145,29 @@ class CoverageValueRequirement(BaseModel):
     allowed_values: tuple[str, ...]
 
 
+AuditRequirement = Literal["provenance", "payload", "fund_holdings"]
+HardRequirement = Literal["native_required_fields", "nonempty_ohlcv"]
+
+
+@dataclass(frozen=True, slots=True)
+class SnapshotValidation:
+    item: SnapshotIngestInput
+    native_gate: bool
+    diagnostics: Mapping[AuditRequirement, list[str]]
+    audit_errors: list[str]
+
+
+_NATIVE_MODELS: dict[
+    str, type[BasicSnapshot | FinancialsSnapshot | FuturesSnapshot | ValuationSnapshot | CapitalFlowSnapshot]
+] = {
+    "0_basic": BasicSnapshot,
+    "1_financials": FinancialsSnapshot,
+    "9_futures": FuturesSnapshot,
+    "10_valuation": ValuationSnapshot,
+    "12_capital_flow": CapitalFlowSnapshot,
+}
+
+
 class DimensionContract(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -149,6 +191,47 @@ class DimensionContract(BaseModel):
     history_span_requirements: tuple[HistorySpanRequirement, ...] = ()
     coverage_value_requirements: tuple[CoverageValueRequirement, ...] = ()
     field_value_requirements: tuple[FieldValueRequirement, ...] = ()
+
+    # Admission rules are internal. Public contract manifests are immutable.
+    hard_requirements: tuple[HardRequirement, ...] = Field(default=(), exclude=True)
+    audit_requirements: tuple[AuditRequirement, ...] = Field(
+        default=("provenance", "payload", "fund_holdings"), exclude=True
+    )
+
+    def read(self, payload: Mapping[str, object]) -> Snapshot:
+        if self.dimension == "2_kline":
+            return KlineSnapshot.from_payload(payload)
+        model = _NATIVE_MODELS[self.dimension]
+        _, data = native_contract_data(payload)
+        return model.model_validate(data)
+
+    def validation_result(
+        self, item: SnapshotIngestInput, diagnostics: Mapping[AuditRequirement, list[str]]
+    ) -> SnapshotValidation:
+        native_gate = str(item.validation.get("adapter")).startswith("cognitrade_uzi_native_gate_")
+        errors = (
+            error for check in self.audit_requirements for error in diagnostics.get(check, ())
+        )
+        return SnapshotValidation(item, native_gate, diagnostics, list(dict.fromkeys(errors)))
+
+    def hard_errors(self, result: SnapshotValidation) -> list[str]:
+        # Only the native gate may treat ordinary acquisition diagnostics as audit-only.
+        if not result.native_gate and result.audit_errors:
+            return result.audit_errors
+        if result.item.status != SnapshotStatus.AVAILABLE:
+            return []
+        if "native_required_fields" in self.hard_requirements:
+            if self.field_contract_basis == "native_uzi":
+                return result.diagnostics["payload"]
+            # Legacy contracts validate normalized fields separately from the native identity.
+            missing = native_field_quality(self.dimension, result.item.payload)["missing_required"]
+            if missing:
+                return ["native required fields missing: " + ", ".join(missing)]
+        if "nonempty_ohlcv" in self.hard_requirements:
+            bars = KlineSnapshot.from_payload(result.item.payload)
+            if not bars.has_bars:
+                return ["2_kline ohlcv empty"]
+        return []
 
     @property
     def permits_verified_empty(self) -> bool:
@@ -226,6 +309,7 @@ def _contract(
     history_spans: tuple[HistorySpanRequirement, ...] = (),
     coverage_values: tuple[CoverageValueRequirement, ...] = (),
     field_values: tuple[FieldValueRequirement, ...] = (),
+    hard_requirements: tuple[HardRequirement, ...] = (),
 ) -> DimensionContract:
     return DimensionContract(
         dimension=dimension,
@@ -246,6 +330,7 @@ def _contract(
         history_span_requirements=history_spans,
         coverage_value_requirements=coverage_values,
         field_value_requirements=field_values,
+        hard_requirements=hard_requirements,
     )
 
 
@@ -292,6 +377,7 @@ LEGACY_DIMENSION_CONTRACTS: tuple[DimensionContract, ...] = (
         ),
         3600,
         "cutoff 处的最新可见观测",
+        hard_requirements=("native_required_fields",),
         field_values=(
             _value("symbol", "string"),
             _value("market", "string"),
@@ -349,6 +435,7 @@ LEGACY_DIMENSION_CONTRACTS: tuple[DimensionContract, ...] = (
         ("ohlcv", "corporate_actions", "adjustment_factors"),
         3600,
         "至少 260 个交易日",
+        hard_requirements=("nonempty_ohlcv",),
         item_counts=(ItemCountRequirement(path="ohlcv", minimum=260),),
         field_queries=(
             FieldQueryRequirement(path="corporate_actions", mode="always"),

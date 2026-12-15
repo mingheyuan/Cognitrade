@@ -20,8 +20,10 @@ from research_system.market_data.contracts import (
 )
 from research_system.market_data.dimension_contracts import (
     DEFAULT_DIMENSION_REGISTRY,
+    AuditRequirement,
     DimensionContract,
     DimensionRegistry,
+    SnapshotValidation,
 )
 from research_system.market_data.native_field_contracts import native_contract_data, native_field_quality
 from research_system.market_data.models import (
@@ -904,6 +906,78 @@ def validate_persisted_snapshot_contract(
     return list(dict.fromkeys(errors))
 
 
+def parse_collector_gaps(ingest: SnapshotIngestInput) -> list[str]:
+    # Scoped retries need to distinguish missing evidence from a provider outage.
+    errors = [
+        str(item).strip()
+        for item in list(ingest.validation.get("semantic_errors") or [])
+        if str(item).strip()
+    ]
+    native_quality = str(
+        ingest.query_manifest.get("native_quality_status") or ""
+    ).strip()
+    if native_quality:
+        errors.append(f"native quality status: {native_quality}")
+    errors.extend(
+        f"collector degradation: {str(item).strip()}"
+        for item in list(
+            ingest.query_manifest.get("degrade_reasons") or []
+        )
+        if str(item).strip()
+    )
+    missing_fields = [
+        str(item).strip()
+        for item in list(
+            ingest.query_manifest.get("missing_fields") or []
+        )
+        if str(item).strip()
+    ]
+    if missing_fields:
+        errors.append(
+            "collector missing fields: " + ", ".join(missing_fields)
+        )
+    return list(dict.fromkeys(errors)) or ["collector reported data_gap"]
+
+
+def _provenance_errors(ingest: SnapshotIngestInput, contract: DimensionContract) -> list[str]:
+    errors: list[str] = []
+    cutoff_at = ingest.cutoff_at
+    grade = _minimum_grade(ingest.evidence)
+    if ingest.published_at > cutoff_at:
+        errors.append("snapshot published_at is later than the requested cutoff")
+    if grade == EvidenceGrade.A and ingest.observed_at > cutoff_at:
+        errors.append("grade A snapshot was not observed by cutoff")
+    if len(ingest.evidence) < contract.min_evidence_count:
+        errors.append(
+            f"dimension requires at least {contract.min_evidence_count} evidence records"
+        )
+    for evidence in ingest.evidence:
+        if evidence.published_at > cutoff_at:
+            errors.append(
+                f"evidence from {evidence.provider} was published after cutoff"
+            )
+        if evidence.grade == EvidenceGrade.A and evidence.observed_at > cutoff_at:
+            errors.append(
+                f"grade A evidence from {evidence.provider} was not observed by cutoff"
+            )
+        if evidence.grade == EvidenceGrade.C:
+            errors.append(
+                f"grade C evidence from {evidence.provider} is not report eligible"
+            )
+    if grade == EvidenceGrade.C:
+        errors.append("snapshot has no A/B evidence")
+    for point in ingest.series_points:
+        if point.published_at > cutoff_at:
+            errors.append(
+                f"series point {point.series_key} was published after cutoff"
+            )
+        if point.observed_at > ingest.ingested_at:
+            errors.append(
+                f"series point {point.series_key} was observed after ingestion"
+            )
+    return errors
+
+
 class SnapshotIngestionService:
     def __init__(
         self,
@@ -934,27 +1008,8 @@ class SnapshotIngestionService:
             )
 
         validation_errors = self._validation_errors(ingest, contract)
-        native_uzi_gate = str(ingest.validation.get("adapter") or "").startswith(
-            "cognitrade_uzi_native_gate_"
-        )
-        # UZI snapshots are admitted according to their upstream native
-        # quality.  The richer PIT/evidence/shape checks remain visible for
-        # audit and backtest diagnostics, but are not report publication gates.
-        hard_validation_errors = [] if native_uzi_gate else validation_errors
-        if ingest.status == SnapshotStatus.AVAILABLE and not hard_validation_errors:
-            # BaoStock can return a price without a name. Neither that partial
-            # fallback nor a K-line snapshot without bars is available data.
-            if ingest.dimension == "0_basic":
-                missing = native_field_quality("0_basic", ingest.payload)["missing_required"]
-                if missing:
-                    hard_validation_errors = ["native required fields missing: " + ", ".join(missing)]
-            elif ingest.dimension == "2_kline":
-                bars = (
-                    ingest.payload.get("ohlcv"),
-                    (ingest.payload.get("raw") or {}).get("ohlcv"),
-                )
-                if not any(isinstance(rows, list) and rows for rows in bars):
-                    hard_validation_errors = ["2_kline ohlcv empty"]
+        hard_validation_errors = contract.hard_errors(validation_errors)
+        audit_errors = validation_errors.audit_errors
         final_status = (
             ingest.status if not hard_validation_errors else SnapshotStatus.DATA_GAP
         )
@@ -967,10 +1022,10 @@ class SnapshotIngestionService:
             "final_status": final_status.value,
             "passed": not hard_validation_errors,
             "errors": hard_validation_errors,
-            "audit_passed": not validation_errors,
-            "audit_errors": validation_errors,
+            "audit_passed": not audit_errors,
+            "audit_errors": audit_errors,
         }
-        if native_uzi_gate and hard_validation_errors:
+        if validation_errors.native_gate and hard_validation_errors:
             validation.update(native_available=False, native_gate_passed=False)
 
         series_hashes = [
@@ -1192,102 +1247,34 @@ class SnapshotIngestionService:
 
     def _validation_errors(
         self, ingest: SnapshotIngestInput, contract: DimensionContract
-    ) -> list[str]:
+    ) -> SnapshotValidation:
         if ingest.status == SnapshotStatus.DATA_GAP:
-            # Keep the adapter's concrete diagnosis.  The old implementation
-            # replaced every source/normalization/evidence failure with the
-            # same generic sentence, which made a non-empty upstream payload
-            # indistinguishable from a real provider outage in the data
-            # centre and made scoped retries impossible to reason about.
-            errors = [
-                str(item).strip()
-                for item in list(ingest.validation.get("semantic_errors") or [])
-                if str(item).strip()
-            ]
-            native_quality = str(
-                ingest.query_manifest.get("native_quality_status") or ""
-            ).strip()
-            if native_quality:
-                errors.append(f"native quality status: {native_quality}")
-            errors.extend(
-                f"collector degradation: {str(item).strip()}"
-                for item in list(
-                    ingest.query_manifest.get("degrade_reasons") or []
-                )
-                if str(item).strip()
-            )
-            missing_fields = [
-                str(item).strip()
-                for item in list(
-                    ingest.query_manifest.get("missing_fields") or []
-                )
-                if str(item).strip()
-            ]
-            if missing_fields:
-                errors.append(
-                    "collector missing fields: " + ", ".join(missing_fields)
-                )
-            return list(dict.fromkeys(errors)) or ["collector reported data_gap"]
-        errors: list[str] = []
-        cutoff_at = ingest.cutoff_at
-        if ingest.published_at > cutoff_at:
-            errors.append("snapshot published_at is later than the requested cutoff")
-        if (
-            _minimum_grade(ingest.evidence) == EvidenceGrade.A
-            and ingest.observed_at > cutoff_at
-        ):
-            errors.append("grade A snapshot was not observed by cutoff")
-        if len(ingest.evidence) < contract.min_evidence_count:
-            errors.append(
-                f"dimension requires at least {contract.min_evidence_count} evidence records"
-            )
-        for evidence in ingest.evidence:
-            if evidence.published_at > cutoff_at:
-                errors.append(
-                    f"evidence from {evidence.provider} was published after cutoff"
-                )
-            if evidence.grade == EvidenceGrade.A and evidence.observed_at > cutoff_at:
-                errors.append(
-                    f"grade A evidence from {evidence.provider} was not observed by cutoff"
-                )
-            if evidence.grade == EvidenceGrade.C:
-                errors.append(
-                    f"grade C evidence from {evidence.provider} is not report eligible"
-                )
-        if _minimum_grade(ingest.evidence) == EvidenceGrade.C:
-            errors.append("snapshot has no A/B evidence")
-        for point in ingest.series_points:
-            if point.published_at > cutoff_at:
-                errors.append(
-                    f"series point {point.series_key} was published after cutoff"
-                )
-            if point.observed_at > ingest.ingested_at:
-                errors.append(
-                    f"series point {point.series_key} was observed after ingestion"
-                )
-        if ingest.status in {SnapshotStatus.AVAILABLE, SnapshotStatus.VERIFIED_EMPTY}:
-            errors.extend(
-                validate_snapshot_contract_payload(
-                    status=ingest.status,
-                    payload=ingest.payload,
-                    query_manifest=ingest.query_manifest,
-                    field_sources=ingest.field_sources,
-                    contract=contract,
-                )
-            )
+            return contract.validation_result(ingest, {"provenance": parse_collector_gaps(ingest)})
+        diagnostics: dict[AuditRequirement, list[str]] = {
+            "provenance": _provenance_errors(ingest, contract),
+        }
+        diagnostics["payload"] = validate_snapshot_contract_payload(
+            status=ingest.status,
+            payload=ingest.payload,
+            query_manifest=ingest.query_manifest,
+            field_sources=ingest.field_sources,
+            contract=contract,
+        )
         if ingest.status == SnapshotStatus.AVAILABLE:
-            try:
-                from research_system.market_data.fund_holdings_contracts import (
-                    FUND_HOLDINGS_CONTRACT_VERSION,
-                    FundHoldingsSemanticError,
-                    validate_fund_top_holdings_ingest,
-                )
+            from research_system.market_data.fund_holdings_contracts import (
+                FUND_HOLDINGS_CONTRACT_VERSION,
+                FundHoldingsSemanticError,
+                validate_fund_top_holdings_ingest,
+            )
 
-                if self.registry.contract_version == FUND_HOLDINGS_CONTRACT_VERSION:
+            if self.registry.contract_version == FUND_HOLDINGS_CONTRACT_VERSION:
+                try:
                     validate_fund_top_holdings_ingest(ingest)
-            except FundHoldingsSemanticError as exc:
-                errors.extend(f"fund holdings semantics: {item}" for item in exc.errors)
-        return list(dict.fromkeys(errors))
+                except FundHoldingsSemanticError as exc:
+                    diagnostics["fund_holdings"] = [
+                        f"fund holdings semantics: {item}" for item in exc.errors
+                    ]
+        return contract.validation_result(ingest, diagnostics)
 
     def _get_or_create_evidence(self, evidence: EvidenceInput) -> MarketDataEvidence:
         evidence_key = evidence.evidence_key()
