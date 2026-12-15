@@ -834,6 +834,7 @@ __all__ = [
     "UziRequestDeadline",
     "check_uzi_request_control",
     "collect_exception_chain",
+    "model_failure_record",
     "parse_uzi_structured",
     "resolve_uzi_llm_request_timeout",
     "resolve_uzi_llm_worker_count",

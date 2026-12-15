@@ -1,6 +1,9 @@
 """Bind the A-share implementation to the runtime's finance interfaces."""
 
+from __future__ import annotations
+
 from collections.abc import Callable, Mapping
+from typing import TYPE_CHECKING
 
 from research_system.runtime.domain_packs.providers import (
     BonusInputs,
@@ -13,6 +16,7 @@ from research_system.runtime.domain_packs.providers import (
     HistoricalMaterialCheck,
     HistoricalProjection,
     HoldingReports,
+    InputViews,
     LhbFactory,
     MaterialContracts,
     NativeMethods,
@@ -21,6 +25,7 @@ from research_system.runtime.domain_packs.providers import (
     NativeSynthesis,
     Postfetch,
     PublicationProvider,
+    QualitativeResearch,
     ReportRecovery,
     ReportRenderer,
     SearchBudget,
@@ -28,8 +33,12 @@ from research_system.runtime.domain_packs.providers import (
     SecurityMaster,
     SnapshotCollector,
     SourcePolicy,
+    StructuredOutput,
     UziAnalysisProvider,
 )
+
+if TYPE_CHECKING:
+    from .subagents.uzi_qualitative_deep_dive import QualitativeGroupResult
 
 
 class AShareDimensions(DimensionSkills):
@@ -78,6 +87,18 @@ class AShareDimensions(DimensionSkills):
 
 class AShareServices(FinanceProvider):
     @property
+    def input_views(self) -> InputViews:
+        from .subagents import uzi_input_views
+
+        return uzi_input_views
+
+    @property
+    def model_output(self) -> StructuredOutput:
+        from .subagents import uzi_llm_support
+
+        return uzi_llm_support
+
+    @property
     def analysis(self) -> UziAnalysisProvider:
         from .subagents import uzi_392_analysis
 
@@ -96,6 +117,12 @@ class AShareServices(FinanceProvider):
         return uzi_bonus_inputs
 
     dimensions: DimensionSkills = AShareDimensions()
+
+    @property
+    def qualitative(self) -> QualitativeResearch[QualitativeGroupResult]:
+        from .subagents import uzi_qualitative_deep_dive
+
+        return uzi_qualitative_deep_dive
 
     @property
     def synthesize_native(self) -> NativeSynthesis:

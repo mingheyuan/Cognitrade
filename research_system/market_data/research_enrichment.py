@@ -18,7 +18,7 @@ from hashlib import sha256
 from pathlib import Path
 from threading import Event
 from time import monotonic
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import (
     BaseModel,
@@ -32,21 +32,6 @@ from pydantic import (
 )
 from sqlalchemy import select
 
-from domain_packs.finance_ashare.subagents.uzi_input_views import UziInputBudgetExceeded
-from domain_packs.finance_ashare.subagents.uzi_llm_support import (
-    UziQualitativeValidationError,
-    model_failure_record,
-    parse_uzi_structured,
-)
-from domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive import (
-    DEFAULT_PROMPT_VIEW_MAX_CHARACTERS,
-    QUALITATIVE_GROUPS,
-    QUALITATIVE_SOURCE_ATTRIBUTION_RULES,
-    QualitativeGroupResult,
-    build_group_user_prompt,
-    check_qualitative_prompt_budget,
-    validate_group,
-)
 from research_system.common.timeutil import as_aware_utc
 from research_system.contracts.collection_jobs import CollectionJobProgress
 from research_system.market_data.bundles import native_transport_facts
@@ -107,6 +92,26 @@ from research_system.market_data.resolver import (
 )
 from research_system.runtime.domain_packs.finance import finance
 from research_system.runtime.event_store import record_runtime_failure
+
+UziInputBudgetExceeded = finance.input_views.UziInputBudgetExceeded
+_model_output = finance.model_output
+UziQualitativeValidationError = _model_output.UziQualitativeValidationError
+model_failure_record = _model_output.model_failure_record
+parse_uzi_structured = _model_output.parse_uzi_structured
+_qualitative = finance.qualitative
+DEFAULT_PROMPT_VIEW_MAX_CHARACTERS = _qualitative.DEFAULT_PROMPT_VIEW_MAX_CHARACTERS
+QUALITATIVE_GROUPS = _qualitative.QUALITATIVE_GROUPS
+QUALITATIVE_SOURCE_ATTRIBUTION_RULES = _qualitative.QUALITATIVE_SOURCE_ATTRIBUTION_RULES
+build_group_user_prompt = _qualitative.build_group_user_prompt
+check_qualitative_prompt_budget = _qualitative.check_qualitative_prompt_budget
+validate_group = _qualitative.validate_group
+
+if TYPE_CHECKING:
+    from research_system.runtime.domain_packs.providers import (
+        ResearchGroup as QualitativeGroupResult,
+    )
+else:
+    QualitativeGroupResult = _qualitative.QualitativeGroupResult
 
 ENRICHMENT_VERSION = "uzi-research-facts-v2"
 DOCUMENT_VIEW_VERSION = "uzi-research-document-view-v1"

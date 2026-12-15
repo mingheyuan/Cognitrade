@@ -3,12 +3,12 @@
 from copy import deepcopy
 from hashlib import sha256
 
-from domain_packs.finance_ashare.subagents.uzi_input_views import compact_evidence_view
-from domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive import (
-    COMPANY_CONTEXT_TYPES,
-)
 from research_system.market_data.contracts import canonical_hash, canonical_json
 from research_system.market_data.historical import capability_for_dimension
+from research_system.runtime.domain_packs.finance import finance
+
+compact_evidence_view = finance.input_views.compact_evidence_view
+COMPANY_CONTEXT_TYPES = finance.qualitative.COMPANY_CONTEXT_TYPES
 
 RESEARCH_PROMPT_TRANSPORT_VERSION = "uzi-dc-research-transport-v1"
 

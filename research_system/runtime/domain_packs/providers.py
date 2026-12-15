@@ -2,14 +2,24 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from contextvars import ContextVar
 from datetime import date, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, NotRequired, Protocol, TypedDict
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Literal,
+    NotRequired,
+    Protocol,
+    TypedDict,
+    TypeVar,
+)
 
 if TYPE_CHECKING:
+    from threading import Event
+
     from research_system.adapters.vendors.provider_registry import (
         VendorProviderRegistry,
     )
@@ -368,7 +378,88 @@ class NativeSynthesis(Protocol):
     ) -> tuple[dict[str, object], dict[str, object]]: ...
 
 
+class DiagnosticFailure(Protocol):
+    @property
+    def code(self) -> str: ...
+
+
+class InputViews(Protocol):
+    @property
+    def UziInputBudgetExceeded(self) -> type[DiagnosticFailure]: ...
+
+    def compact_evidence_view(
+        self, value: object, *, max_sequence_items: int | None = ...,
+        max_text_chars: int = ..., path: str = ...,
+        truncations: list[dict[str, object]] | None = ...,
+        preserve_sequences_at: frozenset[str] = ..., excluded_keys: frozenset[str] = ...,
+        indexed_sequences: bool = ..., max_characters: int = ...,
+    ) -> object: ...
+
+
+class StructuredOutput(Protocol):
+    @property
+    def UziQualitativeValidationError(self) -> type[DiagnosticFailure]: ...
+
+    def model_failure_record(self, exc: Exception, *, stage: str) -> dict[str, object]: ...
+
+    def parse_uzi_structured(
+        self, provider: object, *, research_profile: str | None = ..., uzi_stage: str | None = ...,
+        cancellation: Event | None = ..., deadline_at: float | None = ...,
+        progress_callback: object = ..., **kwargs: object,
+    ) -> object: ...
+
+
+class ResearchEvidence(Protocol):
+    @property
+    def url(self) -> str | None: ...
+
+
+class ResearchDimension(Protocol):
+    @property
+    def dimension_id(self) -> str: ...
+
+    @property
+    def evidence(self) -> Sequence[ResearchEvidence]: ...
+
+
+class ResearchGroup(Protocol):
+    @property
+    def dimensions(self) -> Sequence[ResearchDimension]: ...
+
+
+GroupModel = TypeVar("GroupModel", bound=ResearchGroup)
+
+
+class QualitativeResearch(Protocol[GroupModel]):
+    DEFAULT_PROMPT_VIEW_MAX_CHARACTERS: int
+    QUALITATIVE_GROUPS: tuple[tuple[str, tuple[str, str]], ...]
+    QUALITATIVE_SOURCE_ATTRIBUTION_RULES: str
+    COMPANY_CONTEXT_TYPES: set[str]
+
+    @property
+    def QualitativeGroupResult(self) -> type[GroupModel]: ...
+
+    def build_group_user_prompt(
+        self, *, group_label: str, dimensions: tuple[str, str],
+        evidence_bundle: dict[str, dict[str, object]], repair_feedback: list[str] | None = ...,
+        workflow: Literal["report", "data_center"] = ..., shared_evidence: bool = ...,
+    ) -> str: ...
+
+    def check_qualitative_prompt_budget(self, system_prompt: str, user_prompt: str) -> None: ...
+
+    def validate_group(
+        self, group: GroupModel, expected_dimensions: tuple[str, str],
+        evidence_bundle: dict[str, dict[str, object]],
+    ) -> None: ...
+
+
 class FinanceProvider(Protocol):
+    @property
+    def input_views(self) -> InputViews: ...
+
+    @property
+    def model_output(self) -> StructuredOutput: ...
+
     @property
     def analysis(self) -> UziAnalysisProvider: ...
 
@@ -379,6 +470,9 @@ class FinanceProvider(Protocol):
     def bonus_inputs(self) -> BonusInputs: ...
 
     dimensions: DimensionSkills
+
+    @property
+    def qualitative(self) -> QualitativeResearch[Any]: ...
 
     @property
     def synthesize_native(self) -> NativeSynthesis: ...
