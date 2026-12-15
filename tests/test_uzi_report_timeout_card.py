@@ -5,8 +5,8 @@ from copy import deepcopy
 import pytest
 
 from domain_packs.finance_ashare.reporting.uzi_392_exact_report import (
-    _escape_payload,
-    _renderer_module,
+    escape_payload,
+    load_renderer_module,
     render_exact_uzi_392_report,
 )
 from tests.test_uzi_native_report import sample_uzi_artifacts
@@ -38,7 +38,7 @@ def test_timeout_card_discloses_failure_without_mutating_authoritative_results()
     before = deepcopy(analysis)
     # Keep the unmodified upstream failure as the causal baseline.
     with pytest.raises(TypeError, match="slice"):
-        _renderer_module().render_friendly_layer(row["synthesis"], row["raw"])
+        load_renderer_module().render_friendly_layer(row["synthesis"], row["raw"])
     html, _ = render_exact_uzi_392_report(analysis)
     assert 'data-render-diagnostic="native_similar_stocks_timeout"' in html
     assert "可比股数据采集超时，未取得结果；不代表不存在可比股" in html
@@ -46,7 +46,7 @@ def test_timeout_card_discloses_failure_without_mutating_authoritative_results()
     assert analysis == before
     # The native renderer is not monkey-patched by the host compatibility view.
     with pytest.raises(TypeError, match="slice"):
-        _renderer_module().render_friendly_layer(row["synthesis"], row["raw"])
+        load_renderer_module().render_friendly_layer(row["synthesis"], row["raw"])
 
 
 @pytest.mark.parametrize("value", [None, [], [{"name": "<fixture>", "code": "TEST"}]])
@@ -54,8 +54,8 @@ def test_valid_list_and_native_missing_state_keep_exact_upstream_markup(value):
     analysis = native_analysis()
     row = analysis["results"][0]
     row["synthesis"].setdefault("friendly", {})["similar_stocks"] = value
-    expected = _renderer_module().render_friendly_layer(
-        _escape_payload(row["synthesis"]), _escape_payload(row["raw"]),
+    expected = load_renderer_module().render_friendly_layer(
+        escape_payload(row["synthesis"]), escape_payload(row["raw"]),
     )
     before = deepcopy(analysis)
     html, _ = render_exact_uzi_392_report(analysis)

@@ -267,7 +267,7 @@ def apply_deep_agent_roleplay(
             group_count=len(_nonempty_batches(votes)),
         )
 
-    snapshot_json = json.dumps(_prompt_features(features), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    snapshot_json = json.dumps(build_prompt_features(features), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     system_prompt = _system_prompt(snapshot_json, research_context=research_context, raw=raw)
     batches = _nonempty_batches(votes)
     completed: list[AgentRoleplayBatch] = []
@@ -321,7 +321,7 @@ def apply_deep_agent_roleplay(
                 cache_reason = "legacy_assignment_membership_validated"
         if cached is not None:
             try:
-                _validate_batch_members(
+                validate_batch_members(
                     cached,
                     [str(row.get("investor_id") or "") for row in group_votes],
                     expected_group_label=label,
@@ -380,7 +380,7 @@ def apply_deep_agent_roleplay(
             label, group_votes, cache_path = futures[future]
             try:
                 batch = future.result()
-                _validate_batch_members(
+                validate_batch_members(
                     batch,
                     [str(row.get("investor_id") or "") for row in group_votes],
                     expected_group_label=label,
@@ -649,7 +649,7 @@ def _load_legacy_assignment_cache(
         if envelope.get("schema_version") != _ROLEPLAY_STAGE_CACHE_SCHEMA_VERSION:
             return None
         batch = AgentRoleplayBatch.model_validate(envelope.get("payload"))
-        _validate_batch_members(
+        validate_batch_members(
             batch, [str(vote["investor_id"]) for vote in votes], expected_group_label=label,
         )
         return batch
@@ -699,7 +699,7 @@ def _write_roleplay_stage_cache(
         )
 
 
-def _prompt_features(features: dict[str, Any]) -> dict[str, Any]:
+def build_prompt_features(features: dict[str, Any]) -> dict[str, Any]:
     """Keep every normalized scalar plus compact evidence context."""
 
     from domain_packs.finance_ashare.subagents.uzi_input_views import (
@@ -719,7 +719,7 @@ def _prompt_features(features: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def _compact_mapping(value: dict[str, Any], *, depth: int = 0) -> dict[str, Any]:
+def compact_mapping(value: dict[str, Any], *, depth: int = 0) -> dict[str, Any]:
     from domain_packs.finance_ashare.subagents.uzi_input_views import (
         compact_evidence_view,
     )
@@ -740,7 +740,7 @@ def _nonempty_batches(votes: list[dict[str, Any]]) -> list[tuple[str, list[dict[
     return result
 
 
-def _validate_batch_members(
+def validate_batch_members(
     batch: AgentRoleplayBatch,
     expected_ids: list[str],
     *,
@@ -886,10 +886,13 @@ def build_native_panel_overrides(
 
 
 __all__ = [
+    "LATEST_UZI_SOURCE_COMMIT",
     "AgentRoleplayBatch",
     "AgentRoleplayVote",
-    "LATEST_UZI_SOURCE_COMMIT",
     "apply_deep_agent_roleplay",
     "build_native_panel_overrides",
+    "build_prompt_features",
+    "compact_mapping",
     "load_persona",
+    "validate_batch_members",
 ]

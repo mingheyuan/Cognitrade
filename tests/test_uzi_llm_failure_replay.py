@@ -183,7 +183,7 @@ def test_virtual_clock_replays_recorded_medium_queue_600_seconds_without_http():
         now[0] += timeout
 
     with patch.object(support, "monotonic", side_effect=lambda: now[0]), \
-            patch.object(support, "_uzi_semaphore", return_value=limiter), \
+            patch.object(support, "uzi_request_semaphore", return_value=limiter), \
             patch.object(limiter.condition, "wait", side_effect=advance):
         for _ in range(4):
             limiter.acquire(None, 1300)
@@ -207,7 +207,7 @@ def test_parse_uses_one_owner_for_nested_stages_and_legacy_keeps_none():
     base = RecordedGatewayProvider(failures=0)
     wrapped = support.with_uzi_request_control(base)
     nested = support.with_uzi_request_control(wrapped)
-    with patch.object(support, "_uzi_semaphore", return_value=limiter), \
+    with patch.object(support, "uzi_request_semaphore", return_value=limiter), \
             patch.object(limiter, "acquire", wraps=limiter.acquire) as acquire:
         for provider in (wrapped, nested, base):
             support.parse_uzi_structured(provider, schema=dict)
@@ -295,7 +295,7 @@ def test_queued_cancel_reports_zero_http_and_does_not_leak_slot():
             cancellation.set()
 
     try:
-        with patch.object(support, "_uzi_semaphore", return_value=limiter), pytest.raises(support.UziRequestCancelled):
+        with patch.object(support, "uzi_request_semaphore", return_value=limiter), pytest.raises(support.UziRequestCancelled):
             support.parse_uzi_structured(provider, schema=dict, cancellation=cancellation, progress_callback=callback)
         assert not provider.calls
         assert progress[-1]["request_phase"] == "cancelled"
@@ -318,7 +318,7 @@ def test_cancelling_active_transport_does_not_release_before_cleanup_finishes():
             raise support.UziRequestCancelled("transport stopped")
 
     next_provider = RecordedGatewayProvider(failures=0)
-    with patch.object(support, "_uzi_semaphore", return_value=limiter), ThreadPoolExecutor(max_workers=2) as executor:
+    with patch.object(support, "uzi_request_semaphore", return_value=limiter), ThreadPoolExecutor(max_workers=2) as executor:
         running = executor.submit(support.parse_uzi_structured, SlowCleanupProvider(), cancellation=cancellation, schema=dict)
         assert started.wait(3)
         cancellation.set()

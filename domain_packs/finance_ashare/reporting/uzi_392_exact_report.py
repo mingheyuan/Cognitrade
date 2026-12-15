@@ -125,16 +125,16 @@ def render_exact_uzi_392_report(
     review = result.get("self_review") if isinstance(result.get("self_review"), dict) else {}
     if int(review.get("critical_count") or 0) != 0 or result.get("report_allowed") is not True:
         raise UziNativeQualityGateError("UZI 关键质量门禁尚未通过")
-    raw = _escape_payload(without_native_demo_holdings(
+    raw = escape_payload(without_native_demo_holdings(
         result.get("raw") if isinstance(result.get("raw"), dict) else {}
     ))
-    dimensions = _escape_payload(result.get("dimensions") if isinstance(result.get("dimensions"), dict) else {})
-    panel = _escape_payload(result.get("panel") if isinstance(result.get("panel"), dict) else {})
-    synthesis = _escape_payload(result.get("synthesis") if isinstance(result.get("synthesis"), dict) else {})
+    dimensions = escape_payload(result.get("dimensions") if isinstance(result.get("dimensions"), dict) else {})
+    panel = escape_payload(result.get("panel") if isinstance(result.get("panel"), dict) else {})
+    synthesis = escape_payload(result.get("synthesis") if isinstance(result.get("synthesis"), dict) else {})
     if not (raw and dimensions and panel and synthesis):
         raise UziNativeQualityGateError("UZI native 报告所需数据不完整")
 
-    renderer = _renderer_module()
+    renderer = load_renderer_module()
     basic = ((raw.get("dimensions") or {}).get("0_basic") or {}).get("data") or {}
     market = raw.get("market") or basic.get("market") or "A"
     currency_symbol = {"H": "HK$", "U": "$"}.get(market, "¥")
@@ -252,13 +252,13 @@ def render_exact_uzi_392_report(
         "<!-- INJECT_INSTITUTIONAL_MODELING -->": renderer._render_institutional_section(raw),
         "<!-- INJECT_SEGMENTAL -->": _render_segmental_in_memory(
             ticker=str(raw.get("ticker") or result.get("symbol") or "unknown"),
-            model=_escape_payload(segmental_model or {}),
-            validation=_escape_payload(segmental_validation or {}),
+            model=escape_payload(segmental_model or {}),
+            validation=escape_payload(segmental_validation or {}),
             synthesis=synthesis,
         ),
         "<!-- INJECT_DATA_GAP_BANNER -->": (
             renderer._render_school_lock_banner(synthesis)
-            + _render_data_gap_banner(renderer, synthesis.get("data_gaps"), raw=raw, synthesis=synthesis)
+            + render_data_gap_banner(renderer, synthesis.get("data_gaps"), raw=raw, synthesis=synthesis)
         ),
         "<!-- INJECT_STYLE_CHIP -->": renderer._render_style_chip(synthesis),
     }
@@ -266,7 +266,7 @@ def render_exact_uzi_392_report(
         template = template.replace(marker, value)
     if currency_symbol != "¥":
         template = template.replace("¥", currency_symbol)
-    template = _apply_render_compatibility(
+    template = apply_render_compatibility(
         template,
         overall_score=int(synthesis.get("overall_score", 0)),
     )
@@ -276,7 +276,7 @@ def render_exact_uzi_392_report(
     return _inline_avatars(template), str(raw.get("ticker") or result.get("symbol") or "unknown")
 
 
-def _render_data_gap_banner(renderer: Any, data_gaps: Any, *, raw: dict, synthesis: dict) -> str:
+def render_data_gap_banner(renderer: Any, data_gaps: Any, *, raw: dict, synthesis: dict) -> str:
     """An Agent acknowledgement is not a log of exhausted data acquisition.
 
     Keep the native gap counts/chips and original analysis unchanged. Only
@@ -343,7 +343,7 @@ def _render_friendly_layer(
     return rendered.replace(empty_state, disclosure, 1)
 
 
-def _apply_render_compatibility(html: str, *, overall_score: int) -> str:
+def apply_render_compatibility(html: str, *, overall_score: int) -> str:
     """Fix browser inheritance defects without modifying the pinned template."""
 
     score_markup = f'<div class="score-giant">{overall_score}</div>'
@@ -372,7 +372,7 @@ def _render_segmental_in_memory(
 
     if not model.get("segments"):
         return ""
-    _renderer_module()
+    load_renderer_module()
     cache_module = importlib.import_module("lib.cache")
     segmental = importlib.import_module("lib.report.segmental")
     svg_primitives = importlib.import_module("lib.report.svg_primitives")
@@ -405,7 +405,7 @@ def _render_segmental_in_memory(
                 segmental.svg_sparkline = original_sparkline
 
 
-def _renderer_module() -> Any:
+def load_renderer_module() -> Any:
     Uzi392FetcherRuntime(workspace_root=Path(__file__).resolve().parents[3] / "workspace")
     return importlib.import_module("assemble_report")
 
@@ -422,14 +422,21 @@ def _inline_avatars(html: str) -> str:
     return re.sub(r'src="(avatars/[^"]+)"', replace, html)
 
 
-def _escape_payload(value: Any) -> Any:
+def escape_payload(value: Any) -> Any:
     if isinstance(value, str):
         return escape(value, quote=True)
     if isinstance(value, dict):
-        return {key: _escape_payload(item) for key, item in value.items()}
+        return {key: escape_payload(item) for key, item in value.items()}
     if isinstance(value, list):
-        return [_escape_payload(item) for item in value]
+        return [escape_payload(item) for item in value]
     return value
 
 
-__all__ = ["UziNativeQualityGateError", "render_exact_uzi_392_report"]
+__all__ = [
+    "UziNativeQualityGateError",
+    "apply_render_compatibility",
+    "escape_payload",
+    "load_renderer_module",
+    "render_data_gap_banner",
+    "render_exact_uzi_392_report",
+]

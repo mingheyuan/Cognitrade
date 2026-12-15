@@ -1098,7 +1098,9 @@ def _failed_symbol_analysis(
 
     from pydantic import ValidationError
 
-    from domain_packs.finance_ashare.subagents.uzi_llm_support import _exception_chain
+    from domain_packs.finance_ashare.subagents.uzi_llm_support import (
+        collect_exception_chain,
+    )
     from research_system.runtime.providers.errors import StructuredOutputError
 
     error_type = str(failure_type or (exc.__class__.__name__ if exc else "AnalysisError"))
@@ -1108,7 +1110,7 @@ def _failed_symbol_analysis(
         failure = model_failure_record(exc, stage="native_pipeline")
         if failure["kind"] == "agent_content_invalid" and not any(
             isinstance(cause, (ValidationError, StructuredOutputError))
-            for cause in _exception_chain(exc)
+            for cause in collect_exception_chain(exc)
         ):
             # An outer calculation/programming exception is not evidence of
             # malformed model output. Inspect the pipeline instead of asking

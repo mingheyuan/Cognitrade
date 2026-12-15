@@ -52,7 +52,7 @@ def _decision(present, value=None, *, reason, rows):
             "reason": reason, "snapshot_ids": [row.get("snapshot_id") for row in rows]}
 
 
-def _owner_observation(row, key):
+def read_owner_observation(row, key):
     facts = row.get("facts") or {}
     if _blocked(facts):
         return _decision(False, reason="owner_not_point_in_time_available", rows=[row])
@@ -75,7 +75,7 @@ def select_bonus_inputs(rows):
     selected = {}
     for key, kind in BONUS_OWNERS.items():
         owners = [row for row in rows if row.get("snapshot_type") == kind]
-        observations = [value for row in owners if (value := _owner_observation(row, key)) is not None]
+        observations = [value for row in owners if (value := read_owner_observation(row, key)) is not None]
         if observations:
             first = observations[0]
             selected[key] = (first if all((value["present"], value.get("value")) == (first["present"], first.get("value")) for value in observations)

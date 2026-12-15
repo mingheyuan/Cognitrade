@@ -16,9 +16,9 @@ from domain_packs.finance_ashare.subagents.uzi_llm_support import (
     DEFAULT_UZI_LLM_TRANSIENT_RETRIES,
     UziRequestCancelled,
     UziRequestDeadline,
-    _uzi_semaphore,
     parse_uzi_structured,
     resolve_uzi_llm_request_timeout,
+    uzi_request_semaphore,
 )
 
 
@@ -170,7 +170,7 @@ class UziLlmSupportTests(unittest.TestCase):
     def test_queue_deadline_and_cancellation_never_enter_provider_or_leak_slot(self) -> None:
         provider = _TransientProvider(failures=0, message="unused")
         provider.settings.uzi_llm_max_concurrency = 1
-        limiter = _uzi_semaphore(1)
+        limiter = uzi_request_semaphore(1)
         limiter.acquire(None, monotonic() + 2)
         try:
             with self.assertRaisesRegex(UziRequestDeadline, "llm_queue_timeout"):

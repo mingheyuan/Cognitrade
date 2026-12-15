@@ -15,7 +15,7 @@ from domain_packs.finance_ashare.subagents.uzi_agent_roleplay import (
     AgentRoleplayBatch,
     AgentRoleplayVote,
     PERSONAS_DIR,
-    _validate_batch_members,
+    validate_batch_members,
     apply_deep_agent_roleplay,
     build_native_panel_overrides,
     load_persona,
@@ -303,13 +303,13 @@ class UziDeepRoleplayTests(unittest.TestCase):
             ],
         )
 
-        _validate_batch_members(
+        validate_batch_members(
             batch,
             ["shaw"],
             expected_group_label="G+H+I · 量化、科技领袖与AI瓶颈",
         )
         with self.assertRaises(ValueError):
-            _validate_batch_members(
+            validate_batch_members(
                 batch,
                 ["simons"],
                 expected_group_label="G+H+I · 量化、科技领袖与AI瓶颈",

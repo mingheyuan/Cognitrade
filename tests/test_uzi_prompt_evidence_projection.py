@@ -5,7 +5,10 @@ from copy import deepcopy
 import pytest
 
 from domain_packs.finance_ashare.subagents.uzi_392_analysis import _compact, _leaf_paths, _path_value
-from domain_packs.finance_ashare.subagents.uzi_agent_roleplay import _compact_mapping, _prompt_features
+from domain_packs.finance_ashare.subagents.uzi_agent_roleplay import (
+    build_prompt_features,
+    compact_mapping,
+)
 from domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive import _compact as qualitative_compact
 
 
@@ -59,9 +62,9 @@ def test_qualitative_view_preserves_nested_facts_without_false_none():
 
 def test_roleplay_nested_mapping_preserves_values_and_scalar_types():
     facts = {"history": [{"flows": {"values": [1.5, None, False], "date": "2026-09-02"}}]}
-    assert _compact_mapping(facts) == facts
+    assert compact_mapping(facts) == facts
     features = {"capital_flow": facts, "pe_ttm": 42.0}
-    assert _prompt_features(features)["capital_flow"] == facts
+    assert build_prompt_features(features)["capital_flow"] == facts
 
 
 def test_explicit_omission_metadata_is_not_a_citable_fact():

@@ -311,7 +311,7 @@ def recover_snapshot_postfetch(snapshots, *, symbols, profile, settings, cancell
                                deadline_at=None, qualitative=True, browser=True, sources=None,
                                force_browser=False, active_browser=False, collection_search_budgets=None):
     """Compatibility in-memory entry; DC appends changes under its write fence."""
-    from domain_packs.finance_ashare.tools.uzi_data_recovery import _SNAPSHOT_TO_UZI_DIM
+    from domain_packs.finance_ashare.tools.uzi_data_recovery import SNAPSHOT_TO_UZI_DIM
     from domain_packs.finance_ashare.vendor.uzi_3_9_2.runtime import (
         Uzi392FetcherRuntime,
     )
@@ -326,8 +326,8 @@ def recover_snapshot_postfetch(snapshots, *, symbols, profile, settings, cancell
         selected_sources = source_template
         if isinstance(source_template, PostfetchSources):
             selected_sources = source_template.for_stock((collection_search_budgets or {}).get(symbol))
-        rows = {_SNAPSHOT_TO_UZI_DIM[row["snapshot_type"]]: row for row in snapshots
-                if row.get("symbol") == symbol and row.get("snapshot_type") in _SNAPSHOT_TO_UZI_DIM}
+        rows = {SNAPSHOT_TO_UZI_DIM[row["snapshot_type"]]: row for row in snapshots
+                if row.get("symbol") == symbol and row.get("snapshot_type") in SNAPSHOT_TO_UZI_DIM}
         envelopes = {}
         for key, row in rows.items():
             facts = row.get("facts") or {}

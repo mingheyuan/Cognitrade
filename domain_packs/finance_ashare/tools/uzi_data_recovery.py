@@ -167,14 +167,14 @@ _PLAYWRIGHT_STRATEGIES: dict[str, tuple[str, ...]] = {
     "contests": ("xueqiu_contests",),
 }
 
-_SNAPSHOT_TO_UZI_DIM = {
+SNAPSHOT_TO_UZI_DIM = {
     "market": "0_basic",
     "fundamental": "1_financials",
     "kline": "2_kline",
     **{snapshot_type: dimension for snapshot_type, dimension, _label in ENRICHMENT_DIMENSIONS},
     "valuation": "10_valuation",
 }
-_UZI_DIM_TO_SNAPSHOT = {dimension: snapshot for snapshot, dimension in _SNAPSHOT_TO_UZI_DIM.items()}
+_UZI_DIM_TO_SNAPSHOT = {dimension: snapshot for snapshot, dimension in SNAPSHOT_TO_UZI_DIM.items()}
 _BROWSER_SOURCES_BY_DIM: dict[str, tuple[str, ...]] = {
     "0_basic": ("xueqiu_f10", "stockstar"),
     "1_financials": ("xueqiu_f10", "ths_f10"),
@@ -645,7 +645,7 @@ def _execute_recovery_action(
             text = str(payload.get("text") or "").strip()
             if is_junk_fallback_text(text):
                 return {"stage": "mx_api", "status": "parse_failed", "source_id": "mx_api", "exhausted_reason": "junk_filtered"}
-            applied = _apply_qualitative_action(snapshot, str(snapshot_type), text, "mx_api", instruction)
+            applied = apply_qualitative_action(snapshot, str(snapshot_type), text, "mx_api", instruction)
             return {
                 "stage": "mx_api", "status": "available" if applied else "exhausted", "source_id": "mx_api",
                 "exhausted_reason": None if applied else "numeric_or_factual_text_not_projected",
@@ -664,7 +664,7 @@ def _execute_recovery_action(
                 f"{str(row.get('title') or '').strip()} — {str(row.get('body') or '').strip()[:120]}".strip(" —")
                 for row in rows
             )[:600]
-            applied = bool(rows) and not is_junk_fallback_text(text) and _apply_qualitative_action(
+            applied = bool(rows) and not is_junk_fallback_text(text) and apply_qualitative_action(
                 snapshot, str(snapshot_type), text, "ddgs", instruction, results=rows,
             )
             return {
@@ -689,7 +689,7 @@ def _execute_recovery_action(
     return {"stage": "suggested_fix", "status": "exhausted", "exhausted_reason": "unsupported_suggested_fix"}
 
 
-def _apply_qualitative_action(
+def apply_qualitative_action(
     snapshot: dict[str, Any],
     snapshot_type: str,
     text: str,
@@ -1239,7 +1239,7 @@ def _fallback_dimensions(snapshots: list[dict[str, Any]], symbol: str) -> list[d
         if snapshot.get("fallback_applied"):
             facts = snapshot.get("facts") if isinstance(snapshot.get("facts"), dict) else {}
             result.append({
-                "dim": _SNAPSHOT_TO_UZI_DIM.get(
+                "dim": SNAPSHOT_TO_UZI_DIM.get(
                     str(snapshot.get("snapshot_type") or ""),
                     str(snapshot.get("snapshot_type") or ""),
                 ),
@@ -1373,6 +1373,8 @@ def _render_hint(template: str, context: dict[str, str]) -> str:
 __all__ = [
     "ENRICHMENT_DIMENSIONS",
     "INTEGRITY_CHECKS",
+    "SNAPSHOT_TO_UZI_DIM",
+    "apply_qualitative_action",
     "assess_integrity",
     "collect_qualitative_agent_evidence",
     "generate_recovery_tasks",

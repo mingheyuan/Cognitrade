@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from domain_packs.finance_ashare.tools.uzi_data_recovery import (
-    _apply_qualitative_action,
+    apply_qualitative_action,
     recover_suggested_fixes_until_exhausted,
     recover_uzi_draft_snapshots,
 )
@@ -124,7 +124,7 @@ class UziStrictRecoveryTests(unittest.TestCase):
             "degraded": True,
         }
 
-        applied = _apply_qualitative_action(
+        applied = apply_qualitative_action(
             snapshot,
             "market",
             "网页声称股价为 9999 元",
@@ -189,7 +189,7 @@ class UziStrictRecoveryTests(unittest.TestCase):
             "degraded": True,
         }
 
-        applied = _apply_qualitative_action(
+        applied = apply_qualitative_action(
             snapshot,
             "macro",
             "公开信息显示利率环境处于观察期",

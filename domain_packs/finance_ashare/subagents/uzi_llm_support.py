@@ -116,7 +116,7 @@ class UziStageFailures(RuntimeError):
         super().__init__("; ".join(f"{row.get('stage')}: {row.get('kind')}" for row in self.failures))
 
 
-def _exception_chain(exc: Exception) -> list[Exception]:
+def collect_exception_chain(exc: Exception) -> list[Exception]:
     chain: list[Exception] = []
     seen: set[int] = set()
     while isinstance(exc, Exception) and id(exc) not in seen:
@@ -178,10 +178,10 @@ def _provider_error_metadata(exc: Exception) -> dict[str, Any]:
         ConnectionRefusedError: "builtins.ConnectionRefusedError",
         BrokenPipeError: "builtins.BrokenPipeError",
     }
-    causes = [known_types[type(error)] for error in _exception_chain(exc)[:8] if type(error) in known_types]
+    causes = [known_types[type(error)] for error in collect_exception_chain(exc)[:8] if type(error) in known_types]
     if causes:
         metadata["provider_error_chain"] = causes
-    for error in _exception_chain(exc):
+    for error in collect_exception_chain(exc):
         status = getattr(error, "status_code", None)
         if isinstance(status, int) and not isinstance(status, bool) and 100 <= status <= 599:
             metadata["provider_status_code"] = status
@@ -244,7 +244,7 @@ def model_failure_kind(exc: Exception) -> str:
             "llm_cancelled", "llm_stage_deadline", "llm_queue_timeout",
             "llm_transport_timeout", "llm_provider_unavailable", "pipeline_failure", "agent_content_invalid", "source_gap",
         ) if kind in kinds), "agent_content_invalid")
-    chain = _exception_chain(exc)
+    chain = collect_exception_chain(exc)
     if any(isinstance(error, (LLMCancelledError, UziRequestCancelled)) for error in chain):
         return "llm_cancelled"
     if any(isinstance(error, (LLMDeadlineError, UziRequestDeadline)) for error in chain):
@@ -342,7 +342,7 @@ def _safe_validation_reasons(errors: list[dict[str, Any]]) -> list[dict[str, Any
 
 def model_failure_record(exc: Exception, *, stage: str) -> dict[str, Any]:
     """Persist type, field paths and allowlisted reasons, never raw input/text."""
-    chain = _exception_chain(exc)
+    chain = collect_exception_chain(exc)
     validation = next((error for error in chain if isinstance(error, ValidationError)), None)
     record: dict[str, Any] = {
         "stage": stage, "kind": model_failure_kind(exc), "error_type": type(exc).__name__,
@@ -662,7 +662,7 @@ def parse_uzi_structured(
     queue_deadline = min(stage_deadline, started + max(timeout_seconds - executor_wait_seconds, 0))
     if supports("deadline_at"):
         kwargs["deadline_at"] = stage_deadline
-    semaphore = _uzi_semaphore(max_concurrency)
+    semaphore = uzi_request_semaphore(max_concurrency)
     owner = provider._uzi_request_owner if isinstance(provider, _ControlledProvider) else None
     local_request_id = uuid4().hex
     queue_seconds = 0.0
@@ -811,7 +811,7 @@ def _is_transient_upstream_failure(exc: Exception) -> bool:
     )
 
 
-def _uzi_semaphore(limit: int) -> _RequestLimiter:
+def uzi_request_semaphore(limit: int) -> _RequestLimiter:
     with _SEMAPHORE_LOCK:
         semaphore = _SEMAPHORES.get(limit)
         if semaphore is None:
@@ -833,9 +833,11 @@ __all__ = [
     "UziRequestCancelled",
     "UziRequestDeadline",
     "check_uzi_request_control",
+    "collect_exception_chain",
     "parse_uzi_structured",
     "resolve_uzi_llm_request_timeout",
     "resolve_uzi_llm_worker_count",
     "submit_uzi_stage",
+    "uzi_request_semaphore",
     "with_uzi_request_control",
 ]

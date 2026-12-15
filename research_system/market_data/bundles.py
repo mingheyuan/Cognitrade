@@ -881,12 +881,12 @@ class BundleMaterializer:
         }:
             from domain_packs.finance_ashare.subagents.uzi_bonus_inputs import (
                 BONUS_OWNERS,
-                _owner_observation,
+                read_owner_observation,
             )
 
             for bonus_key, owner_kind in BONUS_OWNERS.items():
                 has_owner_obs = any(
-                    _owner_observation(row, bonus_key) is not None
+                    read_owner_observation(row, bonus_key) is not None
                     for row in snapshots
                     if row.get("snapshot_type") == owner_kind
                 )

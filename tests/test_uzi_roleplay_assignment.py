@@ -57,7 +57,7 @@ def seed_legacy_cache(provider, *, incomplete_ab=False):
     # The exact old body is reconstructed by removing only the new assignment.
     # This tests a known compatible cache, not generic old-prompt reuse.
     features = {"price": 10.0}
-    prompt = roleplay._system_prompt(json.dumps(roleplay._prompt_features(features),
+    prompt = roleplay._system_prompt(json.dumps(roleplay.build_prompt_features(features),
         ensure_ascii=False, sort_keys=True, separators=(",", ":")))
     paths = []
     for label, votes in roleplay._nonempty_batches(make_roleplay_panel("deep")["votes"]):
