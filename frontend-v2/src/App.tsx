@@ -4,6 +4,7 @@ import { AnimatePresence, MotionConfig, motion } from 'motion/react'
 import { Toaster, toast } from 'sonner'
 import { cognitradeApi } from './lib/api'
 import { useQuantWorkspaceData } from './lib/hooks'
+import { useWorkspaceNavigation } from './lib/workspaceNavigation'
 import type { DraftOrderInput, HoldingItem, PaperOrderItem, WorkspaceId } from './types/quant'
 import { CommandPalette } from './components/drawers/CommandPalette'
 import { DraftOrderDrawer } from './components/drawers/DraftOrderDrawer'
@@ -32,7 +33,7 @@ const queryClient = new QueryClient({
 export function TerminalShell() {
   const data = useQuantWorkspaceData()
 
-  const [ws, setWs] = useState<WorkspaceId>('command')
+  const [ws, setWs] = useWorkspaceNavigation()
   const [selectedCode, setSelectedCode] = useState<string>('002371.SZ')
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
     try {
@@ -128,7 +129,7 @@ export function TerminalShell() {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [])
+  }, [setWs])
 
   const openNewTask = (tab: NewTaskTab = 'run') => {
     setNewTaskTab(tab)

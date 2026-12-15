@@ -1,8 +1,12 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
 import App from '../App'
 
 describe('Cognitrade v2 Terminal', () => {
+  afterEach(() => {
+    window.history.replaceState(null, '', '/')
+  })
+
   it('defaults to 01 Command Deck and supports collapsible sidebar toggle', () => {
     render(<App />)
     expect(screen.getByText('01 · AI 闭环量化指挥舱')).toBeInTheDocument()
