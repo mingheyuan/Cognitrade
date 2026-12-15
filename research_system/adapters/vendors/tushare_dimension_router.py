@@ -21,9 +21,9 @@ from research_system.adapters.tushare.ownership import collect_fund_holders, col
 from research_system.adapters.tushare.observations import (
     compact_date,
     merge_dimension_fields,
-    observation_paths,
     select_visible_rows,
 )
+from research_system.adapters.tushare.selection import PreferredObservations
 from research_system.adapters.tushare.session import DimensionQueries
 from research_system.adapters.tushare.snapshots import collect_industry, collect_valuation, collect_adapter_snapshot
 from research_system.adapters.vendors.provider_execution import safe_provider_error_type
@@ -221,10 +221,7 @@ def collect_preferred_dimension(
                              "no_equivalent_api" if dimension == "19_contests" else "market_not_supported"})
         return None
     code = foreign[1] if foreign_supported else tushare_code(raw)
-    merged: dict = {}
-    field_sources: dict[str, str | dict[str, Any]] = {}
-    primary_source = None
-    unadjusted_ohlcv: list[dict[str, Any]] | None = None
+    selection = PreferredObservations(dimension, target, managed_valuation, managed_governance)
     for source, token, endpoint in endpoints:
         provider_id = f"{source}_{suffix}"
         source_started = monotonic()
@@ -311,61 +308,8 @@ def collect_preferred_dimension(
             if dimension == "2_kline" and not foreign_supported:
                 from research_system.adapters.tushare.kline import enrich_kline
                 data = enrich_kline(query, code, data)
-            if managed_valuation:
-                from .uzi_valuation_sources import prepare_tushare_observation, INDUSTRY_OBSERVATION, FIELDS, positive
-                data = prepare_tushare_observation(data, target)
-                if positive(merged.get("industry_pe")):
-                    # Never fill one provider's PE basis with another provider's
-                    # classification, date, or industry PB.
-                    data = {key: value for key, value in data.items() if key not in INDUSTRY_OBSERVATION}
-                elif positive(data.get("industry_pe")):
-                    merged = {key: value for key, value in merged.items() if key not in INDUSTRY_OBSERVATION}
-                    field_sources = {key: value for key, value in field_sources.items()
-                                     if key.split(".")[0] not in INDUSTRY_OBSERVATION}
-                if not any(has_data(data.get(key)) for key in FIELDS):
-                    data = {}
-            if dimension == "11_governance":
-                from .chairman_disclosures import GROUP as chairman_group
-                # A lower source's complete observation replaces the earlier
-                # insufficient terms and coverage together, never recursively.
-                if has_data(merged.get("chairman_turnover")):
-                    data = {key: value for key, value in data.items() if key not in chairman_group}
-                elif has_data(data.get("chairman_turnover")):
-                    merged = {key: value for key, value in merged.items() if key not in chairman_group}
-                    field_sources = {key: value for key, value in field_sources.items()
-                                     if key.split(".")[0] not in chairman_group}
-                # Identity, numerator, denominator, ratio and coverage belong
-                # to one endpoint observation. Never recursively splice them.
-                group = {"pledge", "pledges", "controller", "actual_controller",
-                         "controller_pledge_coverage"}
-                if has_data(merged.get("pledge")) or (
-                    not has_data(data.get("pledge")) and merged.get("controller_pledge_coverage")
-                ):
-                    data = {key: value for key, value in data.items() if key not in group}
-                elif has_data(data.get("pledge")):
-                    merged = {key: value for key, value in merged.items() if key not in group}
-                    field_sources = {key: value for key, value in field_sources.items()
-                                     if key.split(".")[0] not in group}
-                insider_group = {"insider_trades_1y", "insider", "insider_trades_coverage"}
-                merged_insider_ok = (merged.get("insider_trades_coverage") or {}).get("query_status") == "success"
-                data_insider_ok = (data.get("insider_trades_coverage") or {}).get("query_status") == "success"
-                if merged_insider_ok:
-                    data = {key: value for key, value in data.items() if key not in insider_group}
-                elif data_insider_ok:
-                    merged = {key: value for key, value in merged.items() if key not in insider_group}
-                    field_sources = {key: value for key, value in field_sources.items()
-                                     if key.split(".")[0] not in insider_group}
-            provenance = data.pop("_field_provenance", {}) if data else {}
-            extracted_unadjusted = data.pop("_unadjusted_ohlcv", None) if data else None
-            if isinstance(extracted_unadjusted, list) and extracted_unadjusted and unadjusted_ohlcv is None:
-                unadjusted_ohlcv = extracted_unadjusted
-            if dimension == "2_kline":
-                for field in ("indicators", "stage", "ma_align", "macd", "rsi", "ma5", "ma20", "ma60", "ma200",
-                              "candles_60d", "ma20_60d", "ma60_60d", "close_60d", "kline_stats"):
-                    if has_data(data.get(field)):
-                        provenance.setdefault(field, {"origin": "derived", "method": "pinned_uzi_kline_calculation",
-                            "source_interface": "daily", "source_fields": ["daily.open", "daily.high", "daily.low", "daily.close", "daily.vol"]})
-            if not data or not any(has_data(value) for value in data.values()):
+            data, provenance = selection.prepare(data)
+            if not any(has_data(value) for value in data.values()):
                 attempts.append({"source_id": source, "provider_id": provider_id,
                                  "status": "provider_unavailable" if query.errors else "no_data",
                                  "interfaces": sorted(set(query.interfaces)),
@@ -374,88 +318,26 @@ def collect_preferred_dimension(
             if data.get("observation_status") == "verified_empty":
                 attempts.append({"source_id": source, "provider_id": provider_id, "status": "available",
                                  "coverage": "verified_empty", **_timing_meta()})
-                if not merged:
-                    merged = data
-                    field_sources = {path: provider_id for path in data}
-                    primary_source = source
+                if selection.accept_empty(data, source, provider_id):
                     break
-                # A lower-priority zero-event observation cannot overwrite or
-                # be combined with higher-priority observed events.
                 continue
-            if dimension == "9_futures" and has_data(data.get("inventory")) and not has_data(merged.get("inventory")):
-                # Replace the whole observation, not a subtotal from one source
-                # merged with another source's registered quantity/date/unit.
-                group = {"inventory", "inventory_detail", "inventory_policy", "inventory_status"}
-                for key in group:
-                    merged.pop(key, None)
-                for path in list(field_sources):
-                    if path.split(".")[0] in group:
-                        del field_sources[path]
-            before = set(observation_paths(merged))
-            merged = merge_dimension_fields(merged, data)
-            if (
-                dimension == "11_governance"
-                and (merged.get("insider_trades_coverage") or {}).get("query_status") == "success"
-                and "insider_trades_1y" not in merged
-            ):
-                merged["insider_trades_1y"] = []
-            for path in set(observation_paths(merged)) - before:
-                from .provider_execution import find_field_provenance
-                detail = find_field_provenance(provenance, path)
-                if isinstance(detail, dict):
-                    field_sources[path] = {"provider": provider_id, **detail}
-                    continue
-                field_sources[path] = (
-                    {"provider": provider_id, "origin": "derived",
-                     "method": "arithmetic_mean", "source_interface": "fut_daily",
-                     "source_fields": ["materials_detail[].trend_pct_12m"]}
-                    if dimension == "8_materials" and (
-                        path == "price_trend" or path.startswith("price_trend_details.")
-                    ) else provider_id
-                )
-            primary_source = primary_source or source
+            selection.merge(data, provenance, source, provider_id)
             attempts.append({"source_id": source, "provider_id": provider_id, "status": "available",
                              "coverage": "partial", "interfaces": sorted(set(query.interfaces)),
                              "interface_errors": query.errors, "queries": query.queries, **_timing_meta(),
                              **({"query_window": data["query_window"]} if data.get("query_window") else {})})
-            if managed_valuation:
-                from .uzi_valuation_sources import complete
-                if complete(merged):
-                    attempts[-1]["coverage"] = "full"
-                    break
-            if dimension == "9_futures" and all(has_data(merged.get(field)) for field in ("linked_contract", "price_trend", "inventory")):
+            if managed_valuation and selection.valuation_complete():
+                attempts[-1]["coverage"] = "full"
                 break
-            if dimension == "8_materials" and locals().get("materials_all_covered") and all(has_data(merged.get(field)) for field in ("core_material", "price_trend")):
+            if dimension == "9_futures" and all(has_data(selection.facts.get(field)) for field in ("linked_contract", "price_trend", "inventory")):
+                break
+            if dimension == "8_materials" and locals().get("materials_all_covered") and all(has_data(selection.facts.get(field)) for field in ("core_material", "price_trend")):
                 break
         except Exception as exc:  # noqa: BLE001 - isolate each dimension source so the next one can supply missing facts
             _LOGGER.error("tushare.dimension failed type=%s count=%d", type(exc).__name__, next(_FAILURES))
             attempts.append({"source_id": source, "provider_id": provider_id, "status": "provider_unavailable",
                              "error_type": safe_provider_error_type(exc), **_timing_meta()})
-    if managed_valuation:
-        from .uzi_valuation_sources import complete_cninfo, complete, POLICY
-        merged, field_sources, acquired_cninfo = complete_cninfo(
-            merged, field_sources, ticker=code, target=target, trace=attempts)
-        primary_source = primary_source or ("akshare_cninfo" if acquired_cninfo else "valuation_source_chain")
-    if managed_governance:
-        from .chairman_disclosures import complete_cninfo, POLICY as CHAIRMAN_POLICY
-        merged, field_sources, acquired_chairman = complete_cninfo(
-            merged, field_sources, ticker=code, target=target, trace=attempts)
-        if merged:
-            merged["chairman_source_policy"] = CHAIRMAN_POLICY
-        if acquired_chairman:
-            primary_source = primary_source or "cninfo"
-    if not merged and not managed_valuation:
-        return None
-    if dimension in {"fund_holders", "6_fund_holders"}:
-        from ..tushare.fund_holders import finalize_fund_holders
-        merged = finalize_fund_holders(merged)
-    return {"ticker": code, "market": foreign[0] if foreign_supported else "A", "data": merged, "source": f"{primary_source}:{suffix}",
-            "fallback": False, "_source": {"provider_id": f"{primary_source}_{suffix}", "source_id": primary_source, "vendor": primary_source},
-            "_source_trace": list(attempts), "field_sources": field_sources,
-            **({"_unadjusted_ohlcv": unadjusted_ohlcv} if unadjusted_ohlcv else {}),
-            **({"_valuation_source_policy": POLICY} if managed_valuation else {}),
-            "_pipeline": {"dim_key": dimension, "quality": "complete" if merged.get("observation_status") == "verified_empty" or (managed_valuation and complete(merged)) or (managed_governance and all(has_data(merged.get(key)) for key in ("pledge", "insider_trades_1y", "chairman_turnover"))) else "partial", "data_gaps": [],
-                          "coverage_note": "Preferred sources acquired; native sources may enrich remaining fields"}}
+    return selection.snapshot(code, foreign[0] if foreign_supported else "A", suffix, attempts)
 
 
 __all__ = [
