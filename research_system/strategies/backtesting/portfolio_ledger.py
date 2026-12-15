@@ -6,7 +6,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
 from statistics import fmean, pstdev
-from typing import Any
+from typing import Any, Literal, cast
 
 from research_system.strategies.backtesting.adapters import (
     ExchangeExecutionAdapter,
@@ -151,268 +151,274 @@ def run_exchange_single_asset(
     )
 
 
+@dataclass(frozen=True)
+class _Subscription:
+    amount: float
+    confirm_index: int
+    order_date: str
+    event: dict[str, object]
+
+
+@dataclass(frozen=True)
+class _Redemption:
+    quantity: float
+    confirm_index: int
+    order_date: str
+    event: dict[str, object]
+
+
+def _parse_signal_ids(values: object) -> Iterable[object]:
+    return cast(Iterable[object], values) if values else ()
+
+
+@dataclass
+class _OTCLedger(_TradeBook):
+    instrument: TradableInstrument
+    adapter: OTCExecutionAdapter
+    staged: bool = field(init=False)
+    shares: float = field(init=False, default=0.0)
+    # Submission of either side requires all earlier orders to be confirmed.
+    pending: _Subscription | _Redemption | None = field(init=False, default=None)
+    entry: dict[str, object] | None = field(init=False, default=None)
+    exit_event: dict[str, object] | None = field(init=False, default=None)
+    entry_count: int = field(init=False, default=0)
+    total_entries: int = field(init=False, default=0)
+    last_entry: int | None = field(init=False, default=None)
+    assumptions: list[dict[str, str]] = field(init=False, default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.staged = (
+            self.adapter.max_position_pct != 100.0
+            or self.adapter.entry_tranche_pct != 100.0
+            or self.adapter.max_entry_tranches != 1
+            or self.adapter.minimum_entry_interval_days != 0
+        )
+
+    def confirm_order(self, index: int, day: date, nav: float) -> None:
+        order = self.pending
+        if order is None or order.confirm_index > index:
+            return
+        self.pending = None
+        if isinstance(order, _Subscription):
+            side = "buy"
+            gross = float(order.amount)
+            fees = self.adapter.subscription_fee(gross)
+            quantity = round(max(0.0, gross - fees.total) / nav, 4)
+            self.shares += quantity
+        else:
+            side = "sell"
+            quantity = float(order.quantity)
+            gross = quantity * nav
+            fees = self.adapter.redemption_fee(gross)
+            self.cash += gross - fees.total
+            self.shares = max(0.0, self.shares - quantity)
+            if self.shares <= 1e-12:
+                self.entry_count = 0
+                self.last_entry = None
+        self.record_trade(
+            instrument=self.instrument,
+            day=day,
+            side=side,
+            price=nav,
+            quantity=quantity,
+            gross=gross,
+            fees=fees,
+            event=order.event,
+            order_date=order.order_date,
+        )
+
+    def apply_signals(self, events: Sequence[dict[str, object]]) -> None:
+        for event in events:
+            side = str(event["side"])
+            if side == "buy" and not isinstance(self.pending, _Redemption):
+                self.entry = event
+                self.exit_event = None
+            elif side == "sell":
+                self.entry = None
+                self.exit_event = event
+
+    def can_submit(self, day: str, side: Literal["buy", "sell"], status: object) -> bool:
+        if self.adapter.require_open_status and status is None:
+            action, label = ("purchase", "申购") if side == "buy" else ("redemption", "赎回")
+            if self.adapter.missing_open_status_policy == "block":
+                raise StrategyDomainError(
+                    f"otc_{action}_status_unavailable",
+                    f"场外基金 {day} 缺少历史{label}开放状态，不能可靠执行{label}信号",
+                    status_code=409,
+                    details={"date": day, "side": side},
+                )
+            self.assumptions.append(
+                {
+                    "date": day,
+                    "side": side,
+                    "assumption": "assumed_open",
+                    "reason": f"historical_{action}_status_unavailable",
+                }
+            )
+        return status is not False
+
+    def submit_redemption(self, index: int, day: str, bar: Mapping[str, object]) -> None:
+        if self.exit_event is None or self.pending is not None:
+            return
+        if self.shares > 1e-12 and self.can_submit(day, "sell", bar.get("redemption_open")):
+            self.pending = _Redemption(
+                self.shares, index + self.adapter.redemption_confirmation_days, day, self.exit_event
+            )
+            self.exit_event = None
+
+    def entry_amount(self, nav: float) -> float:
+        equity = self.cash + self.shares * nav
+        maximum = equity * self.adapter.max_position_pct / 100.0
+        remaining = max(0.0, maximum - self.shares * nav)
+        budget = equity * self.adapter.entry_tranche_pct / 100.0
+        return min(self.cash, remaining, budget)
+
+    def attribute_entry(
+        self, entry: dict[str, object], gate: Mapping[str, object] | None
+    ) -> dict[str, object]:
+        event = entry.copy()
+        if gate is not None:
+            identifiers = [
+                gate.get("id"),
+                event.get("signal_id"),
+                *_parse_signal_ids(event.get("signal_ids")),
+            ]
+            signal_ids = list(dict.fromkeys(str(value) for value in identifiers if value))
+            event.update(
+                {
+                    "signal_id": signal_ids[0] if signal_ids else None,
+                    "signal_ids": signal_ids,
+                    "source_report_set_id": gate.get("source_report_set_id"),
+                }
+            )
+        if self.staged:
+            event.update(
+                {
+                    "entry_tranche_index": self.entry_count,
+                    "entry_tranche_limit": self.adapter.max_entry_tranches,
+                }
+            )
+        return event
+
+    def submit_subscription(
+        self,
+        index: int,
+        day: str,
+        nav: float,
+        bar: Mapping[str, object],
+        fund_signals: list[dict[str, Any]] | None,
+    ) -> None:
+        gate = select_latest_signal(fund_signals, day) if fund_signals is not None else None
+        if fund_signals is not None and (gate is None or str(gate.get("state")) != "ALLOW_BUY"):
+            return
+        if (
+            self.entry is None
+            or self.pending is not None
+            or self.entry_count >= self.adapter.max_entry_tranches
+        ):
+            return
+        if (
+            self.last_entry is not None
+            and index - self.last_entry < self.adapter.minimum_entry_interval_days
+        ):
+            return
+        amount = self.entry_amount(nav)
+        if amount > 1e-8 and self.can_submit(day, "buy", bar.get("purchase_open")):
+            self.entry_count += 1
+            self.total_entries += 1
+            self.last_entry = index
+            event = self.attribute_entry(self.entry, gate)
+            self.cash -= amount
+            self.pending = _Subscription(
+                amount, index + self.adapter.subscription_confirmation_days, day, event
+            )
+            if self.entry_count >= self.adapter.max_entry_tranches:
+                self.entry = None
+
+    def record_close(self, day: str, nav: float) -> None:
+        # With no subscription the historical curve serializes sum(()) as integer zero.
+        committed = float(self.pending.amount) if isinstance(self.pending, _Subscription) else 0
+        market_value = self.shares * nav
+        equity = self.cash + committed + market_value
+        row: dict[str, object] = {
+            "date": day,
+            "equity": round(equity, 6),
+            "cash": round(self.cash, 6),
+            "market_value": round(market_value, 6),
+            "pending_confirmation_value": round(committed, 6),
+        }
+        if self.staged:
+            position = committed + market_value
+            row.update(
+                {
+                    "committed_position_value": round(position, 6),
+                    "position_weight_pct": round(position / equity * 100.0 if equity > 0 else 0.0, 6),
+                }
+            )
+        self.curve.append(row)
+
+    def adapter_details(self) -> dict[str, object]:
+        rules = self.adapter
+        details: dict[str, object] = {
+            "model_id": rules.model_id,
+            "degraded_estimate": rules.degraded_estimate,
+            "require_open_status": rules.require_open_status,
+            "missing_open_status_policy": rules.missing_open_status_policy,
+            "open_status_validation": "order_date_and_side",
+            "open_status_assumptions": self.assumptions,
+            "subscription_confirmation_days": rules.subscription_confirmation_days,
+            "redemption_confirmation_days": rules.redemption_confirmation_days,
+        }
+        if self.staged:
+            details.update(
+                {
+                    "max_position_pct": rules.max_position_pct,
+                    "entry_tranche_pct": rules.entry_tranche_pct,
+                    "max_entry_tranches": rules.max_entry_tranches,
+                    "minimum_entry_interval_days": rules.minimum_entry_interval_days,
+                    "entry_orders_submitted": self.total_entries,
+                }
+            )
+        return details
+
+
 def run_otc_single_asset(
     *,
     instrument: TradableInstrument,
-    bars: list[dict[str, Any]],
-    events: list[dict[str, Any]],
+    bars: Sequence[Mapping[str, object]],
+    events: Sequence[Mapping[str, object]],
     fund_signals: list[dict[str, Any]] | None = None,
     adapter: OTCExecutionAdapter,
     initial_cash: float,
     start_date: date,
     end_date: date,
-) -> dict[str, Any]:
-    by_event: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for event in events:
-        by_event[str(event["date"])].append(dict(event))
-    cash = float(initial_cash)
-    shares = 0.0
-    pending: list[dict[str, Any]] = []
-    next_actions: list[dict[str, Any]] = []
-    entry_plan_event: dict[str, Any] | None = None
-    exit_plan_event: dict[str, Any] | None = None
-    entry_orders_submitted = 0
-    total_entry_orders_submitted = 0
-    last_entry_order_index: int | None = None
-    trades: list[dict[str, Any]] = []
-    curve: list[dict[str, Any]] = []
-    total_fees = 0.0
-    turnover = 0.0
-    open_status_assumptions: list[dict[str, str]] = []
-    staged_rules_enabled = (
-        adapter.max_position_pct != 100.0
-        or adapter.entry_tranche_pct != 100.0
-        or adapter.max_entry_tranches != 1
-        or adapter.minimum_entry_interval_days != 0
-    )
+) -> dict[str, object]:
+    by_event = _index_events(events)
+    ledger = _OTCLedger(float(initial_cash), instrument, adapter)
+    # Screen the full date range before processing any confirmations.
     period_bars = [
-        row for row in bars if start_date <= date.fromisoformat(str(row["date"])) <= end_date
+        (day, row)
+        for row in bars
+        if start_date <= (day := date.fromisoformat(str(row["date"]))) <= end_date
     ]
-    for index, bar in enumerate(period_bars):
-        day = date.fromisoformat(str(bar["date"]))
-        nav = float(bar["close"])
-        due = [row for row in pending if int(row["confirm_index"]) <= index]
-        pending = [row for row in pending if int(row["confirm_index"]) > index]
-        for order in due:
-            if order["side"] == "buy":
-                amount = float(order["amount"])
-                fees = adapter.subscription_fee(amount)
-                net = max(0.0, amount - fees.total)
-                acquired = round(net / nav, 4)
-                shares += acquired
-                gross = amount
-                quantity = acquired
-            else:
-                quantity = float(order["quantity"])
-                gross = quantity * nav
-                fees = adapter.redemption_fee(gross)
-                cash += gross - fees.total
-                shares = max(0.0, shares - quantity)
-                if shares <= 1e-12:
-                    entry_orders_submitted = 0
-                    last_entry_order_index = None
-            total_fees += fees.total
-            turnover += gross
-            trades.append(
-                trade_payload(
-                    instrument=instrument,
-                    day=day,
-                    side=str(order["side"]),
-                    price=nav,
-                    quantity=quantity,
-                    gross=gross,
-                    fees=fees.payload(),
-                    cash_after=cash,
-                    event=order["event"],
-                    order_date=str(order["order_date"]),
-                )
-            )
-        for event in next_actions:
-            side = str(event["side"])
-            if side == "buy" and not any(row["side"] == "sell" for row in pending):
-                entry_plan_event = dict(event)
-                exit_plan_event = None
-            elif side == "sell":
-                entry_plan_event = None
-                exit_plan_event = dict(event)
-
-        if (
-            exit_plan_event is not None
-            and shares > 1e-12
-            and not any(row["side"] in {"buy", "sell"} for row in pending)
-        ):
-            event = exit_plan_event
-            if adapter.require_open_status and bar.get("redemption_open") is None:
-                if adapter.missing_open_status_policy == "block":
-                    raise StrategyDomainError(
-                        "otc_redemption_status_unavailable",
-                        f"场外基金 {day.isoformat()} 缺少历史赎回开放状态，不能可靠执行赎回信号",
-                        status_code=409,
-                        details={"date": day.isoformat(), "side": "sell"},
-                    )
-                open_status_assumptions.append(
-                    {
-                        "date": day.isoformat(),
-                        "side": "sell",
-                        "assumption": "assumed_open",
-                        "reason": "historical_redemption_status_unavailable",
-                    }
-                )
-            if bar.get("redemption_open") is not False:
-                pending.append(
-                    {
-                        "side": "sell",
-                        "quantity": shares,
-                        "confirm_index": index + adapter.redemption_confirmation_days,
-                        "order_date": day.isoformat(),
-                        "event": event,
-                    }
-                )
-                exit_plan_event = None
-
-        interval_ready = (
-            last_entry_order_index is None
-            or index - last_entry_order_index >= adapter.minimum_entry_interval_days
-        )
-        current_fund_gate = (
-            select_latest_signal(fund_signals, day.isoformat())
-            if fund_signals is not None
-            else None
-        )
-        fund_gate_allows_entry = (
-            fund_signals is None
-            or (
-                current_fund_gate is not None
-                and str(current_fund_gate.get("state") or "") == "ALLOW_BUY"
-            )
-        )
-        can_stage_entry = (
-            entry_plan_event is not None
-            and exit_plan_event is None
-            and not any(row["side"] in {"buy", "sell"} for row in pending)
-            and entry_orders_submitted < adapter.max_entry_tranches
-            and interval_ready
-            and fund_gate_allows_entry
-        )
-        if can_stage_entry:
-            equity_before_order = cash + shares * nav
-            maximum_position_value = equity_before_order * adapter.max_position_pct / 100.0
-            current_position_value = shares * nav
-            remaining_capacity = max(0.0, maximum_position_value - current_position_value)
-            tranche_budget = equity_before_order * adapter.entry_tranche_pct / 100.0
-            amount = min(cash, remaining_capacity, tranche_budget)
-            if amount > 1e-8:
-                if adapter.require_open_status and bar.get("purchase_open") is None:
-                    if adapter.missing_open_status_policy == "block":
-                        raise StrategyDomainError(
-                            "otc_purchase_status_unavailable",
-                            f"场外基金 {day.isoformat()} 缺少历史申购开放状态，不能可靠执行申购信号",
-                            status_code=409,
-                            details={"date": day.isoformat(), "side": "buy"},
-                        )
-                    open_status_assumptions.append(
-                        {
-                            "date": day.isoformat(),
-                            "side": "buy",
-                            "assumption": "assumed_open",
-                            "reason": "historical_purchase_status_unavailable",
-                        }
-                    )
-                if bar.get("purchase_open") is not False:
-                    entry_orders_submitted += 1
-                    total_entry_orders_submitted += 1
-                    last_entry_order_index = index
-                    staged_event = dict(entry_plan_event)
-                    if current_fund_gate is not None:
-                        signal_ids = list(
-                            dict.fromkeys(
-                                str(value)
-                                for value in [
-                                    current_fund_gate.get("id"),
-                                    staged_event.get("signal_id"),
-                                    *(staged_event.get("signal_ids") or []),
-                                ]
-                                if value
-                            )
-                        )
-                        staged_event.update(
-                            {
-                                "signal_id": signal_ids[0] if signal_ids else None,
-                                "signal_ids": signal_ids,
-                                "source_report_set_id": current_fund_gate.get(
-                                    "source_report_set_id"
-                                ),
-                            }
-                        )
-                    if staged_rules_enabled:
-                        staged_event.update(
-                            {
-                                "entry_tranche_index": entry_orders_submitted,
-                                "entry_tranche_limit": adapter.max_entry_tranches,
-                            }
-                        )
-                    cash -= amount
-                    pending.append(
-                        {
-                            "side": "buy",
-                            "amount": amount,
-                            "confirm_index": index + adapter.subscription_confirmation_days,
-                            "order_date": day.isoformat(),
-                            "event": staged_event,
-                        }
-                    )
-                    if entry_orders_submitted >= adapter.max_entry_tranches:
-                        entry_plan_event = None
-        next_actions = [dict(event) for event in by_event.get(day.isoformat(), [])]
-        pending_cash = sum(float(row.get("amount") or 0.0) for row in pending if row["side"] == "buy")
-        equity = cash + pending_cash + shares * nav
-        committed_position_value = pending_cash + shares * nav
-        curve_row = {
-            "date": day.isoformat(),
-            "equity": round(equity, 6),
-            "cash": round(cash, 6),
-            "market_value": round(shares * nav, 6),
-            "pending_confirmation_value": round(pending_cash, 6),
-        }
-        if staged_rules_enabled:
-            curve_row.update(
-                {
-                    "committed_position_value": round(committed_position_value, 6),
-                    "position_weight_pct": round(
-                        committed_position_value / equity * 100.0 if equity > 0 else 0.0,
-                        6,
-                    ),
-                }
-            )
-        curve.append(curve_row)
+    actions: Sequence[dict[str, object]] = ()
+    for index, (day, bar) in enumerate(period_bars):
+        day_text = day.isoformat()
+        nav = float(cast(float | str, bar["close"]))
+        ledger.confirm_order(index, day, nav)
+        ledger.apply_signals(actions)
+        ledger.submit_redemption(index, day_text, bar)
+        ledger.submit_subscription(index, day_text, nav, bar, fund_signals)
+        actions = by_event.get(day_text, ())
+        ledger.record_close(day_text, nav)
     return summarize_ledger(
         initial_cash=initial_cash,
-        curve=curve,
-        trades=trades,
-        total_fees=total_fees,
-        turnover=turnover,
-        positions={instrument.code: round(shares, 4)},
-        adapter={
-            "model_id": adapter.model_id,
-            "degraded_estimate": adapter.degraded_estimate,
-            "require_open_status": adapter.require_open_status,
-            "missing_open_status_policy": adapter.missing_open_status_policy,
-            "open_status_validation": "order_date_and_side",
-            "open_status_assumptions": open_status_assumptions,
-            "subscription_confirmation_days": adapter.subscription_confirmation_days,
-            "redemption_confirmation_days": adapter.redemption_confirmation_days,
-            **(
-                {
-                    "max_position_pct": adapter.max_position_pct,
-                    "entry_tranche_pct": adapter.entry_tranche_pct,
-                    "max_entry_tranches": adapter.max_entry_tranches,
-                    "minimum_entry_interval_days": adapter.minimum_entry_interval_days,
-                    "entry_orders_submitted": total_entry_orders_submitted,
-                }
-                if staged_rules_enabled
-                else {}
-            ),
-        },
+        curve=ledger.curve,
+        trades=ledger.trades,
+        total_fees=ledger.total_fees,
+        turnover=ledger.turnover,
+        positions={instrument.code: round(ledger.shares, 4)},
+        adapter=ledger.adapter_details(),
     )
 
 
