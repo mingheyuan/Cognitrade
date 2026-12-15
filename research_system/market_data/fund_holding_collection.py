@@ -12,7 +12,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select, update
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.exc import SQLAlchemyError
 
 from research_system.contracts.collection_jobs import CollectionJobProgress, CollectionJobRequest
 from research_system.market_data.bundles import (
@@ -32,6 +32,15 @@ from research_system.market_data.collection import (
     market_scope,
 )
 from research_system.market_data.collection_reuse import profile_dependencies_pending
+from research_system.market_data.collection_store import CollectionStore
+from research_system.market_data.fund_collection_jobs import (
+    FUND_EXCHANGE_TIMEZONE,
+    FUND_HOLDING_JOB_TYPE,
+    FUND_MARKET,
+    create_or_replay_fund,
+    fund_dimension,
+    parse_fund_launch,
+)
 from research_system.market_data.contracts import (
     CollectionStatus,
     SnapshotStatus,
@@ -65,10 +74,6 @@ from research_system.runtime.domain_packs.finance import finance
 
 from research_system.common.timeutil import utc_now
 
-FUND_HOLDING_JOB_TYPE = "fund_holding_expansion"
-FUND_MARKET = "CN_FUND"
-FUND_EXCHANGE_TIMEZONE = "Asia/Shanghai"
-_FUND_CODE = re.compile(r"^(?:OF)?(?P<code>\d{6})(?:\.(?:OF|FUND))?$", re.IGNORECASE)
 _A_SHARE_SYMBOL = re.compile(r"^(?P<code>\d{6})\.(?P<exchange>SH|SZ|BJ)$")
 _FUND_LEASE_DURATION = timedelta(minutes=3)
 _FUND_LEASE_RENEW_INTERVAL_SECONDS = 10.0
@@ -178,6 +183,7 @@ class FundHoldingCollectionCoordinator:
 
             adapter = FundTopHoldingsSnapshotAdapter(registry=registry)
         self.database = database
+        self.store = CollectionStore(database)
         self.registry = registry
         self.adapter = adapter
         self.fund_snapshot_loader = fund_snapshot_loader
@@ -218,227 +224,19 @@ class FundHoldingCollectionCoordinator:
         subscription_claim_until: datetime | None = None,
         submit: bool = True,
     ) -> dict[str, Any]:
-        normalized_code = self._resolve_fund_code(fund_code=fund_code, symbols=symbols)
-        resolved_as_of = self._resolve_as_of_date(
-            as_of_date=as_of_date,
-            start_date=start_date,
-            end_date=end_date,
+        launch = parse_fund_launch(
+            tenant_id=tenant_id, user_id=user_id, actor_id=actor_id, registry=self.registry,
+            equity_collection=self.equity_collection, local_today=self._local_today,
+            fund_code=fund_code, as_of_date=as_of_date, symbols=symbols,
+            start_date=start_date, end_date=end_date, dimensions=dimensions, equity_dimensions=equity_dimensions,
+            mode=mode, max_concurrency=max_concurrency, publish_when_complete=publish_when_complete,
+            idempotency_key=idempotency_key, investment_cycle=investment_cycle,
+            origin=origin, subscription_id=subscription_id, subscription_claim_until=subscription_claim_until,
         )
-        self._validate_parent_dimensions(dimensions)
-        current_date = self._local_today()
-        if resolved_as_of > current_date:
-            raise CollectionJobError(
-                "collection_future_date",
-                "基金持仓采集不能请求上海市场尚未发生的未来日期",
-            )
-        if mode not in {"missing_or_stale", "force_all"}:
-            raise CollectionJobError("collection_mode_invalid", "不支持的采集模式")
-        normalized_origin = str(origin or "manual").strip().lower()
-        if normalized_origin not in {"manual", "subscription"}:
-            raise CollectionJobError(
-                "collection_origin_invalid", "不支持的采集任务来源"
-            )
-        normalized_subscription_id = str(subscription_id or "").strip() or None
-        if normalized_origin == "subscription" and normalized_subscription_id is None:
-            raise CollectionJobError(
-                "collection_subscription_missing",
-                "订阅采集任务必须绑定 subscription_id",
-            )
-        if normalized_origin == "manual" and subscription_id is not None:
-            raise CollectionJobError(
-                "collection_subscription_invalid",
-                "人工采集任务不能绑定 subscription_id",
-            )
-        if normalized_origin == "manual" and subscription_claim_until is not None:
-            raise CollectionJobError(
-                "collection_subscription_claim_invalid",
-                "人工采集任务不能绑定订阅认领窗口",
-            )
-        normalized_claim_until = None
-        if subscription_claim_until is not None:
-            if subscription_claim_until.tzinfo is None:
-                raise CollectionJobError(
-                    "collection_subscription_claim_invalid",
-                    "订阅认领时间必须包含时区",
-                )
-            normalized_claim_until = subscription_claim_until.astimezone(timezone.utc)
-        if investment_cycle not in {"short_term", "mid_term", "long_term"}:
-            raise CollectionJobError(
-                "fund_investment_cycle_invalid",
-                "investment_cycle 必须是 short_term、mid_term 或 long_term",
-            )
-        normalized_dimensions = self._equity_dimensions(equity_dimensions)
-        if normalized_dimensions != list(self.equity_collection.registry.dimension_ids):
-            raise CollectionJobError(
-                "fund_equity_contract_partial",
-                "基金持仓扩展必须覆盖完整股票数据合同，不能选择部分维度",
-            )
-        concurrency = int(max_concurrency)
-        if not MIN_COLLECTION_CONCURRENCY <= concurrency <= MAX_COLLECTION_CONCURRENCY:
-            raise CollectionJobError(
-                "collection_concurrency_invalid",
-                "采集并发必须在 1 到 5 之间",
-                status_code=422,
-            )
-        request = CollectionJobRequest(
-            fund_code=normalized_code,
-            symbols=[normalized_code],
-            as_of_date=resolved_as_of.isoformat(),
-            start_date=resolved_as_of.isoformat(),
-            end_date=resolved_as_of.isoformat(),
-            dimensions=[self._fund_dimension],
-            equity_dimensions=normalized_dimensions,
-            mode=mode,
-            max_concurrency=concurrency,
-            publish_when_complete=bool(publish_when_complete),
-            origin=normalized_origin,
-            subscription_id=normalized_subscription_id,
-            asset_family="fund",
-            top_n=10,
-            investment_cycle=investment_cycle,
-        )
-        resolved_key = str(idempotency_key or generate_ulid())
-        created = False
-        try:
-            with self.database.session() as session:
-                existing = self._idempotent_job(
-                    session,
-                    tenant_id=tenant_id,
-                    user_id=user_id,
-                    idempotency_key=resolved_key,
-                )
-                if existing is not None:
-                    job_id = self._validate_idempotent_job(existing, request=request)
-                else:
-                    if (
-                        normalized_origin == "subscription"
-                        and normalized_claim_until is not None
-                    ):
-                        launch = session.execute(
-                            update(MarketDataSubscription)
-                            .where(
-                                MarketDataSubscription.id == normalized_subscription_id,
-                                MarketDataSubscription.tenant_id == tenant_id,
-                                MarketDataSubscription.user_id == user_id,
-                                MarketDataSubscription.enabled.is_(True),
-                                MarketDataSubscription.next_run_at
-                                == normalized_claim_until,
-                                MarketDataSubscription.last_status == "authorized",
-                            )
-                            .values(last_status="launching", updated_at=self._collection_time())
-                        )
-                        if launch.rowcount != 1:
-                            raise CollectionJobError(
-                                "collection_subscription_claim_lost",
-                                "订阅在任务创建前已关闭、改期或被其他调度器接管",
-                                status_code=409,
-                            )
-                    job = MarketDataCollectionJob(
-                        tenant_id=tenant_id,
-                        user_id=user_id,
-                        idempotency_key=resolved_key,
-                        origin=normalized_origin,
-                        subscription_id=normalized_subscription_id,
-                        parent_job_id=None,
-                        job_type=FUND_HOLDING_JOB_TYPE,
-                        mode=mode,
-                        status=CollectionStatus.QUEUED.value,
-                        symbols_json=[normalized_code],
-                        dimensions_json=[self._fund_dimension],
-                        start_date=resolved_as_of,
-                        end_date=resolved_as_of,
-                        max_concurrency=concurrency,
-                        publish_when_complete=bool(publish_when_complete),
-                        request_json=request.to_db(),
-                        progress_json=CollectionJobProgress(completed=0, total=1).to_db(),
-                        checkpoint_json={},
-                        requested_by=actor_id,
-                    )
-                    session.add(job)
-                    session.flush()
-                    session.add(
-                        MarketDataCollectionTask(
-                            job_id=job.id,
-                            symbol=normalized_code,
-                            market=FUND_MARKET,
-                            exchange_timezone=FUND_EXCHANGE_TIMEZONE,
-                            dimension=self._fund_dimension,
-                            start_date=resolved_as_of,
-                            end_date=resolved_as_of,
-                            status=CollectionStatus.QUEUED.value,
-                        )
-                    )
-                    job_id = job.id
-                    created = True
-        except CollectionJobError as exc:
-            if exc.code != "collection_subscription_claim_lost":
-                raise
-            with self.database.session() as session:
-                existing = self._idempotent_job(
-                    session,
-                    tenant_id=tenant_id,
-                    user_id=user_id,
-                    idempotency_key=resolved_key,
-                )
-                if existing is None:
-                    raise
-                job_id = self._validate_idempotent_job(existing, request=request)
-                created = False
-        except IntegrityError:
-            # A concurrent creator may win after our SELECT.  Re-read in a
-            # clean transaction because the failed INSERT transaction is
-            # unusable on both PostgreSQL and SQLite.
-            with self.database.session() as session:
-                existing = self._idempotent_job(
-                    session,
-                    tenant_id=tenant_id,
-                    user_id=user_id,
-                    idempotency_key=resolved_key,
-                )
-                if existing is None:
-                    raise
-                job_id = self._validate_idempotent_job(existing, request=request)
-                created = False
+        job_id, created = create_or_replay_fund(self.store, launch, self._collection_time)
         if submit and created:
             self.submit(job_id)
         return self.get_job(job_id, tenant_id=tenant_id, user_id=user_id)
-
-    @staticmethod
-    def _idempotent_job(
-        session,
-        *,
-        tenant_id: str,
-        user_id: str,
-        idempotency_key: str,
-    ) -> MarketDataCollectionJob | None:
-        return session.scalar(
-            select(MarketDataCollectionJob).where(
-                MarketDataCollectionJob.tenant_id == tenant_id,
-                MarketDataCollectionJob.user_id == user_id,
-                MarketDataCollectionJob.idempotency_key == idempotency_key,
-            )
-        )
-
-    @staticmethod
-    def _validate_idempotent_job(
-        existing: MarketDataCollectionJob,
-        *,
-        request: CollectionJobRequest,
-    ) -> str:
-        if existing.job_type != FUND_HOLDING_JOB_TYPE:
-            raise CollectionJobError(
-                "collection_idempotency_conflict",
-                "idempotency_key 已被其他类型采集任务使用",
-                status_code=409,
-            )
-        stored = CollectionJobRequest.from_db(existing.request_json)
-        if canonical_hash(stored.public_payload()) != canonical_hash(request.public_payload()):
-            raise CollectionJobError(
-                "collection_idempotency_conflict",
-                "idempotency_key 已绑定其他基金采集请求",
-                status_code=409,
-            )
-        return existing.id
 
     def submit(self, job_id: str) -> None:
         with self._lock:
@@ -2487,7 +2285,7 @@ class FundHoldingCollectionCoordinator:
                 ).resolve_snapshot(
                     symbol=claimed["fund_code"],
                     market=FUND_MARKET,
-                    dimension=self._fund_dimension,
+                    dimension=fund_dimension(self.registry),
                     as_of_date=claimed["as_of_date"],
                     cutoff_at=now if claimed["as_of_date"] == current_date else None,
                     exchange_timezone=FUND_EXCHANGE_TIMEZONE,
@@ -2676,7 +2474,7 @@ class FundHoldingCollectionCoordinator:
             if (
                 snapshot.symbol != claimed["fund_code"]
                 or snapshot.market != FUND_MARKET
-                or snapshot.dimension != self._fund_dimension
+                or snapshot.dimension != fund_dimension(self.registry)
                 or snapshot.as_of_date != claimed["as_of_date"]
                 or snapshot.contract_version != self.registry.contract_version
                 or snapshot.status != SnapshotStatus.AVAILABLE.value
@@ -4403,121 +4201,6 @@ class FundHoldingCollectionCoordinator:
                 "fund holding expansion requires exactly one parent task"
             )
         return tasks[0]
-
-    @property
-    def _fund_dimension(self) -> str:
-        if len(self.registry.dimension_ids) != 1:
-            raise ValueError("fund holding coordinator requires a one-slot registry")
-        dimension = self.registry.dimension_ids[0]
-        if dimension != "fund_top_holdings":
-            raise ValueError("fund holding registry must expose fund_top_holdings")
-        return dimension
-
-    def _equity_dimensions(self, values: Iterable[str] | str) -> list[str]:
-        registry_ids = list(self.equity_collection.registry.dimension_ids)
-        if isinstance(values, str):
-            if values.strip().lower() == "all":
-                return registry_ids
-            values = [values]
-        normalized = list(dict.fromkeys(str(item or "").strip() for item in values))
-        unknown = [item for item in normalized if item not in registry_ids]
-        if unknown:
-            raise CollectionJobError(
-                "collection_dimensions_invalid",
-                f"未知股票采集维度：{', '.join(unknown)}",
-            )
-        if not normalized:
-            raise CollectionJobError(
-                "collection_dimensions_invalid",
-                "基金持仓扩展至少需要一个股票采集维度",
-            )
-        return normalized
-
-    @staticmethod
-    def _fund_code(value: str) -> str:
-        match = _FUND_CODE.fullmatch(str(value or "").strip())
-        if match is None:
-            raise CollectionJobError(
-                "fund_code_invalid",
-                "基金代码必须是六位代码",
-            )
-        return match.group("code")
-
-    def _resolve_fund_code(
-        self,
-        *,
-        fund_code: str | None,
-        symbols: Iterable[str] | None,
-    ) -> str:
-        symbol_rows: list[str] = []
-        if symbols is not None:
-            symbol_rows = (
-                [symbols]
-                if isinstance(symbols, str)
-                else [str(item) for item in symbols]
-            )
-            if len(symbol_rows) != 1:
-                raise CollectionJobError(
-                    "fund_collection_symbol_count_invalid",
-                    "基金持仓父任务必须且只能包含一个基金代码",
-                )
-        candidates = [
-            self._fund_code(value)
-            for value in [fund_code, *symbol_rows]
-            if value is not None and str(value).strip()
-        ]
-        if not candidates:
-            raise CollectionJobError("fund_code_missing", "基金持仓采集需要 fund_code")
-        if len(set(candidates)) != 1:
-            raise CollectionJobError(
-                "fund_collection_symbol_conflict",
-                "fund_code 与 symbols 指向不同基金",
-            )
-        return candidates[0]
-
-    @staticmethod
-    def _resolve_as_of_date(
-        *,
-        as_of_date: date | None,
-        start_date: date | None,
-        end_date: date | None,
-    ) -> date:
-        if (start_date is None) != (end_date is None):
-            raise CollectionJobError(
-                "fund_collection_date_range_invalid",
-                "订阅兼容调用必须同时提供 start_date 与 end_date",
-            )
-        if start_date is not None and start_date != end_date:
-            raise CollectionJobError(
-                "fund_collection_date_range_invalid",
-                "基金持仓父任务仅支持单日采集",
-            )
-        candidates = [value for value in (as_of_date, start_date) if value is not None]
-        if not candidates:
-            raise CollectionJobError(
-                "fund_collection_date_missing",
-                "基金持仓采集需要 as_of_date 或单日 start_date/end_date",
-            )
-        if len(set(candidates)) != 1:
-            raise CollectionJobError(
-                "fund_collection_date_conflict",
-                "as_of_date 与 start_date/end_date 不一致",
-            )
-        return candidates[0]
-
-    def _validate_parent_dimensions(self, values: Iterable[str] | str | None) -> None:
-        if values is None:
-            return
-        normalized = (
-            [values]
-            if isinstance(values, str)
-            else [str(item or "").strip() for item in values]
-        )
-        if normalized != [self._fund_dimension]:
-            raise CollectionJobError(
-                "fund_collection_dimensions_invalid",
-                "基金持仓父任务只允许 fund_top_holdings 单槽",
-            )
 
     def _collection_time(self) -> datetime:
         return require_aware_utc(self._clock(), field_name="fund holding collection clock")

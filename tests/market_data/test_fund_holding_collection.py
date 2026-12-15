@@ -13,6 +13,7 @@ from research_system.market_data.collection import (
     CollectionJobError,
     MarketDataCollectionCoordinator,
 )
+from research_system.market_data.collection_store import CollectionStore
 from research_system.market_data.contracts import (
     CollectionStatus,
     EvidenceGrade,
@@ -931,7 +932,7 @@ def test_file_sqlite_concurrent_same_idempotency_key_returns_one_job(tmp_path) -
 
         def racing_lookup(session, **kwargs):
             nonlocal seen
-            existing = FundHoldingCollectionCoordinator._idempotent_job(
+            existing = CollectionStore.find_idempotent_job(
                 session,
                 **kwargs,
             )
@@ -940,7 +941,7 @@ def test_file_sqlite_concurrent_same_idempotency_key_returns_one_job(tmp_path) -
                 barrier.wait(timeout=5)
             return existing
 
-        coordinator._idempotent_job = racing_lookup  # type: ignore[method-assign]
+        coordinator.store.find_idempotent_job = racing_lookup  # type: ignore[method-assign]
 
     install_race(first)
     install_race(second)

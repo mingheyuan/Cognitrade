@@ -192,6 +192,17 @@ class CollectionLaunch:
     request: CollectionJobRequest
 
 
+def parse_concurrency(max_concurrency: int) -> int:
+    concurrency = int(max_concurrency)
+    if not MIN_COLLECTION_CONCURRENCY <= concurrency <= MAX_COLLECTION_CONCURRENCY:
+        raise CollectionJobError(
+            "collection_concurrency_invalid",
+            "采集并发必须在 1 到 5 之间",
+            status_code=422,
+        )
+    return concurrency
+
+
 def parse_collection_launch(
     *,
     registry: DimensionRegistry,
@@ -219,13 +230,7 @@ def parse_collection_launch(
     dimensions = parse_dimensions(registry, dimensions)
     validate_collection_range(symbols, start_date, end_date, mode, local_today)
     origin, claim_until = parse_subscription_claim(origin, subscription_id, subscription_claim_until)
-    concurrency = int(max_concurrency)
-    if not MIN_COLLECTION_CONCURRENCY <= concurrency <= MAX_COLLECTION_CONCURRENCY:
-        raise CollectionJobError(
-            "collection_concurrency_invalid",
-            "采集并发必须在 1 到 5 之间",
-            status_code=422,
-        )
+    concurrency = parse_concurrency(max_concurrency)
     request = CollectionJobRequest(
         symbols=symbols,
         start_date=start_date.isoformat(),
@@ -297,6 +302,10 @@ def validate_collection_parent(session: Session, launch: CollectionLaunch) -> No
 def claim_subscription(session: Session, launch: CollectionLaunch) -> None:
     if launch.request.origin != "subscription" or launch.claim_until is None:
         return
+    claim_authorized_subscription(session, launch, datetime.now(UTC))
+
+
+def claim_authorized_subscription(session: Session, launch: CollectionLaunch, now: datetime) -> None:
     # The scheduler owns the exact subscription key and UTC claim window.
     result = session.execute(
         update(MarketDataSubscription)
@@ -308,7 +317,7 @@ def claim_subscription(session: Session, launch: CollectionLaunch) -> None:
             MarketDataSubscription.next_run_at == launch.claim_until,
             MarketDataSubscription.last_status == "authorized",
         )
-        .values(last_status="launching", updated_at=datetime.now(UTC))
+        .values(last_status="launching", updated_at=now)
     )
     if cast(CursorResult[tuple[()]], result).rowcount != 1:
         raise CollectionJobError(
@@ -318,7 +327,7 @@ def claim_subscription(session: Session, launch: CollectionLaunch) -> None:
         )
 
 
-def insert_collection_job(session: Session, launch: CollectionLaunch) -> str:
+def insert_queued_job(session: Session, launch: CollectionLaunch) -> MarketDataCollectionJob:
     request = launch.request
     job = MarketDataCollectionJob(
         tenant_id=launch.tenant_id,
@@ -343,6 +352,12 @@ def insert_collection_job(session: Session, launch: CollectionLaunch) -> str:
     )
     session.add(job)
     session.flush()
+    return job
+
+
+def insert_collection_job(session: Session, launch: CollectionLaunch) -> str:
+    request = launch.request
+    job = insert_queued_job(session, launch)
     for symbol in request.symbols:
         market, exchange_timezone = market_scope(symbol)
         for dimension in request.dimensions:
