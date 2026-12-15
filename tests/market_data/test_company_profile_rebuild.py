@@ -345,7 +345,7 @@ def test_stage_is_after_enrichment_before_aux_and_shares_deadline(stage, monkeyp
         return {"status": "partial", "scopes": [{"pending_dimensions": ["8_materials"]}], "revisions": []}
     monkeypatch.setattr(module(), "run_company_profile_dependency_rebuild", rebuilt)
     task_ids = tuple(row["id"] for row in job["tasks"])
-    coordinator._run_research_archive_stage(job["id"], worker_id="worker", cancellation=Event(), task_ids=task_ids)
+    coordinator.archive.run_stages(job["id"], worker_id="worker", cancellation=Event(), task_ids=task_ids)
     assert [kind for kind, _ in calls] == ["archive", "enrichment", "profile_rebuild", "auxiliary"]
     assert calls[1][1]["deadline_at"] == calls[2][1]["deadline"] == calls[3][1]["deadline"] == 610
     assert calls[2][1]["collector"] is coordinator.collector

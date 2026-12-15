@@ -87,7 +87,7 @@ def test_failed_settlement_stops_before_archiving(coordinator: MarketDataCollect
     key = queue_job(coordinator)
     with (
         patch.object(coordinator, "_checkpoint_source_settlement", return_value=False) as settle,
-        patch.object(coordinator, "_run_research_archive_stage") as archive,
+        patch.object(coordinator.archive, "run_stages") as archive,
         patch.object(coordinator, "_finish_job") as finish,
     ):
         coordinator.run_job_now(key)
@@ -110,7 +110,7 @@ def test_lost_lease_cannot_publish_after_archive(coordinator: MarketDataCollecti
 
     with (
         patch.object(coordinator.leases, "lease_heartbeat", lose_at_exit),
-        patch.object(coordinator, "_run_research_archive_stage") as archive,
+        patch.object(coordinator.archive, "run_stages") as archive,
         patch.object(coordinator, "_finish_job") as finish,
     ):
         coordinator.run_job_now(key)

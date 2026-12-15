@@ -228,7 +228,7 @@ def test_explicit_macro_task_without_pit_inputs_reports_dependency_without_resea
     database.create_schema()
     collector = Mock(side_effect=lambda **_: [deepcopy(annotated)])
     forbidden = Mock(side_effect=AssertionError("partial task did not authorize research/model/aux"))
-    monkeypatch.setattr("research_system.market_data.collection.recover_research_documents", forbidden)
+    monkeypatch.setattr("research_system.market_data.collection_archive.recover_research_documents", forbidden)
     monkeypatch.setattr("research_system.market_data.research_enrichment.run_research_enrichment", forbidden)
     monkeypatch.setattr("research_system.market_data.quant_auxiliary.collect_job_quant_auxiliary_inputs", forbidden)
     coordinator = MarketDataCollectionCoordinator(database, collector=collector, research_provider=forbidden)

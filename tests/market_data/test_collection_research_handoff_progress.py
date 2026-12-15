@@ -37,7 +37,7 @@ def test_source_settlement_is_durable_before_entering_research(symbols, monkeypa
         return {}
 
     try:
-        with patch.object(coordinator, "_run_research_archive_stage", side_effect=research):
+        with patch.object(coordinator.archive, "run_stages", side_effect=research):
             coordinator.run_job_now(job["id"])
         assert len(observed) == 1
         view, durable, finished = observed[0]

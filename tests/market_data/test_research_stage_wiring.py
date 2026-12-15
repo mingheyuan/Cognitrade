@@ -7,7 +7,7 @@ from unittest.mock import Mock
 import pytest
 
 from research_system.market_data import (
-    collection,
+    collection_archive,
     collection_store,
     quant_auxiliary,
     research_enrichment,
@@ -34,7 +34,7 @@ def stage(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(coordinator.leases, "fence_collection_worker", lambda *args, **kw: True)
     clock = [10.0]
-    monkeypatch.setattr(collection, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(collection_archive, "monotonic", lambda: clock[0])
     calls = []
 
     def archive(*args, **kw):
@@ -51,7 +51,7 @@ def stage(tmp_path, monkeypatch):
         calls.append(("auxiliary", kw))
         return {"status": "completed", "bindings": []}
 
-    monkeypatch.setattr(collection, "recover_research_documents", archive)
+    monkeypatch.setattr(collection_archive, "recover_research_documents", archive)
     monkeypatch.setattr(research_enrichment, "run_research_enrichment", enrich)
     monkeypatch.setattr(quant_auxiliary, "collect_job_quant_auxiliary_inputs", auxiliary, raising=False)
     yield coordinator, job, provider, source, clock, calls
@@ -62,7 +62,7 @@ def stage(tmp_path, monkeypatch):
 def test_explicit_archive_enrichment_and_auxiliary_share_deadline(stage):
     coordinator, job, provider, source, _clock, calls = stage
     cancellation = SimpleNamespace(is_set=lambda: False)
-    coordinator._run_research_archive_stage(job["id"], worker_id="worker", cancellation=cancellation)
+    coordinator.archive.run_stages(job["id"], worker_id="worker", cancellation=cancellation)
     assert [kind for kind, _ in calls] == ["archive", "enrichment", "auxiliary"]
     assert calls[0][1]["max_duration_seconds"] == 600
     assert calls[1][1]["deadline_at"] == calls[2][1]["deadline"] == 610
@@ -87,7 +87,7 @@ def test_research_stage_times_are_independent_but_budget_is_shared(stage, monkey
         def now(cls, tz=None):
             return (origin + timedelta(seconds=clock[0])).astimezone(tz)
 
-    monkeypatch.setattr(collection, "datetime", FakeDateTime)
+    monkeypatch.setattr(collection_archive, "datetime", FakeDateTime)
     if recovery:
         monkeypatch.setattr(coordinator.leases, "fence_agent_worker", lambda *a, **kw: True)
         monkeypatch.setattr(coordinator.leases, "fence_collection_worker", Mock(side_effect=AssertionError("wrong lease")))
@@ -100,7 +100,7 @@ def test_research_stage_times_are_independent_but_budget_is_shared(stage, monkey
         return {"status": "completed", "bindings": []}
 
     monkeypatch.setattr(quant_auxiliary, "collect_job_quant_auxiliary_inputs", auxiliary)
-    result = coordinator._run_research_archive_stage(
+    result = coordinator.archive.run_stages(
         job["id"], worker_id="worker", cancellation=SimpleNamespace(is_set=lambda: False), recovery=recovery,
     )
     stages = [result[name] for name in ("research_archive", "research_enrichment", "native_quant_auxiliary")]
@@ -119,7 +119,7 @@ def test_injected_archive_transport_does_not_create_live_model_or_quant_source(s
     coordinator.quant_auxiliary_source = None
     registry = Mock(side_effect=AssertionError("injected transport cannot use live provider"))
     monkeypatch.setattr("research_system.runtime.providers.provider_registry.ProviderRegistry", registry)
-    coordinator._run_research_archive_stage(job["id"], worker_id="worker", cancellation=SimpleNamespace(is_set=lambda: False))
+    coordinator.archive.run_stages(job["id"], worker_id="worker", cancellation=SimpleNamespace(is_set=lambda: False))
     assert [kind for kind, _ in calls] == ["archive"]
     registry.assert_not_called()
 
@@ -132,8 +132,8 @@ def test_expired_archive_does_not_start_another_model_budget(stage, monkeypatch)
         clock[0] = 611
         return {"attempted": 1, "succeeded": 0, "failed": 1}
 
-    monkeypatch.setattr(collection, "recover_research_documents", expire)
-    coordinator._run_research_archive_stage(job["id"], worker_id="worker", cancellation=SimpleNamespace(is_set=lambda: False))
+    monkeypatch.setattr(collection_archive, "recover_research_documents", expire)
+    coordinator.archive.run_stages(job["id"], worker_id="worker", cancellation=SimpleNamespace(is_set=lambda: False))
     assert [kind for kind, _ in calls] == ["archive"]
     result = coordinator.get_job(job["id"], tenant_id="tenant", user_id="user")
     assert result["progress"]["research_enrichment"]["reason_code"] == "research_deadline_exceeded"
@@ -159,7 +159,7 @@ def test_explicit_agent_recovery_uses_its_own_fence_and_same_three_stages(stage,
     collection_fence = Mock(side_effect=AssertionError("recovery does not own collection lease"))
     monkeypatch.setattr(coordinator.leases, "fence_collection_worker", collection_fence)
     monkeypatch.setattr(coordinator.leases, "fence_agent_worker", lambda *args, **kwargs: True)
-    result = coordinator._run_research_archive_stage(
+    result = coordinator.archive.run_stages(
         job["id"], worker_id="agent", cancellation=SimpleNamespace(is_set=lambda: False),
         recovery=True,
     )
@@ -175,7 +175,7 @@ def test_explicit_agent_recovery_uses_its_own_fence_and_same_three_stages(stage,
 def test_recovery_cancel_or_lost_lease_cannot_start_research(stage, monkeypatch, cancelled, lost):
     coordinator, job, *_rest, calls = stage
     monkeypatch.setattr(coordinator.leases, "fence_agent_worker", lambda *args, **kwargs: not lost)
-    result = coordinator._run_research_archive_stage(
+    result = coordinator.archive.run_stages(
         job["id"], worker_id="agent", cancellation=SimpleNamespace(is_set=lambda: cancelled),
         recovery=True,
     )

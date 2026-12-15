@@ -478,7 +478,7 @@ class CollectionWork:
 
     def archive_research(self) -> CollectionPhase:
         if not self.cancellation.is_set():
-            self.coordinator._run_research_archive_stage(
+            self.coordinator.archive.run_stages(
                 self.job_id,
                 worker_id=self.worker_id,
                 cancellation=self.cancellation,

@@ -5,17 +5,13 @@ from collections.abc import Iterable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import UTC, date, datetime, timedelta, timezone
 from threading import Event, RLock
-from time import monotonic
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from pydantic import JsonValue
 from sqlalchemy import func, select, update
 
 from research_system.contracts.collection_jobs import (
     CollectionJobProgress,
-    CollectionJobRequest,
-    CollectionStage,
     ProviderProgress,
 )
 from research_system.market_data import (
@@ -37,10 +33,7 @@ from research_system.market_data.bundles import (
     CompanyProfileDependencyError,
     IncompleteBundleError,
 )
-from research_system.market_data.collection_archive import (
-    CollectionArchive,
-    archive_failure_code,
-)
+from research_system.market_data.collection_archive import CollectionArchive
 from research_system.market_data.collection_jobs import (
     EQUITY_COLLECTION_JOB_TYPES,
     CollectionJobError,
@@ -87,7 +80,6 @@ from research_system.market_data.models import (
     MarketDataSnapshot,
 )
 from research_system.market_data.repository import MarketDataRepository
-from research_system.market_data.research_collection import recover_research_documents
 from research_system.market_data.resolver import SnapshotResolver
 from research_system.market_data.uzi_adapter import UziSnapshotAdapter
 from research_system.persistence.database import StrategyDatabase
@@ -675,7 +667,7 @@ class MarketDataCollectionCoordinator:
                     max_workers=self.store.job_concurrency(job_id),
                     cancellation=worker_cancellation,
                     archive_collector=self.archive_collector,
-                    research_pipeline=lambda: self._run_research_archive_stage(
+                    research_pipeline=lambda: self.archive.run_stages(
                         job_id, worker_id=worker_id, cancellation=worker_cancellation,
                         recovery=True, task_ids=recovery_task_ids,
                     ),
@@ -908,191 +900,6 @@ class MarketDataCollectionCoordinator:
             collection_store.set_job_progress(job, tasks)
             job.updated_at = datetime.now(UTC)
             return True
-
-    def _run_research_archive_stage(
-        self, job_id: str, *, worker_id: str, cancellation, recovery: bool = False,
-        deadline_at: float | None = None, task_ids: Iterable[str] = (),
-    ) -> dict[str, dict[str, Any]]:
-        task_ids = tuple(task_ids)
-        def owns_worker(session):
-            return (
-                self.leases.fence_agent_worker(session, job_id, worker_id)
-                if recovery else self.leases.fence_collection_worker(
-                    session, job_id, worker_id, allow_cancel_requested=True,
-                )
-            )
-
-        with self.database.session() as session:
-            # Fence before loading SQLite's naive datetime into the identity
-            # map. SQL owns the lease comparison; ORM synchronize-evaluate
-            # must not compare it to an aware UTC datetime in Python.
-            if not owns_worker(session) or cancellation.is_set():
-                return {}
-            job = session.get(MarketDataCollectionJob, job_id)
-            # A claimed explicit Agent-recovery action is its own opt-in.
-            if job is None:
-                return {}
-            request = CollectionJobRequest.from_db(job.request_json)
-            if not (recovery or request.include_research_archive):
-                return {}
-            targeted_documents = bool(request.research_document_requests)
-            symbol_count = len(list(job.symbols_json or [])) or 1
-        pipeline_started_at = iso(datetime.now(timezone.utc))
-        # Archive, evidence-backed revision and auxiliary acquisition share the
-        # job archive budget scaled by symbol count (minimum 600s).
-        deadline = (
-            deadline_at
-            if deadline_at is not None
-            else monotonic() + self.archive.budget_seconds(symbol_count)
-        )
-        results: dict[str, dict[str, Any]] = {}
-        stage_started_at: dict[str, str | None] = {}
-
-        def persist(
-            progress: Mapping[str, JsonValue], *, status: str = "running",
-            stage_name: CollectionStage = "research_archive",
-        ) -> None:
-            with self.database.session() as session:
-                if not owns_worker(session):
-                    return
-                job = session.get(MarketDataCollectionJob, job_id)
-                now = datetime.now(timezone.utc)
-                # Progress updates retain this stage's own first start, not
-                # the origin of the shared-budget pipeline. A skipped stage
-                # must not appear to have spent time executing.
-                if stage_name not in stage_started_at:
-                    stage_started_at[stage_name] = None if status == "not_run" else iso(now)
-                stage: dict[str, JsonValue] = {
-                    "status": status,
-                    **progress,
-                    "pipeline_started_at": pipeline_started_at,
-                    "started_at": stage_started_at[stage_name],
-                }
-                if status != "running":
-                    stage["completed_at"] = iso(now)
-                results[stage_name] = stage
-                job.checkpoint_json = {**dict(job.checkpoint_json or {}), stage_name: stage}
-                durable = CollectionJobProgress.from_db(job.progress_json)
-                durable.record_stage(stage_name, stage)
-                job.progress_json = durable.to_db()
-                job.updated_at = now
-
-        # The first collection used to return raw snapshots before reaching
-        # the legacy tool bundle's post-fetch recovery. Run it here, before
-        # document discovery, under the same explicit opt-in and deadline.
-        # Explicit Agent recovery has already performed this native source
-        # stage; do not repeat it when its research pipeline calls back here.
-        if not recovery and not targeted_documents:
-            from research_system.market_data.native_postfetch import (
-                run_collection_postfetch,
-            )
-
-            live_postfetch = self._uses_native_collector and self.archive_collector is None
-            enabled = live_postfetch or self.postfetch_sources is not None
-            reason = ("collection_cancelled" if cancellation.is_set() else
-                      "research_deadline_exceeded" if monotonic() >= deadline else
-                      "injected_transport_not_configured" if not enabled else None)
-            if reason:
-                persist({"reason_code": reason}, status="not_run", stage_name="native_postfetch")
-            else:
-                persist({}, stage_name="native_postfetch")
-                try:
-                    result = run_collection_postfetch(self.database, job_id=job_id,
-                        registry=self.registry, settings=self.settings or Settings.from_env(),
-                        task_ids=task_ids, deadline_at=deadline, cancellation=cancellation,
-                        write_fence=owns_worker, sources=self.postfetch_sources,
-                        progress_callback=lambda progress: persist(progress, stage_name="native_postfetch"))
-                    persist(result, status=str(result.get("status") or "partial"), stage_name="native_postfetch")
-                except Exception as exc:  # noqa: BLE001 - preserve structured collection and disclose source failures
-                    record_runtime_failure("market.postfetch", exc)
-                    persist({"reason_code": archive_failure_code(exc),
-                             "message": str(exc)}, status="failed", stage_name="native_postfetch")
-        with self.database.session() as session:
-            if not owns_worker(session):
-                return results
-        archive_stop = ("collection_cancelled" if cancellation.is_set() else
-                        "research_deadline_exceeded" if monotonic() >= deadline else None)
-        if archive_stop:
-            persist({"reason_code": archive_stop}, status="not_run")
-        else:
-            persist({"completed": 0, "active": None})
-            try:
-                result = recover_research_documents(self.database, job_id=job_id,
-                    settings=self.settings or Settings.from_env(), registry=self.registry,
-                    cancellation=cancellation, archive_collector=self.archive_collector,
-                    progress_callback=persist, max_duration_seconds=max(0, deadline - monotonic()),
-                    task_ids=task_ids)
-                persist(result, status="cancelled" if cancellation.is_set() else "partial" if result["failed"] else "succeeded")
-            except Exception as exc:  # noqa: BLE001 - retain structured data and disclose archive failure
-                record_runtime_failure("market.archive", exc)
-                persist({"reason_code": archive_failure_code(exc), "message": str(exc)}, status="failed")
-
-        from research_system.market_data.company_profile_rebuild import (
-            has_company_profile_rebuild,
-            run_company_profile_dependency_rebuild,
-        )
-        if targeted_documents:
-            # This explicit action acquires originals, not another model's
-            # fact rewrite or unrelated source sweep. The revised report reads
-            # the new archive under a new Manifest after user confirmation.
-            return results
-        from research_system.market_data.quant_auxiliary import (
-            collect_job_quant_auxiliary_inputs,
-        )
-        from research_system.market_data.research_enrichment import (
-            run_research_enrichment,
-        )
-
-        live_transport = self._uses_native_collector and self.archive_collector is None
-        provider = self.research_provider
-        if provider is None and live_transport and self.settings is not None:
-            from research_system.runtime.providers.provider_registry import (
-                ProviderRegistry,
-            )
-            provider = ProviderRegistry(self.settings).default()
-
-        def run_stage(stage_name, callback, *, enabled):
-            with self.database.session() as session:
-                if not owns_worker(session):
-                    return
-            reason = (
-                "collection_cancelled" if cancellation.is_set() else
-                "research_deadline_exceeded" if monotonic() >= deadline else
-                "injected_transport_not_configured" if not enabled else None
-            )
-            if reason:
-                persist({"reason_code": reason}, status="not_run", stage_name=stage_name)
-                return
-            persist({}, stage_name=stage_name)
-            try:
-                result = callback(lambda progress: persist(progress, stage_name=stage_name))
-                persist(result, status=str(result.get("status") or "partial"), stage_name=stage_name)
-            except Exception as exc:  # noqa: BLE001 - one evidence stage cannot erase other successful stages
-                record_runtime_failure("market.research_stage", exc)
-                persist({"reason_code": archive_failure_code(exc),
-                         "message": str(exc)}, status="failed", stage_name=stage_name)
-
-        run_stage("research_enrichment", lambda progress: run_research_enrichment(
-            self.database, job_id=job_id, registry=self.registry, provider=provider,
-            deadline_at=deadline, cancellation=cancellation, progress_callback=progress,
-            write_fence=owns_worker, task_ids=task_ids,
-        ), enabled=provider is not None)
-        # Only a selected, explicit profile revision activates this extra
-        # stage. It shares the archive deadline and cannot recollect basic.
-        if has_company_profile_rebuild(self.database, job_id=job_id, registry=self.registry,
-                                      task_ids=task_ids):
-            run_stage("company_profile_dependency_rebuild", lambda progress: run_company_profile_dependency_rebuild(
-                self.database, job_id=job_id, registry=self.registry, collector=self.collector,
-                settings=self.settings, deadline=deadline, cancellation=cancellation,
-                write_fence=owns_worker, progress_callback=progress,
-                task_ids=task_ids,
-            ), enabled=True)
-        run_stage("native_quant_auxiliary", lambda progress: collect_job_quant_auxiliary_inputs(
-            self.database, job_id=job_id, registry=self.registry, deadline=deadline,
-            cancellation=cancellation, source=self.quant_auxiliary_source, progress_callback=progress,
-            recovery=recovery, task_ids=task_ids,
-        ), enabled=live_transport or self.quant_auxiliary_source is not None)
-        return results
 
     def _process_task(
         self,

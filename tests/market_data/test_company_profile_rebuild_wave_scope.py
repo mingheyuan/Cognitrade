@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import select
 
-from research_system.market_data import collection, company_profile_rebuild, research_enrichment
+from research_system.market_data import collection, collection_archive, company_profile_rebuild, research_enrichment
 from research_system.market_data.models import (
     MarketDataCollectionJob,
     MarketDataCollectionTask,
@@ -44,7 +44,7 @@ def stub_other_research(coordinator, monkeypatch):
     coordinator.settings = SimpleNamespace()
     coordinator.research_provider = object()
     monkeypatch.setattr(coordinator, "_local_today", lambda zone: AS_OF)
-    monkeypatch.setattr(collection, "recover_research_documents", lambda *a, **kw: {
+    monkeypatch.setattr(collection_archive, "recover_research_documents", lambda *a, **kw: {
         "attempted": 0, "succeeded": 0, "failed": 0,
     })
     monkeypatch.setattr(research_enrichment, "run_research_enrichment", lambda *a, **kw: {
@@ -157,7 +157,7 @@ def test_explicit_recovery_captures_its_job_task_ids_at_claim(state, coordinator
         job.status = "partial"
         job.checkpoint_json = {"agent_recovery": {"status": "queued"}}
     captured = []
-    monkeypatch.setattr(coordinator, "_run_research_archive_stage", lambda *a, **kw: captured.append(kw) or {})
+    monkeypatch.setattr(coordinator.archive, "run_stages", lambda *a, **kw: captured.append(kw) or {})
     def recover(*args, **kwargs):
         kwargs["research_pipeline"]()
         return {"attempted": 0, "succeeded": 0, "failed": 0, "persisted_snapshots": []}

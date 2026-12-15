@@ -13,7 +13,7 @@ import pytest
 from sqlalchemy import select
 
 from domain_packs.finance_ashare.vendor.uzi_3_9_2.runtime import Uzi392FetcherRuntime
-from research_system.market_data import collection
+from research_system.market_data import collection_archive
 from research_system.market_data.agent_recovery import DraftAgentRecoveryError
 from research_system.market_data.collection import MarketDataCollectionCoordinator
 from research_system.market_data.contracts import canonical_hash
@@ -69,7 +69,7 @@ def state(tmp_path, monkeypatch):
         sequence.append(("archive", kwargs["max_duration_seconds"]))
         return {"attempted": 0, "succeeded": 0, "failed": 0}
 
-    monkeypatch.setattr(collection, "recover_research_documents", archive)
+    monkeypatch.setattr(collection_archive, "recover_research_documents", archive)
     sources = Sources(sequence)
     coordinator = MarketDataCollectionCoordinator(database, collector=collector, archive_collector=object(),
         settings=SimpleNamespace(workspace_root=tmp_path, mx_api_key=None), postfetch_sources=sources)

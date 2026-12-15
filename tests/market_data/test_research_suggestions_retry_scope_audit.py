@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import select
 
-from research_system.market_data import collection, research_enrichment
+from research_system.market_data import collection_archive, research_enrichment
 from research_system.market_data.collection import MarketDataCollectionCoordinator
 from research_system.market_data.dimension_contracts import DEFAULT_DIMENSION_REGISTRY
 from research_system.market_data.models import MarketDataCollectionJob, MarketDataCollectionTask
@@ -52,7 +52,7 @@ def test_narrow_retry_cannot_implicitly_authorize_original_jobs_basic_profile(
     coordinator = MarketDataCollectionCoordinator(company.database, collector=lambda **kw: [],
         research_provider=provider, archive_collector=object(), settings=SimpleNamespace())
     monkeypatch.setattr(coordinator, "_local_today", lambda zone: AS_OF)
-    monkeypatch.setattr(collection, "recover_research_documents", lambda *a, **kw: {
+    monkeypatch.setattr(collection_archive, "recover_research_documents", lambda *a, **kw: {
         "attempted": 0, "succeeded": 0, "failed": 0,
     })
     called = []
@@ -153,6 +153,6 @@ def test_collection_stage_passes_its_fixed_authority_to_research_for_both_owners
     if recovery:
         monkeypatch.setattr(coordinator.leases, "fence_agent_worker", lambda *args, **kwargs: True)
     task_ids = tuple(row["id"] for row in job["tasks"])
-    coordinator._run_research_archive_stage(job["id"], worker_id="worker", cancellation=Event(),
+    coordinator.archive.run_stages(job["id"], worker_id="worker", cancellation=Event(),
         recovery=recovery, task_ids=task_ids)
     assert next(options for kind, options in calls if kind == "enrichment")["task_ids"] == task_ids
