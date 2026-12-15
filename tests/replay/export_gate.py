@@ -5,8 +5,12 @@ from __future__ import annotations
 import argparse
 import gzip
 from datetime import UTC
+from itertools import islice
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+
+from pydantic import JsonValue
 
 from research_system.market_data.contracts import (
     CoverageResult,
@@ -17,6 +21,10 @@ from research_system.market_data.ingestion import snapshot_content_hash
 from research_system.market_data.models import MarketDataSnapshot
 from research_system.market_data.reference_validation import validate_bundle_reference
 from research_system.market_data.repository import MarketDataRepository
+from research_system.market_data.uzi_gate import (
+    evaluate_uzi_collection_gate,
+    native_snapshot_usable,
+)
 from tests.replay.frozen import market_repository, write_fixture
 
 
@@ -95,9 +103,93 @@ def gate_case(repository: MarketDataRepository, bundle_id: str) -> dict[str, Any
     }
 
 
+def parse_gate_field(value: JsonValue) -> JsonValue:
+    # Integrity checks distinguish missing, empty and populated fields. Keep one
+    # original member at each nested level, without manufacturing observations.
+    if isinstance(value, list):
+        return [parse_gate_field(item) for item in value[:1]]
+    if isinstance(value, dict):
+        return {key: parse_gate_field(item) for key, item in islice(value.items(), 1)}
+    return value
+
+
+def parse_gate_payload(payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    fields = {}
+    for key, value in payload.items():
+        if key == "_uzi_raw_result" and isinstance(value, dict):
+            fields[key] = parse_gate_payload(value)
+        elif key in {"data", "raw"} and isinstance(value, dict):
+            fields[key] = {
+                name: parse_gate_field(field) for name, field in value.items()
+            }
+        else:
+            fields[key] = parse_gate_field(value)
+    return fields
+
+
+def summarize_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
+    # Native empty observations carry a digest over the entire marker payload.
+    query_fields = {
+        "native_quality_status",
+        "pit_safe",
+        "requested_as_of_date",
+        "observed_local_date",
+        "pit_mode",
+        "degradation",
+        "collection_outcome",
+        "native_empty_input",
+        "partial_disclosure",
+        "provider_failure",
+        "field_coverage",
+        "missing_fields",
+    }
+    validation_fields = {
+        "native_available",
+        "native_quality_status",
+        "requested_status",
+    }
+    return {
+        **snapshot,
+        "payload_json": parse_gate_payload(snapshot["payload_json"]),
+        "query_manifest_json": {
+            key: value
+            for key, value in snapshot["query_manifest_json"].items()
+            if key in query_fields
+        },
+        "validation_json": {
+            key: value
+            for key, value in snapshot["validation_json"].items()
+            if key in validation_fields
+        },
+    }
+
+
+def gate_results(
+    snapshots: dict[str, dict[str, Any]], profile: str, market: str
+) -> tuple[list[str], dict[str, Any]]:
+    rows = {key: SimpleNamespace(**data) for key, data in snapshots.items()}
+    ready = sorted(key for key, row in rows.items() if native_snapshot_usable(row))
+    return ready, evaluate_uzi_collection_gate(rows, profile=profile, market=market)
+
+
+def summarize_bundle(case: dict[str, Any]) -> dict[str, Any]:
+    snapshots = case["snapshots"]
+    summary = {key: summarize_snapshot(row) for key, row in snapshots.items()}
+    profile = case["expected"]["profile"]
+    market = case["market"]
+    if gate_results(snapshots, profile, market) != gate_results(
+        summary, profile, market
+    ):
+        raise ValueError(f"Gate summary changed the outcome for {case['bundle_id']}")
+    return {**case, "snapshots": summary}
+
+
 def export_gate(backup: Path, bundle_ids: list[str], output: Path) -> None:
     with market_repository(backup) as repository:
-        cases = [gate_case(repository, bundle_id) for bundle_id in bundle_ids]
+        cases = [
+            summarize_bundle(gate_case(repository, bundle_id))
+            for bundle_id in bundle_ids
+        ]
     keys = {(case["as_of_date"], case["market"], case["symbol"]) for case in cases}
     if len(keys) != len(cases):
         raise ValueError("Select a single frozen revision per date, market and symbol")

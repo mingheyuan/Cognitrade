@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import sqlite3
 from contextlib import closing
@@ -14,6 +15,7 @@ import pytest
 from research_system.strategies.backtesting.service import StrategyBacktestService
 from research_system.strategies.service import OwnerScope
 from tests.replay.export_backtest import export_backtest
+from tests.replay.export_service import export_service
 
 pytest_plugins = ("tests.test_report_condition_backtesting",)
 
@@ -139,3 +141,19 @@ def test_rejects_workspace_symlink_before_connecting(tmp_path: Path) -> None:
         export_backtest(
             link / "source.sqlite3", tmp_path, "01M9TWHPC", tmp_path / "output.json"
         )
+
+
+def test_service_fixture_limits_revisions_and_omits_storage_identity(
+    detached_run: dict[str, Any], tmp_path: Path
+) -> None:
+    output = tmp_path / "service.json.gz"
+    export_service(
+        tmp_path / "backup.sqlite3", tmp_path / "archive", detached_run["id"], output
+    )
+    data = json.loads(gzip.decompress(output.read_bytes()))
+    assert [row["revision"] for row in data["reports"]] == [1]
+    assert [row["revision"] for row in data["candidates"]] == [1]
+    assert data["expected"]["trades"] == detached_run["result"]["trades"]
+    assert data["market"]["observations"]
+    assert {"user_id", "tenant_id"}.isdisjoint(data["market"])
+    assert str(tmp_path) not in json.dumps(data)
