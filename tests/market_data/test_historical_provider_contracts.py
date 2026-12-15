@@ -6,11 +6,11 @@ from unittest.mock import patch
 import pandas as pd
 
 from domain_packs.finance_ashare.tools.snapshots.pit import parse_historical_facts
+from research_system.adapters.akshare.lhb import AkShareLHBAdapter
 from research_system.adapters.akshare.market import AkShareMarketAdapter
 from research_system.adapters.vendors.akshare_fundamental_adapter import (
     AkShareFundamentalAdapter,
 )
-from research_system.adapters.vendors.akshare_lhb_adapter import AkShareLHBAdapter
 from research_system.adapters.vendors.efinance_capital_flow_adapter import (
     EFinanceCapitalFlowAdapter,
 )
@@ -73,7 +73,7 @@ def test_efinance_history_drops_rows_after_cutoff() -> None:
 def test_lhb_successful_empty_window_is_verified_empty() -> None:
     date_frame = pd.DataFrame([{"交易日": "2026-07-01"}])
     with patch(
-        "research_system.adapters.vendors.akshare_lhb_adapter.call_with_retry",
+        "research_system.adapters.akshare.lhb.call_with_retry",
         return_value=date_frame,
     ):
         result = AkShareLHBAdapter().get_lhb_snapshot(

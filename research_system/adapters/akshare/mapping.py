@@ -5,7 +5,9 @@ from __future__ import annotations
 import logging
 import math
 import re
+from collections.abc import Mapping
 from datetime import date, datetime
+from typing import TypeVar
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -37,6 +39,13 @@ def normalize_value(value: object) -> object:
     if isinstance(value, float) and math.isnan(value):
         return None
     return value
+
+
+_Column = TypeVar("_Column")
+
+
+def normalize_row(row: Mapping[_Column, object]) -> dict[str, object]:
+    return {str(key): normalize_value(value) for key, value in row.items()}
 
 
 _CN_UNIT_MULTIPLIERS: dict[str, float] = {

@@ -7,10 +7,8 @@ from unittest.mock import Mock, patch
 
 import pandas as pd
 
-from research_system.adapters.vendors import (
-    akshare_capital_flow_adapter as capital_flow_module,
-)
-from research_system.adapters.vendors import akshare_lhb_adapter as lhb_module
+from research_system.adapters.akshare import capital_flow as capital_flow_module
+from research_system.adapters.akshare import lhb as lhb_module
 from research_system.adapters.vendors import (
     efinance_capital_flow_adapter as efinance_flow_module,
 )

@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Any
 
-from research_system.adapters.vendors.akshare_capital_flow_adapter import (
+from research_system.adapters.akshare.capital_flow import (
     AkShareCapitalFlowAdapter,
 )
 from research_system.adapters.vendors.efinance_capital_flow_adapter import (

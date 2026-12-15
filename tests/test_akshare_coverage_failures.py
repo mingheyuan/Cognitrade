@@ -8,9 +8,8 @@ from unittest.mock import Mock, patch
 import pandas as pd
 import pytest
 
-from research_system.adapters.akshare import queries
+from research_system.adapters.akshare import lhb, queries
 from research_system.adapters.vendors import akshare_catalyst_adapter as catalyst
-from research_system.adapters.vendors import akshare_lhb_adapter as lhb
 from research_system.adapters.vendors import akshare_pit_context_adapter as pit
 from research_system.adapters.vendors import akshare_sector_adapter as sector
 from research_system.adapters.vendors import akshare_utils

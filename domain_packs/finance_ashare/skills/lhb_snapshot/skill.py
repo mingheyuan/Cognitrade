@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Any
 
-from research_system.adapters.vendors.akshare_lhb_adapter import AkShareLHBAdapter
+from research_system.adapters.akshare.lhb import AkShareLHBAdapter
 from research_system.adapters.vendors.market_router import MarketRouter
 from research_system.adapters.vendors.provider_execution import (
     execute_provider_chain,

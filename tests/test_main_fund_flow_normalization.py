@@ -115,7 +115,7 @@ def test_lower_source_cannot_mix_series_or_summaries():
 
 
 def test_akshare_receives_bare_stock_code(monkeypatch):
-    from research_system.adapters.vendors import akshare_capital_flow_adapter as adapter
+    from research_system.adapters.akshare import capital_flow as adapter
     calls = []
     def get(**kwargs):
         calls.append(kwargs)

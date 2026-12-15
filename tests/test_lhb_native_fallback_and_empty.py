@@ -10,7 +10,7 @@ import pandas as pd
 import pytest
 
 from domain_packs.finance_ashare.skills.lhb_snapshot.skill import LHBSnapshotSkill
-from research_system.adapters.vendors import akshare_lhb_adapter as vendor
+from research_system.adapters.akshare import lhb as vendor
 from research_system.market_data.native_field_contracts import native_field_quality
 from research_system.market_data.uzi_adapter import UziSnapshotAdapter
 from research_system.market_data import ingestion

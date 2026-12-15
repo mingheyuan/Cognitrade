@@ -7,7 +7,7 @@ from unittest.mock import Mock, call
 import pandas as pd
 import pytest
 
-from research_system.adapters.vendors import akshare_lhb_adapter as lhb_module
+from research_system.adapters.akshare import lhb as lhb_module
 from research_system.adapters.vendors import akshare_utils
 
 AS_OF = date(2026, 9, 11)
