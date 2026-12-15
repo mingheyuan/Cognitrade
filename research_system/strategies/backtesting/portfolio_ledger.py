@@ -112,7 +112,7 @@ class _ExchangeLedger(_TradeBook):
 def run_exchange_single_asset(
     *,
     instrument: TradableInstrument,
-    bars: Sequence[Mapping[str, str | float]],
+    bars: Sequence[Mapping[str, object]],
     events: Sequence[Mapping[str, object]],
     adapter: ExchangeExecutionAdapter,
     initial_cash: float,
@@ -126,12 +126,12 @@ def run_exchange_single_asset(
         day = date.fromisoformat(str(bar["date"]))
         if day < start_date or day > end_date:
             continue
-        price = float(bar["open"])
+        price = float(cast(str | float, bar["open"]))
         for event in pending:
             ledger.execute_at_open(day, price, event)
         # Signals from this bar can only execute at a later open.
         pending = by_event.get(day.isoformat(), ())
-        market_value = ledger.quantity * float(bar["close"])
+        market_value = ledger.quantity * float(cast(str | float, bar["close"]))
         ledger.curve.append(
             {
                 "date": day.isoformat(),
@@ -608,10 +608,10 @@ class _HoldingsLedger(_TradeBook):
         )
 
     def execute_session(
-        self, session: _PortfolioDay, day_text: str, quotes: dict[str, Mapping[str, str | float]]
+        self, session: _PortfolioDay, day_text: str, quotes: dict[str, Mapping[str, object]]
     ) -> None:
         self.apply_signals(session)
-        session.prices = {symbol: float(row["open"]) for symbol, row in quotes.items()}
+        session.prices = {symbol: float(cast(str | float, row["open"])) for symbol, row in quotes.items()}
         self.select_targets(session)
         if session.rebalance or session.forced_sell:
             # Every sale settles before any buy may use the proceeds.
@@ -621,7 +621,7 @@ class _HoldingsLedger(_TradeBook):
             for symbol in symbols:
                 self.buy_shortfall(session, symbol)
         close_value = self.cash + sum(
-            self.positions[symbol] * float(row["close"]) for symbol, row in quotes.items()
+            self.positions[symbol] * float(cast(str | float, row["close"])) for symbol, row in quotes.items()
         )
         self.curve.append(
             {
@@ -638,7 +638,7 @@ class _HoldingsLedger(_TradeBook):
 def run_holdings_portfolio(
     *,
     instruments: Mapping[str, TradableInstrument],
-    bars_by_symbol: Mapping[str, Sequence[Mapping[str, str | float]]],
+    bars_by_symbol: Mapping[str, Sequence[Mapping[str, object]]],
     events_by_symbol: Mapping[str, Sequence[Mapping[str, object]]],
     stock_signals: Mapping[str, Sequence[dict[str, object]]],
     fund_signals: Sequence[dict[str, object]],
