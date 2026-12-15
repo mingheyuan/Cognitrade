@@ -10,7 +10,8 @@ import hashlib
 import json
 import os
 import re
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from io import BytesIO
 from itertools import zip_longest
@@ -37,6 +38,7 @@ from research_system.market_data.research_archive_text import (
     archive_text,
     extract_pdf_text,
 )
+from research_system.runtime.domain_packs.providers import Cancellation
 from research_system.runtime.event_store import record_runtime_failure
 
 parse_publication_time = timeutil.parse_publication_time
@@ -271,6 +273,77 @@ def _html_document_body(soup: BeautifulSoup, url: str):
     return soup.body, "body_fallback"
 
 
+@dataclass
+class _DocumentSearch:
+    dimension: str
+    symbol: str
+    subject: str
+    cutoff_at: datetime
+    subject_terms: tuple[str, ...]
+    cancellation: Cancellation | None
+    deadline: float
+    requested_urls: list[str] | None
+    attempts: list[dict[str, object]] = field(init=False, default_factory=list)
+    groups: list[list[ArchiveCandidate]] = field(init=False, default_factory=list)
+    evidence: list[EvidenceInput] = field(init=False, default_factory=list)
+    linked: dict[str, list[ArchiveCandidate]] = field(init=False, default_factory=dict)
+
+    def stopped(self) -> bool:
+        return (self.cancellation is not None and self.cancellation.is_set()) or monotonic() >= self.deadline
+
+    def parse_requested_urls(self) -> None:
+        if not self.requested_urls:
+            return
+        from research_system.market_data.research_requests import (
+            ResearchDocumentRequest,
+        )
+
+        if len(self.requested_urls) > _RESEARCH_CANDIDATE_LIMIT:
+            raise ArchiveEvidenceError("archive_candidate_limit", "定向原文请求超过上限")
+        self.requested_urls = list(dict.fromkeys(
+            ResearchDocumentRequest(dimension=self.dimension, url=url).url
+            for url in self.requested_urls
+        ))
+
+    def selected(self) -> list[ArchiveCandidate]:
+        if self.requested_urls:
+            # A URL alone cannot establish publication time. Preserve the exact publisher match.
+            discovered = {row.url: row for group in self.groups for row in group}
+            return [discovered.get(url, ArchiveCandidate(url=url)) for url in self.requested_urls]
+        if len(self.groups) > 1:
+            return fair_research_candidates(self.groups)
+        return self.groups[0] if self.groups else []
+
+    def with_attachments(self, rows: list[ArchiveCandidate]) -> Iterator[ArchiveCandidate]:
+        for candidate in rows[:12]:
+            yield candidate
+            # Only a publisher page already verified by archive() can prove its attachments.
+            if not self.requested_urls:
+                yield from self.linked.pop(candidate.url, [])[:2]
+
+    def inventory(self) -> dict[str, object]:
+        ready = bool(self.evidence)
+        if self.requested_urls:
+            archived = {attempt.get("url") for attempt in self.attempts
+                        if attempt.get("status") in {"archived", "reused_content"}}
+            ready = set(self.requested_urls).issubset(archived)
+        return {
+            "evidence": self.evidence,
+            "attempts": self.attempts,
+            # Availability describes the document inventory, never completion of an agent finding.
+            "status": "ready" if ready else "evidence_gap",
+            **({"requested_urls": self.requested_urls} if self.requested_urls else {}),
+            "document_inventory": {
+                "status": "available" if self.evidence else "missing",
+                "document_count": len(self.evidence),
+            },
+            "research_completion": "not_assessed",
+            "raw_enrichment": "not_run",
+            "unrecoverable": False,
+        }
+
+
+
 class ResearchArchiveCollector:
     """Bounded public-source collector; transport/search are injectable in tests."""
 
@@ -292,7 +365,7 @@ class ResearchArchiveCollector:
         self._official_search_lock = Lock()
         self._official_search_consecutive_failures = 0
         self._official_search_circuit_open = False
-        self._macro_official_search_cache: dict[str, tuple[list[ArchiveCandidate], dict[str, Any]]] = {}
+        self._macro_official_search_cache: dict[str, tuple[list[ArchiveCandidate], dict[str, object]]] = {}
 
     def collect(
         self,
@@ -302,7 +375,7 @@ class ResearchArchiveCollector:
         subject: str,
         cutoff_at: datetime,
         subject_terms: tuple[str, ...] = (),
-        cancellation=None,
+        cancellation: Cancellation | None = None,
         limit: int = 2,
         requested_urls: list[str] | None = None,
     ) -> dict[str, Any]:
@@ -315,232 +388,142 @@ class ResearchArchiveCollector:
         """
         if dimension not in RESEARCH_SOURCES:
             return {"evidence": [], "attempts": [], "status": "unsupported_source"}
-        deadline = monotonic() + 120
-        candidates: list[ArchiveCandidate] = []
-        candidate_groups: list[list[ArchiveCandidate]] = []
-        attempts: list[dict[str, Any]] = []
-        discovery = []
-        if dimension in {"7_industry", "15_events", "8_materials", "9_futures"}:
-            discovery.append(
-                (
-                    "cninfo",
-                    lambda: self._cninfo_candidates(
-                        symbol, cutoff_at, dimension=dimension,
-                        cancellation=cancellation, deadline=deadline,
-                    ),
-                )
-            )
-        if dimension == "6_research":
-            discovery.append(
-                (
-                    "eastmoney_research",
-                    lambda: self._research_candidates(symbol, cutoff_at),
-                )
-            )
-        discovery.append(
-            (
-                "official_archive_search",
-                lambda: self._official_candidates(
-                    dimension, subject, cutoff_at, subject_terms=subject_terms
-                ),
-            )
-        )
-        if requested_urls:
-            # A report URL is only a lead. In particular a PDF path/date is
-            # not proof of its publication/version: preserve independently
-            # discovered publisher metadata if the exact URL can be resolved.
-            from research_system.market_data.research_requests import ResearchDocumentRequest
-            if len(requested_urls) > _RESEARCH_CANDIDATE_LIMIT:
-                raise ArchiveEvidenceError("archive_candidate_limit", "定向原文请求超过上限")
-            requested_urls = list(dict.fromkeys(ResearchDocumentRequest(dimension=dimension, url=url).url for url in requested_urls))
-        for source, discover in discovery:
-            if (
-                cancellation is not None and cancellation.is_set()
-            ) or monotonic() >= deadline:
-                break
-            if source == "official_archive_search" and self.search is None:
-                macro_date_key = cutoff_at.date().isoformat() if dimension == "3_macro" else None
-                with self._official_search_lock:
-                    if macro_date_key is not None and macro_date_key in self._macro_official_search_cache:
-                        cached_rows, cached_attempt = self._macro_official_search_cache[macro_date_key]
-                        rows = list(cached_rows)
-                        candidates.extend(rows)
-                        candidate_groups.append(rows)
-                        attempts.append(dict(cached_attempt))
-                        continue
-                    if self._official_search_circuit_open:
-                        attempts.append(
-                            {
-                                "source": source,
-                                "stage": "discovery",
-                                "status": "skipped",
-                                "reason": "official_search_circuit_open",
-                                "http_status": None,
-                                "retryable": True,
-                            }
-                        )
-                        continue
-            try:
-                rows = discover()
-                candidates.extend(rows)
-                candidate_groups.append(rows)
-                attempt_record = {
-                    "source": source,
-                    "stage": "discovery",
-                    "status": "completed",
-                    "candidate_count": len(rows),
-                }
-                attempts.append(attempt_record)
-                if source == "official_archive_search" and self.search is None:
-                    with self._official_search_lock:
-                        self._official_search_consecutive_failures = 0
-                        if dimension == "3_macro":
-                            self._macro_official_search_cache[cutoff_at.date().isoformat()] = (
-                                list(rows),
-                                dict(attempt_record),
-                            )
-            except Exception as exc:  # noqa: BLE001 - Each discovery source reports its own availability.
-                record_runtime_failure("archive.discover", exc)
-                attempt_record = {
-                    "source": source,
-                    "stage": "discovery",
-                    "status": "failed",
-                    **archive_error_details(exc),
-                    "retryable": True,
-                }
-                attempts.append(attempt_record)
-                if source == "official_archive_search" and self.search is None:
-                    with self._official_search_lock:
-                        self._official_search_consecutive_failures += 1
-                        if self._official_search_consecutive_failures >= 3:
-                            self._official_search_circuit_open = True
-                        if dimension == "3_macro":
-                            self._macro_official_search_cache[cutoff_at.date().isoformat()] = (
-                                [],
-                                dict(attempt_record),
-                            )
-
-        evidence: list[EvidenceInput] = []
-        if requested_urls:
-            discovered = {row.url: row for row in candidates}
-            candidates = [discovered.get(url, ArchiveCandidate(url=url)) for url in requested_urls]
-            candidate_groups = [candidates]
-        linked: dict[str, list[ArchiveCandidate]] = {}
-
-        def with_attachments(rows):
-            for candidate in rows[:12]:
-                yield candidate
-                # Only an already archived publisher page may prove its
-                # identified attachments. Never follow arbitrary page links.
-                if not requested_urls:
-                    yield from linked.pop(candidate.url, [])[:2]
-
-        def candidate_stream():
-            # Yield first, so the consumer validates cheap HTTP discoveries
-            # and can stop once enough originals exist. Browser discovery is
-            # reached only after those candidates fail to satisfy the target.
-            # One directory must not consume every document slot before an
-            # already discovered fallback source is attempted. Keep the same
-            # twelve-candidate cap and prefer each source's first candidate.
-            selected = fair_research_candidates(candidate_groups) if len(candidate_groups) > 1 else candidates
-            yield from with_attachments(selected)
-            if (
-                self.browser_adapter is not None
-                and not requested_urls
-                and not evidence
-                and not (cancellation is not None and cancellation.is_set())
-                and monotonic() < deadline
-            ):
-                try:
-                    rows, trace = self._browser_candidates(dimension, symbol, subject)
-                    attempts.extend(trace)
-                    yield from with_attachments(rows)
-                except Exception as exc:  # noqa: BLE001 - The optional browser is an isolated discovery source.
-                    record_runtime_failure("archive.browser", exc)
-                    attempts.append(
-                        {
-                            "source": "controlled_browser",
-                            "stage": "discovery",
-                            "status": "failed",
-                            **archive_error_details(exc),
-                        }
-                    )
-
-        seen = set()
-        hashes = set()
-        research_attempts = 0
-        for candidate in candidate_stream():
+        search = _DocumentSearch(dimension, symbol, subject, cutoff_at, subject_terms, cancellation,
+                                 monotonic() + 120, requested_urls)
+        search.parse_requested_urls()
+        self._discover_documents(search)
+        seen: set[str] = set()
+        hashes: set[str | None] = set()
+        for candidate in self._candidate_stream(search):
             if candidate.url in seen:
                 continue
             seen.add(candidate.url)
-            if (
-                cancellation is not None and cancellation.is_set()
-            ) or monotonic() >= deadline:
+            if search.stopped():
                 break
-            if dimension == "6_research":
-                # Verified attachment candidates share the same total budget;
-                # round-robin must not become extra requests or a new retry.
-                if research_attempts >= _RESEARCH_CANDIDATE_LIMIT:
-                    break
-                research_attempts += 1
+            # Verified attachments consume the same total request budget.
+            if dimension == "6_research" and len(seen) > _RESEARCH_CANDIDATE_LIMIT:
+                break
+            self._archive_candidate(search, candidate, hashes)
+            if len(search.evidence) >= max(1, limit):
+                break
+        return search.inventory()
+
+    def _discovery_sources(
+        self, search: _DocumentSearch,
+    ) -> Iterator[tuple[str, Callable[[], list[ArchiveCandidate]]]]:
+        if search.dimension in {"7_industry", "15_events", "8_materials", "9_futures"}:
+            yield "cninfo", lambda: self._cninfo_candidates(
+                search.symbol, search.cutoff_at, dimension=search.dimension,
+                cancellation=search.cancellation, deadline=search.deadline,
+            )
+        if search.dimension == "6_research":
+            yield "eastmoney_research", lambda: self._research_candidates(search.symbol, search.cutoff_at)
+        yield "official_archive_search", lambda: self._official_candidates(
+            search.dimension, search.subject, search.cutoff_at, subject_terms=search.subject_terms
+        )
+
+    def _reuse_official_search(self, search: _DocumentSearch) -> bool:
+        day = search.cutoff_at.date().isoformat() if search.dimension == "3_macro" else None
+        with self._official_search_lock:
+            if day is not None and day in self._macro_official_search_cache:
+                cached_rows, cached_attempt = self._macro_official_search_cache[day]
+                search.groups.append(list(cached_rows))
+                search.attempts.append(dict(cached_attempt))
+                return True
+            if self._official_search_circuit_open:
+                search.attempts.append({
+                    "source": "official_archive_search", "stage": "discovery", "status": "skipped",
+                    "reason": "official_search_circuit_open", "http_status": None, "retryable": True,
+                })
+                return True
+        return False
+
+    def _record_official_search(
+        self, search: _DocumentSearch, rows: list[ArchiveCandidate], attempt: dict[str, object],
+    ) -> None:
+        with self._official_search_lock:
+            if attempt["status"] == "completed":
+                self._official_search_consecutive_failures = 0
+            else:
+                self._official_search_consecutive_failures += 1
+                if self._official_search_consecutive_failures >= 3:
+                    self._official_search_circuit_open = True
+            if search.dimension == "3_macro":
+                self._macro_official_search_cache[search.cutoff_at.date().isoformat()] = (
+                    list(rows), dict(attempt),
+                )
+
+    def _discover_documents(self, search: _DocumentSearch) -> None:
+        for source, discover in self._discovery_sources(search):
+            if search.stopped():
+                break
+            official = source == "official_archive_search" and self.search is None
+            if official and self._reuse_official_search(search):
+                continue
             try:
-                item = self.archive(
-                    candidate,
-                    dimension=dimension,
-                    cutoff_at=cutoff_at,
-                    symbol=symbol,
-                    subject=subject,
-                    subject_terms=subject_terms,
-                    cancellation=cancellation,
-                    deadline=deadline,
-                )
-                duplicate = item.content_hash in hashes
-                if not duplicate:
-                    evidence.append(item)
-                    hashes.add(item.content_hash)
-                linked[candidate.url] = self._article_attachments(item, dimension)
-                attempts.append(
-                    {
-                        "url": candidate.url,
-                        "stage": "document",
-                        "status": "reused_content" if duplicate else "archived",
-                        "content_hash": item.content_hash,
-                    }
-                )
-            except Exception as exc:  # noqa: BLE001 - A rejected candidate must not prevent archiving other documents.
-                record_runtime_failure("archive.document", exc)
-                attempts.append(
-                    {
-                        "url": urlparse(candidate.url)._replace(query="", fragment="").geturl()
-                        if isinstance(exc, _ArchiveBodyUnusable) else candidate.url,
-                        "stage": "document",
-                        "status": "rejected",
-                        **archive_error_details(exc),
-                        "retryable": not isinstance(exc, ArchiveEvidenceError),
-                    }
-                )
-            if len(evidence) >= max(1, limit):
-                break
-        inventory_ready = bool(evidence)
-        if requested_urls:
-            archived_urls = {attempt.get("url") for attempt in attempts
-                             if attempt.get("status") in {"archived", "reused_content"}}
-            inventory_ready = set(requested_urls).issubset(archived_urls)
-        return {
-            "evidence": evidence,
-            "attempts": attempts,
-            # Compatibility status denotes inventory only, never completion
-            # of the SKILL's qualitative evidence/finding requirements.
-            "status": "ready" if inventory_ready else "evidence_gap",
-            **({"requested_urls": requested_urls} if requested_urls else {}),
-            "document_inventory": {
-                "status": "available" if evidence else "missing",
-                "document_count": len(evidence),
-            },
-            "research_completion": "not_assessed",
-            "raw_enrichment": "not_run",
-            "unrecoverable": False,  # discovery misses do not prove universal absence
-        }
+                rows = discover()
+                search.groups.append(rows)
+                attempt: dict[str, object] = {
+                    "source": source, "stage": "discovery", "status": "completed",
+                    "candidate_count": len(rows),
+                }
+                search.attempts.append(attempt)
+                if official:
+                    self._record_official_search(search, rows, attempt)
+            except Exception as exc:  # noqa: BLE001 - Each discovery source reports its own availability.
+                record_runtime_failure("archive.discover", exc)
+                attempt = {
+                    "source": source, "stage": "discovery", "status": "failed",
+                    **archive_error_details(exc), "retryable": True,
+                }
+                search.attempts.append(attempt)
+                if official:
+                    self._record_official_search(search, [], attempt)
+
+    def _candidate_stream(self, search: _DocumentSearch) -> Iterator[ArchiveCandidate]:
+        # HTTP sources must be exhausted before starting an optional browser.
+        yield from search.with_attachments(search.selected())
+        if self.browser_adapter is None or search.requested_urls or search.evidence or search.stopped():
+            return
+        try:
+            rows, trace = self._browser_candidates(search.dimension, search.symbol, search.subject)
+            search.attempts.extend(trace)
+            yield from search.with_attachments(rows)
+        except Exception as exc:  # noqa: BLE001 - The optional browser is an isolated discovery source.
+            record_runtime_failure("archive.browser", exc)
+            search.attempts.append({
+                "source": "controlled_browser", "stage": "discovery", "status": "failed",
+                **archive_error_details(exc),
+            })
+
+    def _archive_candidate(
+        self, search: _DocumentSearch, candidate: ArchiveCandidate, hashes: set[str | None]
+    ) -> None:
+        try:
+            item = self.archive(
+                candidate,
+                dimension=search.dimension, cutoff_at=search.cutoff_at, symbol=search.symbol,
+                subject=search.subject, subject_terms=search.subject_terms,
+                cancellation=search.cancellation, deadline=search.deadline,
+            )
+            duplicate = item.content_hash in hashes
+            if not duplicate:
+                search.evidence.append(item)
+                hashes.add(item.content_hash)
+            search.linked[candidate.url] = self._article_attachments(item, search.dimension)
+            search.attempts.append({
+                "url": candidate.url, "stage": "document",
+                "status": "reused_content" if duplicate else "archived", "content_hash": item.content_hash,
+            })
+        except Exception as exc:  # noqa: BLE001 - A rejected candidate must not prevent archiving other documents.
+            record_runtime_failure("archive.document", exc)
+            search.attempts.append({
+                "url": urlparse(candidate.url)._replace(query="", fragment="").geturl()
+                if isinstance(exc, _ArchiveBodyUnusable) else candidate.url,
+                "stage": "document", "status": "rejected",
+                **archive_error_details(exc), "retryable": not isinstance(exc, ArchiveEvidenceError),
+            })
+
 
     def _try_reuse_immutable_url(
         self,
@@ -970,7 +953,7 @@ class ResearchArchiveCollector:
 
     def _cninfo_candidates(
         self, symbol: str, cutoff_at: datetime, *, dimension: str,
-        cancellation=None, deadline: float | None = None,
+        cancellation: Cancellation | None = None, deadline: float | None = None,
     ) -> list[ArchiveCandidate]:
         code = "".join(c for c in symbol if c.isdigit())[-6:]
         end = cutoff_at.astimezone(ZoneInfo("Asia/Shanghai")).date()
@@ -1177,7 +1160,7 @@ class ResearchArchiveCollector:
             )
         return candidates
 
-    def _browser_candidates(self, dimension: str, symbol: str, subject: str):
+    def _browser_candidates(self, dimension: str, symbol: str, subject: str) -> tuple[list[ArchiveCandidate], list[dict[str, object]]]:
         """Reuse existing opt-in browser permissions for link discovery only.
 
         Its short page excerpts lack document-version proof. They never become
