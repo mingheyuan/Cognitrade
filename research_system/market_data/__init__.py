@@ -98,6 +98,11 @@ from research_system.market_data.models import (
 )
 from research_system.market_data.repository import MarketDataRepository
 from research_system.market_data.resolver import SnapshotResolver
+from research_system.market_data.trading_calendar import (
+    DEFAULT_CALENDAR_ID,
+    is_trading_day,
+    trading_dates,
+)
 
 if TYPE_CHECKING:
     from research_system.market_data.report_inputs import (
@@ -116,6 +121,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "CONTRACT_VERSION",
+    "DEFAULT_CALENDAR_ID",
     "DEFAULT_DIMENSION_CONTRACTS",
     "DEFAULT_DIMENSION_REGISTRY",
     "DIMENSION_IDS",
@@ -193,11 +199,13 @@ __all__ = [
     "canonical_hash",
     "cutoff_at_for_date",
     "get_dimension_contract",
+    "is_trading_day",
     "normalize_manifest",
     "registry",
     "report_start_preflight",
     "slots_for_manifest",
     "snapshot_content_hash",
+    "trading_dates",
     "validate_available_snapshot_payload",
     "validate_fund_top_holdings_ingest",
     "validate_fund_top_holdings_payload",

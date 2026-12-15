@@ -13,7 +13,6 @@ from zoneinfo import ZoneInfo
 
 from research_system.common.symbols import normalize_code
 from research_system.common.timeutil import as_aware_utc, parse_date, to_iso, utc_now_iso
-from research_system.strategies.trading_calendar import trading_dates
 
 from pydantic import ValidationError
 from sqlalchemy import func, select
@@ -92,6 +91,7 @@ from research_system.market_data.subscriptions import (
     SubscriptionError,
 )
 from research_system.runtime.platform.settings import Settings
+from research_system.market_data.trading_calendar import trading_dates
 from research_system.strategies.database import StrategyDatabase
 
 
