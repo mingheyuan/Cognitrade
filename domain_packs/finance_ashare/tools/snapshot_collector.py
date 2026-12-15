@@ -4,7 +4,7 @@ import importlib
 import inspect
 import os
 from collections.abc import Callable, Iterable, Mapping
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import contextmanager
 from copy import deepcopy
@@ -61,7 +61,8 @@ from domain_packs.finance_ashare.tools.snapshots.fetch import (
     build_scoped_capital_snapshot,
     build_timeout_snapshot,
     parse_fetcher_snapshot,
-    project_uzi_symbol_snapshot as _project_uzi_symbol_snapshot,
+    build_xueqiu_policy,
+    project_uzi_symbol_snapshot,
 )
 from domain_packs.finance_ashare.tools.snapshots.pit import (
     parse_point_in_time_snapshot as _annotate_point_in_time_snapshot,
@@ -92,6 +93,13 @@ from domain_packs.finance_ashare.tools.snapshots.recovery.lhb import recover_lhb
 from domain_packs.finance_ashare.tools.snapshots.recovery.market import recover_market_snapshot
 from domain_packs.finance_ashare.tools.snapshots.recovery.valuation import (
     recover_valuation_snapshot,
+)
+from domain_packs.finance_ashare.tools.snapshots.router import (
+    Cancellation,
+    ProgressCallback,
+    RootRoute,
+    is_cancelled as _cancelled,
+    select_symbol_workers,
 )
 from domain_packs.finance_ashare.tools.uzi_data_recovery import (
     assess_integrity,
@@ -175,6 +183,7 @@ _SYMBOL_SKILLS = {
     "similar_stocks": SimilarStocksSnapshotSkill,
 }
 _CANONICAL_SYMBOL_SKILLS = dict(_SYMBOL_SKILLS)
+_project_uzi_symbol_snapshot = project_uzi_symbol_snapshot
 _point_in_time_financial_projection = parse_financial_facts
 _point_in_time_uzi_projection = parse_historical_facts
 _dimension_observations = parse_dimension_observations
@@ -185,8 +194,6 @@ _UZI_MINI_RACER_FETCHERS = frozenset({"7_industry", "10_valuation", "12_capital_
 _UZI_MINI_RACER_LOCK = Lock()
 _UZI_MINI_RACER_TIMEOUT_ACTIVE = Event()
 _UZI_MAX_WORKERS = 6
-_UZI_DEFAULT_SYMBOL_WORKERS = 5
-_UZI_MAX_SYMBOL_WORKERS = 5
 # Pinned UZI run_real_test.py uses one five-minute wave-2 ceiling and a
 # separate three-minute bonus-wave ceiling for every profile.
 _UZI_FETCHER_WAVE_TIMEOUT_SECONDS = 300.0
@@ -428,16 +435,7 @@ def collect_snapshots(
                     snapshot_type in _SYMBOL_SKILLS for snapshot_type in requested
                 )
                 aggregate_total = per_symbol_total * len(resolved_symbols)
-                requested_symbol_workers = (
-                    _UZI_DEFAULT_SYMBOL_WORKERS
-                    if max_workers is None
-                    else max(1, int(max_workers))
-                )
-                symbol_workers = min(
-                    requested_symbol_workers,
-                    _UZI_MAX_SYMBOL_WORKERS,
-                    len(resolved_symbols),
-                )
+                symbol_workers = select_symbol_workers(max_workers, len(resolved_symbols))
                 progress_lock = Lock()
                 completed_by_symbol: dict[int, int] = {}
                 collected_by_symbol: dict[int, list[dict[str, Any]]] = {}
@@ -577,21 +575,70 @@ def _collect_scoped_stock_snapshots(**kwargs):
     }}} for row in rows]
 
 
+def _collect_cached_snapshot(
+    *, snapshot_type: str, target: str, cache_root: Path | None, profile: str | None,
+    load: Callable[[], dict[str, object]],
+) -> dict[str, object]:
+    cached = _load_snapshot_cache(
+        cache_root=cache_root, snapshot_type=snapshot_type, target=target, profile=profile,
+    )
+    if cached is not None:
+        return cached
+    snapshot = load()
+    _save_snapshot_cache(
+        cache_root=cache_root, snapshot_type=snapshot_type, target=target, profile=profile, snapshot=snapshot,
+    )
+    return snapshot
+
+
+def _collect_sector(
+    sector: str, providers: VendorProviderRegistry, cache_root: Path | None, profile: str | None,
+) -> dict[str, object]:
+    return _collect_cached_snapshot(
+        snapshot_type="sector", target=sector, cache_root=cache_root, profile=profile,
+        load=lambda: _instantiate_skill(SectorSnapshotSkill, providers).run(query=sector),
+    )
+
+
+def _collect_root_sector(
+    *, requested: list[str], sector: str | None, query: str, symbols: list[str],
+    providers: VendorProviderRegistry, cache_root: Path | None, profile: str | None,
+    cancellation: Cancellation | None,
+) -> list[dict[str, object]]:
+    snapshots: list[dict[str, object]] = []
+    sector_snapshot = None
+    if "sector" in requested and sector and not _cancelled(cancellation):
+        sector_snapshot = _collect_sector(sector, providers, cache_root, profile)
+        snapshots.append(sector_snapshot)
+        for symbol in _constituent_symbols(sector_snapshot):
+            if symbol not in symbols:
+                symbols.append(symbol)
+    if "policy" in requested and sector and not _cancelled(cancellation):
+        # A sector policy uses the host skill, distinct from per-stock 13_policy.
+        snapshots.append(_collect_cached_snapshot(
+            snapshot_type="policy", target=sector, cache_root=cache_root, profile=profile,
+            load=lambda: _instantiate_skill(PolicySnapshotSkill, providers).run(
+                query=query, sector=sector, constituents=_constituents(sector_snapshot),
+            ),
+        ))
+    return snapshots
+
+
 def _collect_snapshots_with_uzi_root_router(
     *,
     query: str,
     symbols: Iterable[str],
     snapshot_types: Iterable[str],
     sector: str | None,
-    cancellation,
+    cancellation: Cancellation | None,
     cache_root: Path | None,
     research_profile: str | None,
     max_workers: int | None,
     provider_registry: VendorProviderRegistry | None,
-    progress_callback,
+    progress_callback: ProgressCallback | None,
     route_mode: str,
     no_resume: bool,
-) -> list[dict[str, Any]]:
+) -> list[dict[str, object]]:
     """Collect each symbol through the pinned UZI root-default router once."""
 
     requested = list(
@@ -599,74 +646,16 @@ def _collect_snapshots_with_uzi_root_router(
     )
     providers = provider_registry or _default_provider_registry()
     resolved_symbols = _unique_symbols(symbols)
-    snapshots: list[dict[str, Any]] = []
-    sector_snapshot: dict[str, Any] | None = None
-
-    if "sector" in requested and sector and not _cancelled(cancellation):
-        sector_snapshot = _load_snapshot_cache(
-            cache_root=cache_root,
-            snapshot_type="sector",
-            target=sector,
-            profile=research_profile,
-        )
-        if sector_snapshot is None:
-            sector_snapshot = _instantiate_skill(SectorSnapshotSkill, providers).run(
-                query=sector
-            )
-            _save_snapshot_cache(
-                cache_root=cache_root,
-                snapshot_type="sector",
-                target=sector,
-                profile=research_profile,
-                snapshot=sector_snapshot,
-            )
-        snapshots.append(sector_snapshot)
-        for symbol in _constituent_symbols(sector_snapshot):
-            if symbol not in resolved_symbols:
-                resolved_symbols.append(symbol)
-
-    if "policy" in requested and sector and not _cancelled(cancellation):
-        policy_snapshot = _load_snapshot_cache(
-            cache_root=cache_root,
-            snapshot_type="policy",
-            target=sector,
-            profile=research_profile,
-        )
-        if policy_snapshot is None:
-            # Sector policy research is an explicit Agent OS host capability,
-            # not UZI's per-stock 13_policy dimension.  Keep the direct Pack
-            # fallback identical to the governed Tool Registry path.
-            policy_snapshot = _instantiate_skill(PolicySnapshotSkill, providers).run(
-                query=query,
-                sector=sector,
-                constituents=_constituents(sector_snapshot),
-            )
-            _save_snapshot_cache(
-                cache_root=cache_root,
-                snapshot_type="policy",
-                target=sector,
-                profile=research_profile,
-                snapshot=policy_snapshot,
-            )
-        snapshots.append(policy_snapshot)
-
+    snapshots = _collect_root_sector(
+        requested=requested, sector=sector, query=query, symbols=resolved_symbols, providers=providers,
+        cache_root=cache_root, profile=research_profile, cancellation=cancellation,
+    )
     symbol_types = [
         item
         for item in requested
         if item in _SYMBOL_SKILLS and not (item == "policy" and sector)
     ]
     uzi_types = [item for item in symbol_types if _uses_uzi_fetcher(item)]
-    total = len(resolved_symbols) * len(symbol_types)
-    completed = 0
-    requested_symbol_workers = (
-        _UZI_DEFAULT_SYMBOL_WORKERS if max_workers is None else max(int(max_workers), 1)
-    )
-    symbol_workers = min(
-        requested_symbol_workers,
-        _UZI_MAX_SYMBOL_WORKERS,
-        max(len(resolved_symbols), 1),
-    )
-
     settings = providers.settings
     runtime = Uzi392FetcherRuntime(workspace_root=settings.workspace_root)
     install_baostock_socket_safety(
@@ -676,190 +665,25 @@ def _collect_snapshots_with_uzi_root_router(
             DEFAULT_BAOSTOCK_SOCKET_TIMEOUT_SECONDS,
         )
     )
-    allowlist = {
-        str(item).strip().lower() for item in settings.sensitive_source_allowlist
-    }
-    xueqiu_enabled = (
-        settings.sensitive_sources_enabled
-        and "xueqiu" in allowlist
-        and bool(settings.xueqiu_cookie)
+
+    def collect_host(symbol: str, kind: str) -> dict[str, object]:
+        return _collect_cached_snapshot(
+            snapshot_type=kind, target=symbol, cache_root=cache_root, profile=research_profile,
+            load=lambda: _run_snapshot_skill(query, symbol, kind, providers, None, research_profile),
+        )
+
+    route = RootRoute(
+        runtime=runtime, query=query, mode=route_mode, no_resume=no_resume, fetch_workers=_UZI_MAX_WORKERS,
+        symbol_types=symbol_types, native_types=uzi_types, cancellation=cancellation,
+        progress=progress_callback, collect_host=collect_host,
     )
-    route_options = {
+    snapshots.extend(route.collect(resolved_symbols, max_workers, {
         "cognitrade_root_route_mode": route_mode,
-        # The v3 pipeline runs fetchers in spawned processes.  Pass the bonus
-        # budget to the host runtime so its existing hard process scheduler,
-        # rather than a parent-only requests patch, enforces the deadline.
         "cognitrade_pipeline_fetcher_timeout_overrides": {
             "similar_stocks": _UZI_SIMILAR_STOCKS_TOTAL_TIMEOUT_SECONDS,
         },
-        "cognitrade_xueqiu_policy": {
-            "enabled": xueqiu_enabled,
-            "cookie": settings.xueqiu_cookie if xueqiu_enabled else None,
-        },
-    }
-
-    def emit(*, phase: str, snapshot_type: str) -> None:
-        if callable(progress_callback):
-            progress_callback(
-                {
-                    "phase": phase,
-                    "snapshot_type": snapshot_type,
-                    "completed": completed,
-                    "total": total,
-                }
-            )
-
-    def collect_symbol(symbol: str, scoped_route_options: dict[str, Any]):
-        if _cancelled(cancellation):
-            return None, None
-        symbol_result: dict[str, Any] | None = None
-        route_failure: Exception | None = None
-        if uzi_types:
-            try:
-                with uzi_request_timeout_scope():
-                    symbol_result = runtime.collect_symbol(
-                        ticker=symbol,
-                        max_workers=_UZI_MAX_WORKERS,
-                        # UZI's dedicated versus/portfolio runners hard-code
-                        # resume=True.  Request-local no_resume belongs only to
-                        # the single-stock root CLI route.
-                        resume=not no_resume if route_mode in {"single", "skill"} else True,
-                        options=scoped_route_options,
-                    )
-                normalized = normalize_json_value(symbol_result)
-                if not isinstance(normalized, dict):
-                    raise TypeError("UZI symbol collection must normalize to an object")
-                symbol_result = normalized
-            except Exception as exc:  # noqa: BLE001 - Each native symbol has its own failure snapshot.
-                record_runtime_failure("snapshots.symbol_route", exc)
-                route_failure = exc
-        return symbol_result, route_failure
-
-    def project_symbol(
-        symbol: str,
-        symbol_result: dict[str, Any] | None,
-        route_failure: Exception | None,
-    ) -> list[dict[str, Any]]:
-        symbol_snapshots: list[dict[str, Any]] = []
-        for snapshot_type in symbol_types:
-            if snapshot_type in uzi_types:
-                if route_failure is not None or symbol_result is None:
-                    snapshot = _fetcher_failure_snapshot(
-                        query=query,
-                        symbol=symbol,
-                        snapshot_type=snapshot_type,
-                        exc=route_failure
-                        or RuntimeError("UZI symbol collection failed"),
-                        symbol_route_failed=route_mode == "multi",
-                    )
-                else:
-                    snapshot = _project_uzi_symbol_snapshot(
-                        query=query,
-                        requested_symbol=symbol,
-                        snapshot_type=snapshot_type,
-                        symbol_result=symbol_result,
-                    )
-            else:
-                cached = _load_snapshot_cache(
-                    cache_root=cache_root,
-                    snapshot_type=snapshot_type,
-                    target=symbol,
-                    profile=research_profile,
-                )
-                if cached is not None:
-                    snapshot = cached
-                else:
-                    snapshot = _run_snapshot_skill(
-                        query,
-                        symbol,
-                        snapshot_type,
-                        providers,
-                        None,
-                        research_profile,
-                    )
-                    _save_snapshot_cache(
-                        cache_root=cache_root,
-                        snapshot_type=snapshot_type,
-                        target=symbol,
-                        profile=research_profile,
-                        snapshot=snapshot,
-                    )
-            symbol_snapshots.append(snapshot)
-        return symbol_snapshots
-
-    results_by_index: dict[int, list[dict[str, Any]]] = {}
-    if resolved_symbols and not _cancelled(cancellation):
-        # UZI's six workers remain the *inside-one-stock* fetcher budget.  The
-        # request max_workers controls only how many complete symbol pipelines
-        # may be in flight, capped at five to bound the worst case at thirty
-        # provider child processes.  The runtime installs process-global UZI
-        # wrappers once before these threads start, avoiding lock inversion and
-        # preserving one profile/source policy for the whole request.
-        with (
-            runtime.parallel_symbol_collection_scope(
-                options=route_options,
-                cancellation=cancellation,
-            ) as scoped_route_options,
-            ThreadPoolExecutor(
-                max_workers=symbol_workers,
-                thread_name_prefix="uzi-symbol",
-            ) as pool,
-        ):
-            next_index = 0
-            in_flight = {}
-
-            def submit_available() -> None:
-                nonlocal next_index
-                while (
-                    not _cancelled(cancellation)
-                    and next_index < len(resolved_symbols)
-                    and len(in_flight) < symbol_workers
-                ):
-                    symbol_index = next_index
-                    symbol = resolved_symbols[symbol_index]
-                    emit(phase="collecting", snapshot_type=uzi_types[0])
-                    future = pool.submit(
-                        collect_symbol,
-                        symbol,
-                        scoped_route_options,
-                    )
-                    in_flight[future] = (symbol_index, symbol)
-                    next_index += 1
-
-            submit_available()
-            while in_flight:
-                done, _pending = wait(
-                    in_flight,
-                    timeout=0.1,
-                    return_when=FIRST_COMPLETED,
-                )
-                if not done:
-                    if _cancelled(cancellation):
-                        for future in in_flight:
-                            future.cancel()
-                    continue
-
-                for future in sorted(done, key=lambda item: in_flight[item][0]):
-                    symbol_index, symbol = in_flight.pop(future)
-                    if future.cancelled():
-                        continue
-                    symbol_result, route_failure = future.result()
-                    if symbol_result is None and route_failure is None:
-                        continue
-                    rows = project_symbol(symbol, symbol_result, route_failure)
-                    results_by_index[symbol_index] = rows
-                    for row in rows:
-                        completed += 1
-                        emit(
-                            phase="completed",
-                            snapshot_type=str(row.get("snapshot_type") or ""),
-                        )
-
-                submit_available()
-
-    for symbol_index in range(len(resolved_symbols)):
-        snapshots.extend(results_by_index.get(symbol_index, []))
-
+        "cognitrade_xueqiu_policy": build_xueqiu_policy(settings),
+    }))
     if "sector" in requested and not sector:
         snapshots.append(_missing_scope_snapshot(query=query, snapshot_type="sector"))
     return snapshots
@@ -892,23 +716,7 @@ def _collect_snapshots(
     sector_snapshot: dict[str, Any] | None = None
 
     if "sector" in requested and sector and not _cancelled(cancellation):
-        sector_snapshot = _load_snapshot_cache(
-            cache_root=cache_root,
-            snapshot_type="sector",
-            target=sector,
-            profile=research_profile,
-        )
-        if sector_snapshot is None:
-            sector_snapshot = _instantiate_skill(SectorSnapshotSkill, providers).run(
-                query=sector
-            )
-            _save_snapshot_cache(
-                cache_root=cache_root,
-                snapshot_type="sector",
-                target=sector,
-                profile=research_profile,
-                snapshot=sector_snapshot,
-            )
+        sector_snapshot = _collect_sector(sector, providers, cache_root, research_profile)
         snapshots.append(sector_snapshot)
         for symbol in _constituent_symbols(sector_snapshot):
             if symbol not in resolved_symbols:
@@ -2780,10 +2588,6 @@ def _recovery_summary(
         "playwright_stage": dict(playwright or {}),
         "qualitative_agent_evidence_stage": dict(agent_evidence or {}),
     }
-
-
-def _cancelled(cancellation) -> bool:
-    return bool(cancellation is not None and cancellation.is_set())
 
 
 __all__ = ["collect_snapshot_bundle", "collect_snapshots"]

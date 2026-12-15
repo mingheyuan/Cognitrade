@@ -320,21 +320,20 @@ def build_fetch_options(
         )
         return {"fund_stats_top_n": counts.get(profile, 20)}
     if fetcher_id == "19_contests":
-        allowlist = {
-            str(item).strip().lower() for item in settings.sensitive_source_allowlist
-        }
-        enabled = (
-            settings.sensitive_sources_enabled
-            and "xueqiu" in allowlist
-            and bool(settings.xueqiu_cookie)
-        )
-        return {
-            "cognitrade_xueqiu_policy": {
-                "enabled": enabled,
-                "cookie": settings.xueqiu_cookie if enabled else None,
-            }
-        }
+        return {"cognitrade_xueqiu_policy": build_xueqiu_policy(settings)}
     return None
+
+
+def build_xueqiu_policy(settings: Settings) -> dict[str, object]:
+    allowlist = {
+        str(item).strip().lower() for item in settings.sensitive_source_allowlist
+    }
+    enabled = (
+        settings.sensitive_sources_enabled
+        and "xueqiu" in allowlist
+        and bool(settings.xueqiu_cookie)
+    )
+    return {"enabled": enabled, "cookie": settings.xueqiu_cookie if enabled else None}
 
 
 @dataclass(frozen=True)
