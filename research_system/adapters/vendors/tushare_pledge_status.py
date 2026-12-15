@@ -4,22 +4,35 @@ A successful empty symbol query is not sufficient. For a past explicit zero,
 the latest nonempty market period must also be fetched completely from the same
 endpoint; any failed date/page prevents an absence-based conclusion.
 """
+
 from __future__ import annotations
 
-from datetime import date, timedelta
-import fcntl
-import json
+import logging
 import os
+from collections.abc import Sized
+from datetime import timedelta
 from pathlib import Path
-import time
+from typing import Protocol
 
-from .controller_pledge import apply_pledge_status, _day
-
+from research_system.adapters.tushare.pledge import (
+    PledgeResult,
+    PledgeRows,
+    fetch_pledge_day,
+)
 from research_system.common.numbers import parse_bounded_float
 
+from .controller_pledge import _day, apply_pledge_status
 
+_LOGGER = logging.getLogger(__name__)
 STAT_FIELDS = "ts_code,end_date,pledge_count,unrest_pledge,rest_pledge,total_share,pledge_ratio"
 MAX_STAT_AGE_DAYS = 14
+
+
+class PledgeQuery(Protocol):
+    @property
+    def errors(self) -> Sized: ...
+
+    def rows(self, api: str, *, fields: str, optional: bool, paginate: bool, **params: str) -> PledgeRows: ...
 
 
 def _pledge_disk_cache_dir() -> Path | None:
@@ -27,71 +40,28 @@ def _pledge_disk_cache_dir() -> Path | None:
         return None
     try:
         from research_system.runtime.platform.settings import Settings
+
         root = Path(Settings.from_env().workspace_root) / "cache" / "tushare_pledge"
         root.mkdir(parents=True, exist_ok=True)
+    except (ImportError, OSError, ValueError, TypeError) as exc:
+        # Cache setup is optional. The source call still determines the observation status.
+        _LOGGER.warning("pledge.cache configuration failed type=%s", type(exc).__name__)
+    else:
         return root
-    except Exception:
-        return None
+    return None
 
 
-def _query(q, **params):
+def _query(q: PledgeQuery, **params: str) -> PledgeResult:
     before = len(q.errors)
     rows = q.rows("pledge_stat", fields=STAT_FIELDS, optional=True, paginate=True, **params)
     return rows, "failed" if len(q.errors) > before else "success"
 
 
-def _query_market_day(q, source: str, day_str: str):
-    """Share all-market weekly pledge_stat(end_date=...) across concurrent symbols."""
+def _query_market_day(q: PledgeQuery, source: str, day_str: str) -> PledgeResult:
     cache_dir = _pledge_disk_cache_dir()
-    if cache_dir is None or not hasattr(q, "client"):
+    if cache_dir is None:
         return _query(q, end_date=day_str)
-    today_compact = date.today().strftime("%Y%m%d")
-    ttl = 2 * 3600.0 if day_str >= today_compact else 7 * 86400.0
-    safe_src = "".join(c if c.isalnum() or c in "_-" else "_" for c in str(source or "tushare"))[:24]
-    cache_path = cache_dir / f"pledge_stat_{safe_src}_{day_str}.json"
-    lock_path = cache_dir / f"pledge_stat_{safe_src}_{day_str}.lock"
-    now = time.time()
-
-    def _try_read():
-        try:
-            if cache_path.is_file():
-                doc = json.loads(cache_path.read_text(encoding="utf-8"))
-                if isinstance(doc, dict) and isinstance(doc.get("rows"), list) and (now - float(doc.get("ts", 0))) < ttl:
-                    return doc["rows"]
-        except Exception:
-            pass
-        return None
-
-    hit = _try_read()
-    if hit is not None:
-        return hit, "success"
-
-    lock_fh = None
-    try:
-        lock_fh = open(lock_path, "w", encoding="utf-8")
-        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
-        hit = _try_read()
-        if hit is not None:
-            return hit, "success"
-        rows, status = _query(q, end_date=day_str)
-        if status == "success":
-            try:
-                tmp = cache_path.with_suffix(f".{os.getpid()}.tmp")
-                tmp.write_text(json.dumps({"ts": time.time(), "rows": rows}, ensure_ascii=False, default=str), encoding="utf-8")
-                os.replace(tmp, cache_path)
-            except Exception:
-                pass
-        return rows, status
-    finally:
-        if lock_fh is not None:
-            try:
-                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
-            except Exception:
-                pass
-            try:
-                lock_fh.close()
-            except Exception:
-                pass
+    return fetch_pledge_day(cache_dir, source, day_str, lambda: _query(q, end_date=day_str))
 
 
 def enrich_pledge_status(q, ticker, data, *, detail_query_status):

@@ -107,7 +107,6 @@ max-statements = 60
 "research_system/adapters/vendors/tushare_market_adapter.py" = ["BLE001", "C901", "I001"]
 "research_system/adapters/vendors/tushare_native_rules.py" = ["I001", "SIM114", "SIM201", "UP033"]
 "research_system/adapters/vendors/tushare_numeric_enrichment.py" = ["BLE001", "C901", "FURB162", "I001", "PLR0912", "RUF007"]
-"research_system/adapters/vendors/tushare_pledge_status.py" = ["BLE001", "C901", "I001", "S110", "SIM105", "SIM115", "TRY300"]
 "research_system/adapters/vendors/tushare_signal_adapter.py" = ["BLE001", "C901", "I001", "PLR0912", "PLR0915", "S110", "SIM105", "SIM115", "TRY300"]
 "research_system/adapters/vendors/tushare_text_adapter.py" = ["C901", "F401", "FURB162", "I001", "PLC0207", "PLR0912", "PLR0915", "RUF046"]
 "research_system/adapters/vendors/unified_web_search.py" = ["BLE001", "C901", "I001", "SIM105"]
