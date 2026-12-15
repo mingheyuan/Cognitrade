@@ -1,14 +1,20 @@
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from typing import TypedDict, cast
 
 from research_system.runtime.domain_packs.registry import DomainPackRegistry
 from research_system.schemas.domain_pack import (
     CapabilityDefinition,
     CapabilityPlanningRequest,
+    DomainPackManifest,
+    MethodDefinition,
 )
 from research_system.schemas.execution_graph import (
     ArtifactPort,
+    ExecutionGovernance,
     ExecutionGraph,
     ExecutionGraphPatch,
     ExecutionGraphPatchOperation,
@@ -20,6 +26,188 @@ class CapabilityPlanningError(RuntimeError):
     pass
 
 
+class _ProfileLimits(TypedDict, total=False):
+    methods: list[str]
+    max_duration_seconds: float
+    deadline_policy: str
+    max_cost_class: str
+    max_latency_class: str
+    token_budget: int
+    allowed_capability_tags: list[str]
+
+
+def _parse_intents(items: Iterable[object] | None) -> set[str]:
+    return {str(item).strip() for item in items or () if str(item).strip()}
+
+
+def _parse_method_ids(items: Iterable[object] | None) -> list[str]:
+    return [str(item).strip().lower() for item in items or () if str(item).strip()]
+
+
+@dataclass(frozen=True)
+class _ProfileRequest:
+    intent: str
+    inputs: dict[str, object]
+    profile_intents: set[str]
+    use_profile_defaults: bool
+    raw_profile: object
+    explicit: str
+    default_profile: object
+
+    @classmethod
+    def from_request(
+        cls, manifest: DomainPackManifest, request: CapabilityPlanningRequest
+    ) -> _ProfileRequest:
+        intent = str(request.metadata.get("intent") or "").strip()
+        inputs = dict(request.metadata.get("intent_inputs") or {})
+        policies = manifest.planner_policies
+        intents = _parse_intents(policies.get("profile_intents"))
+        defaults = dict(policies.get("intent_profiles") or {})
+        output_intents = _parse_intents(policies.get("profile_output_intents"))
+        raw_profile = inputs.get("research_profile") or request.metadata.get("research_profile")
+        default_profile = None
+        if intent in intents or intent.startswith("domain:"):
+            default_profile = defaults.get(intent) or policies.get("default_profile")
+        return cls(
+            intent,
+            inputs,
+            intents,
+            intent in output_intents or intent.startswith("domain:"),
+            raw_profile,
+            str(raw_profile or "").strip().lower(),
+            default_profile,
+        )
+
+    def parse_methods(self) -> Iterable[object] | None:
+        values = self.inputs.get("requested_methods") or self.inputs.get("methodologies")
+        return [values] if isinstance(values, str) else cast(Iterable[object] | None, values)
+
+
+@dataclass(frozen=True)
+class _PlanProfile:
+    selected: str
+    policy: _ProfileLimits
+    deadline: str
+    timeout: float | None
+
+    @classmethod
+    def from_request(
+        cls,
+        planner: CapabilityPlanner,
+        manifest: DomainPackManifest,
+        profile: _ProfileRequest,
+        choice: object,
+    ) -> _PlanProfile:
+        selected = str(choice or profile.default_profile or "").strip().lower()
+        planner._require_explicit_profile(
+            manifest=manifest,
+            intent=profile.intent,
+            selected_profile=selected,
+            explicit_profile=profile.explicit,
+        )
+        policies = manifest.planner_policies
+        profiles = policies.get("research_profiles") or {}
+        policy = cast(_ProfileLimits, dict(profiles.get(selected) or {}))
+        deadline = str(policy.get("deadline_policy") or "default").strip().lower()
+        if deadline not in {"default", "unbounded"}:
+            raise ValueError(f"unsupported research profile deadline policy: {deadline}")
+        timeout = (
+            None
+            if deadline == "unbounded"
+            else policy.get("max_duration_seconds") or manifest.governance.timeout_seconds
+        )
+        return cls(selected, policy, deadline, timeout)
+
+    def apply_limits(self, request: CapabilityPlanningRequest) -> CapabilityPlanningRequest:
+        if not self.policy:
+            return request
+        return request.model_copy(
+            update={
+                "max_cost_class": self.policy.get("max_cost_class", request.max_cost_class),
+                "max_latency_class": self.policy.get("max_latency_class", request.max_latency_class),
+                "token_budget": self.policy.get("token_budget", request.token_budget),
+                "allowed_capability_tags": list(
+                    self.policy.get("allowed_capability_tags") or request.allowed_capability_tags
+                ),
+                "metadata": {
+                    **request.metadata,
+                    "research_profile": self.selected,
+                    "profile_policy": self.policy,
+                },
+            }
+        )
+
+
+def _parse_progress_policy(manifest: DomainPackManifest) -> dict[str, object]:
+    return dict(manifest.planner_policies.get("progress_policy") or {})
+
+
+def _parse_preferred_capabilities(manifest: DomainPackManifest, intent: str) -> list[str]:
+    intent_definition = next(
+        (item for item in manifest.intake.intents if item.intent_id == intent),
+        None,
+    )
+    configured = manifest.planner_policies.get("intent_capabilities") or {}
+    return list(
+        (intent_definition.candidate_capabilities if intent_definition else None)
+        or configured.get(intent)
+        or ()
+    )
+
+
+def _prefer_capabilities(
+    request: CapabilityPlanningRequest, capabilities: list[str]
+) -> CapabilityPlanningRequest:
+    if not capabilities:
+        return request
+    return request.model_copy(
+        update={
+            "preferred_capabilities": list(
+                dict.fromkeys([*request.preferred_capabilities, *capabilities])
+            )
+        }
+    )
+
+
+def _validate_methods(
+    requested_methods: list[str], method_catalog: dict[str, MethodDefinition]
+) -> None:
+    unknown_methods = sorted(set(requested_methods) - set(method_catalog))
+    if unknown_methods:
+        raise CapabilityPlanningError(f"unknown Pack method contract(s): {', '.join(unknown_methods)}")
+
+
+def _plan_governance(
+    manifest: DomainPackManifest,
+    request: CapabilityPlanningRequest,
+    required_outputs: list[str],
+    method_gate_ids: list[str],
+    profile_timeout_seconds: float | None,
+) -> ExecutionGovernance:
+    required_gate_ids = list(
+        dict.fromkeys(
+            [
+                gate.gate_id
+                for gate in manifest.quality_gates
+                if gate.blocking and gate.artifact_type in required_outputs
+            ]
+        )
+    )
+    required_gate_ids = list(dict.fromkeys([*required_gate_ids, *method_gate_ids]))
+    return manifest.governance.model_copy(
+        update={
+            "required_gate_ids": required_gate_ids,
+            "token_budget": request.token_budget or manifest.governance.token_budget,
+            "timeout_seconds": profile_timeout_seconds,
+            "cost_budget": (
+                request.cost_budget
+                if request.cost_budget is not None
+                else manifest.governance.cost_budget
+            ),
+        }
+    )
+
+
 class CapabilityPlanner:
     def __init__(self, registry: DomainPackRegistry) -> None:
         self.registry = registry
@@ -29,106 +217,35 @@ class CapabilityPlanner:
         requested_version = str(request.metadata.get("domain_version") or "").strip() or None
         manifest = self.registry.get(request.domain_id, version=requested_version)
         required_outputs = self._required_artifact_types(manifest, request)
-        metadata = dict(request.metadata or {})
-        intent = str(metadata.get("intent") or "").strip()
-        intent_inputs = dict(metadata.get("intent_inputs") or {})
-        profile_intents = {
-            str(item).strip()
-            for item in (manifest.planner_policies.get("profile_intents") or [])
-            if str(item).strip()
-        }
-        is_profile_intent = intent in profile_intents or intent.startswith("domain:")
-        intent_profile_defaults = dict(manifest.planner_policies.get("intent_profiles") or {})
-        profile_output_intents = {
-            str(item).strip()
-            for item in (manifest.planner_policies.get("profile_output_intents") or [])
-            if str(item).strip()
-        }
-        selected_profile = str(
-            intent_inputs.get("research_profile")
-            or metadata.get("research_profile")
-            or (
-                intent_profile_defaults.get(intent)
-                or manifest.planner_policies.get("default_profile")
-                if is_profile_intent
-                else ""
-            )
-            or ""
-        ).strip().lower()
-        self._require_explicit_profile(
-            manifest=manifest,
-            intent=intent,
-            selected_profile=selected_profile,
-            explicit_profile=str(
-                intent_inputs.get("research_profile")
-                or metadata.get("research_profile")
-                or ""
-            ).strip().lower(),
-        )
-        profile_policy = dict(
-            (manifest.planner_policies.get("research_profiles") or {}).get(selected_profile)
-            or {}
-        )
-        deadline_policy = str(profile_policy.get("deadline_policy") or "default").strip().lower()
-        if deadline_policy not in {"default", "unbounded"}:
-            raise ValueError(f"unsupported research profile deadline policy: {deadline_policy}")
-        profile_timeout_seconds = (
-            None
-            if deadline_policy == "unbounded"
-            else profile_policy.get("max_duration_seconds") or manifest.governance.timeout_seconds
-        )
-        intent_inputs_methods = intent_inputs.get("requested_methods") or intent_inputs.get("methodologies")
-        if isinstance(intent_inputs_methods, str):
-            intent_inputs_methods = [intent_inputs_methods]
-        use_profile_defaults = intent in profile_output_intents or intent.startswith("domain:")
-        selected_method_ids = [
-            str(item).strip().lower()
-            for item in list(
-                intent_inputs_methods
-                or (profile_policy.get("methods") if use_profile_defaults else [])
-                or []
-            )
-            if str(item).strip()
-        ]
+        metadata = dict(request.metadata)
+        profile = _ProfileRequest.from_request(manifest, request)
+        # Lazy expansion tests the original value before it trims a profile.
+        limits = _PlanProfile.from_request(self, manifest, profile, profile.raw_profile)
+        defaults = limits.policy.get("methods") if profile.use_profile_defaults else None
+        selected_method_ids = _parse_method_ids(profile.parse_methods() or defaults)
         metadata.update(
             {
                 "domain_version": manifest.version,
                 "available_artifact_types": sorted(set(request.available_artifact_types)),
-                "available_artifact_refs": [
-                    dict(ref) for ref in request.available_artifact_refs
-                ],
+                "available_artifact_refs": [dict(ref) for ref in request.available_artifact_refs],
                 "required_artifact_types": required_outputs,
-                "research_profile": selected_profile or None,
-                "requested_research_profile": str(
-                    intent_inputs.get("research_profile")
-                    or metadata.get("research_profile")
-                    or ""
-                ).strip().lower()
-                or None,
-                "selected_research_profile": selected_profile or None,
-                "deadline_policy": deadline_policy,
+                "research_profile": limits.selected or None,
+                "requested_research_profile": profile.explicit or None,
+                "selected_research_profile": limits.selected or None,
+                "deadline_policy": limits.deadline,
                 "profile_selection_reason": self._profile_selection_reason(
                     metadata=metadata,
-                    intent=intent,
-                    selected_profile=selected_profile,
-                    profile_intents=profile_intents,
+                    intent=profile.intent,
+                    selected_profile=limits.selected,
+                    profile_intents=profile.profile_intents,
                 ),
-                "profile_intents": sorted(profile_intents),
+                "profile_intents": sorted(profile.profile_intents),
                 "selected_method_ids": selected_method_ids,
-                "profile_policy": profile_policy,
-                "progress_policy": dict(manifest.planner_policies.get("progress_policy") or {}),
+                "profile_policy": limits.policy,
+                "progress_policy": _parse_progress_policy(manifest),
                 "planner": "capability_contract_lazy",
                 "planning_request": request.model_dump(mode="json"),
             }
-        )
-        required_gate_ids = list(
-            dict.fromkeys(
-                [
-                    gate.gate_id
-                    for gate in manifest.quality_gates
-                    if gate.blocking and gate.artifact_type in required_outputs
-                ]
-            )
         )
         method_catalog = manifest.method_definitions()
         method_gate_ids = [
@@ -139,18 +256,8 @@ class CapabilityPlanner:
             for gate_id in method.required_gate_ids
             if str(gate_id).strip()
         ]
-        required_gate_ids = list(dict.fromkeys([*required_gate_ids, *method_gate_ids]))
-        governance = manifest.governance.model_copy(
-            update={
-                "required_gate_ids": required_gate_ids,
-                "token_budget": request.token_budget or manifest.governance.token_budget,
-                "timeout_seconds": profile_timeout_seconds,
-                "cost_budget": (
-                    request.cost_budget
-                    if request.cost_budget is not None
-                    else manifest.governance.cost_budget
-                ),
-            }
+        governance = _plan_governance(
+            manifest, request, required_outputs, method_gate_ids, limits.timeout
         )
         return ExecutionGraph(
             domain_id=manifest.domain_id,
@@ -178,121 +285,20 @@ class CapabilityPlanner:
     def build_graph(self, request: CapabilityPlanningRequest) -> ExecutionGraph:
         requested_version = str(request.metadata.get("domain_version") or "").strip() or None
         manifest = self.registry.get(request.domain_id, version=requested_version)
-        intent = str(request.metadata.get("intent") or "").strip()
-        intent_inputs = dict(request.metadata.get("intent_inputs") or {})
-        profile_intents = {
-            str(item).strip()
-            for item in (manifest.planner_policies.get("profile_intents") or [])
-            if str(item).strip()
-        }
-        is_profile_intent = intent in profile_intents or intent.startswith("domain:")
-        intent_profile_defaults = dict(manifest.planner_policies.get("intent_profiles") or {})
-        profile_output_intents = {
-            str(item).strip()
-            for item in (manifest.planner_policies.get("profile_output_intents") or [])
-            if str(item).strip()
-        }
-        explicit_profile = str(
-            intent_inputs.get("research_profile")
-            or request.metadata.get("research_profile")
-            or ""
-        ).strip().lower()
-        requested_profile = str(
-            explicit_profile
-            or (
-                intent_profile_defaults.get(intent)
-                or manifest.planner_policies.get("default_profile")
-                if is_profile_intent
-                else ""
-            )
-            or ""
-        ).strip().lower()
-        self._require_explicit_profile(
-            manifest=manifest,
-            intent=intent,
-            selected_profile=requested_profile,
-            explicit_profile=explicit_profile,
-        )
-        profile_policy = dict(
-            (manifest.planner_policies.get("research_profiles") or {}).get(requested_profile)
-            or {}
-        )
-        deadline_policy = str(profile_policy.get("deadline_policy") or "default").strip().lower()
-        if deadline_policy not in {"default", "unbounded"}:
-            raise ValueError(f"unsupported research profile deadline policy: {deadline_policy}")
-        profile_timeout_seconds = (
-            None
-            if deadline_policy == "unbounded"
-            else profile_policy.get("max_duration_seconds") or manifest.governance.timeout_seconds
-        )
-        if profile_policy:
-            request = request.model_copy(
-                update={
-                    "max_cost_class": profile_policy.get("max_cost_class", request.max_cost_class),
-                    "max_latency_class": profile_policy.get("max_latency_class", request.max_latency_class),
-                    "token_budget": profile_policy.get("token_budget", request.token_budget),
-                    "allowed_capability_tags": list(
-                        profile_policy.get("allowed_capability_tags")
-                        or request.allowed_capability_tags
-                    ),
-                    "metadata": {
-                        **dict(request.metadata),
-                        "research_profile": requested_profile,
-                        "profile_policy": profile_policy,
-                    },
-                }
-            )
-        intent_definition = next(
-            (item for item in manifest.intake.intents if item.intent_id == intent),
-            None,
-        )
-        intent_capabilities = manifest.planner_policies.get("intent_capabilities") or {}
-        policy_preferred = list(
-            (intent_definition.candidate_capabilities if intent_definition else None)
-            or intent_capabilities.get(intent)
-            or []
-        )
-        if policy_preferred:
-            request = request.model_copy(
-                update={
-                    "preferred_capabilities": list(
-                        dict.fromkeys([*request.preferred_capabilities, *policy_preferred])
-                    )
-                }
-            )
+        profile = _ProfileRequest.from_request(manifest, request)
+        limits = _PlanProfile.from_request(self, manifest, profile, profile.explicit)
+        request = limits.apply_limits(request)
+        request = _prefer_capabilities(request, _parse_preferred_capabilities(manifest, profile.intent))
         method_catalog = manifest.method_definitions()
-        requested_methods = intent_inputs.get("requested_methods") or intent_inputs.get("methodologies")
-        if isinstance(requested_methods, str):
-            requested_methods = [requested_methods]
-        requested_methods = [
-            str(item).strip().lower()
-            for item in list(requested_methods or [])
-            if str(item).strip()
-        ]
-        profile_methods = [
-            str(item).strip().lower()
-            for item in list(
-                (profile_policy.get("methods") or [])
-                if (intent in profile_output_intents or intent.startswith("domain:"))
-                else []
-            )
-            if str(item).strip()
-        ]
+        requested_methods = _parse_method_ids(profile.parse_methods())
+        profile_methods = _parse_method_ids(
+            limits.policy.get("methods") if profile.use_profile_defaults else None
+        )
         selected_method_ids = requested_methods or profile_methods
-        unknown_methods = sorted(set(requested_methods) - set(method_catalog))
-        if unknown_methods:
-            raise CapabilityPlanningError(
-                f"unknown Pack method contract(s): {', '.join(unknown_methods)}"
-            )
-        method_capabilities = [method_catalog[item].capability for item in requested_methods]
-        if method_capabilities:
-            request = request.model_copy(
-                update={
-                    "preferred_capabilities": list(
-                        dict.fromkeys([*request.preferred_capabilities, *method_capabilities])
-                    )
-                }
-            )
+        _validate_methods(requested_methods, method_catalog)
+        request = _prefer_capabilities(
+            request, [method_catalog[name].capability for name in requested_methods]
+        )
         available = set(request.available_artifact_types)
         available_refs = [dict(ref) for ref in request.available_artifact_refs]
         required_outputs = self._required_artifact_types(manifest, request)
@@ -372,7 +378,7 @@ class CapabilityPlanner:
                     capability=capability.capability,
                     parent_node_id="domain_task",
                     objective=capability.description or capability.capability,
-                    inputs=dict(request.metadata.get("intent_inputs") or {}),
+                    inputs=dict(profile.inputs),
                     input_artifact_ids=self._select_available_artifact_ids(
                         capability.consumes,
                         available_refs,
@@ -500,15 +506,6 @@ class CapabilityPlanner:
             ),
             *selected_by_subagent.values(),
         ]
-        required_gate_ids = list(
-            dict.fromkeys(
-                [
-                    gate.gate_id
-                    for gate in manifest.quality_gates
-                    if gate.blocking and gate.artifact_type in required_outputs
-                ]
-            )
-        )
         method_gate_ids = [
             str(gate_id).strip()
             for node in nodes
@@ -516,19 +513,7 @@ class CapabilityPlanner:
             for gate_id in list(node.metadata.get("method_gate_ids") or [])
             if str(gate_id).strip()
         ]
-        required_gate_ids = list(dict.fromkeys([*required_gate_ids, *method_gate_ids]))
-        governance = manifest.governance.model_copy(
-            update={
-                "required_gate_ids": required_gate_ids,
-                "token_budget": request.token_budget or manifest.governance.token_budget,
-                "timeout_seconds": profile_timeout_seconds,
-                "cost_budget": (
-                    request.cost_budget
-                    if request.cost_budget is not None
-                    else manifest.governance.cost_budget
-                ),
-            }
-        )
+        governance=_plan_governance(manifest,request,required_outputs,method_gate_ids,limits.timeout)
         return ExecutionGraph(
             domain_id=manifest.domain_id,
             objective=request.objective,
@@ -541,31 +526,31 @@ class CapabilityPlanner:
                 "required_artifact_types": required_outputs,
                 "planner": "capability_contract",
                 "capability_selections": selection_decisions,
-                "requested_research_profile": explicit_profile or None,
-                "selected_research_profile": requested_profile or None,
-                "deadline_policy": deadline_policy,
+                "requested_research_profile": profile.explicit or None,
+                "selected_research_profile": limits.selected or None,
+                "deadline_policy": limits.deadline,
                 "profile_selection_reason": self._profile_selection_reason(
                     metadata={
                         **dict(request.metadata),
-                        "requested_research_profile": explicit_profile or None,
+                        "requested_research_profile": profile.explicit or None,
                     },
-                    intent=intent,
-                    selected_profile=requested_profile,
-                    profile_intents=profile_intents,
+                    intent=profile.intent,
+                    selected_profile=limits.selected,
+                    profile_intents=profile.profile_intents,
                 ),
-                "profile_intents": sorted(profile_intents),
-                "profile_policy": profile_policy,
-                "progress_policy": dict(manifest.planner_policies.get("progress_policy") or {}),
+                "profile_intents": sorted(profile.profile_intents),
+                "profile_policy": limits.policy,
+                "progress_policy": _parse_progress_policy(manifest),
                 "requested_methods": requested_methods,
                 "selected_method_ids": selected_method_ids,
-                **dict(request.metadata or {}),
+                **request.metadata,
             },
         )
 
     @staticmethod
     def _require_explicit_profile(
         *,
-        manifest,
+        manifest: DomainPackManifest,
         intent: str,
         selected_profile: str,
         explicit_profile: str,
@@ -578,7 +563,7 @@ class CapabilityPlanner:
         )
         requires_profile = bool(
             intent_definition
-            and "research_profile" in set(intent_definition.required_slots or [])
+            and "research_profile" in intent_definition.required_slots
         )
         if requires_profile and not explicit_profile:
             raise CapabilityPlanningError(
@@ -698,13 +683,14 @@ class CapabilityPlanner:
     @staticmethod
     def _profile_selection_reason(
         *,
-        metadata: dict,
+        metadata: Mapping[str,object],
         intent: str,
         selected_profile: str,
         profile_intents: set[str] | None = None,
     ) -> str:
+        intent_inputs=cast(Mapping[str,object] | None,metadata.get("intent_inputs"))
         explicit = str(
-            (metadata.get("intent_inputs") or {}).get("research_profile")
+            (intent_inputs.get("research_profile") if intent_inputs else None)
             or metadata.get("requested_research_profile")
             or ""
         ).strip().lower()
