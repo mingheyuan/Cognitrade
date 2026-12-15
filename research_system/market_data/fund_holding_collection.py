@@ -1,16 +1,14 @@
 from __future__ import annotations
 
-from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import date, datetime
 from inspect import Parameter, signature
 from threading import Event, RLock, Thread
-from time import monotonic
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select, update
+from sqlalchemy import select
 
 from research_system.common.timeutil import utc_now
 from research_system.contracts.collection_jobs import (
@@ -30,7 +28,6 @@ from research_system.market_data.bundles import (
 )
 from research_system.market_data.collection import (
     DEFAULT_COLLECTION_CONCURRENCY,
-    EQUITY_COLLECTION_JOB_TYPES,
     MAX_COLLECTION_CONCURRENCY,
     MIN_COLLECTION_CONCURRENCY,
     CollectionJobError,
@@ -43,10 +40,10 @@ from research_system.market_data.collection_reuse import profile_dependencies_pe
 from research_system.market_data.collection_store import CollectionStore
 from research_system.market_data.contracts import (
     CollectionStatus,
-    canonical_hash,
     require_aware_utc,
 )
 from research_system.market_data.dimension_contracts import DimensionRegistry
+from research_system.market_data.fund_collection_children import FundCollectionChildren
 from research_system.market_data.fund_collection_controls import (
     enqueue_fund_retry,
     enqueue_recovery,
@@ -87,9 +84,6 @@ from research_system.market_data.models import (
     MarketDataSnapshot,
 )
 from research_system.market_data.repository import MarketDataRepository
-from research_system.market_data.research_collection import (
-    research_archive_gap_dimensions,
-)
 from research_system.market_data.resolver import SnapshotResolver
 from research_system.persistence.database import StrategyDatabase
 from research_system.runtime.core.id_utils import generate_ulid
@@ -164,6 +158,10 @@ class FundHoldingCollectionCoordinator:
         )
         self.results = FundCollectionResults(
             database, self._lock, self._collection_time, self._local_today, self.publication,
+        )
+        self.children = FundCollectionChildren(
+            database, self.equity_collection, self._collection_time, self.leases, self.results,
+            self._missing_equity_dimensions,
         )
         self.snapshots = FundCollectionSnapshots(
             database, registry, self.leases, self.results, self._collection_time, self._local_today,
@@ -529,7 +527,7 @@ class FundHoldingCollectionCoordinator:
             )
             if worker_cancellation.is_set():
                 raise FundExpansionCancelled()
-            child_runs = self._run_equity_children(
+            child_runs = self.children.run_children(
                 claimed, holdings=holdings, cancellation=worker_cancellation,
             )
             self._settle_holdings(claimed, worker_cancellation, snapshot, bundle, holdings, child_runs)
@@ -779,443 +777,6 @@ class FundHoldingCollectionCoordinator:
         if not isinstance(payload, Mapping):
             raise TypeError("FundSnapshotSkill must return a mapping")
         return payload
-
-    def _run_equity_children(
-        self,
-        claimed: FundClaim,
-        *,
-        holdings: list[Mapping[str, Any]],
-        cancellation: Event | CancellationView,
-    ) -> list[FundChildRun]:
-        recovered_runs = self._resume_pending_equity_children(
-            claimed,
-            cancellation=cancellation,
-        )
-        if recovered_runs:
-            # One parent attempt owns one provider wave.  Re-evaluate coverage
-            # in _run_job after the recovered children finish; any remaining
-            # gap is retried explicitly instead of being called a second time
-            # during this restart pass.
-            return recovered_runs
-
-        groups: dict[tuple[str, ...], list[str]] = defaultdict(list)
-        retry_scope = claimed["retry_scope_by_symbol"]
-        archive_requested = bool(
-            claimed["origin"] == "manual"
-            and getattr(self.equity_collection, "research_archive_enabled", False)
-        )
-        for holding in holdings:
-            symbol = str(holding["symbol"])
-            if retry_scope and symbol not in retry_scope:
-                continue
-            requested_dimensions = (
-                [
-                    dimension
-                    for dimension in claimed["equity_dimensions"]
-                    if dimension in set(retry_scope[symbol])
-                ]
-                if retry_scope
-                else claimed["equity_dimensions"]
-            )
-            missing = tuple(
-                requested_dimensions
-                if retry_scope or claimed["mode"] == "force_all"
-                else self._missing_equity_dimensions(
-                    symbol,
-                    claimed["as_of_date"],
-                    requested_dimensions,
-                )
-            )
-            if archive_requested and not retry_scope:
-                # A full explicit fund job includes research documents even
-                # when all structured rows already exist. The child reuses
-                # those rows and only acquires their still-missing evidence.
-                with self.database.session() as session:
-                    research_missing = research_archive_gap_dimensions(
-                        MarketDataRepository(session),
-                        registry=self.equity_collection.registry,
-                        symbol=symbol,
-                        market=market_scope(symbol)[0],
-                        as_of_date=claimed["as_of_date"],
-                        dimensions=requested_dimensions,
-                    )
-                missing_set = {*missing, *research_missing}
-                missing = tuple(
-                    dimension
-                    for dimension in requested_dimensions
-                    if dimension in missing_set
-                )
-            if missing:
-                groups[missing].append(symbol)
-
-        child_runs: list[FundChildRun] = []
-        for dimensions, symbols in sorted(groups.items(), key=lambda item: item[1]):
-            self.leases.raise_if_cancelled(
-                claimed["job_id"],
-                cancellation,
-                lease_owner=claimed["lease_owner"],
-            )
-            idempotency_key = self._child_idempotency_key(
-                claimed["job_id"],
-                symbols=symbols,
-                dimensions=dimensions,
-            )
-            child = self.equity_collection.create_job(
-                tenant_id=claimed["tenant_id"],
-                user_id=claimed["user_id"],
-                actor_id=claimed["actor_id"],
-                symbols=symbols,
-                start_date=claimed["as_of_date"],
-                end_date=claimed["as_of_date"],
-                dimensions=list(dimensions),
-                mode="force_all" if retry_scope else claimed["mode"],
-                max_concurrency=claimed["max_concurrency"],
-                publish_when_complete=bool(claimed["publish_when_complete"]),
-                idempotency_key=idempotency_key,
-                origin=claimed["origin"],
-                subscription_id=claimed["subscription_id"],
-                parent_job_id=claimed["job_id"],
-                submit=False,
-                include_research_archive=archive_requested,
-            )
-            run: FundChildRun = {
-                "job_id": child["id"],
-                "symbols": list(symbols),
-                "dimensions": list(dimensions),
-                "status": child["status"],
-                "attempt": claimed["attempt"],
-            }
-            if not self.results.append_child_checkpoint(
-                claimed["job_id"],
-                claimed["task_id"],
-                run,
-                lease_owner=claimed["lease_owner"],
-            ):
-                raise FundExpansionLeaseLost()
-            self.equity_collection.run_job_now(child["id"])
-            self.leases.raise_if_cancelled(
-                claimed["job_id"],
-                cancellation,
-                lease_owner=claimed["lease_owner"],
-            )
-            completed = self.equity_collection.get_job(
-                child["id"],
-                tenant_id=claimed["tenant_id"],
-                user_id=claimed["user_id"],
-            )
-            run["status"] = completed["status"]
-            child_runs.append(run)
-            if not self.results.replace_child_checkpoint(
-                claimed["job_id"],
-                claimed["task_id"],
-                run,
-                lease_owner=claimed["lease_owner"],
-            ):
-                raise FundExpansionLeaseLost()
-        return child_runs
-
-    def _child_idempotency_key(
-        self,
-        parent_job_id: str,
-        *,
-        symbols: list[str],
-        dimensions: tuple[str, ...],
-    ) -> str:
-        """Return a restart-stable key and advance only after terminal work.
-
-        The persisted generation solves two distinct cases: an active child is
-        always reclaimed after a crash, while a later explicit retry of the
-        exact same unresolved scope still receives a fresh executable job.
-        """
-
-        scope_hash = canonical_hash(
-            {
-                "parent_job_id": parent_job_id,
-                "symbols": symbols,
-                "dimensions": dimensions,
-            }
-        )[:20]
-        base_key = f"fund-child:{parent_job_id}:{scope_hash}"
-        with self.database.session() as session:
-            children = list(
-                session.scalars(
-                    select(MarketDataCollectionJob).where(
-                        MarketDataCollectionJob.parent_job_id == parent_job_id,
-                        MarketDataCollectionJob.job_type.in_(
-                            EQUITY_COLLECTION_JOB_TYPES
-                        ),
-                    )
-                )
-            )
-            same_scope_count = sum(
-                list(child.symbols_json or []) == list(symbols)
-                and list(child.dimensions_json or []) == list(dimensions)
-                for child in children
-            )
-        return base_key if same_scope_count == 0 else f"{base_key}:{same_scope_count}"
-
-    def _resume_pending_equity_children(
-        self,
-        claimed: FundClaim,
-        *,
-        cancellation: Event | CancellationView,
-    ) -> list[FundChildRun]:
-        """Reclaim queued/running children exclusively owned by this parent.
-
-        The database parent link is also consulted because a process can stop
-        after the child transaction commits but just before its id is appended
-        to the parent's checkpoint.
-        """
-
-        with self.database.session() as session:
-            parent = fund_collection_jobs.lock_fund_job(session, claimed["job_id"])
-            parent_task = session.get(
-                MarketDataCollectionTask,
-                claimed["task_id"],
-            )
-            now = self._collection_time()
-            if (
-                parent is None
-                or parent_task is None
-                or not fund_collection_leases.owns_active_parent_lease(
-                    parent,
-                    parent_task,
-                    lease_owner=claimed["lease_owner"],
-                    now=now,
-                )
-            ):
-                raise FundExpansionLeaseLost()
-            checkpoint_ids = (
-                {
-                    str(job_id)
-                    for job_id in dict(parent.checkpoint_json or {}).get(
-                        "child_job_ids", []
-                    )
-                    if str(job_id).strip()
-                }
-                if parent is not None
-                else set()
-            )
-            linked_children = list(
-                session.scalars(
-                    select(MarketDataCollectionJob)
-                    .where(
-                        MarketDataCollectionJob.parent_job_id == claimed["job_id"],
-                        MarketDataCollectionJob.job_type.in_(
-                            EQUITY_COLLECTION_JOB_TYPES
-                        ),
-                        MarketDataCollectionJob.status.in_(
-                            (
-                                CollectionStatus.QUEUED.value,
-                                CollectionStatus.RUNNING.value,
-                            )
-                        ),
-                        MarketDataCollectionJob.cancel_requested.is_(False),
-                    )
-                    .order_by(
-                        MarketDataCollectionJob.created_at,
-                        MarketDataCollectionJob.id,
-                    )
-                )
-            )
-            pending: list[FundChildRun] = []
-            for child in linked_children:
-                if (
-                    child.tenant_id != claimed["tenant_id"]
-                    or child.user_id != claimed["user_id"]
-                ):
-                    continue
-                # Include checkpointed jobs and database-linked orphans.  The
-                # latter cover the narrow crash window before checkpointing.
-                checkpoint_ids.add(child.id)
-                child_tasks = list(
-                    session.scalars(
-                        select(MarketDataCollectionTask).where(
-                            MarketDataCollectionTask.job_id == child.id
-                        )
-                    )
-                )
-                running_tasks = [
-                    task
-                    for task in child_tasks
-                    if task.status == CollectionStatus.RUNNING.value
-                ]
-                reclaimable = bool(
-                    child.status == CollectionStatus.RUNNING.value
-                    and fund_collection_leases.lease_expired(child.lease_until, now=now)
-                    and all(
-                        fund_collection_leases.lease_expired(task.lease_until, now=now)
-                        for task in running_tasks
-                    )
-                )
-                live = bool(
-                    child.status == CollectionStatus.RUNNING.value and not reclaimable
-                )
-                if not live:
-                    child.status = CollectionStatus.QUEUED.value
-                    child.lease_owner = None
-                    child.lease_until = None
-                    child.completed_at = None
-                    child.updated_at = now
-                    for child_task in running_tasks:
-                        child_task.status = CollectionStatus.QUEUED.value
-                        child_task.lease_owner = None
-                        child_task.lease_until = None
-                        child_task.updated_at = now
-                        child_task.completed_at = None
-                pending.append(
-                    {
-                        "job_id": child.id,
-                        "symbols": list(child.symbols_json or []),
-                        "dimensions": list(child.dimensions_json or []),
-                        "status": child.status,
-                        "attempt": claimed["attempt"],
-                        "wait_for_existing": live,
-                    }
-                )
-            if checkpoint_ids:
-                checkpoint = dict(parent.checkpoint_json or {})
-                checkpoint["child_job_ids"] = sorted(checkpoint_ids)
-                parent.checkpoint_json = checkpoint
-                parent.updated_at = now
-
-        recovered: list[FundChildRun] = []
-        for run in pending:
-            self.leases.raise_if_cancelled(
-                claimed["job_id"],
-                cancellation,
-                lease_owner=claimed["lease_owner"],
-            )
-            if not self.results.append_child_checkpoint(
-                claimed["job_id"],
-                claimed["task_id"],
-                run,
-                lease_owner=claimed["lease_owner"],
-            ):
-                raise FundExpansionLeaseLost()
-            if run.pop("wait_for_existing", False):
-                completed = self._wait_for_equity_child_or_reclaim(
-                    claimed,
-                    run["job_id"],
-                    cancellation=cancellation,
-                )
-            else:
-                self.equity_collection.run_job_now(run["job_id"])
-                self.leases.raise_if_cancelled(
-                    claimed["job_id"],
-                    cancellation,
-                    lease_owner=claimed["lease_owner"],
-                )
-                completed = self.equity_collection.get_job(
-                    run["job_id"],
-                    tenant_id=claimed["tenant_id"],
-                    user_id=claimed["user_id"],
-                )
-            run["status"] = completed["status"]
-            recovered.append(run)
-            if not self.results.replace_child_checkpoint(
-                claimed["job_id"],
-                claimed["task_id"],
-                run,
-                lease_owner=claimed["lease_owner"],
-            ):
-                raise FundExpansionLeaseLost()
-        return recovered
-
-    def _wait_for_equity_child_or_reclaim(
-        self,
-        claimed: FundClaim,
-        child_job_id: str,
-        *,
-        cancellation: Event | CancellationView,
-        timeout_seconds: float = 7_200,
-    ) -> dict[str, Any]:
-        """Reuse one live child; reclaim it only after every lease expires."""
-
-        deadline = monotonic() + max(float(timeout_seconds), 1.0)
-        terminal = {
-            CollectionStatus.SUCCEEDED.value,
-            CollectionStatus.PARTIAL.value,
-            CollectionStatus.FAILED.value,
-            CollectionStatus.CANCELLED.value,
-        }
-        while True:
-            self.leases.raise_if_cancelled(
-                str(claimed["job_id"]),
-                cancellation,
-                lease_owner=str(claimed["lease_owner"]),
-            )
-            should_run = False
-            with self.database.session() as session:
-                # Serialize reclaim on SQLite as well as PostgreSQL.
-                locked = session.execute(
-                    update(MarketDataCollectionJob)
-                    .where(MarketDataCollectionJob.id == child_job_id)
-                    .values(updated_at=MarketDataCollectionJob.updated_at)
-                )
-                child = session.get(MarketDataCollectionJob, child_job_id)
-                if locked.rowcount != 1 or child is None:
-                    raise FundExpansionFailure(
-                        "fund_child_collection_missing",
-                        "基金持仓子采集任务已丢失",
-                        provider_status="child_job_missing",
-                        retryable=True,
-                    )
-                if child.status in terminal:
-                    should_run = False
-                elif child.status == CollectionStatus.QUEUED.value:
-                    should_run = True
-                else:
-                    now = self._collection_time()
-                    child_tasks = list(
-                        session.scalars(
-                            select(MarketDataCollectionTask).where(
-                                MarketDataCollectionTask.job_id == child_job_id
-                            )
-                        )
-                    )
-                    running_tasks = [
-                        task
-                        for task in child_tasks
-                        if task.status == CollectionStatus.RUNNING.value
-                    ]
-                    reclaimable = bool(
-                        child.status == CollectionStatus.RUNNING.value
-                        and fund_collection_leases.lease_expired(child.lease_until, now=now)
-                        and all(
-                            fund_collection_leases.lease_expired(task.lease_until, now=now)
-                            for task in running_tasks
-                        )
-                    )
-                    if reclaimable:
-                        child.status = CollectionStatus.QUEUED.value
-                        child.lease_owner = None
-                        child.lease_until = None
-                        child.completed_at = None
-                        child.updated_at = now
-                        for child_task in running_tasks:
-                            child_task.status = CollectionStatus.QUEUED.value
-                            child_task.lease_owner = None
-                            child_task.lease_until = None
-                            child_task.completed_at = None
-                            child_task.updated_at = now
-                        should_run = True
-            if child.status in terminal:
-                return self.equity_collection.get_job(
-                    child_job_id,
-                    tenant_id=str(claimed["tenant_id"]),
-                    user_id=str(claimed["user_id"]),
-                )
-            if should_run:
-                self.equity_collection.run_job_now(child_job_id)
-                return self.equity_collection.get_job(
-                    child_job_id,
-                    tenant_id=str(claimed["tenant_id"]),
-                    user_id=str(claimed["user_id"]),
-                )
-            if monotonic() >= deadline:
-                raise TimeoutError("fund child durable wait timed out")
-            Event().wait(0.25)
 
     def _missing_equity_dimensions(
         self,
