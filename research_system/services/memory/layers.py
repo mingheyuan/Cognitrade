@@ -7,6 +7,7 @@ from typing import Any, Protocol
 
 from research_system.runtime.storage.jsonl import append_jsonl, read_jsonl
 from research_system.schemas.memory import MemoryEvaluation, MemoryLayer, MemoryRecord, MemoryScope, utc_now
+from research_system.runtime.event_store import record_runtime_failure
 
 
 class MemoryPromotionError(RuntimeError):
@@ -310,7 +311,8 @@ class LayeredMemoryStore:
             return
         try:
             self.retrieval_backend.upsert_memory(record)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - A vector backend failure cannot roll back the authoritative JSONL write.
+            record_runtime_failure("memory.index", exc)
             # The JSONL store remains the source of truth; retrieval failure is
             # observable and falls back to lexical ranking on the next query.
             self._record_audit(
@@ -353,7 +355,8 @@ class LayeredMemoryStore:
                 top_k=max(1, top_k),
                 metadata_filters=filters,
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - External vector search is independent of JSONL lexical ranking.
+            record_runtime_failure("memory.search", exc)
             self._record_audit(
                 action="memory_search_failed",
                 query=query[:500],

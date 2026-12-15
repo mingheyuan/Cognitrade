@@ -10,7 +10,7 @@ from typing import Any, TypeVar
 from pydantic import BaseModel, ValidationError
 
 from . import codex_transport
-from .errors import LLMUnavailableError, StructuredOutputError
+from .errors import LLMProviderError, LLMUnavailableError, StructuredOutputError
 from .structured_output import strict_schema
 
 SchemaT = TypeVar("SchemaT", bound=BaseModel)
@@ -114,7 +114,7 @@ class CodexProvider:
         self._calls.metadata = {}
         try:
             result = asyncio.run(self.execute_async(**kwargs))
-        except Exception as exc:
+        except LLMProviderError as exc:  # Only provider failures carry usage and frozen-read metadata.
             self._calls.metadata = dict(getattr(exc, "codex_metadata", {}))
             if audit := getattr(exc, "frozen_read_audit", None):
                 self._calls.metadata["frozen_read_audit"] = audit

@@ -9,9 +9,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import logging
 import math
 import os
+import subprocess
 import tempfile
 from importlib.metadata import version
 from pathlib import Path
@@ -105,7 +105,7 @@ async def close_owned_runtime(client) -> None:
     if process is not None:
         try:
             await asyncio.to_thread(process.wait, timeout=2)
-        except Exception:  # noqa: BLE001 — cleanup is a hard stop, not content repair
+        except (OSError, RuntimeError, subprocess.SubprocessError):  # An owned child must have a confirmed exit before its slot is released.
             raise CodexTurnError("codex_runtime_exit_unconfirmed") from None
 
 
@@ -178,7 +178,7 @@ async def execute(*, model: str, instructions: str, prompt: str,
                 frozen_session=frozen_session, model_provider=model_provider)
             metadata = result.get("metadata") or {}
             return result
-        except BaseException as exc:
+        except (LLMProviderError, asyncio.CancelledError) as exc:  # The transport attaches usage to provider errors and cancellations.
             metadata = getattr(exc, "codex_metadata", {}) or {}
             raise
         finally:
@@ -191,6 +191,8 @@ async def _execute(*, model: str, instructions: str, prompt: str,
                    frozen_session=None, model_provider: str = "openai") -> dict[str, Any]:
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("timeout_seconds must be finite and positive")
+    from research_system.runtime.event_store import record_runtime_failure
+
     started = monotonic()
     request_deadline = started + timeout
     bridge = None
@@ -338,7 +340,8 @@ async def _execute(*, model: str, instructions: str, prompt: str,
             if frozen_session is not None:
                 exc.frozen_read_audit = frozen_session.audit()
             raise
-        except Exception as exc:  # noqa: BLE001 — sanitize SDK error boundary
+        except Exception as exc:  # noqa: BLE001 - Only safe error codes may leave the external SDK boundary.
+            record_runtime_failure("codex.execute", exc)
             # Do not propagate RPC messages, stderr or secret-bearing causes.
             error = CodexTurnError(f"codex_{type(exc).__name__}")
             metadata["status"] = "failed"
@@ -352,8 +355,8 @@ async def _execute(*, model: str, instructions: str, prompt: str,
                 try:
                     await asyncio.wait_for(handle.interrupt(), timeout=2)
                     await asyncio.wait({task}, timeout=2)
-                except Exception:  # noqa: BLE001 — close runtime even if interrupt fails
-                    logging.getLogger(__name__).warning("Codex interrupt not acknowledged; closing owned runtime")
+                except Exception as exc:  # noqa: BLE001 - An unacknowledged SDK interrupt must not prevent process cleanup.
+                    record_runtime_failure("codex.interrupt", exc)
             # Closing the owned runtime precedes task cancellation: SDK stream
             # readers blocked in to_thread must see EOF, not leak indefinitely.
             try:

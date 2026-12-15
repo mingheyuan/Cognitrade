@@ -11,6 +11,7 @@ sys.path.insert(0, str(ROOT))
 
 from pydantic import BaseModel
 
+from research_system.runtime.event_store import record_runtime_failure
 from research_system.runtime.platform.settings import Settings
 from research_system.runtime.providers.codex_provider import CodexProvider
 from research_system.runtime.providers.errors import CodexTurnError
@@ -45,7 +46,8 @@ def main():
             receipt["result"] = result.model_dump()
             receipt["execution"] = provider.last_call_metadata
             receipt["status"] = "structured_model_call_verified" if result.ok is True else "unexpected_output"
-    except Exception as exc:  # noqa: BLE001 — safe diagnostic boundary
+    except Exception as exc:  # noqa: BLE001 - A failed external probe must still produce a redacted receipt.
+        record_runtime_failure("probe.codex", exc)
         receipt.update(status="failed", error_type=type(exc).__name__, error_code=getattr(exc, "code", None))
     receipt["elapsed_seconds"] = round(monotonic()-started, 6)
     args.output.parent.mkdir(parents=True, exist_ok=True)

@@ -24,6 +24,8 @@ import importlib.metadata
 import importlib.util
 import io
 import json
+from itertools import count
+import logging
 import math
 import os
 from pathlib import Path
@@ -33,6 +35,10 @@ import sys
 import tempfile
 import time
 from typing import Any
+
+# The isolated reference worker cannot import host runtime telemetry.
+_FAILURES = count(1)
+_LOGGER = logging.getLogger(__name__)
 
 PIN = "b3665e85b8666477038e11157d8e8feb0e006b76"
 ROOT = Path(__file__).resolve().parents[1]
@@ -372,7 +378,8 @@ def worker(args) -> int:
                 business["native_python_review"] = _review_business(business["native_python_review"])
             if business:
                 business, host_diagnostics = _split_host_diagnostics(business)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - An isolated replay worker must return a per-case failure.
+            _LOGGER.error("alignment.replay failed type=%s count=%d", type(exc).__name__, next(_FAILURES))
             error = {"type": type(exc).__name__, "message": str(exc)}
     sources = {}
     for name, module in list(sys.modules.items()):

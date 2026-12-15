@@ -7,6 +7,7 @@ from typing import Any, Callable, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from research_system.runtime.core.id_utils import generate_ulid
+from research_system.runtime.event_store import record_runtime_failure
 from research_system.schemas.turn_runtime import HookPolicy
 
 
@@ -200,7 +201,8 @@ class HookRuntime:
                         "output_summary": self._summary(decision),
                     }
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - Each stop callback has an independent fail-open or fail-closed policy.
+                record_runtime_failure("hooks.stop", exc)
                 fail_closed = (
                     definition.failure_mode == "fail_closed"
                     if definition.failure_mode is not None
@@ -259,7 +261,8 @@ class HookRuntime:
                 completed = started.model_copy(
                     update={"status": "completed", "completed_at": _utc_now()}
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - One plugin must not suppress the remaining lifecycle notifications.
+                record_runtime_failure("hooks.lifecycle", exc)
                 completed = started.model_copy(
                     update={
                         "status": "failed",
@@ -309,7 +312,8 @@ class HookRuntime:
                     allowed = False
                     hook_allowed = False
                     hook_reason = "hook returned false"
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - Each plugin has its own decision policy on failure.
+                record_runtime_failure("hooks.event", exc)
                 hook_reason = f"hook {definition.name} failed: {exc.__class__.__name__}: {exc}"
                 if (definition.failure_mode or self.policy.failure_mode) == "fail_closed":
                     allowed = False

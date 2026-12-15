@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -62,13 +62,12 @@ def mailbox_lease(
         descriptor = os.open(lease_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     except FileExistsError as exc:
         raise ValueError(f"Turn mailbox is being updated by another worker: {run_id}") from exc
-    try:
+    with ExitStack() as incomplete:
+        incomplete.callback(lease_path.unlink, missing_ok=True)
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
             json.dump(payload, handle, ensure_ascii=True, indent=2)
             handle.write("\n")
-    except Exception:
-        lease_path.unlink(missing_ok=True)
-        raise
+        incomplete.pop_all()
     try:
         yield
     finally:

@@ -21,6 +21,7 @@ if str(ROOT) not in sys.path:
 from domain_packs.finance_ashare.subagents.uzi_llm_support import (
     parse_uzi_structured,
 )
+from research_system.runtime.event_store import record_runtime_failure
 from research_system.runtime.platform.settings import Settings
 from research_system.runtime.providers.codex_provider import CodexProvider
 
@@ -60,7 +61,8 @@ def _request(provider: CodexProvider, probe_id: int) -> dict[str, object]:
             "duration_seconds": round(monotonic() - started, 3),
             "error": None,
         }
-    except Exception as exc:  # pragma: no cover - exercised only by real providers
+    except Exception as exc:  # noqa: BLE001 - Each external model request contributes a separate benchmark result.
+        record_runtime_failure("probe.concurrency", exc)
         return {
             "probe_id": probe_id,
             "ok": False,

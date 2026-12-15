@@ -14,7 +14,7 @@ import os
 import subprocess
 import sys
 import time
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime, timezone
 from pathlib import Path
 from urllib.parse import quote, urlparse
 from zoneinfo import ZoneInfo
@@ -500,21 +500,20 @@ class LiveAcceptance:
                 if self.state["pipeline"] == "running"
                 else self.state["pipeline"]
             )
-        except Exception as exc:
-            error = {
-                "stage": stage,
-                "attempt": attempt["attempt"],
-                "type": type(exc).__name__,
-                "message": str(exc),
-                "occurred_at": datetime.now(timezone.utc).isoformat(),
-            }
-            self.state["last_error"] = error
-            history.append(error)
-            if self.state["pipeline"] != "blocked":
-                self.state["pipeline"] = "failed"
-            attempt["status"] = self.state["pipeline"]
-            raise
         finally:
+            if attempt["status"] == "running" and isinstance(exc := sys.exception(), Exception):
+                error = {
+                    "stage": stage,
+                    "attempt": attempt["attempt"],
+                    "type": type(exc).__name__,
+                    "message": str(exc),
+                    "occurred_at": datetime.now(UTC).isoformat(),
+                }
+                self.state["last_error"] = error
+                history.append(error)
+                if self.state["pipeline"] != "blocked":
+                    self.state["pipeline"] = "failed"
+                attempt["status"] = self.state["pipeline"]
             attempt.update(
                 completed_at=datetime.now(timezone.utc).isoformat(),
                 elapsed_seconds=round(time.monotonic() - started, 3),

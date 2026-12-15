@@ -12,6 +12,7 @@ from research_system.runtime.core.approvals import (
 )
 from research_system.runtime.core.artifact_board import ArtifactBoard
 from research_system.runtime.core.tool_registry import CoreToolContext, CoreToolRegistry
+from research_system.runtime.event_store import record_runtime_failure
 from research_system.schemas.artifacts import ArtifactRecord
 from research_system.schemas.execution_graph import ExecutionGraph, ExecutionNode
 
@@ -164,7 +165,8 @@ class ExecutionNodeContext:
             }
             try:
                 progress = self.progress_observer(facts)
-            except Exception:
+            except Exception as exc:  # noqa: BLE001 - Failure of an optional observer cannot invalidate a completed tool result.
+                record_runtime_failure("graph.progress", exc)
                 progress = None
             if progress:
                 self.progress_emitter(

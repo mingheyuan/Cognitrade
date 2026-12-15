@@ -11,8 +11,10 @@ import tempfile
 from typing import Any, Sequence
 
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError, SQLAlchemyError
 
 from research_system.strategies.database import StrategyDatabase
+from research_system.runtime.event_store import record_runtime_failure
 
 
 _RUNTIME_PACKAGES: tuple[tuple[str, str, str], ...] = (
@@ -171,7 +173,7 @@ def _strategy_storage_checks(workspace_root: Path | None) -> list[dict[str, Any]
         database_url = f"sqlite:///{(workspace_root / 'cognitrade.sqlite3').resolve()}"
     try:
         redacted_url = make_url(database_url).render_as_string(hide_password=True)
-    except Exception:
+    except (ArgumentError, ValueError):  # A malformed URL must never appear in clear text in the diagnostic.
         redacted_url = "invalid-database-url"
     database_check: dict[str, Any] = {
         "name": "strategy-database",
@@ -185,7 +187,8 @@ def _strategy_storage_checks(workspace_root: Path | None) -> list[dict[str, Any]
         health = database.health()
         database_check["passed"] = bool(health.get("ready"))
         database_check["detail"] = health
-    except Exception as exc:
+    except (SQLAlchemyError, ImportError, OSError, ValueError, RuntimeError) as exc:  # Driver, configuration and connectivity errors fail this storage check.
+        record_runtime_failure("preflight.database", exc)
         database_check["detail"] = f"{exc.__class__.__name__}: database unavailable or not migrated"
     finally:
         if database is not None:

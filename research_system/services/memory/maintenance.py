@@ -3,6 +3,8 @@ from __future__ import annotations
 from threading import Event, Thread
 from typing import Any
 
+from research_system.runtime.event_store import record_runtime_failure
+
 
 class MemoryExpirationScheduler:
     """Run governed Memory expiration without owning the Memory source of truth."""
@@ -39,10 +41,8 @@ class MemoryExpirationScheduler:
         while not self._stop.wait(self.interval_seconds):
             try:
                 self.run_once()
-            except Exception:
-                # Memory expiration is maintenance work; the API process must
-                # remain available and the next interval retries the operation.
-                continue
+            except Exception as exc:  # noqa: BLE001 - The background scheduler must continue after one failed expiration scan.
+                record_runtime_failure("memory.expire", exc)
 
 
 __all__ = ["MemoryExpirationScheduler"]

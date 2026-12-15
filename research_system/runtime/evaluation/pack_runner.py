@@ -5,6 +5,8 @@ from typing import Any
 
 from research_system.runtime.core.id_utils import generate_ulid
 from research_system.runtime.domain_packs.registry import DomainPackRegistry
+from research_system.runtime.event_store import record_runtime_failure
+from research_system.runtime.execution.core.execution_context import GraphExecutionError
 from research_system.runtime.execution.core.graph_runner import ExecutionGraphRunner
 from research_system.runtime.planning.capability_planner import CapabilityPlanner
 from research_system.runtime.storage.jsonl import read_jsonl
@@ -114,7 +116,7 @@ class PackEvaluationRunner:
                     request_id=f"request-{run_id}",
                     seed_artifacts=list(definition.seed_artifacts),
                 )
-            except Exception as exc:
+            except GraphExecutionError as exc:  # A failed graph may already have a durable outcome to evaluate.
                 execution_error = exc
                 persisted = runner._load_snapshot()
                 if persisted is None:
@@ -157,7 +159,8 @@ class PackEvaluationRunner:
                 artifact_ids=list(result.artifact_ids),
                 metadata={"run_id": run_id, "run_root": str(run_root)},
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - A single failed evaluation cannot prevent running the remaining pack cases.
+            record_runtime_failure("evaluation.run", exc)
             failures.append(f"evaluation execution failed: {exc.__class__.__name__}: {exc}")
             return PackEvaluationResult(
                 evaluation_id=definition.evaluation_id,

@@ -3,8 +3,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sys
 from collections.abc import Callable
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import RLock, get_ident
@@ -23,7 +24,7 @@ from research_system.runtime.core.tool_registry import (
     CoreToolContext,
     build_core_tool_registry,
 )
-from research_system.runtime.event_store import append_canonical_event, report_telemetry, telemetry_span
+from research_system.runtime.event_store import record_runtime_failure, append_canonical_event, report_telemetry, telemetry_span
 from research_system.runtime.follow_up import FollowUpRuntime
 from research_system.runtime.hooks import HookRuntime, LifecycleInput, StopHookInput
 from research_system.runtime.presentation.display import runtime_status_message
@@ -1610,6 +1611,7 @@ class TurnRunner:
             )
         )
         self._running_runs.add(run_id)
+        finished = False
         try:
             if created:
                 context.hook_runtime.run_lifecycle(
@@ -1711,45 +1713,52 @@ class TurnRunner:
                 task_type=config.task_type,
                 execution_mode=execution_mode,
             )
+            finished = True
             return outcome
-        except Exception as exc:
-            error = f"{exc.__class__.__name__}: {exc}"
-            # A post-completion observer, lifecycle hook, or response-side
-            # persistence failure must not replace the original exception with
-            # an illegal terminal -> failed transition.  Preserve the durable
-            # terminal result (and its committed artifacts) while recording
-            # the post-processing error for diagnostics.
-            failure_status = (
-                context.turn.status
-                if context.turn.status in RUN_TERMINAL_STATUSES
-                else self._transition_status(context.turn.status, "failed")
-            )
-            context.turn = context.turn.model_copy(
-                update={
-                    "status": failure_status,
-                    "error": error,
-                }
-            )
-            self._persist_turn(context.turn)
-            context.hook_runtime.run_lifecycle(
-                LifecycleInput(
-                    event="TurnError",
-                    run_id=run_id,
-                    thread_id=thread_id,
-                    turn_id=context.turn.turn_id,
-                    task_type=config.task_type,
-                    status="failed",
-                    reason=error,
-                )
-            )
-            self._emit(
-                context,
-                "turn_failed",
-                error=error,
-            )
-            raise
         finally:
-            self._running_runs.discard(run_id)
+            try:
+                # Leave cancellation and process exits to their owner.
+                if not finished and isinstance(exc := sys.exception(), Exception):
+                    self._record_turn_failure(context, exc)
+            finally:
+                self._running_runs.discard(run_id)
+
+    def _record_turn_failure(self, context: TurnContext, exc: Exception) -> None:
+        record_runtime_failure("turn.execute", exc)
+        error = f"{exc.__class__.__name__}: {exc}"
+        # A post-completion observer, lifecycle hook, or response-side
+        # persistence failure must not replace the original exception with
+        # an illegal terminal -> failed transition.  Preserve the durable
+        # terminal result (and its committed artifacts) while recording
+        # the post-processing error for diagnostics.
+        failure_status = (
+            context.turn.status
+            if context.turn.status in RUN_TERMINAL_STATUSES
+            else self._transition_status(context.turn.status, "failed")
+        )
+        context.turn = context.turn.model_copy(
+            update={
+                "status": failure_status,
+                "error": error,
+            }
+        )
+        self._persist_turn(context.turn)
+        context.hook_runtime.run_lifecycle(
+            LifecycleInput(
+                event="TurnError",
+                run_id=context.run_id,
+                thread_id=context.thread_id,
+                turn_id=context.turn.turn_id,
+                task_type=context.config.task_type,
+                status="failed",
+                reason=error,
+            )
+        )
+        self._emit(
+            context,
+            "turn_failed",
+            error=error,
+        )
 
     def run(
         self,
@@ -2306,13 +2315,12 @@ class TurnRunner:
             )
         except FileExistsError as exc:
             raise ValueError(f"Turn is already being executed by another worker: {run_id}") from exc
-        try:
+        with ExitStack() as incomplete:
+            incomplete.callback(lease_path.unlink, missing_ok=True)
             with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
                 json.dump(payload, handle, ensure_ascii=True, indent=2)
                 handle.write("\n")
-        except Exception:
-            lease_path.unlink(missing_ok=True)
-            raise
+            incomplete.pop_all()
         try:
             yield
         finally:
@@ -2898,7 +2906,8 @@ class TurnRunner:
                     "continuation": outcome.continuation,
                 },
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - The parent must receive a terminal record even when a child fails.
+            record_runtime_failure("turn.child", exc)
             child_turn = child_turn.model_copy(
                 update={
                     "status": "failed",

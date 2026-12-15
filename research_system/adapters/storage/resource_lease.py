@@ -24,6 +24,14 @@ except ImportError:  # pragma: no cover - POSIX
 from research_system.runtime.core.id_utils import generate_ulid
 from research_system.runtime.storage.jsonl import read_json, write_json
 
+# Local leases must still work in installations without the optional Redis driver.
+try:
+    from redis.exceptions import RedisError
+except ImportError:
+    _REDIS_ERRORS = (OSError, RuntimeError, ValueError)
+else:
+    _REDIS_ERRORS = (OSError, RuntimeError, ValueError, RedisError)
+
 _FILE_LEASE_LOCKS_GUARD = RLock()
 _FILE_LEASE_LOCKS: WeakValueDictionary[str, RLock] = WeakValueDictionary()
 
@@ -273,7 +281,7 @@ class RedisResourceLeaseStore:
                 nx=True,
                 px=self._ttl_ms(lease_seconds),
             )
-        except Exception as exc:  # pragma: no cover - depends on Redis/network
+        except _REDIS_ERRORS as exc:  # Preserve the lease operation and chain the client error.
             raise ResourceLeaseStoreError(f"failed to acquire Redis resource lease: {exc}") from exc
         return lease if claimed else None
 
@@ -287,7 +295,7 @@ class RedisResourceLeaseStore:
                 self._lease_token(lease),
                 self._ttl_ms(lease_seconds),
             )
-        except Exception as exc:  # pragma: no cover - depends on Redis/network
+        except _REDIS_ERRORS as exc:  # Preserve the lease operation and chain the client error.
             raise ResourceLeaseStoreError(f"failed to renew Redis resource lease: {exc}") from exc
         if not renewed:
             return None
@@ -306,7 +314,7 @@ class RedisResourceLeaseStore:
                 self._key(lease.resource_key),
                 self._lease_token(lease),
             )
-        except Exception as exc:  # pragma: no cover - depends on Redis/network
+        except _REDIS_ERRORS as exc:  # Preserve the lease operation and chain the client error.
             raise ResourceLeaseStoreError(f"failed to release Redis resource lease: {exc}") from exc
         return bool(released)
 

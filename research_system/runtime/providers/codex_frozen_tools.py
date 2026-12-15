@@ -5,6 +5,8 @@ from contextvars import copy_context
 
 from openai_codex import AsyncThread
 
+from research_system.runtime.event_store import record_runtime_failure
+
 from .errors import CodexTurnError
 from .frozen_documents import encoded
 
@@ -43,7 +45,8 @@ class FrozenToolBridge:
             self.check()
             self.completed_ids.add(call_id)
             return {"contentItems": [{"type": "inputText", "text": encoded(body)}], "success": success}
-        except Exception as exc:  # noqa: BLE001 — stop main task without killing SDK reader
+        except Exception as exc:  # noqa: BLE001 - The SDK reader must deny failed requests while remaining available for teardown.
+            record_runtime_failure("codex.frozen_request", exc)
             self.failure = exc
             if method == "item/permissions/requestApproval":
                 return {"permissions": {}, "scope": "turn"}

@@ -8,6 +8,7 @@ from research_system.runtime.presentation.display import runtime_status_message
 from research_system.runtime.storage.jsonl import read_json
 from research_system.schemas.artifacts import ArtifactProducer, ArtifactRecord
 from research_system.schemas.execution_runtime import ExecutionRunResult
+from research_system.runtime.event_store import record_runtime_failure
 
 
 _SYNTHESIS_FINALIZATION_RESERVE_SECONDS = 2.0
@@ -230,7 +231,8 @@ def ensure_graph_assistant_message(
                             max_continuation_attempts=0,
                             raise_on_error=True,
                         )
-                    except Exception as exc:
+                    except Exception as exc:  # noqa: BLE001 - An optional model call cannot erase a completed report.
+                        record_runtime_failure("graph.synthesis", exc)
                         synthesis_fallback_reason = f"model_error:{exc.__class__.__name__}"
                         runner._emit(
                             "main_agent_synthesis_failed",

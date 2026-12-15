@@ -74,7 +74,7 @@ def _translate(exc: Exception) -> ApiError:
 async def _call(operation, *args, **kwargs):
     try:
         return await call_public_service(operation, *args, **kwargs)
-    except Exception as exc:
+    except (FundHoldingBatchNotFound, ValueError) as exc:  # Only batch lookup and validation failures have a public HTTP mapping.
         raise _translate(exc) from exc
 
 
@@ -183,7 +183,7 @@ async def download_holding_report_zip(
             resolved,
             **_scope(principal),
         )
-    except Exception as exc:
+    except (FundHoldingBatchNotFound, ValueError) as exc:  # Only batch lookup and validation failures have a public HTTP mapping.
         raise _translate(exc) from exc
     return Response(
         archive,

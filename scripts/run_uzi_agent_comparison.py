@@ -20,6 +20,7 @@ import dataclasses
 import hashlib
 import importlib
 import json
+import logging
 import math
 import os
 import platform
@@ -30,12 +31,17 @@ import threading
 import time
 from contextlib import asynccontextmanager, contextmanager
 from copy import deepcopy
+from itertools import count
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
+# The isolated reference worker cannot import host runtime telemetry.
+_FAILURES = count(1)
+_LOGGER = logging.getLogger(__name__)
+
 PIN = "b3665e85b8666477038e11157d8e8feb0e006b76"
 MANIFEST_VERSION = "uzi-agent-t3-v6-codex"
 DEFAULT_REFERENCE = Path("/tmp/cognitrade-native-uzi-20260907-RRLc1O/upstream")
@@ -798,7 +804,8 @@ class StageRunner:
             except asyncio.CancelledError:
                 record["status"] = "cancelled"
                 raise
-            except Exception as exc:  # noqa: BLE001 — audit boundary, no automatic transport retry
+            except Exception as exc:  # noqa: BLE001 - A model attempt needs a safe receipt even on SDK failure.
+                _LOGGER.error("comparison.stage failed type=%s count=%d", type(exc).__name__, next(_FAILURES))
                 record.update(safe_error(exc))
                 record["status"] = "deadline_exceeded" if isinstance(exc, TimeoutError) else "pipeline_failed" if phase == "output_validation" else "provider_failed"
                 value = None
@@ -1252,7 +1259,8 @@ async def reference_work(manifest: dict, output: Path, isolation: Isolation, *, 
             try:
                 with reference_auxiliary(modules["lib.quant_signal"], auxiliary, calls):
                     html = str(_native_stage2_html(modules, ticker, review_callback=remember_render_review))
-            except Exception as exc:  # noqa: BLE001 — preserve completed Agent work on native renderer failure
+            except Exception as exc:  # noqa: BLE001 - Renderer failure must preserve the completed model work.
+                _LOGGER.error("comparison.render failed type=%s count=%d", type(exc).__name__, next(_FAILURES))
                 # A renderer failure must not erase already executed research,
                 # CHECKS or source provenance. Never serialize exception bodies.
                 render_failure = safe_error(exc)
@@ -1321,10 +1329,9 @@ def host_work(manifest: dict, output: Path, isolation: Isolation, *, deadline_at
                               sdk_metadata=self.last_call_metadata)
                 record["response_sha256"] = digest(encoded(record["response"]).encode())
                 return value
-            except Exception as exc:
-                record.update(status="failed", **safe_error(exc))
-                raise
             finally:
+                if "response_sha256" not in record and isinstance(exc := sys.exception(), Exception):
+                    record.update(status="failed", **safe_error(exc))
                 record["elapsed_seconds"] = time.monotonic() - started
                 write_new(output / f"host-model-{index:03d}.json", record)
     provider = AuditedProvider(settings)
@@ -1377,7 +1384,8 @@ def worker(manifest_path: Path, side: str) -> int:
     try:
         deadline_at = started + manifest["deadline_seconds"]
         result = asyncio.run(reference_work(manifest, output, isolation, deadline_at=deadline_at)) if side == "reference" else host_work(manifest, output, isolation, deadline_at=deadline_at)
-    except BaseException as exc:  # noqa: BLE001 — worker must persist cancelled/system_failed separately
+    except BaseException as exc:  # noqa: BLE001 - The isolated worker must report cancellation separately from failure.
+        _LOGGER.error("comparison.worker failed type=%s count=%d", type(exc).__name__, next(_FAILURES))
         result = {"status": "cancelled" if isinstance(exc, (KeyboardInterrupt, asyncio.CancelledError)) else "system_failed",
                   **safe_error(exc), "native_review": None}
     if side == "reference":

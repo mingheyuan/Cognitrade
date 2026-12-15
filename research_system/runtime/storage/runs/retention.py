@@ -5,7 +5,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from sqlalchemy import inspect, select
+from sqlalchemy.exc import SQLAlchemyError
 
+from research_system.runtime.event_store import record_runtime_failure
 from research_system.runtime.platform.settings import Settings
 from research_system.strategies.database import StrategyDatabase, resolve_database_url
 from research_system.strategies.models import ArtifactObjectRef
@@ -96,7 +98,8 @@ class RunRetentionService:
                     continue
                 protected.add(str(Path(value).resolve()))
             return protected, None
-        except Exception as exc:
+        except (SQLAlchemyError, OSError, ValueError, RuntimeError) as exc:  # Reference storage errors must block deletion of every artifact.
+            record_runtime_failure("retention.references", exc)
             return set(), f"{exc.__class__.__name__}: 无法读取 Artifact 引用索引"
         finally:
             database.close()

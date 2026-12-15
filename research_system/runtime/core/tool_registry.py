@@ -17,7 +17,7 @@ import jsonschema
 
 from research_system.runtime.storage.jsonl import read_json, write_json
 from research_system.runtime.core.approvals import HumanApprovalStore
-from research_system.runtime.event_store import append_canonical_event
+from research_system.runtime.event_store import record_runtime_failure, append_canonical_event
 from research_system.runtime.presentation.display import localize_runtime_error
 from research_system.adapters.storage.resource_lease import (
     FileResourceLeaseStore,
@@ -591,7 +591,8 @@ class CoreToolRegistry:
                         },
                     )
                 return result
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - A failed tool produces its own receipt and releases the resource lease.
+                record_runtime_failure("tools.invoke", exc)
                 result = CoreToolResult(
                     call_id=call.call_id,
                     tool_name=tool_name,
@@ -665,13 +666,17 @@ class CoreToolRegistry:
                     ) from exc
                 finally:
                     executor.shutdown(wait=False, cancel_futures=True)
-            except Exception:
-                if attempt >= definition.max_retries:
-                    raise
-                if context.cancellation is not None and context.cancellation.is_set():
-                    raise
+            except Exception as exc:  # noqa: BLE001 - Each external handler has a separate cancellation and retry budget.
+                record_runtime_failure("tools.attempt", exc)
+                failure = exc
+                if attempt >= definition.max_retries or (
+                    context.cancellation is not None and context.cancellation.is_set()
+                ):
+                    break
                 self._emit(context, "tool_call_retry", call=call, definition=definition)
-        raise CoreToolError("Tool execution exhausted retry policy")
+        else:
+            raise CoreToolError("Tool execution exhausted retry policy")
+        raise failure
 
     def _rejected(
         self,

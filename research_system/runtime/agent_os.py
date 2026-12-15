@@ -25,7 +25,7 @@ from research_system.runtime.providers.provider_registry import ProviderRegistry
 from research_system.runtime.presentation.display import localize_runtime_error, runtime_status_message
 from research_system.runtime.storage.jsonl import read_json, write_json
 from research_system.runtime.core.id_utils import generate_ulid
-from research_system.runtime.event_store import append_canonical_event
+from research_system.runtime.event_store import record_runtime_failure, append_canonical_event
 from research_system.runtime.storage.runs.run_store import (
     RunStore,
     compact_persisted_request,
@@ -320,7 +320,8 @@ class AgentOS:
                 self.settings,
                 embedding_provider=self.provider,
             )
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 - Optional vector storage may fail independently of the JSONL store.
+            record_runtime_failure("memory.connect", exc)
             # JSONL remains the source of truth and LayeredMemoryStore falls
             # back to lexical retrieval when the optional index is unavailable.
             return None
