@@ -116,12 +116,11 @@ def _run_probe(
 
 
 def _probe_veighna_runtime(runtime_root: Path) -> str:
-    """Load VeighNa through the same isolated adapter used in production."""
+    """Load the same isolated VeighNa bindings used for paper matching."""
 
-    from research_system.api.veighna_paper_adapter import VeighNaPaperAdapter
+    from research_system.runtime.veighna import VeighNaRuntime
 
-    adapter = VeighNaPaperAdapter(runtime_root=runtime_root)
-    status = adapter.status()
+    status = VeighNaRuntime(runtime_root=runtime_root).status()
     if not status.get("available"):
         detail = status.get("load_error") or "native runtime is unavailable"
         raise RuntimeError(f"VeighNa PaperAccount probe failed: {detail}")

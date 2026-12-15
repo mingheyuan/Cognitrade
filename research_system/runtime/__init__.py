@@ -16,6 +16,7 @@ from .presentation.display import (
     runtime_status_message,
 )
 from .storage.jsonl import append_jsonl, read_json, read_jsonl, write_json
+from .veighna import VeighNaRuntime
 
 if TYPE_CHECKING:
     from . import (
@@ -51,6 +52,7 @@ __all__ = [
     "SecurityMaster",
     "Settings",
     "SnapshotCollector",
+    "VeighNaRuntime",
     "agent_os",
     "append_jsonl",
     "approval_policy_fingerprint",
