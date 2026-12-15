@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from domain_packs.finance_ashare import prompt_contract, prompt_templates
-from research_system.strategies import runtime_pins
+from research_system.market_data import runtime_pins
 
 ROOT = Path(__file__).resolve().parents[1]
 

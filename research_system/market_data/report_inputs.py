@@ -476,7 +476,7 @@ class DatabaseReportInputGateway(ManifestGateway):
         newer Bundles or evidence have appeared since the original freeze.
         """
         from research_system.market_data.repository import MarketDataRepository
-        from research_system.strategies.runtime_pins import deployed_workflow_pins
+        from research_system.market_data.runtime_pins import deployed_workflow_pins
 
         with self._freeze_lock:
             original = self.load_frozen_report_manifest(
@@ -520,7 +520,7 @@ class DatabaseReportInputGateway(ManifestGateway):
     ) -> Mapping[str, Any]:
         from research_system.market_data.bundles import BundleMaterializer
         from research_system.market_data.repository import MarketDataRepository
-        from research_system.strategies.runtime_pins import deployed_workflow_pins
+        from research_system.market_data.runtime_pins import deployed_workflow_pins
 
         owner_tenant = str(tenant_id or "local")
         owner_user = str(user_id or "local_development")
@@ -889,7 +889,7 @@ class ReportInputService:
             return
         pins = dict(manifest.get("workflow_pins") or {})
         if all(pins.get(key) for key in ("workflow_commit", "model_id", "prompt_hash")):
-            from research_system.strategies.runtime_pins import deployed_workflow_pins
+            from research_system.market_data.runtime_pins import deployed_workflow_pins
 
             settings = self._runtime.runtime_settings if self._runtime is not None else None
             actual = deployed_workflow_pins(settings)
