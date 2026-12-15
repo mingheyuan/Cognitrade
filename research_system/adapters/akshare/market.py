@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, ClassVar, Protocol, TypedDict, cast
 
 import akshare
 
+from research_system.adapters.akshare import client
 from research_system.adapters.akshare.mapping import (
     first_numeric,
     normalize_ashare_symbol,
@@ -14,7 +15,6 @@ from research_system.adapters.akshare.queries import (
     call_with_retry,
     record_table_failure,
 )
-from research_system.adapters.vendors import akshare_utils
 from research_system.adapters.vendors.provider_execution import failure_facts
 from research_system.contracts.providers import ProviderError
 
@@ -62,7 +62,7 @@ class AkShareMarketAdapter:
         self, *, symbol: str, start_date: str, end_date: str, adjust: str = ""
     ) -> MarketHistory:
         normalized_symbol = normalize_ashare_symbol(symbol)
-        hist_df = akshare_utils.call_with_retry(
+        hist_df = client.call_with_retry(
             lambda: ak.stock_zh_a_daily(
                 symbol=normalized_symbol,
                 start_date=start_date,
@@ -176,7 +176,7 @@ class AkShareMarketAdapter:
             and now - cls._spot_cache_at <= cls._spot_cache_ttl
         ):
             return cls._spot_cache_df
-        spot_df = akshare_utils.call_with_retry(ak.stock_zh_a_spot)
+        spot_df = client.call_with_retry(ak.stock_zh_a_spot)
         cls._spot_cache_df = spot_df
         cls._spot_cache_at = now
         return spot_df

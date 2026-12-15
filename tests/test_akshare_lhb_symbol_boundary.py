@@ -7,8 +7,8 @@ from unittest.mock import Mock, call
 import pandas as pd
 import pytest
 
+from research_system.adapters.akshare import client
 from research_system.adapters.akshare import lhb as lhb_module
-from research_system.adapters.vendors import akshare_utils
 
 AS_OF = date(2026, 9, 11)
 EVENT_DATE = "20260910"
@@ -61,7 +61,7 @@ def vendor(monkeypatch):
     monkeypatch.setattr(lhb_module.ak, "stock_lhb_stock_detail_date_em", mocks.dates)
     monkeypatch.setattr(lhb_module.ak, "stock_lhb_stock_detail_em", mocks.detail)
     monkeypatch.setattr(lhb_module.ak, "stock_lhb_stock_statistic_em", mocks.statistics)
-    monkeypatch.setattr(akshare_utils, "sleep", mocks.sleep)
+    monkeypatch.setattr(client, "sleep", mocks.sleep)
     return mocks
 
 

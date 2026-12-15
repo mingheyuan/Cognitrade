@@ -11,9 +11,9 @@ from typing import TYPE_CHECKING, ClassVar, TypedDict
 import akshare as ak
 
 from research_system.adapters.akshare import queries
+from research_system.adapters.akshare.client import call_with_retry
 from research_system.adapters.akshare.mapping import normalize_value
 from research_system.adapters.akshare.queries import TABLE_ERRORS, record_table_failure
-from research_system.adapters.vendors.akshare_utils import call_with_retry
 from research_system.common.numbers import parse_sector_change
 
 if TYPE_CHECKING:

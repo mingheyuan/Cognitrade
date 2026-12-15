@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 
 import akshare as ak
 
+from research_system.adapters.akshare import client
 from research_system.adapters.akshare.mapping import (
     normalize_ashare_symbol,
     normalize_row,
@@ -13,7 +14,6 @@ from research_system.adapters.akshare.queries import (
     call_with_retry,
     record_table_failure,
 )
-from research_system.adapters.vendors import akshare_utils
 from research_system.contracts.providers import ProviderError
 
 if TYPE_CHECKING:
@@ -61,17 +61,17 @@ class AkShareSentimentAdapter:
         hot_keywords_df: DataFrame | None
         news_df: DataFrame | None
         if as_of_date is None:
-            hot_detail_df = akshare_utils.call_with_retry(
+            hot_detail_df = client.call_with_retry(
                 lambda: ak.stock_hot_rank_detail_em(symbol=market_symbol),
                 retries=2,
                 delay_seconds=0.5,
             )
-            hot_latest_df = akshare_utils.call_with_retry(
+            hot_latest_df = client.call_with_retry(
                 lambda: ak.stock_hot_rank_latest_em(symbol=market_symbol),
                 retries=2,
                 delay_seconds=0.5,
             )
-            hot_keywords_df = akshare_utils.call_with_retry(
+            hot_keywords_df = client.call_with_retry(
                 lambda: ak.stock_hot_keyword_em(symbol=market_symbol),
                 retries=2,
                 delay_seconds=0.5,

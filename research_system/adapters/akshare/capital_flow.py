@@ -8,11 +8,11 @@ from typing import TYPE_CHECKING, Protocol, cast
 import akshare
 from requests.exceptions import RequestException
 
+from research_system.adapters.akshare.client import call_with_retry
 from research_system.adapters.akshare.mapping import (
     normalize_ashare_symbol,
     normalize_row,
 )
-from research_system.adapters.vendors.akshare_utils import call_with_retry
 from research_system.adapters.vendors.provider_execution import (
     classify_provider_exception,
 )

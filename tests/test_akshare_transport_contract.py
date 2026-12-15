@@ -28,7 +28,7 @@ def test_exhaustion_logs_each_attempt_and_raises_last_error(caplog: pytest.LogCa
 
 def test_public_entry_stops_at_first_response_including_empty_data() -> None:
     fetch = Mock(side_effect=[TimeoutError(), [], [1]])
-    with patch.object(akshare_utils, "sleep") as wait:
+    with patch.object(client, "sleep") as wait:
         assert akshare_utils.call_with_retry(fetch) == []
     assert fetch.call_count == 2
     wait.assert_called_once_with(1.0)

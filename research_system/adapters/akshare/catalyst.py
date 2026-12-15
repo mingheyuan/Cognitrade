@@ -10,9 +10,9 @@ import akshare as ak
 import requests
 
 from research_system.adapters.akshare import queries
+from research_system.adapters.akshare.client import call_with_retry
 from research_system.adapters.akshare.mapping import normalize_row
 from research_system.adapters.akshare.queries import TABLE_ERRORS, record_table_failure
-from research_system.adapters.vendors.akshare_utils import call_with_retry
 
 if TYPE_CHECKING:
     from pandas import DataFrame

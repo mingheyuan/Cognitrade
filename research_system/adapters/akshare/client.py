@@ -7,6 +7,7 @@ from collections.abc import Callable
 from importlib import import_module
 from itertools import count
 from threading import Lock
+from time import sleep
 from typing import TypeVar
 
 _LOGGER = logging.getLogger(__name__)
@@ -41,6 +42,10 @@ def initialize_akshare_js_runtime() -> None:
             # warm-up. Endpoint-level errors remain visible to provider traces.
             _LOGGER.warning("akshare.js initialization unavailable type=%s", type(exc).__name__)
         _AKSHARE_JS_RUNTIME_READY = True
+
+
+def call_with_retry(func: Callable[[], T], *, retries: int = 3, delay_seconds: float = 1.0) -> T:
+    return fetch_with_retry(func, attempts=retries, delay_seconds=delay_seconds, wait=sleep)
 
 
 def fetch_with_retry(

@@ -8,9 +8,8 @@ from unittest.mock import Mock, patch
 import pandas as pd
 import pytest
 
-from research_system.adapters.akshare import catalyst, lhb, queries, sector
+from research_system.adapters.akshare import catalyst, client, lhb, queries, sector
 from research_system.adapters.akshare import pit_context as pit
-from research_system.adapters.vendors import akshare_utils
 
 
 @pytest.mark.parametrize(
@@ -70,7 +69,7 @@ def test_one_unreachable_symbol_leaves_the_next_news_reachable(
     with (
         patch.object(catalyst, "ak", sdk),
         patch.object(queries, "sleep"),
-        patch.object(akshare_utils, "sleep"),
+        patch.object(client, "sleep"),
     ):
         items = catalyst.AkShareCatalystAdapter().get_theme_news(
             theme="银行", constituents=[{"code": "000001"}, {"code": "600000"}]
@@ -92,7 +91,7 @@ def test_partial_seat_coverage_retains_the_original_failed_side(
         TimeoutError("private upstream"),
         pd.DataFrame([{"营业部名称": "机构专用", "卖出金额": 4}]),
     ]
-    with patch.object(lhb, "ak", sdk), patch.object(akshare_utils, "sleep"):
+    with patch.object(lhb, "ak", sdk), patch.object(client, "sleep"):
         result = lhb.AkShareLHBAdapter().get_lhb_snapshot(
             symbol="000001", as_of_date=date(2026, 9, 24)
         )

@@ -10,6 +10,7 @@ import akshare
 import pandas as pd
 import requests
 
+from research_system.adapters.akshare import client
 from research_system.adapters.akshare.banking import (
     BankMeasures,
     BankPeers,
@@ -33,7 +34,6 @@ from research_system.adapters.akshare.queries import (
     call_with_retry,
     record_table_failure,
 )
-from research_system.adapters.vendors import akshare_utils
 from research_system.contracts.providers import ProviderError
 
 
@@ -114,7 +114,7 @@ class AkShareFundamentalAdapter:
     def get_fundamental_snapshot(
         self, *, symbol: str, as_of_date: date | None = None
     ) -> FundamentalSnapshot:
-        abstract_df = akshare_utils.call_with_retry(
+        abstract_df = client.call_with_retry(
             lambda: ak.stock_financial_abstract_ths(symbol=symbol, indicator="鎸夋姤鍛婃湡")
         )
         if not abstract_df.empty and as_of_date is not None:
