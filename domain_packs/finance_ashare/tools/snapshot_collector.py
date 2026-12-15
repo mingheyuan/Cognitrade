@@ -8,7 +8,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import contextmanager
 from copy import deepcopy
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from threading import Event, Lock
 from time import monotonic, sleep
@@ -55,11 +55,13 @@ from domain_packs.finance_ashare.tools.snapshots import (
 )
 from domain_packs.finance_ashare.tools.snapshots.cache import SnapshotCache
 from domain_packs.finance_ashare.tools.snapshots.pit import (
+    parse_point_in_time_snapshot as _annotate_point_in_time_snapshot,
+    bind_historical_failure as _bind_historical_failure,
     calculate_kline_indicators,
+    historical_capability_gap_snapshot,
     declared_ohlcv_adjustment,
     parse_financial_facts,
-    parse_historical_facts as _point_in_time_uzi_projection,
-    project_native_aliases,
+    parse_historical_facts,
 )
 from domain_packs.finance_ashare.tools.snapshots.quality import (
     UNAVAILABLE_QUALITY_STATUSES,
@@ -159,6 +161,7 @@ _SYMBOL_SKILLS = {
 }
 _CANONICAL_SYMBOL_SKILLS = dict(_SYMBOL_SKILLS)
 _point_in_time_financial_projection = parse_financial_facts
+_point_in_time_uzi_projection = parse_historical_facts
 _dimension_observations = parse_dimension_observations
 _SCREEN_BASE_TYPES = ("market", "fundamental", "notice")
 _SCREEN_ENRICHMENT_TYPES = ("capital_flow", "sentiment", "events", "lhb")
@@ -1564,7 +1567,7 @@ def _run_snapshot_skill(
             kwargs: dict[str, Any] = {"query": query, "symbol": symbol}
             parameters = inspect.signature(skill.run).parameters
             if "as_of_date" not in parameters:
-                return _historical_capability_gap_snapshot(
+                return historical_capability_gap_snapshot(
                     query=query,
                     symbol=symbol,
                     snapshot_type=snapshot_type,
@@ -1632,265 +1635,6 @@ def _run_snapshot_skill(
             snapshot_type=snapshot_type,
             exc=exc,
         ), as_of_date=as_of_date, cutoff_at=cutoff_at)
-
-
-def _bind_historical_failure(snapshot, *, as_of_date, cutoff_at):
-    if as_of_date is None:
-        return snapshot
-    from research_system.market_data.historical import historical_failure_snapshot
-    dimension = _UZI_FETCHER_BY_SNAPSHOT_TYPE.get(snapshot.get("snapshot_type"), snapshot.get("snapshot_type"))
-    return historical_failure_snapshot(
-        snapshot, dimension=dimension, as_of_date=as_of_date, cutoff_at=cutoff_at,
-    ) or snapshot
-
-
-def _historical_capability_gap_snapshot(
-    *,
-    query: str,
-    symbol: str,
-    snapshot_type: str,
-    as_of_date: date,
-    cutoff_at: datetime | None,
-) -> dict[str, Any]:
-    """Return an explicit non-fabricated result for a live-only skill.
-
-    A historical request must never run a live-only provider and then stamp
-    its response with the requested date.  Keeping this as a normal snapshot
-    lets collection diagnostics explain the capability gap without losing the
-    attempted slot.
-    """
-
-    dimension = _UZI_FETCHER_BY_SNAPSHOT_TYPE.get(snapshot_type, snapshot_type)
-    retrieved_at = datetime.now(timezone.utc).isoformat()
-    return {
-        "snapshot_type": snapshot_type,
-        "symbol": symbol,
-        "query": query,
-        "snapshot_date": as_of_date.isoformat(),
-        "retrieved_at": retrieved_at,
-        "facts": {
-            "availability": "data_gap",
-            "data_gap": ["historical_provider_contract_missing"],
-            "_uzi_raw_result": {
-                "ticker": symbol,
-                "data": {},
-                "source": dimension,
-                "fallback": True,
-                "error": "historical_provider_contract_missing",
-            },
-        },
-        "quality_status": "data_gap",
-        "degraded": True,
-        "degrade_reason": "historical_provider_contract_missing",
-        "missing_fields": [f"{snapshot_type}.historical_provider_contract"],
-        "source_trace": [
-            {
-                "source_id": dimension,
-                "status": "not_supported",
-                "reason_code": "historical_provider_contract_missing",
-                "query_window": {
-                    "start": as_of_date.isoformat(),
-                    "end": as_of_date.isoformat(),
-                },
-                "cutoff_at": cutoff_at.isoformat() if cutoff_at else None,
-            }
-        ],
-        "historical_reconstruction": {
-            "safe": True,
-            "strategy": "current_only",
-            "requested_as_of_date": as_of_date.isoformat(),
-            "cutoff_at": cutoff_at.isoformat() if cutoff_at else None,
-            "window_start": as_of_date.isoformat(),
-            "window_end": as_of_date.isoformat(),
-            "proof_basis": "provider_did_not_run_live_only_contract",
-        },
-    }
-
-
-def _annotate_point_in_time_snapshot(
-    snapshot: dict[str, Any],
-    *,
-    snapshot_type: str,
-    as_of_date: date,
-    cutoff_at: datetime | None,
-) -> dict[str, Any]:
-    """Attach a verifiable PIT envelope to a source-bounded skill result.
-
-    Historical collection deliberately bypasses the live UZI process router.
-    The compatibility envelope below keeps the exact field names consumed by
-    UZI's integrity gate while retaining the richer provider facts alongside
-    it for Cognitrade auditing.
-    """
-
-    from research_system.market_data.historical import capability_for_dimension
-
-    prepared = dict(snapshot)
-    facts = dict(prepared.get("facts") or {})
-    projected = _point_in_time_uzi_projection(snapshot_type, facts)
-    source = dict(prepared.get("source") or {})
-    provider_id = str(
-        source.get("provider_id") or source.get("source_id") or snapshot_type
-    )
-    dimension = _UZI_FETCHER_BY_SNAPSHOT_TYPE.get(snapshot_type, snapshot_type)
-    capability = capability_for_dimension(dimension)
-    start = as_of_date - timedelta(days=max(0, capability.window_days))
-    # These adapters declare the actual request/filter window. A capability's
-    # maximum lookback must not be presented as a successfully queried range.
-    if isinstance(facts.get("query_window"), dict):
-        window = facts["query_window"]
-        actual_start = date.fromisoformat(window["start"])
-        actual_end = date.fromisoformat(window["end"])
-        if not start <= actual_start <= actual_end == as_of_date:
-            raise ValueError(
-                f"{snapshot_type} query window does not match requested PIT range"
-            )
-        start = actual_start
-    retrieved_at = datetime.now(timezone.utc).isoformat()
-    availability = str(facts.get("availability") or "").strip().lower()
-    if availability not in UNAVAILABLE_QUALITY_STATUSES and projected:
-        availability = "available"
-    elif not availability:
-        availability = "data_gap"
-    existing_envelope = facts.get("_uzi_raw_result")
-    if not isinstance(existing_envelope, dict):
-        facts["_uzi_raw_result"] = {
-            "ticker": prepared.get("symbol"),
-            "data": projected,
-            "source": provider_id,
-            "fallback": bool(prepared.get("fallback_applied")),
-            **(
-                {}
-                if availability == "available"
-                else {"error": prepared.get("degrade_reason") or availability}
-            ),
-        }
-    elif snapshot_type in {"market", "kline"}:
-        # Keep the public native envelope in step with compatibility aliases;
-        # the original provider facts remain available beside this projection.
-        native_data = project_native_aliases(
-            snapshot_type, dict(existing_envelope.get("data") or {})
-        )
-        if snapshot_type == "market":
-            for field in projected:
-                if missing_dimension_value(native_data.get(field)) and not missing_dimension_value(projected.get(field)):
-                    native_data[field] = projected[field]
-        facts["_uzi_raw_result"] = {**existing_envelope, "data": native_data}
-    field_sources = dict(prepared.get("field_sources") or {})
-    native_sources = dict((facts.get("_uzi_raw_result") or {}).get("field_sources") or {})
-    projection_aliases = {
-        "market": {
-            "eps": "market_overview.eps",
-            "listed_date": "market_overview.listed_date",
-            "market_cap": "market_overview.market_cap",
-        },
-        "kline": {"kline_daily": "history.bars"},
-    }.get(snapshot_type, {})
-    if snapshot_type == "market":
-        names = {"name": "security_name", "price": "latest_price", "change_pct": "pct_change",
-                 "market_cap_raw": "market_cap", "circulating_cap_raw": "float_market_cap"}
-        projection_aliases.update({key: "market_overview." + names.get(key, key) for key in projected
-                                   if key not in projection_aliases and key not in {"open", "high", "low", "prev_close"}})
-    for field, original_path in projection_aliases.items():
-        if missing_dimension_value(projected.get(field)):
-            continue
-        source_path = original_path
-        inherited = native_sources.get(field) or field_sources.get(field)
-        if field == "market_cap":
-            inherited = inherited or native_sources.get("market_cap_raw")
-        elif field == "kline_daily":
-            inherited = inherited or native_sources.get("ohlcv")
-        while not inherited and source_path:
-            inherited = field_sources.get(source_path)
-            source_path = source_path.rpartition(".")[0]
-        inherited = inherited or field_sources.get(field) or provider_id
-        field_sources[field] = inherited
-        native_sources[field] = inherited
-    if snapshot_type == "kline":
-        inherited = field_sources.get("history.bars") or field_sources.get("history") or provider_id
-        provider = inherited.get("provider", provider_id) if isinstance(inherited, dict) else inherited
-        for field in ("indicators", "stage", "ma_align", "macd", "rsi", "ma5", "ma20", "ma60", "ma200",
-                      "candles_60d", "ma20_60d", "ma60_60d", "close_60d", "kline_stats"):
-            if not missing_dimension_value(projected.get(field)):
-                native_sources.setdefault(field, {"provider": provider, "origin": "derived",
-                    "method": "pinned_uzi_kline_calculation", "source_fields": ["history.bars"]})
-                field_sources.setdefault(field, native_sources[field])
-    prepared["field_sources"] = field_sources
-    facts["_uzi_raw_result"] = {
-        **facts["_uzi_raw_result"], "field_sources": native_sources
-    }
-    facts["availability"] = availability
-    trace = []
-    for row in list(prepared.get("source_trace") or []):
-        if not isinstance(row, dict):
-            continue
-        trace.append(
-            {
-                **row,
-                "query_window": row.get("query_window")
-                or {
-                    "start": start.isoformat(),
-                    "end": as_of_date.isoformat(),
-                },
-                "cutoff_at": cutoff_at.isoformat() if cutoff_at else None,
-            }
-        )
-    proof_basis = "source_bounded_point_in_time_query"
-    if snapshot_type in {"materials", "futures"}:
-        price_queries = [
-            row for row in trace if row.get("query_scope") == "futures_prices"
-        ]
-        if not any(row.get("request_executed") is True for row in price_queries):
-            proof_basis = "no_market_observations_without_query"
-        elif any(
-            row.get("retained_count") or row.get("bounded_query_completed")
-            for row in price_queries
-        ):
-            proof_basis = "date_filtered_provider_series"
-        else:
-            proof_basis = "failed_request_without_market_observations"
-    prepared.update(
-        {
-            "snapshot_date": as_of_date.isoformat(),
-            "retrieved_at": retrieved_at,
-            "facts": facts,
-            "source_trace": trace,
-            "quality_status": (
-                "partial"
-                if availability == "available" and capability.current_only_fields
-                else availability
-            ),
-            "degraded": availability != "available"
-            or bool(capability.current_only_fields),
-            "degrade_reason": (
-                "historical_optional_fields_unavailable"
-                if availability == "available" and capability.current_only_fields
-                else prepared.get("degrade_reason")
-            ),
-            "missing_fields": list(prepared.get("missing_fields") or [])
-            + [f"{snapshot_type}.{field}" for field in capability.current_only_fields],
-            "historical_reconstruction": {
-                "safe": True,
-                "strategy": capability.strategy,
-                "requested_as_of_date": as_of_date.isoformat(),
-                "cutoff_at": cutoff_at.isoformat() if cutoff_at else None,
-                "window_start": start.isoformat(),
-                "window_end": as_of_date.isoformat(),
-                "recoverable_fields": list(capability.recoverable_fields),
-                "current_only_fields": list(capability.current_only_fields),
-                "proof_basis": proof_basis,
-            },
-            "field_coverage": {
-                "recoverable_fields": list(capability.recoverable_fields),
-                "current_only_fields": list(capability.current_only_fields),
-                "present_fields": sorted(
-                    field
-                    for field in capability.recoverable_fields
-                    if not missing_dimension_value(projected.get(field))
-                ),
-            },
-        }
-    )
-    return _apply_dimension_quality_contract(prepared)
 
 
 def _uses_uzi_fetcher(snapshot_type: str) -> bool:
