@@ -21,9 +21,11 @@ from uuid import uuid4
 import httpx
 from pydantic import ValidationError
 
+from research_system.runtime.event_store import record_runtime_failure
 from research_system.runtime.providers.errors import (
     LLMCancelledError,
     LLMDeadlineError,
+    LLMProviderError,
     StructuredOutputError,
 )
 
@@ -432,15 +434,12 @@ class _RequestLimiter:
                         self.active_by_owner[owner] = self.active_by_owner.get(owner, 0) + 1
                         self.admission_sequence += 1
                         self.last_admitted[owner] = self.admission_sequence
-                        self.waiters.remove(ticket)
-                        self.condition.notify_all()
                         return
                     self.condition.wait(timeout=min(0.25, max(deadline_at - monotonic(), 0)))
-            except BaseException:
+            finally:
                 self.waiters.remove(ticket)
                 self._forget_idle_owner(owner)
                 self.condition.notify_all()
-                raise
 
     def release(self, *, owner: object | None = None) -> None:
         with self.condition:
@@ -685,8 +684,8 @@ def parse_uzi_structured(
             try:
                 progress_callback({"stage": uzi_stage, "request_phase": phase, "request_attempt": attempt,
                                    "request_timing": timing})
-            except Exception:
-                _LOGGER.warning("UZI request progress callback failed", exc_info=True)
+            except Exception as exc:  # noqa: BLE001 - Observer failure cannot consume the request retry budget.
+                record_runtime_failure("uzi.request_progress", exc)
 
     for attempt in range(transient_retries + 1):
         try:
@@ -725,7 +724,8 @@ def parse_uzi_structured(
             check_uzi_request_control(cancellation, stage_deadline)
             request_phase = "completed"
             return result
-        except Exception as exc:
+        except (LLMProviderError, OSError, RuntimeError, ValueError, TypeError, LookupError) as exc:  # The provider, deadline control and structured parser report these failure types.
+            record_runtime_failure("uzi.model_request", exc)
             attempt_error = exc
             kind = model_failure_kind(exc)
             failure_metadata = {"failure_kind": kind}

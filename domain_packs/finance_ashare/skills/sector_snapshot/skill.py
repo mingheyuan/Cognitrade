@@ -11,6 +11,7 @@ from research_system.adapters.vendors.akshare_sector_adapter import AkShareSecto
 from research_system.schemas.snapshots import SnapshotSource, VerifiedSnapshot
 
 from research_system.common.numbers import parse_python_float
+from research_system.runtime.event_store import record_runtime_failure
 
 
 class SectorSnapshotSkill:
@@ -101,7 +102,8 @@ class SectorSnapshotSkill:
                 ),
                 source_trace=provider_trace,
             ).model_dump(mode="json")
-        except Exception as exc:
+        except (OSError, ValueError, TypeError, LookupError, RuntimeError) as exc:  # The provider reports unavailable or invalid sector data through a classified snapshot.
+            record_runtime_failure("sector.snapshot", exc)
             failure = classify_provider_exception(exc)
             return VerifiedSnapshot(
                 snapshot_type="sector",
@@ -144,11 +146,13 @@ class SectorSnapshotSkill:
             sample = {"symbol": symbol, "name": name}
             try:
                 sample["recent_news"] = self.catalyst_adapter.get_symbol_news(symbol=symbol, limit=2)
-            except Exception as exc:
+            except (OSError, ValueError, TypeError, LookupError, RuntimeError) as exc:  # One constituent may have unavailable catalyst news.
+                record_runtime_failure("sector.news", exc)
                 sample["recent_news"] = [failure_facts(classify_provider_exception(exc))]
             try:
                 sample["recent_reports"] = self.catalyst_adapter.get_symbol_research_reports(symbol=symbol, limit=2)
-            except Exception as exc:
+            except (OSError, ValueError, TypeError, LookupError, RuntimeError) as exc:  # Research data is independent of catalyst news.
+                record_runtime_failure("sector.research", exc)
                 sample["recent_reports"] = [failure_facts(classify_provider_exception(exc))]
             samples.append(sample)
         return samples

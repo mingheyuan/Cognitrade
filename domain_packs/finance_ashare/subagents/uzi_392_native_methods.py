@@ -23,6 +23,7 @@ from domain_packs.finance_ashare.vendor.uzi_3_9_2.runtime import (
     UZI_SOURCE_COMMIT,
     Uzi392FetcherRuntime,
 )
+from research_system.runtime.event_store import record_runtime_failure
 
 UZI_NATIVE_METHOD_IDS: tuple[str, ...] = (
     "dcf",
@@ -1080,7 +1081,8 @@ def _execute_stock_method(
             )
         else:
             raise AssertionError(method_id)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - One native stock method can fail without invalidating other methods.
+        record_runtime_failure("uzi.native_stock", exc)
         return {
             "symbol": symbol,
             "result": None,
@@ -1161,7 +1163,8 @@ def _execute_portfolio_method(method_id: str, inputs: dict[str, Any]) -> dict[st
                     gaps.append(
                         "native_defaults_used:portfolio_rebalance.target_allocation"
                     )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - Each native portfolio computation has an independent gap record.
+            record_runtime_failure("uzi.native_portfolio", exc)
             result = None
             gaps.append(f"native_exception:{type(exc).__name__}")
 

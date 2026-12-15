@@ -25,6 +25,7 @@ except ImportError:
         return _jsonish.loads(raw)
 from bs4 import BeautifulSoup
 from pypdf import PdfReader
+from pypdf.errors import PyPdfError
 
 from domain_packs.finance_ashare.tools.fund_master import FundSecurityMaster
 from research_system.adapters.vendors.akshare_utils import (
@@ -32,6 +33,10 @@ from research_system.adapters.vendors.akshare_utils import (
     coerce_numeric,
     normalize_value,
 )
+from research_system.runtime.event_store import record_runtime_failure
+
+# AKShare loaders return tables or raise transport, decoding and column errors.
+_FUND_SOURCE_ERRORS = (OSError, ValueError, TypeError, LookupError, RuntimeError, ArithmeticError)
 
 _CATEGORY_ALIASES = {
     "全部": "全部",
@@ -127,7 +132,8 @@ class FundSnapshotSkill:
 
         try:
             catalog_rows = self.fund_master.rows()
-        except Exception as exc:
+        except _FUND_SOURCE_ERRORS as exc:  # Record this source failure separately from valid fields and other funds.
+            record_runtime_failure("fund.catalog", exc)
             catalog_rows = []
             errors.append(self._error("fund_catalog", exc))
         catalog = {str(row.get("fund_code") or ""): row for row in catalog_rows}
@@ -140,13 +146,15 @@ class FundSnapshotSkill:
         try:
             ranking_rows.extend(self._rows(self.open_rank_loader(open_category)))
             ranking_sources.append(f"akshare.fund_open_fund_rank_em:{open_category}")
-        except Exception as exc:
+        except _FUND_SOURCE_ERRORS as exc:  # Record this source failure separately from valid fields and other funds.
+            record_runtime_failure("fund.open_rank", exc)
             errors.append(self._error("open_fund_ranking", exc))
         if category in {"ETF", "LOF"} or requested_codes:
             try:
                 ranking_rows.extend(self._rows(self.exchange_rank_loader()))
                 ranking_sources.append("akshare.fund_exchange_rank_em")
-            except Exception as exc:
+            except _FUND_SOURCE_ERRORS as exc:  # Record this source failure separately from valid fields and other funds.
+                record_runtime_failure("fund.exchange_rank", exc)
                 errors.append(self._error("exchange_fund_ranking", exc))
 
         candidates = self._select_candidates(
@@ -209,7 +217,8 @@ class FundSnapshotSkill:
                             "id": f"akshare.fund_open_fund_info_em:{code}",
                         }
                     )
-            except Exception as exc:
+            except _FUND_SOURCE_ERRORS as exc:  # Record this source failure separately from valid fields and other funds.
+                record_runtime_failure("fund.nav", exc)
                 row["nav_history"] = []
                 row["risk"] = {}
                 row_errors.append("nav_history_unavailable")
@@ -274,7 +283,8 @@ class FundSnapshotSkill:
                             "id": f"eastmoney.fund_archives:{target_code}:{row.get('lookthrough_period') or 'latest'}",
                         }
                     )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - One holding collection task cannot erase another fund.
+                record_runtime_failure("fund.holdings", exc)
                 row.update(self._empty_holdings(is_fund_of_funds=self._is_fund_of_funds(row)))
                 row_errors.append("fund_holdings_unavailable")
                 errors.append(self._error(f"holdings:{code}", exc))
@@ -294,7 +304,8 @@ class FundSnapshotSkill:
                     )
                 if not row.get("benchmark_definition"):
                     row_errors.append("benchmark_definition_missing")
-            except Exception as exc:
+            except _FUND_SOURCE_ERRORS as exc:  # Record this source failure separately from valid fields and other funds.
+                record_runtime_failure("fund.overview", exc)
                 row.update({"fund_overview": {}, "benchmark_definition": None})
                 row_errors.extend(["fund_overview_unavailable", "benchmark_definition_missing"])
                 errors.append(self._error(f"overview:{code}", exc))
@@ -311,7 +322,8 @@ class FundSnapshotSkill:
                             "id": f"danjuan.fund_achievement:{code}",
                         }
                     )
-            except Exception as exc:
+            except _FUND_SOURCE_ERRORS as exc:  # Record this source failure separately from valid fields and other funds.
+                record_runtime_failure("fund.benchmark", exc)
                 row["benchmark_performance"] = []
                 row_errors.append("benchmark_performance_unavailable")
                 errors.append(self._error(f"benchmark:{code}", exc))
@@ -330,7 +342,8 @@ class FundSnapshotSkill:
                             "id": f"eastmoney.fund_manager_tenure:{code}",
                         }
                     )
-            except Exception as exc:
+            except _FUND_SOURCE_ERRORS as exc:  # Record this source failure separately from valid fields and other funds.
+                record_runtime_failure("fund.tenure", exc)
                 row["manager_tenures"] = []
                 row_errors.append("manager_tenure_history_unavailable")
                 errors.append(self._error(f"manager_tenure:{code}", exc))
@@ -350,7 +363,8 @@ class FundSnapshotSkill:
                             "id": f"eastmoney.fund_scale_history:{code}",
                         }
                     )
-            except Exception as exc:
+            except _FUND_SOURCE_ERRORS as exc:  # Record this source failure separately from valid fields and other funds.
+                record_runtime_failure("fund.scale", exc)
                 row.update({"scale_history": [], "scale_change": {}})
                 row_errors.append("fund_scale_history_unavailable")
                 errors.append(self._error(f"scale_history:{code}", exc))
@@ -446,7 +460,8 @@ class FundSnapshotSkill:
                 ),
                 {},
             )
-        except Exception as exc:
+        except _FUND_SOURCE_ERRORS as exc:  # Record this source failure separately from valid fields and other funds.
+            record_runtime_failure("fund.historical_catalog", exc)
             provider_errors.append(
                 self._historical_error(f"fund_catalog:{code}", exc, retryable=True)
             )
@@ -614,7 +629,8 @@ class FundSnapshotSkill:
                 )
                 if asset_allocation:
                     break
-            except Exception as exc:
+            except _FUND_SOURCE_ERRORS as exc:  # Record this source failure separately from valid fields and other funds.
+                record_runtime_failure("fund.asset_holdings", exc)
                 provider_errors.append(
                     self._error(f"asset_holdings:{code}:{report_date}", exc)
                 )
@@ -693,7 +709,8 @@ class FundSnapshotSkill:
                         asset_allocation,
                         target,
                     )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - One target fund has its own disclosure and source references.
+                record_runtime_failure("fund.target_disclosure", exc)
                 provider_errors.append(self._error(f"target_fund_disclosure:{code}", exc))
         return {
             "top_holdings": direct_equities,
@@ -875,7 +892,8 @@ class FundSnapshotSkill:
         errors: list[dict[str, Any]] = []
         try:
             reports = self._periodic_report_refs(code, as_of_date=as_of_date)
-        except Exception as exc:
+        except _FUND_SOURCE_ERRORS as exc:  # Record this source failure separately from valid fields and other funds.
+            record_runtime_failure("fund.holding_reports", exc)
             return [], None, None, [
                 self._historical_error(f"fund_reports:{code}", exc, retryable=True)
             ]
@@ -899,7 +917,8 @@ class FundSnapshotSkill:
         try:
             payload = self.holdings_loader(code, str(period_end.year))
             periods = self._normalize_holding_periods(payload)
-        except Exception as exc:
+        except _FUND_SOURCE_ERRORS as exc:  # Record this source failure separately from valid fields and other funds.
+            record_runtime_failure("fund.holding_periods", exc)
             errors.append(
                 self._historical_error(
                     f"direct_equity_holdings:{code}:{period_end.year}",
@@ -930,7 +949,8 @@ class FundSnapshotSkill:
             pdf_bytes = self.report_pdf_loader(source_ref)
             if not isinstance(pdf_bytes, bytes) or not pdf_bytes.startswith(b"%PDF"):
                 raise ValueError("official periodic report is not a PDF")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - Browser and HTTP download errors belong to the requested disclosure.
+            record_runtime_failure("fund.report_pdf", exc)
             errors.append(
                 self._historical_error(
                     f"fund_report_pdf:{code}:{report['report_id']}",
@@ -946,7 +966,8 @@ class FundSnapshotSkill:
                 period_end=period_end,
                 fund_code=code,
             )
-        except Exception as exc:
+        except (PyPdfError, ValueError, TypeError, LookupError, OSError, ArithmeticError) as exc:  # A malformed report cannot verify the selected period or holdings.
+            record_runtime_failure("fund.verify_pdf", exc)
             errors.append(
                 self._historical_error(
                     f"fund_report_holdings_mismatch:{code}:{report['report_id']}",
@@ -1051,7 +1072,8 @@ class FundSnapshotSkill:
         errors: list[dict[str, Any]] = []
         try:
             reports = self._periodic_report_refs(code, as_of_date=as_of_date)
-        except Exception as exc:
+        except _FUND_SOURCE_ERRORS as exc:  # Record this source failure separately from valid fields and other funds.
+            record_runtime_failure("fund.target_reports", exc)
             return {}, None, [
                 self._historical_error(f"fund_reports:{code}", exc, retryable=True)
             ]
@@ -1072,7 +1094,8 @@ class FundSnapshotSkill:
             pdf_bytes = self.report_pdf_loader(source_ref)
             if not isinstance(pdf_bytes, bytes) or not pdf_bytes.startswith(b"%PDF"):
                 raise ValueError("official periodic report is not a PDF")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - Report download is an independent browser or HTTP request.
+            record_runtime_failure("fund.target_pdf", exc)
             errors.append(
                 self._historical_error(
                     f"target_fund_report_pdf:{code}:{report['report_id']}",
@@ -1090,7 +1113,8 @@ class FundSnapshotSkill:
                 report_id=str(report["report_id"]),
                 source_ref=source_ref,
             )
-        except Exception as exc:
+        except (PyPdfError, ValueError, TypeError, LookupError, OSError, ArithmeticError) as exc:  # Malformed PDF or target identity invalidates this disclosure only.
+            record_runtime_failure("fund.parse_target", exc)
             errors.append(
                 self._historical_error(
                     f"target_fund_report_parse:{code}:{report['report_id']}",
@@ -1232,7 +1256,8 @@ class FundSnapshotSkill:
                 rows, period = self._normalize_holdings(payload)
                 if rows:
                     return rows[:20], period, errors
-            except Exception as exc:
+            except _FUND_SOURCE_ERRORS as exc:  # Record this source failure separately from valid fields and other funds.
+                record_runtime_failure("fund.equity_holdings", exc)
                 errors.append(self._error(f"direct_equity_holdings:{code}:{year}", exc))
         return [], None, errors
 
@@ -1330,7 +1355,8 @@ class FundSnapshotSkill:
                 lambda: ak.fund_portfolio_hold_em(symbol=code, date=year),
                 retries=1,
             )
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 - Retain the first provider failure before the existing direct source lookup.
+            record_runtime_failure("fund.akshare_holdings", exc)
             url = "https://fundf10.eastmoney.com/FundArchivesDatas.aspx"
             response = requests.get(
                 url,

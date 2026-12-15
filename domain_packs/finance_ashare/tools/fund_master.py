@@ -10,6 +10,7 @@ from typing import Any
 import akshare as ak
 
 from research_system.adapters.vendors.akshare_utils import call_with_retry, normalize_value
+from research_system.runtime.event_store import record_runtime_failure
 
 
 _FUND_CODE_PATTERN = re.compile(r"(?<!\d)(\d{6})(?!\d)")
@@ -57,7 +58,8 @@ class FundSecurityMaster:
 
         try:
             rows = self.rows()
-        except Exception as exc:
+        except (OSError, ValueError, TypeError, LookupError, RuntimeError) as exc:  # A catalog I/O or row parsing error must be distinguished from an unknown fund.
+            record_runtime_failure("fund.catalog", exc)
             return FundResolution(
                 [],
                 [],

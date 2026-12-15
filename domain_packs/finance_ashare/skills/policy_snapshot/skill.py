@@ -12,6 +12,7 @@ from research_system.adapters.vendors.provider_execution import failure_facts
 from research_system.adapters.vendors.provider_registry import VendorProviderRegistry
 from research_system.adapters.vendors.uzi_news_adapter import UziNewsAdapter
 from research_system.adapters.vendors.uzi_web_search_adapter import UziWebSearchAdapter
+from research_system.runtime.event_store import record_runtime_failure
 from research_system.schemas.snapshots import SnapshotSource, VerifiedSnapshot
 
 
@@ -181,7 +182,8 @@ class PolicySnapshotSkill:
                 facts.update(policy_search.get("data") or {})
                 trace.extend(policy_search.get("_source_trace") or [])
                 field_sources.update(policy_search.get("field_sources") or {})
-            except Exception as exc:
+            except (OSError, ValueError, TypeError, LookupError, RuntimeError) as exc:  # Historical search failures must retain the frozen source scope.
+                record_runtime_failure("policy.history", exc)
                 trace.append({"provider_id": "ddgs_policy", "source_id": "ddgs",
                               "status": "provider_unavailable", "error_type": type(exc).__name__})
         try:
@@ -201,7 +203,8 @@ class PolicySnapshotSkill:
                 }
             )
             trace.extend({"provider_id": "akshare_policy", **row} for row in facts.get("provider_attempts") or [])
-        except Exception as exc:
+        except (OSError, ValueError, TypeError, LookupError, RuntimeError) as exc:  # A failed policy response cannot erase independent search results.
+            record_runtime_failure("policy.akshare", exc)
             trace.append(
                 {
                     "provider_id": "akshare_policy",
@@ -225,7 +228,8 @@ class PolicySnapshotSkill:
                     "provider_id": "ddgs_policy", "source_id": "ddgs",
                     "status": "available", "count": web.get("result_count", 0),
                 }])
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - Third-party web search is independent of the policy source.
+            record_runtime_failure("policy.search", exc)
             trace.append(
                 {
                     "provider_id": "ddgs_policy",
@@ -234,28 +238,28 @@ class PolicySnapshotSkill:
                     "error_type": exc.__class__.__name__,
                 }
             )
-        try:
-            if as_of_date is not None:
-                raise RuntimeError("historical_live_news_disabled")
-            news = UziNewsAdapter().get_news(name=theme, limit=20)
-            facts["news_multi_source"] = news.get("sources") or {}
-            trace.extend(list(news.get("source_trace") or []))
-        except Exception as exc:
-            trace.append(
-                {
+        if as_of_date is not None:
+            trace.append({
+                "provider_id": "uzi_news_policy",
+                "source_id": "uzi_news_http",
+                "status": "not_queried",
+                "reason_code": "unbounded_news",
+                "error_type": None,
+            })
+        else:
+            try:
+                news = UziNewsAdapter().get_news(name=theme, limit=20)
+                facts["news_multi_source"] = news.get("sources") or {}
+                trace.extend(list(news.get("source_trace") or []))
+            except (OSError, ValueError, TypeError, LookupError, RuntimeError) as exc:  # Keep the separate source trace when current data is unavailable.
+                record_runtime_failure("policy.news", exc)
+                trace.append({
                     "provider_id": "uzi_news_policy",
                     "source_id": "uzi_news_http",
-                    "status": "not_queried"
-                    if str(exc) == "historical_live_news_disabled"
-                    else "provider_unavailable",
-                    "reason_code": "unbounded_news"
-                    if str(exc) == "historical_live_news_disabled"
-                    else None,
-                    "error_type": None
-                    if str(exc) == "historical_live_news_disabled"
-                    else exc.__class__.__name__,
-                }
-            )
+                    "status": "provider_unavailable",
+                    "reason_code": None,
+                    "error_type": exc.__class__.__name__,
+                })
         if policy_search is not None:
             facts["query_window"] = policy_search["data"]["query_window"]
         search_available = any(facts.get("snippets", {}).values())

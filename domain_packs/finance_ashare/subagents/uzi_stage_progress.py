@@ -1,10 +1,10 @@
 """Run-local counts for parallel, validated UZI analysis stages."""
-import logging
 from threading import RLock
 
 from domain_packs.finance_ashare.subagents.uzi_llm_support import (
     EXHAUSTED_MODEL_FAILURES,
 )
+from research_system.runtime.event_store import record_runtime_failure
 
 
 def notify_stage_progress(callback, payload):
@@ -12,8 +12,8 @@ def notify_stage_progress(callback, payload):
     if callable(callback):
         try:
             callback(payload)
-        except Exception:
-            logging.getLogger("uvicorn.error").warning("UZI stage progress callback failed", exc_info=True)
+        except Exception as exc:  # noqa: BLE001 - An optional stage display must not affect the research decision.
+            record_runtime_failure("uzi.stage_progress", exc)
 
 
 def failed_stage_next_action(failure):

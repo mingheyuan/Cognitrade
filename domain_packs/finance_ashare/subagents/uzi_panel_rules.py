@@ -27,6 +27,7 @@ from domain_packs.finance_ashare.subagents.uzi_panel_context import (
     is_youzi_out_of_range,
     reality_check,
 )
+from research_system.runtime.event_store import record_runtime_failure
 
 
 @dataclass
@@ -1194,7 +1195,8 @@ def _format_rule_message(template: str, features: dict[str, Any]) -> str:
         try:
             safe = {key: features.get(key, "?") for key in _extract_keys(template)}
             return template.format(**safe)
-        except Exception:
+        except (KeyError, IndexError, TypeError, ValueError, AttributeError, OverflowError) as exc:  # Unsupported native format fields retain the original rule text.
+            record_runtime_failure("uzi.rule_message", exc)
             return template
 
 

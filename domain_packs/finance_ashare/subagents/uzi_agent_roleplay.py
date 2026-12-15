@@ -45,6 +45,7 @@ from domain_packs.finance_ashare.subagents.uzi_stage_progress import (
     failed_stage_next_action,
     notify_stage_progress,
 )
+from research_system.runtime.event_store import record_runtime_failure
 
 LATEST_UZI_SOURCE_COMMIT = "1306528f989987a79547d550f206ad93e48c5772"
 _LOGGER = logging.getLogger("uvicorn.error")
@@ -325,7 +326,7 @@ def apply_deep_agent_roleplay(
                     [str(row.get("investor_id") or "") for row in group_votes],
                     expected_group_label=label,
                 )
-            except Exception as exc:
+            except ValueError as exc:  # The membership validator rejects batches assigned to a different group.
                 _discard_roleplay_stage_cache(cache_path, exc)
             else:
                 completed.append(cached)
@@ -387,7 +388,8 @@ def apply_deep_agent_roleplay(
                 completed.append(batch)
                 _write_roleplay_stage_cache(cache_path, batch)
                 notify_group(label)
-            except Exception as exc:  # one failed group invalidates the Deep gate
+            except Exception as exc:  # noqa: BLE001 - A failed assignment retains its own stage error at the Deep gate.
+                record_runtime_failure("uzi.roleplay_group", exc)
                 failure = model_failure_record(exc, stage=f"roleplay_{label}")
                 failure_records.append(failure)
                 notify_group(label, failure=failure)
@@ -631,7 +633,7 @@ def _load_roleplay_stage_cache(path: Path | None) -> AgentRoleplayBatch | None:
         if envelope.get("schema_version") != _ROLEPLAY_STAGE_CACHE_SCHEMA_VERSION:
             return None
         return AgentRoleplayBatch.model_validate(envelope.get("payload"))
-    except Exception as exc:
+    except (OSError, ValueError, TypeError, AttributeError, RecursionError) as exc:  # Unreadable or malformed stage records cannot supply an assigned role.
         _discard_roleplay_stage_cache(path, exc)
         return None
 
@@ -666,8 +668,8 @@ def _discard_roleplay_stage_cache(path: Path | None, exc: Exception) -> None:
         return
     try:
         path.unlink(missing_ok=True)
-    except OSError:
-        pass
+    except OSError as cleanup_error:
+        record_runtime_failure("uzi.roleplay_cache_cleanup", cleanup_error)
 
 
 def _write_roleplay_stage_cache(

@@ -13,6 +13,7 @@ from research_system.adapters.vendors.uzi_hottrend_adapter import UziHotTrendAda
 from research_system.adapters.vendors.uzi_news_adapter import UziNewsAdapter
 from research_system.adapters.vendors.uzi_web_search_adapter import UziWebSearchAdapter
 from research_system.schemas.snapshots import SnapshotSource, VerifiedSnapshot
+from research_system.runtime.event_store import record_runtime_failure
 
 
 class SentimentSnapshotSkill:
@@ -162,7 +163,8 @@ class SentimentSnapshotSkill:
                     "status": "available",
                 }
             )
-        except Exception as exc:
+        except (OSError, ValueError, TypeError, LookupError, RuntimeError) as exc:  # Keep the observation separate from current-only sentiment sources.
+            record_runtime_failure("sentiment.akshare", exc)
             trace.append(
                 {
                     "provider_id": "akshare_sentiment",
@@ -172,90 +174,90 @@ class SentimentSnapshotSkill:
                 }
             )
 
-        try:
-            if as_of_date is not None:
-                raise RuntimeError("historical_live_search_disabled")
-            web = UziWebSearchAdapter().search(
-                query=f"{query} 股票 舆情 雪球 股吧 大V",
-                dimension="sentiment",
-                max_results=10,
-            )
-            facts["platform_snippets"] = web.get("results") or []
-            trace.extend(
-                list(
-                    web.get("source_trace")
-                    or [
-                        {
-                            "provider_id": "ddgs_sentiment",
-                            "source_id": "ddgs",
-                            "status": "available",
-                            "count": web.get("result_count", 0),
-                        }
-                    ]
+        if as_of_date is not None:
+            trace.append({
+                "provider_id": "ddgs_sentiment",
+                "source_id": "ddgs",
+                "status": "not_queried",
+                "reason_code": "unbounded_search",
+                "error_type": None,
+            })
+        else:
+            try:
+                web = UziWebSearchAdapter().search(
+                    query=f"{query} 股票 舆情 雪球 股吧 大V",
+                    dimension="sentiment",
+                    max_results=10,
                 )
-            )
-        except Exception as exc:
-            trace.append(
-                {
+                facts["platform_snippets"] = web.get("results") or []
+                trace.extend(
+                    list(
+                        web.get("source_trace")
+                        or [
+                            {
+                                "provider_id": "ddgs_sentiment",
+                                "source_id": "ddgs",
+                                "status": "available",
+                                "count": web.get("result_count", 0),
+                            }
+                        ]
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001 - Isolate the optional third-party search from the observed data.
+                record_runtime_failure("sentiment.search", exc)
+                trace.append({
                     "provider_id": "ddgs_sentiment",
                     "source_id": "ddgs",
-                    "status": "not_queried"
-                    if str(exc) == "historical_live_search_disabled"
-                    else "provider_unavailable",
-                    "reason_code": "unbounded_search"
-                    if str(exc) == "historical_live_search_disabled"
-                    else None,
-                    "error_type": None
-                    if str(exc) == "historical_live_search_disabled"
-                    else exc.__class__.__name__,
-                }
-            )
+                    "status": "provider_unavailable",
+                    "reason_code": None,
+                    "error_type": exc.__class__.__name__,
+                })
 
-        try:
-            if as_of_date is not None:
-                raise RuntimeError("historical_hottrend_disabled")
-            hot = UziHotTrendAdapter().get_mentions(name=query, extra_keywords=[symbol])
-            facts["hot_trend_mentions"] = hot
-            trace.extend(list(hot.get("source_trace") or []))
-        except Exception as exc:
-            trace.append(
-                {
+        if as_of_date is not None:
+            trace.append({
+                "provider_id": "hottrend_sentiment",
+                "source_id": "hottrend",
+                "status": "not_queried",
+                "reason_code": "current_only",
+                "error_type": None,
+            })
+        else:
+            try:
+                hot = UziHotTrendAdapter().get_mentions(name=query, extra_keywords=[symbol])
+                facts["hot_trend_mentions"] = hot
+                trace.extend(list(hot.get("source_trace") or []))
+            except (OSError, ValueError, TypeError, LookupError, RuntimeError) as exc:  # Keep the separate source trace when current data is unavailable.
+                record_runtime_failure("sentiment.hottrend", exc)
+                trace.append({
                     "provider_id": "hottrend_sentiment",
                     "source_id": "hottrend",
-                    "status": "not_queried"
-                    if str(exc) == "historical_hottrend_disabled"
-                    else "provider_unavailable",
-                    "reason_code": "current_only"
-                    if str(exc) == "historical_hottrend_disabled"
-                    else None,
-                    "error_type": None
-                    if str(exc) == "historical_hottrend_disabled"
-                    else exc.__class__.__name__,
-                }
-            )
+                    "status": "provider_unavailable",
+                    "reason_code": None,
+                    "error_type": exc.__class__.__name__,
+                })
 
-        try:
-            if as_of_date is not None:
-                raise RuntimeError("historical_live_news_disabled")
-            news = UziNewsAdapter().get_news(symbol=symbol, name=query, limit=15)
-            facts["news_multi_source"] = news.get("sources") or {}
-            trace.extend(list(news.get("source_trace") or []))
-        except Exception as exc:
-            trace.append(
-                {
+        if as_of_date is not None:
+            trace.append({
+                "provider_id": "uzi_news_sentiment",
+                "source_id": "uzi_news_http",
+                "status": "not_queried",
+                "reason_code": "unbounded_news",
+                "error_type": None,
+            })
+        else:
+            try:
+                news = UziNewsAdapter().get_news(symbol=symbol, name=query, limit=15)
+                facts["news_multi_source"] = news.get("sources") or {}
+                trace.extend(list(news.get("source_trace") or []))
+            except (OSError, ValueError, TypeError, LookupError, RuntimeError) as exc:  # Keep the separate source trace when current data is unavailable.
+                record_runtime_failure("sentiment.news", exc)
+                trace.append({
                     "provider_id": "uzi_news_sentiment",
                     "source_id": "uzi_news_http",
-                    "status": "not_queried"
-                    if str(exc) == "historical_live_news_disabled"
-                    else "provider_unavailable",
-                    "reason_code": "unbounded_news"
-                    if str(exc) == "historical_live_news_disabled"
-                    else None,
-                    "error_type": None
-                    if str(exc) == "historical_live_news_disabled"
-                    else exc.__class__.__name__,
-                }
-            )
+                    "status": "provider_unavailable",
+                    "reason_code": None,
+                    "error_type": exc.__class__.__name__,
+                })
 
         available = bool(
             facts.get("hot_rank_latest")

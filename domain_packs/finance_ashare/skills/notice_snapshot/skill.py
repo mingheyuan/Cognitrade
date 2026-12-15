@@ -11,6 +11,7 @@ from research_system.adapters.vendors.provider_execution import (
     failure_facts,
 )
 from research_system.adapters.vendors.provider_registry import VendorProviderRegistry
+from research_system.runtime.event_store import record_runtime_failure
 from research_system.schemas.snapshots import SnapshotSource, VerifiedSnapshot
 
 
@@ -117,7 +118,8 @@ class NoticeSnapshotSkill:
                 ),
                 source_trace=provider_trace,
             ).model_dump(mode="json")
-        except Exception as exc:
+        except (OSError, ValueError, TypeError, LookupError, RuntimeError) as exc:  # Source, disclosure parsing or snapshot validation errors retain their availability classification.
+            record_runtime_failure("notices.snapshot", exc)
             failure = classify_provider_exception(exc)
             return VerifiedSnapshot(
                 snapshot_type="notice",

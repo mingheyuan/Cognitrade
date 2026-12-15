@@ -10,6 +10,7 @@ from research_system.adapters.vendors.provider_execution import failure_facts
 from research_system.adapters.vendors.uzi_news_adapter import UziNewsAdapter
 from research_system.adapters.vendors.uzi_web_search_adapter import UziWebSearchAdapter
 from research_system.schemas.snapshots import SnapshotSource, VerifiedSnapshot
+from research_system.runtime.event_store import record_runtime_failure
 
 
 class EventsSnapshotSkill:
@@ -178,7 +179,8 @@ class EventsSnapshotSkill:
                     "status": "available",
                 }
             )
-        except Exception as exc:
+        except (OSError, ValueError, TypeError, LookupError, RuntimeError) as exc:  # A source failure does not establish a verified empty event list.
+            record_runtime_failure("events.cninfo", exc)
             trace.append(
                 {
                     "provider_id": "cninfo_events",
@@ -187,23 +189,22 @@ class EventsSnapshotSkill:
                     "error_type": exc.__class__.__name__,
                 }
             )
-        try:
-            if as_of_date is not None:
-                raise RuntimeError("historical_live_news_disabled")
-            news = UziNewsAdapter().get_news(symbol=symbol, name=query, limit=20)
-            facts["news_multi_source"] = news.get("sources") or {}
-            trace.extend(list(news.get("source_trace") or []))
-        except Exception as exc:
-            if str(exc) == "historical_live_news_disabled":
-                trace.append(
-                    {
-                        "provider_id": "uzi_news_events",
-                        "source_id": "uzi_news_http",
-                        "status": "not_queried",
-                        "reason_code": "current_only",
-                    }
-                )
-            else:
+        if as_of_date is not None:
+            trace.append(
+                {
+                    "provider_id": "uzi_news_events",
+                    "source_id": "uzi_news_http",
+                    "status": "not_queried",
+                    "reason_code": "current_only",
+                }
+            )
+        else:
+            try:
+                news = UziNewsAdapter().get_news(symbol=symbol, name=query, limit=20)
+                facts["news_multi_source"] = news.get("sources") or {}
+                trace.extend(list(news.get("source_trace") or []))
+            except (OSError, ValueError, TypeError, LookupError, RuntimeError) as exc:  # Keep the separate source trace when current data is unavailable.
+                record_runtime_failure("events.news", exc)
                 trace.append(
                     {
                         "provider_id": "uzi_news_events",
@@ -212,39 +213,38 @@ class EventsSnapshotSkill:
                         "error_type": exc.__class__.__name__,
                     }
                 )
-        try:
-            if as_of_date is not None:
-                raise RuntimeError("historical_live_search_disabled")
-            web = UziWebSearchAdapter().search(
-                query=f"{query} 最新动态 公告 合同 订单 业绩",
-                dimension="events",
-                max_results=8,
+        if as_of_date is not None:
+            trace.append(
+                {
+                    "provider_id": "ddgs_events",
+                    "source_id": "ddgs",
+                    "status": "not_queried",
+                    "reason_code": "unbounded_search",
+                }
             )
-            facts["web_events"] = web.get("results") or []
-            trace.extend(
-                list(
-                    web.get("source_trace")
-                    or [
-                        {
-                            "provider_id": "ddgs_events",
-                            "source_id": "ddgs",
-                            "status": "available",
-                            "count": web.get("result_count", 0),
-                        }
-                    ]
+        else:
+            try:
+                web = UziWebSearchAdapter().search(
+                    query=f"{query} 最新动态 公告 合同 订单 业绩",
+                    dimension="events",
+                    max_results=8,
                 )
-            )
-        except Exception as exc:
-            if str(exc) == "historical_live_search_disabled":
-                trace.append(
-                    {
-                        "provider_id": "ddgs_events",
-                        "source_id": "ddgs",
-                        "status": "not_queried",
-                        "reason_code": "unbounded_search",
-                    }
+                facts["web_events"] = web.get("results") or []
+                trace.extend(
+                    list(
+                        web.get("source_trace")
+                        or [
+                            {
+                                "provider_id": "ddgs_events",
+                                "source_id": "ddgs",
+                                "status": "available",
+                                "count": web.get("result_count", 0),
+                            }
+                        ]
+                    )
                 )
-            else:
+            except Exception as exc:  # noqa: BLE001 - Isolate the optional third-party search from the observed data.
+                record_runtime_failure("events.search", exc)
                 trace.append(
                     {
                         "provider_id": "ddgs_events",

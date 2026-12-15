@@ -82,6 +82,8 @@ from domain_packs.finance_ashare.vendor.uzi_3_9_2.runtime import (
 from research_system.adapters.vendors.uzi_request_timeout import (
     uzi_request_timeout_scope,
 )
+from research_system.runtime.event_store import record_runtime_failure
+from research_system.runtime.providers.errors import LLMProviderError
 
 _DIMENSION_KEYS = tuple(f"{index}_{name}" for index, name in enumerate((
     "basic",
@@ -998,20 +1000,17 @@ def execute_native_analysis(
                     full_agent_workflow=full_agent_workflow,
                     auxiliary_input=auxiliary_for_symbol(symbol),
                 )
-        except Exception as exc:
-            if cancellation is not None and cancellation.is_set():
-                raise
-            _LOGGER.exception(
-                "UZI symbol pipeline failed: symbol=%s profile=%s",
-                symbol,
-                selected_profile,
-            )
-            return _failed_symbol_analysis(
-                symbol,
-                profile=selected_profile,
-                exc=exc,
-                recovery_history=recovery_for_symbol(symbol),
-            )
+        except Exception as exc:  # noqa: BLE001 - A single symbol cannot discard successful siblings in the portfolio.
+            record_runtime_failure("uzi.symbol", exc)
+            failure = exc
+        if cancellation is not None and cancellation.is_set():
+            raise failure
+        return _failed_symbol_analysis(
+            symbol,
+            profile=selected_profile,
+            exc=failure,
+            recovery_history=recovery_for_symbol(symbol),
+        )
 
     if stock_workers <= 1:
         results = [
@@ -1267,7 +1266,8 @@ def _execute_symbol(
         dimensions = prepared["dimensions"]
         panel = prepared["panel"]
         computation_diagnostics = prepared["host_checks"]
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - The upstream native computation has its own structured failure result.
+        record_runtime_failure("uzi.compute", exc)
         computation_error = f"{exc.__class__.__name__}:{str(exc)[:500]}"
         features = {}
         dimensions = {}
@@ -1392,7 +1392,8 @@ def _execute_symbol(
                             research_profile=profile,
                             previous_failures=qualitative_failures,
                         ) or {})
-                    except Exception as exc:  # noqa: BLE001 — persist this stage's cause without erasing completed work
+                    except Exception as exc:  # noqa: BLE001 - The qualitative stage must preserve prior native computation.
+                        record_runtime_failure("uzi.qualitative", exc)
                         qualitative = {"qualitative_agent_execution": {
                             "required": True, "status": "failed", "agent_reviewed": False,
                             "error": f"{exc.__class__.__name__}:{str(exc)[:300]}",
@@ -1429,7 +1430,8 @@ def _execute_symbol(
                             raw=raw,
                             progress_callback=role_progress,
                         ) or {})
-                    except Exception as exc:  # noqa: BLE001 — retain the precise failed roleplay stage
+                    except Exception as exc:  # noqa: BLE001 - A roleplay failure belongs to the assigned stage.
+                        record_runtime_failure("uzi.roleplay", exc)
                         roleplay_result = {"roleplay": {
                             "required": True, "status": "failed", "agent_reviewed": False,
                             "error": f"{exc.__class__.__name__}:{str(exc)[:300]}",
@@ -1541,7 +1543,8 @@ def _execute_symbol(
                             "cache_hit": True, "cache_reason": "revalidated_unchanged_analysis",
                             "current_action": "复用并重新校验已有综合分析", "cycle": analysis_cycle,
                             "stage_phase": "validated"})
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - Each analysis stage owns its recovery budget and diagnostics.
+                record_runtime_failure("uzi.agent_stage", exc)
                 check_uzi_request_control(cancellation, deadline_at)
                 failure_kind = _agent_failure_kind(exc)
                 current_failures = (
@@ -1630,7 +1633,8 @@ def _execute_symbol(
                     symbol=symbol, profile=profile, input_hash=recovery_input_hash,
                     progress_callback=progress_callback, analysis_cycle=analysis_cycle,
                 )
-            except Exception as exc:  # noqa: BLE001 — retain this stage's failure without discarding completed analysis
+            except Exception as exc:  # noqa: BLE001 - A warning review failure must not erase the completed analysis.
+                record_runtime_failure("uzi.warning_review", exc)
                 check_uzi_request_control(cancellation, deadline_at)
                 warning_review_failed = True
                 failures = (exc.failures if isinstance(exc, UziStageFailures)
@@ -2116,7 +2120,8 @@ def _generate_agent_analysis(
             for future in as_completed(futures):
                 try:
                     dimension_results[futures[future]] = future.result()
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - One failed dimension batch must retain the other wave outcomes.
+                    record_runtime_failure("uzi.dimension_batch", exc)
                     offset = futures[future]
                     stage = f"dimensions_{offset + 1}_{min(offset + dimension_batch_size, len(expected_dimensions))}"
                     wave_failures.extend(exc.failures if isinstance(exc, UziStageFailures)
@@ -2459,7 +2464,8 @@ def _generate_agent_analysis(
                     continue  # Never invent a failure for work that did not run.
                 try:
                     zone_payloads[futures[future]] = future.result()
-                except Exception as exc:
+                except (LLMProviderError, OSError, RuntimeError, ValueError, TypeError, LookupError) as exc:  # Model errors and invalid zone outputs belong to their own wave.
+                    record_runtime_failure("uzi.buy_zone", exc)
                     for pending in futures:
                         pending.cancel()
                     # A caller cancellation/deadline still aborts immediately;
@@ -2723,7 +2729,7 @@ def _load_agent_stage_cache(
         if envelope.get("schema_version") != _AGENT_STAGE_CACHE_SCHEMA_VERSION:
             return None
         return schema.model_validate(envelope.get("payload"))
-    except Exception as exc:
+    except (OSError, ValueError, TypeError, AttributeError, RecursionError) as exc:  # Only unreadable or malformed model records are invalidated.
         _LOGGER.warning(
             "Ignoring invalid UZI agent stage cache: path=%s error=%s:%s",
             path,
@@ -2732,8 +2738,8 @@ def _load_agent_stage_cache(
         )
         try:
             path.unlink(missing_ok=True)
-        except OSError:
-            pass
+        except OSError as cleanup_error:
+            record_runtime_failure("uzi.invalid_cache_cleanup", cleanup_error)
         return None
 
 
@@ -2828,7 +2834,7 @@ def _parse_agent_stage(
             uzi_stage=stage,
             **kwargs,
         )
-    except Exception as exc:
+    except (LLMProviderError, OSError, RuntimeError, ValueError, TypeError, LookupError) as exc:  # Model, deadline and schema failures retain the exact stage identity.
         _LOGGER.warning(
             "UZI agent analysis stage failed: symbol=%s profile=%s stage=%s elapsed=%.1fs error=%s:%s",
             symbol,
@@ -3671,6 +3677,7 @@ def run_native_python_review(
             try:
                 issues.extend(row.to_dict() for row in (check(ctx) or []))
             except Exception as exc:  # noqa: BLE001 - exact native review_all isolation contract
+                record_runtime_failure("uzi.native_check", exc)
                 # Match review_all, including its original warning text.
                 issues.append(review_module.Issue(
                     severity="warning", category="self-check", dim="review-engine",

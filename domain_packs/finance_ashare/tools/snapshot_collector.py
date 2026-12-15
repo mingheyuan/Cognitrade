@@ -217,6 +217,7 @@ _UZI_FETCHER_WAVE_TIMEOUT_SECONDS = 300.0
 _UZI_BONUS_WAVE_TIMEOUT_SECONDS = 180.0
 _UZI_DEFAULT_FETCHER_TIMEOUT_SECONDS = 90.0
 from research_system.adapters.vendors.institutional_query_budget import CAPITAL_FLOW_COLLECTOR_BUDGET_SECONDS
+from research_system.runtime.event_store import record_runtime_failure
 _UZI_FETCHER_TIMEOUT_OVERRIDES = {
     # Four searches plus independent publisher-date checks after TuShare.
     "policy": 150.0,
@@ -816,7 +817,8 @@ def _collect_snapshots_with_uzi_root_router(
                 if not isinstance(normalized, dict):
                     raise TypeError("UZI symbol collection must normalize to an object")
                 symbol_result = normalized
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - Each native symbol has its own failure snapshot.
+                record_runtime_failure("snapshots.symbol_route", exc)
                 route_failure = exc
         return symbol_result, route_failure
 
@@ -1016,7 +1018,8 @@ def _collect_snapshots(
                         provider_registry=providers,
                         industry=sector,
                     )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - A policy fetch must not invalidate previously completed symbols.
+                record_runtime_failure("snapshots.policy", exc)
                 policy_snapshot = _fetcher_failure_snapshot(
                     query=query,
                     symbol=None,
@@ -1392,7 +1395,8 @@ def _collect_snapshots(
                                 as_of_date=as_of_date,
                                 cutoff_at=cutoff_at,
                             )
-                        except Exception as exc:
+                        except Exception as exc:  # noqa: BLE001 - The native source task owns only its dimension.
+                            record_runtime_failure("snapshots.fetch", exc)
                             result = _fetcher_failure_snapshot(
                                 query=query,
                                 symbol=symbol,
@@ -1425,7 +1429,8 @@ def _collect_snapshots(
                                     as_of_date=as_of_date,
                                     cutoff_at=cutoff_at,
                                 )
-                            except Exception as exc:
+                            except Exception as exc:  # noqa: BLE001 - A completed source task still has a distinct outcome after a wave timeout.
+                                record_runtime_failure("snapshots.fetch_after_deadline", exc)
                                 result = _fetcher_failure_snapshot(
                                     query=query,
                                     symbol=symbol,
@@ -1517,7 +1522,8 @@ def _collect_snapshots(
                                 as_of_date=as_of_date,
                                 cutoff_at=cutoff_at,
                             )
-                        except Exception as exc:
+                        except Exception as exc:  # noqa: BLE001 - A skill failure cannot discard the other completed snapshots.
+                            record_runtime_failure("snapshots.skill", exc)
                             result = _fetcher_failure_snapshot(
                                 query=query,
                                 symbol=symbol,
@@ -1546,7 +1552,8 @@ def _collect_snapshots(
                                     as_of_date=as_of_date,
                                     cutoff_at=cutoff_at,
                                 )
-                            except Exception as exc:
+                            except Exception as exc:  # noqa: BLE001 - Retain the actual error from a skill completed before cancellation.
+                                record_runtime_failure("snapshots.skill_after_deadline", exc)
                                 result = _fetcher_failure_snapshot(
                                     query=query,
                                     symbol=symbol,
@@ -1723,7 +1730,8 @@ def _run_snapshot_skill(
         if "dependencies" in inspect.signature(skill.run).parameters:
             kwargs["dependencies"] = dependencies or {}
         return dict(normalize_json_value(skill.run(**kwargs)))
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - Bind a single failing skill to its requested historical cutoff.
+        record_runtime_failure("snapshots.run_skill", exc)
         return _bind_historical_failure(_fetcher_failure_snapshot(
             query=query,
             symbol=symbol,
@@ -3173,7 +3181,8 @@ def _run_recovery_with_deadline(
     except FutureTimeoutError:
         future.cancel()
         return None, "RecoveryTimeout"
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - External recovery has a separate receipt from its original snapshot.
+        record_runtime_failure("snapshots.recover", exc)
         return None, exc.__class__.__name__
     finally:
         executor.shutdown(wait=False, cancel_futures=True)

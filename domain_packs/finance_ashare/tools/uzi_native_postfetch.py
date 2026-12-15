@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import builtins
 import importlib
+import sys
 from collections.abc import Mapping
 from copy import copy, deepcopy
 from datetime import datetime, timezone
@@ -214,18 +215,16 @@ def run_native_postfetch(
                "request": deepcopy(request), "observed_at": None}
         try:
             value = call()
-        except Exception as exc:
-            row.update(status="failed", error_type=type(exc).__name__)
-            if isinstance(exc, PermissionError) and str(exc) in {
-                "browser_sources_disabled", "sensitive_sources_disabled",
-                "source_not_allowlisted", "credentials_missing",
-            }:
-                row["reason"] = str(exc)
-            raise
-        else:
             row.update(status="returned", response=deepcopy(value))
             return value
         finally:
+            if "status" not in row and isinstance(exc := sys.exception(), Exception):
+                row.update(status="failed", error_type=type(exc).__name__)
+                if isinstance(exc, PermissionError) and str(exc) in {
+                    "browser_sources_disabled", "sensitive_sources_disabled",
+                    "source_not_allowlisted", "credentials_missing",
+                }:
+                    row["reason"] = str(exc)
             row["observed_at"] = datetime.now(timezone.utc).isoformat()
             observations.append(row)
 

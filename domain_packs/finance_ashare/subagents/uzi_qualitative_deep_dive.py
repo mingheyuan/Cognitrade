@@ -28,6 +28,7 @@ from pydantic import (
     model_validator,
 )
 
+from research_system.runtime.providers.errors import LLMProviderError
 from domain_packs.finance_ashare import prompt_templates as prompts
 from domain_packs.finance_ashare.subagents.uzi_agent_roleplay import (
     LATEST_UZI_SOURCE_COMMIT,
@@ -53,6 +54,7 @@ from domain_packs.finance_ashare.subagents.uzi_stage_progress import (
     failed_stage_next_action,
     notify_stage_progress,
 )
+from research_system.runtime.event_store import record_runtime_failure
 
 _LOGGER = logging.getLogger("uvicorn.error")
 _QUALITATIVE_STAGE_CACHE_SCHEMA_VERSION = "uzi-3.9.4-qualitative-stage-v9-bound-citations"
@@ -352,7 +354,7 @@ def apply_qualitative_deep_dive(
             _validate_group(cached, dimensions, evidence_bundle)
             if not _group_citations_complete(cached):
                 raise ValueError("cached qualitative output has incomplete citations")
-        except Exception as exc:
+        except ValueError as exc:  # A cached group must pass membership and citation validation before reuse.
             _discard_qualitative_stage_cache(cache_path, exc)
             _log_qualitative_cache_telemetry(
                 symbol=telemetry_symbol,
@@ -447,7 +449,8 @@ def apply_qualitative_deep_dive(
                     group_label=label,
                     cache_hit=False,
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - A single group has its own retry and evidence record.
+                record_runtime_failure("uzi.qualitative_group", exc)
                 if audit := getattr(exc, "frozen_read_audit", None):
                     read_audits[label] = audit
                 failure = model_failure_record(exc, stage=f"qualitative_{label}")
@@ -621,7 +624,7 @@ def _evaluate_group(
         metadata = getattr(provider, "last_call_metadata", {})
         result._frozen_read_audit = metadata.get("frozen_read_audit", {}) if isinstance(metadata, dict) else {}
         result._citation_binding_audit = local_context["citation_binding_audit"]
-    except Exception as exc:
+    except (LLMProviderError, OSError, RuntimeError, ValueError, TypeError, LookupError) as exc:  # Attach frozen-read audit data to the model or validation failure.
         metadata = getattr(provider, "last_call_metadata", {})
         if isinstance(metadata, dict) and metadata.get("frozen_read_audit"):
             exc.frozen_read_audit = metadata["frozen_read_audit"]
@@ -843,7 +846,7 @@ def _load_qualitative_stage_cache(path: Path | None) -> QualitativeGroupResult |
         result._frozen_read_audit = envelope.get("frozen_read_audit") or {}
         result._citation_binding_audit = envelope.get("citation_binding_audit") or []
         return result
-    except Exception as exc:
+    except (OSError, ValueError, TypeError, AttributeError, RecursionError) as exc:  # Only unreadable or malformed cache records can be discarded here.
         _discard_qualitative_stage_cache(path, exc)
         return None
 
@@ -857,8 +860,8 @@ def _discard_qualitative_stage_cache(path: Path | None, exc: Exception) -> None:
         return
     try:
         path.unlink(missing_ok=True)
-    except OSError:
-        pass
+    except OSError as cleanup_error:
+        record_runtime_failure("uzi.qualitative_cache_cleanup", cleanup_error)
 
 
 def _write_qualitative_stage_cache(

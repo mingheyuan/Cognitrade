@@ -14,6 +14,7 @@ from research_system.adapters.vendors.uzi_qualitative_fallback import (
     is_junk_fallback_text,
 )
 from research_system.adapters.vendors.uzi_web_search_adapter import UziWebSearchAdapter
+from research_system.runtime.event_store import record_runtime_failure
 from research_system.runtime.platform.settings import Settings
 
 # UZI 3.9.4 data_integrity.py checks, projected onto Cognitrade's canonical
@@ -649,7 +650,8 @@ def _execute_recovery_action(
                 "stage": "mx_api", "status": "available" if applied else "exhausted", "source_id": "mx_api",
                 "exhausted_reason": None if applied else "numeric_or_factual_text_not_projected",
             }
-        except Exception as exc:  # noqa: BLE001 - provider boundary is isolated
+        except (OSError, ValueError, TypeError, LookupError, RuntimeError) as exc:  # MX request, authentication and response decoding are a single recovery action.
+            record_runtime_failure("recovery.mx_action", exc)
             return {
                 "stage": "mx_api", "status": "provider_unavailable", "source_id": "mx_api",
                 "exhausted_reason": f"{exc.__class__.__name__}:{str(exc)[:120]}",
@@ -670,7 +672,8 @@ def _execute_recovery_action(
                 "source_trace": list(payload.get("source_trace") or []),
                 "exhausted_reason": None if applied else "no_structured_real_field_returned",
             }
-        except Exception as exc:  # noqa: BLE001 - provider boundary is isolated
+        except Exception as exc:  # noqa: BLE001 - Isolate a third-party web query from the next evidence source.
+            record_runtime_failure("recovery.search_action", exc)
             return {
                 "stage": "official_web_ddgs", "status": "provider_unavailable", "source_id": "ddgs",
                 "exhausted_reason": f"{exc.__class__.__name__}:{str(exc)[:120]}",
@@ -798,7 +801,8 @@ def collect_qualitative_agent_evidence(
                 group_label = futures[future]
                 try:
                     group_attempts = future.result()
-                except Exception as exc:  # noqa: BLE001 - one Agent group is isolated
+                except Exception as exc:  # noqa: BLE001 - One failed group must not cancel a sibling evidence request.
+                    record_runtime_failure("recovery.evidence_group", exc)
                     group_attempts = [{
                         "group_label": group_label,
                         "status": "provider_unavailable",
@@ -871,7 +875,8 @@ def _collect_qualitative_agent_group(
                         "source_id": "mx_api",
                     }
                     traces.append({"source_id": "mx_api", "status": "available", "transport": "api"})
-            except Exception as exc:  # noqa: BLE001 - optional MX source is isolated
+            except (OSError, ValueError, TypeError, LookupError, RuntimeError) as exc:  # A failed MX response cannot suppress the independent citation search.
+                record_runtime_failure("recovery.mx_evidence", exc)
                 traces.append({
                     "source_id": "mx_api",
                     "status": "provider_unavailable",
@@ -895,7 +900,8 @@ def _collect_qualitative_agent_group(
             ]
             evidence["web_search_results"] = web_rows
             traces.extend(list(web_payload.get("source_trace") or []))
-        except Exception as exc:  # noqa: BLE001 - optional web source is isolated
+        except Exception as exc:  # noqa: BLE001 - Record failures of the optional third-party citation search.
+            record_runtime_failure("recovery.web_evidence", exc)
             traces.append({
                 "source_id": "ddgs",
                 "status": "provider_unavailable",
