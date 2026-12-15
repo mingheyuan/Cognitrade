@@ -19,7 +19,7 @@ from research_system.adapters.akshare.catalyst import (
 from research_system.adapters.vendors.akshare_pit_context_adapter import (
     AkSharePitContextAdapter,
 )
-from research_system.adapters.vendors.akshare_sector_adapter import AkShareSectorAdapter
+from research_system.adapters.akshare.sector import AkShareSectorAdapter
 from research_system.adapters.vendors.akshare_utils import (
     coerce_numeric,
     normalize_value,

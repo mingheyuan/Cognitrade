@@ -59,7 +59,6 @@ max-statements = 60
 "research_system/__init__.py" = ["F822"]
 "research_system/adapters/storage/__init__.py" = ["I001", "RUF022"]
 "research_system/adapters/storage/resource_lease.py" = ["UP017"]
-"research_system/adapters/vendors/akshare_sector_adapter.py" = ["RUF046"]
 "research_system/adapters/vendors/baostock_fundamental_adapter.py" = ["UP035"]
 "research_system/adapters/vendors/chairman_disclosures.py" = ["C408", "C901", "FURB167", "PLR0912", "PLR0915"]
 "research_system/adapters/vendors/cninfo_annual_report.py" = ["C901", "FURB167", "PLR0912", "PLR0915", "SIM115"]
