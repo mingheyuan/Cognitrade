@@ -11,6 +11,8 @@ from domain_packs.finance_ashare.tools.fund_master import FundSecurityMaster
 from domain_packs.finance_ashare.tools.security_master import AShareSecurityMaster
 from domain_packs.finance_ashare.tools.snapshot_collector import collect_snapshots
 
+from research_system.common.numbers import first_float
+
 
 _EXCHANGE_FUND_PREFIXES = ("50", "51", "52", "56", "58", "15", "16")
 _STOCK_ONLY_PREFIXES = ("60", "68", "30", "002", "003", "43", "83", "87", "92")
@@ -259,8 +261,8 @@ class FinanceMarketDataService:
                 df = ak.fund_open_fund_info_em(symbol=code, indicator="单位净值走势")
                 if df is not None and not df.empty:
                     last = df.iloc[-1].to_dict()
-                    unit_nav = self._number(last.get("单位净值"), last.get("unit_nav"), last.get("nav"))
-                    pct_change = self._number(last.get("日增长率"), last.get("pct_change"))
+                    unit_nav = first_float(last.get("单位净值"), last.get("unit_nav"), last.get("nav"))
+                    pct_change = first_float(last.get("日增长率"), last.get("pct_change"))
                     nav_date = last.get("净值日期") or last.get("date")
                     if hasattr(nav_date, "isoformat"):
                         nav_date = nav_date.isoformat()
@@ -322,16 +324,16 @@ class FinanceMarketDataService:
                     None,
                 )
                 if match is not None:
-                    price = self._number(match.get("最新价"), match.get("今开"), match.get("昨收"))
+                    price = first_float(match.get("最新价"), match.get("今开"), match.get("昨收"))
                     if price is not None and price > 0:
                         payload = {
                             "symbol": canonical,
                             "name": str(match.get("名称") or canonical),
                             "asset_type": "exchange_fund",
                             "latest_price": float(price),
-                            "bid_price_1": self._number(match.get("买入")),
-                            "ask_price_1": self._number(match.get("卖出")),
-                            "pct_change": self._number(match.get("涨跌幅")),
+                            "bid_price_1": first_float(match.get("买入")),
+                            "ask_price_1": first_float(match.get("卖出")),
+                            "pct_change": first_float(match.get("涨跌幅")),
                             "as_of": datetime.now(UTC).isoformat(),
                             "source": {"provider_id": "akshare_fund_etf_category_sina"},
                             "quality_status": "available",
@@ -347,7 +349,7 @@ class FinanceMarketDataService:
                 df = ak.fund_etf_hist_em(symbol=bare, period="daily", adjust="")
                 if df is not None and not df.empty:
                     last = df.iloc[-1].to_dict()
-                    price = self._number(last.get("收盘"), last.get("close"))
+                    price = first_float(last.get("收盘"), last.get("close"))
                     if price is not None and price > 0:
                         payload = {
                             "symbol": canonical,
@@ -356,7 +358,7 @@ class FinanceMarketDataService:
                             "latest_price": float(price),
                             "bid_price_1": None,
                             "ask_price_1": None,
-                            "pct_change": self._number(last.get("涨跌幅")),
+                            "pct_change": first_float(last.get("涨跌幅")),
                             "as_of": str(last.get("日期") or datetime.now(UTC).date().isoformat()),
                             "source": {"provider_id": "akshare_fund_etf_hist_em"},
                             "quality_status": "available",
@@ -454,7 +456,7 @@ class FinanceMarketDataService:
         overview = dict(facts.get("market_overview") or {})
         history = dict(facts.get("market_hist") or {})
         latest_bar = dict(history.get("latest_bar") or {})
-        price = self._number(overview.get("latest_price"), latest_bar.get("close"))
+        price = first_float(overview.get("latest_price"), latest_bar.get("close"))
         if price is None or price <= 0:
             raise FinanceMarketDataError(
                 "quote_unavailable",
@@ -465,17 +467,17 @@ class FinanceMarketDataService:
             "name": name,
             "asset_type": "stock",
             "latest_price": price,
-            "bid_price_1": self._number(
+            "bid_price_1": first_float(
                 overview.get("bid_price_1"),
                 overview.get("bid1"),
                 overview.get("买一"),
             ),
-            "ask_price_1": self._number(
+            "ask_price_1": first_float(
                 overview.get("ask_price_1"),
                 overview.get("ask1"),
                 overview.get("卖一"),
             ),
-            "pct_change": self._number(overview.get("pct_change")),
+            "pct_change": first_float(overview.get("pct_change")),
             "as_of": latest_bar.get("date") or overview.get("valuation_date") or market_snapshot.get("snapshot_date"),
             "source": self._source(market_snapshot),
             "quality_status": self._quality(market_snapshot),
@@ -583,7 +585,7 @@ class FinanceMarketDataService:
         latest_bar = dict(history.get("latest_bar") or {})
         if not latest_bar and isinstance(bars, list) and bars and isinstance(bars[-1], dict):
             latest_bar = dict(bars[-1])
-        price = self._number(
+        price = first_float(
             overview.get("latest_price"),
             overview.get("price"),
             latest_bar.get("close"),
@@ -604,17 +606,17 @@ class FinanceMarketDataService:
             "symbol": symbol,
             "name": name,
             "latest_price": price,
-            "bid_price_1": self._number(
+            "bid_price_1": first_float(
                 overview.get("bid_price_1"),
                 overview.get("bid1"),
                 overview.get("买一"),
             ),
-            "ask_price_1": self._number(
+            "ask_price_1": first_float(
                 overview.get("ask_price_1"),
                 overview.get("ask1"),
                 overview.get("卖一"),
             ),
-            "pct_change": self._number(overview.get("pct_change")),
+            "pct_change": first_float(overview.get("pct_change")),
             "as_of": (
                 overview.get("observed_at")
                 or latest_bar.get("date")
@@ -721,17 +723,5 @@ class FinanceMarketDataService:
             "pct_change": row.get("pct_change"),
             "source": row.get("source"),
         }
-
-    @staticmethod
-    def _number(*values: Any) -> float | None:
-        for value in values:
-            if isinstance(value, bool) or value in (None, ""):
-                continue
-            try:
-                return float(value)
-            except (TypeError, ValueError):
-                continue
-        return None
-
 
 __all__ = ["FinanceMarketDataError", "FinanceMarketDataService"]

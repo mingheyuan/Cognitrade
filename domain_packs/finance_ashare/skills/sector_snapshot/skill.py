@@ -10,6 +10,8 @@ from research_system.adapters.vendors.provider_execution import classify_provide
 from research_system.adapters.vendors.akshare_sector_adapter import AkShareSectorAdapter
 from research_system.schemas.snapshots import SnapshotSource, VerifiedSnapshot
 
+from research_system.common.numbers import parse_python_float
+
 
 class SectorSnapshotSkill:
     skill_name = "sector_snapshot_skill"
@@ -159,9 +161,9 @@ class SectorSnapshotSkill:
         catalyst_samples = facts.get("catalyst_samples") or []
         breadth = facts.get("breadth") or {}
 
-        latest_pct_change = self._to_float(latest_hist.get("pct_change"))
-        latest_turnover_rate = self._to_float(latest_hist.get("turnover_rate"))
-        latest_excess = self._to_float(relative_strength.get("latest_excess_pct_change"))
+        latest_pct_change = parse_python_float(latest_hist.get("pct_change"))
+        latest_turnover_rate = parse_python_float(latest_hist.get("turnover_rate"))
+        latest_excess = parse_python_float(relative_strength.get("latest_excess_pct_change"))
 
         market_tone = "neutral"
         if latest_pct_change is not None:
@@ -187,11 +189,11 @@ class SectorSnapshotSkill:
         breadth_state = self._derive_breadth_state(breadth=breadth)
 
         policy_strength = self._signal_strength(
-            values=[self._to_float(item.get("policy_priority")) for item in policy_signals],
+            values=[parse_python_float(item.get("policy_priority")) for item in policy_signals],
             strong_threshold=4.0,
         )
         regulatory_strength = self._signal_strength(
-            values=[self._to_float(item.get("signal_priority")) for item in regulatory_signals],
+            values=[parse_python_float(item.get("signal_priority")) for item in regulatory_signals],
             strong_threshold=4.0,
         )
 
@@ -293,8 +295,8 @@ class SectorSnapshotSkill:
 
         ranked_constituents = []
         for item in constituents:
-            pct_change = self._to_float(item.get("pct_change"))
-            turnover_rate = self._to_float(item.get("turnover_rate"))
+            pct_change = parse_python_float(item.get("pct_change"))
+            turnover_rate = parse_python_float(item.get("turnover_rate"))
             if pct_change is not None:
                 pct_changes.append(pct_change)
                 if pct_change > 0:
@@ -338,8 +340,8 @@ class SectorSnapshotSkill:
         }
 
     def _derive_breadth_state(self, *, breadth: dict[str, Any]) -> str:
-        up_ratio = self._to_float(breadth.get("up_ratio"))
-        median_pct_change = self._to_float(breadth.get("median_pct_change"))
+        up_ratio = parse_python_float(breadth.get("up_ratio"))
+        median_pct_change = parse_python_float(breadth.get("median_pct_change"))
         if up_ratio is None or median_pct_change is None:
             return "unknown"
         if up_ratio >= 0.6 and median_pct_change > 0:
@@ -366,11 +368,3 @@ class SectorSnapshotSkill:
         if len(normalized) % 2 == 1:
             return round(normalized[mid], 4)
         return round((normalized[mid - 1] + normalized[mid]) / 2, 4)
-
-    def _to_float(self, value: Any) -> float | None:
-        try:
-            if value is None or value == "":
-                return None
-            return float(value)
-        except (TypeError, ValueError):
-            return None

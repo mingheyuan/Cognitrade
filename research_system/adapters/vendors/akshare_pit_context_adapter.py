@@ -216,7 +216,7 @@ class AkSharePitContextAdapter:
         data_date = cls._calendar_date(metrics.get("data_date"))
         if data_date is None or data_date > as_of_date or not metrics.get("industry_name"):
             return {}
-        count = cls._number(metrics.get("company_count"))
+        count = coerce_numeric(metrics.get("company_count"))
         return {
             "industry_name_match": metrics["industry_name"],
             "company_count": int(count) if count is not None else None,
@@ -510,15 +510,15 @@ class AkSharePitContextAdapter:
                 "data_date": (
                     self._calendar_date(normalized.get("变动日期")) or snapshot_date
                 ).isoformat(),
-                "company_count": self._number(normalized.get("公司数量")),
-                "included_company_count": self._number(
+                "company_count": coerce_numeric(normalized.get("公司数量")),
+                "included_company_count": coerce_numeric(
                     normalized.get("纳入计算公司数量")
                 ),
-                "market_cap_yi": self._number(normalized.get("总市值-静态")),
-                "net_profit_yi": self._number(normalized.get("净利润-静态")),
-                "pe_weighted": self._number(normalized.get("静态市盈率-加权平均")),
-                "pe_median": self._number(normalized.get("静态市盈率-中位数")),
-                "pe_average": self._number(normalized.get("静态市盈率-算术平均")),
+                "market_cap_yi": coerce_numeric(normalized.get("总市值-静态")),
+                "net_profit_yi": coerce_numeric(normalized.get("净利润-静态")),
+                "pe_weighted": coerce_numeric(normalized.get("静态市盈率-加权平均")),
+                "pe_median": coerce_numeric(normalized.get("静态市盈率-中位数")),
+                "pe_average": coerce_numeric(normalized.get("静态市盈率-算术平均")),
             }
             return metrics, [
                 {
@@ -713,10 +713,10 @@ class AkSharePitContextAdapter:
             return [
                 {
                     "name": row.get("主营构成"),
-                    "value": AkSharePitContextAdapter._number(row.get("收入比例")),
-                    "revenue": AkSharePitContextAdapter._number(row.get("主营收入")),
-                    "profit": AkSharePitContextAdapter._number(row.get("主营利润")),
-                    "gross_margin": AkSharePitContextAdapter._number(row.get("毛利率")),
+                    "value": coerce_numeric(row.get("收入比例")),
+                    "revenue": coerce_numeric(row.get("主营收入")),
+                    "profit": coerce_numeric(row.get("主营利润")),
+                    "gross_margin": coerce_numeric(row.get("毛利率")),
                     "classification_type": classification,
                     "report_date": row.get("report_date"),
                     "published_at": row.get("published_at"),
@@ -783,8 +783,8 @@ class AkSharePitContextAdapter:
         current: dict[str, Any],
         previous: dict[str, Any],
     ) -> dict[str, Any]:
-        current_profit = AkSharePitContextAdapter._number(current.get("net_profit_yi"))
-        previous_profit = AkSharePitContextAdapter._number(
+        current_profit = coerce_numeric(current.get("net_profit_yi"))
+        previous_profit = coerce_numeric(
             previous.get("net_profit_yi")
         )
         if current_profit is None or previous_profit is None or previous_profit == 0:
@@ -800,7 +800,7 @@ class AkSharePitContextAdapter:
 
     @staticmethod
     def _industry_cycle(growth: dict[str, Any]) -> dict[str, Any]:
-        value = AkSharePitContextAdapter._number(growth.get("value_pct"))
+        value = coerce_numeric(growth.get("value_pct"))
         if value is None:
             return {}
         stage = (
@@ -827,11 +827,6 @@ class AkSharePitContextAdapter:
             {str(key): normalize_value(value) for key, value in row.items()}
             for row in frame.to_dict("records")
         ]
-
-    @staticmethod
-    def _number(value: Any) -> float | None:
-        parsed = coerce_numeric(value)
-        return float(parsed) if parsed is not None else None
 
     @staticmethod
     def _calendar_date(value: Any) -> date | None:

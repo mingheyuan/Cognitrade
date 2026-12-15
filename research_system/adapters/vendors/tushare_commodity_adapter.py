@@ -9,6 +9,8 @@ from threading import Event, Lock
 from time import monotonic
 from typing import Any
 
+from research_system.common.numbers import to_float
+
 
 _EXCHANGE = {
     **dict.fromkeys(("CU", "AU", "AG", "AL", "ZN", "NI", "SN", "PB", "RB", "BU"), "SHF"),
@@ -254,7 +256,7 @@ def _weekly_inventory(q, product, exchange):
 
 
 def collect_commodity_dimension(dimension, q, code, dependencies=None, historical=False, *, _coverage_out=None):
-    from .tushare_dimension_router import _iso, _number, _visible
+    from .tushare_dimension_router import _iso, _visible
 
     industry = _industry(q, code, dependencies, historical)
     candidates = _materials(industry, dependencies, q.target, historical)
@@ -275,7 +277,7 @@ def collect_commodity_dimension(dimension, q, code, dependencies=None, historica
         end = q.target.strftime("%Y%m%d")
         rows = _cached_commodity_rows(q, "fut_daily", ts_code=continuous, start_date=start, end_date=end, optional=True, paginate=True)
         rows = [r for r in _visible(rows, q.target, "trade_date")
-                if r.get("ts_code") == continuous and _number(r.get("close")) is not None and _number(r["close"]) > 0]
+                if r.get("ts_code") == continuous and to_float(r.get("close")) is not None and to_float(r["close"]) > 0]
         rows = sorted({r["trade_date"]: r for r in rows}.values(), key=lambda r: r["trade_date"])
         rows = rows[-(250 if dimension == "8_materials" else 60):]
         inventory = _weekly_inventory(q, product, exchange) if dimension == "9_futures" else {}
@@ -284,7 +286,7 @@ def collect_commodity_dimension(dimension, q, code, dependencies=None, historica
                 return {"linked_contract": name, "contract_code": native_code, "ts_code": continuous,
                         **inventory}
             continue
-        series = [{"date": _iso(r["trade_date"]), "price": _number(r["close"]), "contract": continuous,
+        series = [{"date": _iso(r["trade_date"]), "price": to_float(r["close"]), "contract": continuous,
                    "name": name, "price_kind": "futures_main_continuous"} for r in rows]
         closes = [r["price"] for r in series]
         # One futures quote cannot establish an interval return. Keep the

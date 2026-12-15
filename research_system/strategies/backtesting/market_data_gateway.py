@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import date
 from typing import Any, Callable, Iterable
 
+from research_system.common.numbers import first_float
 from research_system.strategies.backtesting.instruments import (
     AssetType,
     TradableInstrument,
@@ -85,8 +86,8 @@ class MarketDataGateway:
                 "high": _finite_positive(row.get("high"), row.get("最高")),
                 "low": _finite_positive(row.get("low"), row.get("最低")),
                 "close": close,
-                "volume": _number(row.get("volume"), row.get("成交量")),
-                "amount": _number(row.get("amount"), row.get("成交额")),
+                "volume": first_float(row.get("volume"), row.get("成交量")),
+                "amount": first_float(row.get("amount"), row.get("成交额")),
             }
             if day.isoformat() in by_date and by_date[day.isoformat()] != bar:
                 raise StrategyDomainError("market_duplicate_date_conflict", "冻结行情同一交易日存在冲突价格", status_code=409, details={"date": day.isoformat()})
@@ -177,22 +178,22 @@ class MarketDataGateway:
             )
             if day is None or day < start_date or day > end_date:
                 continue
-            nav = _number(
+            nav = first_float(
                 raw.get("unit_nav"),
                 raw.get("nav"),
                 raw.get("单位净值"),
                 raw.get("close"),
                 raw.get("收盘"),
             )
-            close = nav if asset_type == AssetType.OTC_FUND else _number(raw.get("close"), raw.get("收盘"), nav)
+            close = nav if asset_type == AssetType.OTC_FUND else first_float(raw.get("close"), raw.get("收盘"), nav)
             if close is None or close <= 0:
                 continue
             if asset_type == AssetType.OTC_FUND:
                 open_price = high = low = close
             else:
-                open_price = _number(raw.get("open"), raw.get("开盘"), close)
-                high = _number(raw.get("high"), raw.get("最高"), close)
-                low = _number(raw.get("low"), raw.get("最低"), close)
+                open_price = first_float(raw.get("open"), raw.get("开盘"), close)
+                high = first_float(raw.get("high"), raw.get("最高"), close)
+                low = first_float(raw.get("low"), raw.get("最低"), close)
                 if None in {open_price, high, low} or float(low) > float(high):
                     continue
             by_date[day.isoformat()] = {
@@ -201,8 +202,8 @@ class MarketDataGateway:
                 "high": float(high),
                 "low": float(low),
                 "close": float(close),
-                "volume": float(_number(raw.get("volume"), raw.get("成交量")) or 0.0),
-                "amount": float(_number(raw.get("amount"), raw.get("成交额")) or 0.0),
+                "volume": float(first_float(raw.get("volume"), raw.get("成交量")) or 0.0),
+                "amount": float(first_float(raw.get("amount"), raw.get("成交额")) or 0.0),
                 "purchase_open": _open_status(
                     raw.get("purchase_open"),
                     raw.get("purchase_status"),
@@ -391,19 +392,8 @@ def _date(value: Any) -> date | None:
         return None
 
 
-def _number(*values: Any) -> float | None:
-    for value in values:
-        if value is None or value == "" or isinstance(value, bool):
-            continue
-        try:
-            return float(value)
-        except (TypeError, ValueError):
-            continue
-    return None
-
-
 def _finite_positive(*values: Any) -> float | None:
-    value = _number(*values)
+    value = first_float(*values)
     return value if value is not None and math.isfinite(value) and value > 0 else None
 
 

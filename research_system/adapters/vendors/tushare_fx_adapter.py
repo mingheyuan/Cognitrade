@@ -13,6 +13,8 @@ from typing import Any
 
 from .tushare_client import create_tushare_client
 
+from research_system.common.numbers import to_positive_float
+
 _CURRENCY = re.compile(r"^[A-Z]{3}$")
 
 
@@ -40,16 +42,6 @@ def fx_window(years=6, as_of_date=None):
     return start, end
 
 
-def _positive(value):
-    if isinstance(value, bool):
-        return None
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return None
-    return number if math.isfinite(number) and number > 0 else None
-
-
 def _record_date(value):
     raw = str(value or "").replace("-", "")[:8]
     try:
@@ -66,7 +58,7 @@ def _year_observation(rows, pair, start, end, inverse):
         if (str(row.get("ts_code") or "").upper() != pair or day is None or not start <= day <= end
                 or row.get("exchange") and str(row["exchange"]).upper() != "FXCM"):
             continue
-        bid, ask = _positive(row.get("bid_close")), _positive(row.get("ask_close"))
+        bid, ask = to_positive_float(row.get("bid_close")), to_positive_float(row.get("ask_close"))
         if bid is None or ask is None or ask < bid:
             invalid += 1
             continue

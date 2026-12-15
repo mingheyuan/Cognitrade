@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import date
 from typing import Any, Iterable
 
+from research_system.common.numbers import parse_non_boolean_float
 from research_system.strategies.contracts import (
     REGISTERED_HOLDING_FACTORS,
     UZI_DIMENSION_FACTOR_SPECS,
@@ -62,7 +63,7 @@ _BREAKPOINTS: dict[str, tuple[tuple[float, float], ...]] = {
 
 
 def score_registered_factor(name: str, raw_value: Any) -> float | None:
-    value = _number(raw_value)
+    value = parse_non_boolean_float(raw_value)
     if value is None:
         return None
     if name in {"max_drawdown", "volatility", "fee"}:
@@ -230,7 +231,7 @@ def holding_stock_quality_score(
             row_score = 0.0
             row_obs_w = 0.0
             for fkey, fweight in weights_map.items():
-                fval = _number(extracted.get(fkey))
+                fval = parse_non_boolean_float(extracted.get(fkey))
                 if fval is None:
                     continue
                 clamped = _clamp(fval)
@@ -424,18 +425,9 @@ def _record(value: Any) -> dict[str, Any]:
     return dict(value) if isinstance(value, dict) else {}
 
 
-def _number(value: Any) -> float | None:
-    if value is None or value == "" or isinstance(value, bool):
-        return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
-
-
 def _first_number(*values: Any) -> float | None:
     for value in values:
-        converted = _number(value)
+        converted = parse_non_boolean_float(value)
         if converted is not None:
             return converted
     return None
@@ -462,7 +454,7 @@ def extract_uzi_stock_factors(payload: dict[str, Any]) -> dict[str, Any]:
     dimensions_detail: list[dict[str, Any]] = []
     for factor_key, dim_key, label_cn in UZI_DIMENSION_FACTOR_SPECS:
         entry = _record(dims_inner.get(dim_key))
-        raw_score = _number(entry.get("score"))
+        raw_score = parse_non_boolean_float(entry.get("score"))
         norm_score = _clamp(round(raw_score * 10.0, 2)) if raw_score is not None else None
         factor_values[factor_key] = norm_score
         dimensions_detail.append(
@@ -472,7 +464,7 @@ def extract_uzi_stock_factors(payload: dict[str, Any]) -> dict[str, Any]:
                 "label": label_cn,
                 "raw_score": raw_score,
                 "score": norm_score,
-                "weight": _number(entry.get("weight")),
+                "weight": parse_non_boolean_float(entry.get("weight")),
                 "summary": str(entry.get("label") or ""),
             }
         )
@@ -491,10 +483,10 @@ def extract_uzi_stock_factors(payload: dict[str, Any]) -> dict[str, Any]:
     factor_values["uzi_panel_consensus"] = round(_clamp(panel_consensus), 2) if panel_consensus is not None else None
 
     signal_dist = _record(panel.get("signal_distribution"))
-    bullish = int(_number(signal_dist.get("bullish")) or 0)
-    neutral = int(_number(signal_dist.get("neutral")) or 0)
-    bearish = int(_number(signal_dist.get("bearish")) or 0)
-    skip = int(_number(signal_dist.get("skip")) or 0)
+    bullish = int(parse_non_boolean_float(signal_dist.get("bullish")) or 0)
+    neutral = int(parse_non_boolean_float(signal_dist.get("neutral")) or 0)
+    bearish = int(parse_non_boolean_float(signal_dist.get("bearish")) or 0)
+    skip = int(parse_non_boolean_float(signal_dist.get("skip")) or 0)
     active = bullish + neutral + bearish
     total_votes = active + skip
     if active == 0:
@@ -503,10 +495,10 @@ def extract_uzi_stock_factors(payload: dict[str, Any]) -> dict[str, Any]:
         for sc in school_src.values():
             if not isinstance(sc, dict):
                 continue
-            bullish += int(_number(sc.get("bullish")) or 0)
-            neutral += int(_number(sc.get("neutral")) or 0)
-            bearish += int(_number(sc.get("bearish")) or 0)
-            skip += int(_number(sc.get("skip")) or 0)
+            bullish += int(parse_non_boolean_float(sc.get("bullish")) or 0)
+            neutral += int(parse_non_boolean_float(sc.get("neutral")) or 0)
+            bearish += int(parse_non_boolean_float(sc.get("bearish")) or 0)
+            skip += int(parse_non_boolean_float(sc.get("skip")) or 0)
         active = bullish + neutral + bearish
         total_votes = active + skip
 
@@ -521,10 +513,10 @@ def extract_uzi_stock_factors(payload: dict[str, Any]) -> dict[str, Any]:
     schools_detail: list[dict[str, Any]] = []
     for factor_key, sid, label_cn in UZI_SCHOOL_FACTOR_SPECS:
         sc = _record(school_scores.get(sid))
-        consensus = _number(sc.get("consensus"))
-        avg_score = _number(sc.get("avg_score"))
-        s_active = int(_number(sc.get("n_active")) or 0)
-        s_members = int(_number(sc.get("n_members")) or 0)
+        consensus = parse_non_boolean_float(sc.get("consensus"))
+        avg_score = parse_non_boolean_float(sc.get("avg_score"))
+        s_active = int(parse_non_boolean_float(sc.get("n_active")) or 0)
+        s_members = int(parse_non_boolean_float(sc.get("n_members")) or 0)
         # Skip schools (n_active == 0 with members present) carry 0.0 placeholder in raw JSON; map them to None so factors are not skewed.
         norm_val = (
             round(_clamp(consensus), 2)
@@ -541,10 +533,10 @@ def extract_uzi_stock_factors(payload: dict[str, Any]) -> dict[str, Any]:
                 "avg_score": round(_clamp(avg_score), 2) if avg_score is not None else None,
                 "verdict": str(sc.get("verdict") or ""),
                 "dominant_signal": str(sc.get("dominant_signal") or ""),
-                "bullish": int(_number(sc.get("bullish")) or 0),
-                "neutral": int(_number(sc.get("neutral")) or 0),
-                "bearish": int(_number(sc.get("bearish")) or 0),
-                "skip": int(_number(sc.get("skip")) or 0),
+                "bullish": int(parse_non_boolean_float(sc.get("bullish")) or 0),
+                "neutral": int(parse_non_boolean_float(sc.get("neutral")) or 0),
+                "bearish": int(parse_non_boolean_float(sc.get("bearish")) or 0),
+                "skip": int(parse_non_boolean_float(sc.get("skip")) or 0),
                 "active": s_active,
                 "members": s_members,
             }
@@ -603,10 +595,10 @@ def summarize_uzi_factor_collection(
         num = 0.0
         den = 0.0
         for st in stocks:
-            val = _number(st["factor_values"].get(key))
+            val = parse_non_boolean_float(st["factor_values"].get(key))
             if val is None:
                 continue
-            w = _number(st.get("weight_pct"))
+            w = parse_non_boolean_float(st.get("weight_pct"))
             eff_w = float(w) if (w is not None and w > 0) else 1.0
             num += val * eff_w
             den += eff_w

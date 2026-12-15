@@ -18,6 +18,8 @@ from types import SimpleNamespace
 
 import pandas as pd
 
+from research_system.common.numbers import to_float
+
 _CHINA = timezone(timedelta(hours=8))
 _STATS = ("return_5y", "annualized_5y", "max_drawdown", "sharpe", "nav_history")
 
@@ -85,16 +87,6 @@ def _rows(q, api, **params):
         return []
 
 
-def _number(value):
-    if isinstance(value, bool):
-        return None
-    try:
-        value = float(value)
-        return value if math.isfinite(value) else None
-    except (ValueError, TypeError):
-        return None
-
-
 def _code(value):
     return str(value or "").strip().upper()
 
@@ -157,7 +149,7 @@ def _nav_stats(q, code):
         if (_code(row.get("ts_code")) != code or not _visible(q, row.get("ann_date"))
                 or not _visible(q, row.get("nav_date"))):
             continue
-        value = _number(row.get("accum_nav"))
+        value = to_float(row.get("accum_nav"))
         if value is None or value <= 0:
             continue
         day = _day(row["nav_date"])
@@ -206,8 +198,8 @@ def _portfolio_details(q, ticker, code, period):
         return {}, list(retained.values())
     details = {}
     same_period = [row for (day, _), row in retained.items() if day == end]
-    market_values = [_number(row.get("mkv")) for row in same_period]
-    current_value = _number(current.get("mkv"))
+    market_values = [to_float(row.get("mkv")) for row in same_period]
+    current_value = to_float(current.get("mkv"))
     if (current_value is not None and current_value > 0
             and all(value is not None and value >= 0 for value in market_values)):
         details["rank_in_fund"] = 1 + sum(value > current_value for value in market_values)
@@ -221,8 +213,8 @@ def _portfolio_details(q, ticker, code, period):
         details["holding_quarters"] = count
         details["holding_quarters_basis"] = "observed consecutive disclosed quarters (lower bound, maximum 8); missing disclosure is not proof of no holding"
     previous = retained.get((periods[1], _code(ticker)))
-    current_ratio = _number(current.get("stk_float_ratio"))
-    previous_ratio = _number(previous.get("stk_float_ratio")) if previous else None
+    current_ratio = to_float(current.get("stk_float_ratio"))
+    previous_ratio = to_float(previous.get("stk_float_ratio")) if previous else None
     if current_ratio is not None and previous_ratio is not None:
         details["position_trend"] = "加仓" if current_ratio > previous_ratio else "减仓" if current_ratio < previous_ratio else "持平"
         details["position_trend_basis"] = "latest vs immediately previous disclosed quarter's stk_float_ratio, matching native percentage basis"
@@ -264,7 +256,7 @@ def enrich_fund_holders(q, ticker, data, historical=False):
         if not active:
             passive.append(code)
             continue
-        pct = _number(fund.get("position_pct"))
+        pct = to_float(fund.get("position_pct"))
         # Unlike native's generic fallback, do not silently substitute the
         # share-of-float ratio for the stock-market-value ratio.
         holder = {"基金代码": code.split(".")[0], "基金名称": name, "占市值比例": pct,
@@ -287,7 +279,7 @@ def enrich_fund_holders(q, ticker, data, historical=False):
         name = "、".join(names) or "—"
         row = {"name": name, "manager_names": names, "fund_name": holder["基金名称"],
                "fund_code": holder["基金代码"], "ts_code": code,
-               "avatar": avatars.get(name, ""), "position_pct": _number(holder["占市值比例"]),
+               "avatar": avatars.get(name, ""), "position_pct": to_float(holder["占市值比例"]),
                "position_pct_basis": "fund_portfolio.stk_mkv_ratio (share of stock market value)",
                "fund_url": f"https://fund.eastmoney.com/{holder['基金代码']}.html",
                "classification_vintage": holder["classification_vintage"],
@@ -401,7 +393,7 @@ def finalize_fund_holders(data):
             matches = [value for key, value in details.items() if key.split(".")[0] == code]
             detail = matches[0] if len(matches) == 1 else None
         row = {**original, **deepcopy(detail or {})}
-        row["_row_type"] = "full" if _number(row.get("return_5y")) is not None else "lite"
+        row["_row_type"] = "full" if to_float(row.get("return_5y")) is not None else "lite"
         if row["_row_type"] == "full":
             row.pop("_stats_note", None)
         gaps = row.get("holding_detail_gaps")

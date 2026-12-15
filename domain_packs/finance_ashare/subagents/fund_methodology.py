@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-import math
 from collections import defaultdict
 from datetime import UTC, datetime
 from typing import Any
+
+from research_system.common.numbers import to_float
 
 FUND_METHODOLOGY_VERSION = "uzi-3.9.4-fund-selection-v4"
 
@@ -261,7 +262,7 @@ def _candidate_metrics(row: dict[str, Any]) -> dict[str, Any]:
     risk = dict(row.get("risk") or {})
     annualized_return = _long_term_annualized_return(returns, risk)
     observed_returns = [
-        _number(returns.get(key))
+        to_float(returns.get(key))
         for key in ("month_3", "month_6", "year_1", "year_2", "year_3")
     ]
     observed_returns = [value for value in observed_returns if value is not None]
@@ -282,16 +283,16 @@ def _candidate_metrics(row: dict[str, Any]) -> dict[str, Any]:
         {},
     )
     metrics = {
-        "return_1y": _number(returns.get("year_1")),
+        "return_1y": to_float(returns.get("year_1")),
         # Keep the established artifact field for contract continuity.  The UI
         # distinguishes the normal three-year basis from the since-inception
         # fallback by checking whether returns_pct.year_3 is present.
         "return_3y_annualized": annualized_return,
-        "benchmark_excess_1y": _number(benchmark_1y.get("excess_return_pct")),
+        "benchmark_excess_1y": to_float(benchmark_1y.get("excess_return_pct")),
         # A less-negative drawdown is better, so the raw value can use the normal higher-is-better rank.
-        "max_drawdown": _number(risk.get("max_drawdown_pct")),
-        "volatility": _number(risk.get("annualized_volatility_pct")),
-        "fee": _number(row.get("fee_pct")),
+        "max_drawdown": to_float(risk.get("max_drawdown_pct")),
+        "volatility": to_float(risk.get("annualized_volatility_pct")),
+        "fee": to_float(row.get("fee_pct")),
         "return_consistency": round(consistency, 4)
         if consistency is not None
         else None,
@@ -349,7 +350,7 @@ def _long_term_annualized_return(
     returns: dict[str, Any],
     risk: dict[str, Any],
 ) -> float | None:
-    trailing_three_year = _number(returns.get("year_3"))
+    trailing_three_year = to_float(returns.get("year_3"))
     if trailing_three_year is not None and trailing_three_year > -100:
         value = ((1.0 + trailing_three_year / 100.0) ** (1.0 / 3.0) - 1.0) * 100.0
         return round(value, 4)
@@ -366,9 +367,9 @@ def _long_term_annualized_return(
     # include distributions that are not represented by unit NAV alone.  The
     # complete NAV interval supplies the real observation length.  If the
     # ranking source omits that field too, fall back to the observed NAV return.
-    period_return = _number(returns.get("since_inception"))
+    period_return = to_float(returns.get("since_inception"))
     if period_return is None:
-        period_return = _number(risk.get("period_return_pct"))
+        period_return = to_float(risk.get("period_return_pct"))
     if period_return is None or period_return <= -100:
         return None
     value = ((1.0 + period_return / 100.0) ** (1.0 / observation_years) - 1.0) * 100.0
@@ -393,7 +394,7 @@ def _comparison_group(row: dict[str, Any]) -> str:
 def _percentile(
     value: Any, peers: list[float], *, higher_is_better: bool
 ) -> float | None:
-    number = _number(value)
+    number = to_float(value)
     if number is None or len(peers) < 2:
         return None
     ordered = sorted(peers, reverse=not higher_is_better)
@@ -420,30 +421,20 @@ def _selection_reason(row: dict[str, Any]) -> str:
 
 def _risk_summary(row: dict[str, Any]) -> str:
     risk = dict(row.get("risk") or {})
-    concentration = _number(row.get("top10_concentration_pct"))
+    concentration = to_float(row.get("top10_concentration_pct"))
     parts: list[str] = []
     if risk.get("annualized_volatility_pct") is not None:
         parts.append(f"年化波动 {float(risk['annualized_volatility_pct']):.2f}%")
     if concentration is not None:
         parts.append(f"前十大持仓 {concentration:.2f}%")
     scale_change = dict(row.get("scale_change") or {})
-    if _number(scale_change.get("total_share_change_pct")) is not None:
+    if to_float(scale_change.get("total_share_change_pct")) is not None:
         parts.append(
             f"最新份额变化 {float(scale_change['total_share_change_pct']):+.2f}%"
         )
     if row.get("data_gap"):
         parts.append(f"仍有 {len(row['data_gap'])} 项数据缺口")
     return "；".join(parts) or "暂无足够风险字段"
-
-
-def _number(value: Any) -> float | None:
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return None
-    return number if math.isfinite(number) else None
 
 
 __all__ = ["FUND_METHODOLOGY_VERSION", "build_fund_analysis"]

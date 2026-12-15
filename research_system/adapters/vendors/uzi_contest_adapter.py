@@ -6,6 +6,7 @@ from typing import Any
 import requests
 
 from research_system.adapters.vendors.akshare_utils import normalize_value
+from research_system.common.numbers import parse_python_float
 from research_system.runtime.platform.settings import Settings
 
 
@@ -69,7 +70,7 @@ class UziContestAdapter:
             "dpswang": public["dpswang"],
             "summary": {
                 "cube_count": len(xueqiu),
-                "high_return_cube_count": sum(1 for row in xueqiu if (self._number(row.get("total_gain")) or float("-inf")) > 50),
+                "high_return_cube_count": sum(1 for row in xueqiu if (parse_python_float(row.get("total_gain")) or float("-inf")) > 50),
                 "tgb_mentions_count": len(public["taoguba"]),
                 "taoguba_mentions_count": len(public["taoguba"]),
                 "ths_evidence_count": len(public["ths_simulator"]),
@@ -184,10 +185,3 @@ class UziContestAdapter:
         if normalized.startswith(("SH", "SZ", "BJ")):
             return normalized
         return f"BJ{normalized}" if normalized.startswith(("4", "8")) else f"SH{normalized}" if normalized.startswith(("5", "6", "9")) else f"SZ{normalized}"
-
-    @staticmethod
-    def _number(value: Any) -> float | None:
-        try:
-            return float(value)
-        except (TypeError, ValueError):
-            return None

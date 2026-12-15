@@ -13,7 +13,9 @@ import os
 from pathlib import Path
 import time
 
-from .controller_pledge import apply_pledge_status, _day, _number
+from .controller_pledge import apply_pledge_status, _day
+
+from research_system.common.numbers import parse_bounded_float
 
 
 STAT_FIELDS = "ts_code,end_date,pledge_count,unrest_pledge,rest_pledge,total_share,pledge_ratio"
@@ -118,7 +120,7 @@ def enrich_pledge_status(q, ticker, data, *, detail_query_status):
            and _day(row.get("end_date")) is not None and _day(row["end_date"]) <= q.target]
     latest_date = max((_day(row["end_date"]) for row in own), default=None)
     latest = [row for row in own if _day(row["end_date"]) == latest_date]
-    if not latest or not all(all(_number(row.get(key)) == 0 for key in
+    if not latest or not all(all(parse_bounded_float(row.get(key)) == 0 for key in
             ("pledge_count", "unrest_pledge", "rest_pledge")) for row in latest):
         return apply_pledge_status(data, **arguments)
     if latest_date == q.target:

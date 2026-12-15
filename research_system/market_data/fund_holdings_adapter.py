@@ -12,6 +12,7 @@ from domain_packs.finance_ashare.holding_reports import (
     FundHoldingReportError,
     freeze_fund_holdings,
 )
+from research_system.common.numbers import parse_non_boolean_float
 from research_system.market_data.contracts import (
     EvidenceGrade,
     EvidenceInput,
@@ -320,8 +321,8 @@ class FundTopHoldingsSnapshotAdapter:
             if identity.symbol in seen:
                 continue
             seen.add(identity.symbol)
-            effective_weight = self._number(raw.get("fund_weight_pct"))
-            disclosed_weight = self._number(
+            effective_weight = parse_non_boolean_float(raw.get("fund_weight_pct"))
+            disclosed_weight = parse_non_boolean_float(
                 raw.get("target_security_weight_pct")
                 if holding_source == "target_etf_lookthrough"
                 else raw.get("fund_weight_pct")
@@ -724,7 +725,7 @@ class FundTopHoldingsSnapshotAdapter:
             return None
         rows = list((candidate or {}).get("target_fund_holdings") or [])
         first = rows[0] if rows and isinstance(rows[0], Mapping) else {}
-        return FundTopHoldingsSnapshotAdapter._number(first.get("weight_pct"))
+        return parse_non_boolean_float(first.get("weight_pct"))
 
     @classmethod
     def _observed_at(
@@ -797,16 +798,6 @@ class FundTopHoldingsSnapshotAdapter:
             return date.fromisoformat(str(value)[:10])
         except ValueError:
             return None
-
-    @staticmethod
-    def _number(value: Any) -> float | None:
-        if value is None or value == "" or isinstance(value, bool):
-            return None
-        try:
-            return float(value)
-        except (TypeError, ValueError):
-            return None
-
 
 # Short alias for callers that model the slot as a disclosure rather than a
 # report child fan-out.  The canonical class name remains explicit above.

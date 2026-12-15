@@ -14,6 +14,8 @@ from research_system.adapters.vendors.tushare_client import create_tushare_clien
 from research_system.adapters.vendors.tushare_utils import tushare_code
 from research_system.adapters.vendors.lhb_semantics import classify_lhb
 
+from research_system.common.numbers import to_float
+
 
 class TuShareCapitalFlowAdapter:
     vendor_name = "tushare"
@@ -130,7 +132,7 @@ def _lhb_cached_rows(q, cache_name: str, ttl_seconds: float, api: str, *, retrie
 
 def collect_lhb(q, code: str) -> dict[str, Any]:
     """Use the documented daily LHB interfaces, with verifiable window coverage."""
-    from .tushare_dimension_router import _compact_date, _iso, _number
+    from .tushare_dimension_router import _compact_date, _iso
 
     # Thirty calendar dates, including the requested as-of date.
     start = q.target - timedelta(days=29)
@@ -199,7 +201,7 @@ def collect_lhb(q, code: str) -> dict[str, Any]:
         if not name:
             continue
         day = _compact_date(row["trade_date"])
-        buy, sell = _number(row.get("buy")), _number(row.get("sell"))
+        buy, sell = to_float(row.get("buy")), to_float(row.get("sell"))
         value = {**row, "营业部名称": name, "上榜日": _iso(day),
                  "source_interface": "top_inst", "amount_unit": "CNY"}
         if buy is not None:
@@ -237,7 +239,7 @@ def collect_lhb(q, code: str) -> dict[str, Any]:
         # Multiple listing reasons can have overlapping windows. Preserve each
         # reason instead of incorrectly summing them into one headline amount.
         latest = [r for r in statistics if r["trade_date"] == statistics[0]["trade_date"]]
-        totals = {(_number(r.get("l_buy")), _number(r.get("l_sell"))) for r in latest}
+        totals = {(to_float(r.get("l_buy")), to_float(r.get("l_sell"))) for r in latest}
         if len(totals) == 1:
             buy, sell = next(iter(totals))
             if buy is not None:

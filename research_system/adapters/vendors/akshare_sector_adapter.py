@@ -11,6 +11,8 @@ import akshare as ak
 
 from research_system.adapters.vendors.akshare_utils import call_with_retry, normalize_value
 
+from research_system.common.numbers import parse_sector_change
+
 
 class AkShareSectorAdapter:
     vendor_name = "akshare"
@@ -216,8 +218,8 @@ class AkShareSectorAdapter:
             benchmark_row = benchmark_by_date.get(date_key)
             if not benchmark_row:
                 continue
-            sector_pct = self._to_float(sector_row.get("pct_change"))
-            benchmark_pct = self._to_float(benchmark_row.get("pct_change"))
+            sector_pct = parse_sector_change(sector_row.get("pct_change"))
+            benchmark_pct = parse_sector_change(benchmark_row.get("pct_change"))
             if sector_pct is None or benchmark_pct is None:
                 continue
             comparisons.append(
@@ -467,11 +469,3 @@ class AkShareSectorAdapter:
             "pe_dynamic": normalize_value(record.get("市盈率-动态") or record.get("pe_dynamic")),
             "pb": normalize_value(record.get("市净率") or record.get("pb")),
         }
-
-    def _to_float(self, value: Any) -> float | None:
-        if value in (None, "", False):
-            return None
-        try:
-            return float(value)
-        except Exception:
-            return None

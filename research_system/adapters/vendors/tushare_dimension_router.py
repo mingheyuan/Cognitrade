@@ -19,6 +19,8 @@ from research_system.adapters.vendors.tushare_client import create_tushare_clien
 from research_system.adapters.vendors.tushare_utils import frame_records, tushare_code
 from research_system.runtime.platform.settings import Settings
 
+from research_system.common.numbers import scaled_float, to_float
+
 # Every collection dimension passes through the same source policy. A source
 # may contribute only some fields; the existing lower sources fill the rest.
 SUPPORTED_DIMENSIONS = {
@@ -71,16 +73,6 @@ def _paths(data: dict, prefix: str = ""):
             yield from _paths(value, path)
         elif has_data(value):
             yield path
-
-
-def _number(value, factor=1.0):
-    if isinstance(value, bool):
-        return None
-    try:
-        result = float(value) * factor
-        return result if math.isfinite(result) else None
-    except (TypeError, ValueError):
-        return None
 
 
 def _compact_date(value) -> str:
@@ -208,7 +200,7 @@ def _industry(q: _Queries, ticker: str) -> dict:
                           (q.target - timedelta(days=10)).strftime("%Y%m%d")]
         if valuations:
             latest = max(valuations, key=lambda value: value["trade_date"])
-            data.update(industry_pe=_number(latest.get("pe")), industry_pb=_number(latest.get("pb")),
+            data.update(industry_pe=to_float(latest.get("pe")), industry_pb=to_float(latest.get("pb")),
                         industry_valuation_date=_iso(latest.get("trade_date")),
                         industry_valuation_basis={"classification_system": "SW2021",
                             "industry_code": industry_code, "industry_name": latest.get("name") or data["industry"],
@@ -228,11 +220,11 @@ def _basic(q: _Queries, ticker: str, historical: bool) -> dict:
                   end_date=q.target.strftime("%Y%m%d"), optional=True)
     rows = _visible(rows, q.target, "trade_date")
     latest = max(rows, key=lambda row: row["trade_date"]) if rows else {}
-    data = {"code": ticker.split(".")[0], "price": _number(latest.get("close")),
-            "pe_ttm": _number(latest.get("pe_ttm")), "pb": _number(latest.get("pb")),
-            "market_cap_raw": _number(latest.get("total_mv"), 10000),
-            "circulating_cap_raw": _number(latest.get("circ_mv"), 10000),
-            "total_shares": _number(latest.get("total_share"), 10000),
+    data = {"code": ticker.split(".", 1)[0], "price": to_float(latest.get("close")),
+            "pe_ttm": to_float(latest.get("pe_ttm")), "pb": to_float(latest.get("pb")),
+            "market_cap_raw": scaled_float(latest.get("total_mv"), 10000),
+            "circulating_cap_raw": scaled_float(latest.get("circ_mv"), 10000),
+            "total_shares": scaled_float(latest.get("total_share"), 10000),
             "observed_at": _iso(latest["trade_date"]) + "T15:00:00+08:00" if latest else None, "currency": "CNY"}
     basic = q.rows("stock_basic", ts_code=ticker, fields="ts_code,name,fullname,enname,list_date,act_name", optional=True)
     if basic:
@@ -259,7 +251,7 @@ def _basic(q: _Queries, ticker: str, historical: bool) -> dict:
     indicators = _visible(indicators, q.target, "end_date", published=True)
     if indicators:
         latest_indicator = max(indicators, key=lambda row: (str(row.get("end_date")), str(row.get("ann_date"))))
-        data["eps"] = _number(latest_indicator.get("eps"))
+        data["eps"] = to_float(latest_indicator.get("eps"))
     data["_tushare_daily_basic"] = latest
     data["_tushare_stock_basic"] = basic[0] if basic else {}
     data["_tushare_indicator_rows"] = indicators
@@ -277,8 +269,8 @@ def _valuation(q: _Queries, ticker: str) -> dict:
     # An unavailable PE/PB history must not suppress independently available
     # industry valuations or the income input for native DCF.
     latest = rows[-1] if rows else {}
-    history = [{"date": _iso(r["trade_date"]), "pe_ttm": _number(r.get("pe_ttm")), "pb": _number(r.get("pb"))} for r in rows]
-    pe, pb = _number(latest.get("pe_ttm")), _number(latest.get("pb"))
+    history = [{"date": _iso(r["trade_date"]), "pe_ttm": to_float(r.get("pe_ttm")), "pb": to_float(r.get("pb"))} for r in rows]
+    pe, pb = to_float(latest.get("pe_ttm")), to_float(latest.get("pb"))
     def percentile(key, current):
         values = [r[key] for r in history if r[key] is not None and r[key] > 0]
         return round(sum(value < current for value in values) / len(values) * 100, 4) if values and current is not None else None
@@ -287,7 +279,7 @@ def _valuation(q: _Queries, ticker: str) -> dict:
     data = {"pe": pe, "pb": pb, "pe_ttm": pe, "pe_basis": "TTM", "history": history,
             "pe_history": [r["pe_ttm"] for r in history if r["pe_ttm"] is not None and r["pe_ttm"] > 0],
             "pe_quantile": pe_q, "pb_quantile": pb_q, "percentiles": {"pe": pe_q, "pb": pb_q},
-            "shares_outstanding": _number(latest.get("total_share"), 10000),
+            "shares_outstanding": scaled_float(latest.get("total_share"), 10000),
             "query_window": {"start": start.isoformat(), "end": q.target.isoformat()},
             "_tushare_daily_basic": latest, **industry}
     return enrich_valuation(q, ticker, data)
@@ -309,7 +301,7 @@ def _research(q: _Queries, ticker: str) -> dict:
     brokers = sorted({str(row["org_name"]) for row in reports if has_data(row.get("org_name"))})
     def mean(field, quarter, digits):
         forecast = {key(row): row for row in rows if str(row.get("quarter")) == quarter}
-        values = [_number(row.get(field)) for row in forecast.values()]
+        values = [to_float(row.get(field)) for row in forecast.values()]
         values = [value for value in values if value is not None and value > 0]
         return round(sum(values) / len(values), digits) if values else None
     forecast_year = q.target.year
@@ -366,8 +358,8 @@ def _governance(q: _Queries, ticker: str, historical: bool) -> dict:
         row for row in raw_trades
         if str(row.get("holder_type") or "").strip().upper() == "G"
     ]
-    in_vol = sum(_number(row.get("change_vol")) or 0.0 for row in executive_trades if str(row.get("in_de") or "").upper() == "IN")
-    de_vol = sum(_number(row.get("change_vol")) or 0.0 for row in executive_trades if str(row.get("in_de") or "").upper() == "DE")
+    in_vol = sum(to_float(row.get("change_vol")) or 0.0 for row in executive_trades if str(row.get("in_de") or "").upper() == "IN")
+    de_vol = sum(to_float(row.get("change_vol")) or 0.0 for row in executive_trades if str(row.get("in_de") or "").upper() == "DE")
     net_direction = (
         "net_buy" if in_vol > de_vol else "net_sell" if de_vol > in_vol else "neutral"
     ) if executive_trades else "no_executive_trades"
@@ -411,8 +403,8 @@ def _fund_holders(q: _Queries, ticker: str, historical: bool = False) -> dict:
     holdings = list({str(row.get("ts_code")): row for row in sorted(holdings, key=lambda row: str(row.get("ann_date") or ""))}.values())
     # Raw holdings include passive funds. Do not label them an active Top100 or
     # fabricate manager/NAV statistics without those independent source queries.
-    funds = [{"fund_code": str(row.get("ts_code") or ""), "holding_value": _number(row.get("mkv")),
-              "holding_amount": _number(row.get("amount")), "position_pct": _number(row.get("stk_mkv_ratio")),
+    funds = [{"fund_code": str(row.get("ts_code") or ""), "holding_value": to_float(row.get("mkv")),
+              "holding_amount": to_float(row.get("amount")), "position_pct": to_float(row.get("stk_mkv_ratio")),
               "reporting_period": _iso(row.get("end_date")), "ann_date": _iso(row.get("ann_date"))} for row in holdings]
     data = {"reporting_period": _iso(period), "total_funds_holding": len(funds), "funds": funds,
             "holdings_scope": "all reported funds, active/passive classification not established",
@@ -436,9 +428,9 @@ def _capital_flow(q: _Queries, ticker: str) -> dict:
         if _compact_date(row.get("trade_date")) < start:
             continue
         if flow_source.startswith("moneyflow_dc"):
-            main_amount = _number(row.get("net_amount"), 10000)
+            main_amount = scaled_float(row.get("net_amount"), 10000)
         else:
-            components = [_number(row.get(field)) for field in ("buy_lg_amount", "buy_elg_amount", "sell_lg_amount", "sell_elg_amount")]
+            components = [to_float(row.get(field)) for field in ("buy_lg_amount", "buy_elg_amount", "sell_lg_amount", "sell_elg_amount")]
             main_amount = ((components[0] + components[1] - components[2] - components[3]) * 10000
                            if all(value is not None for value in components) else None)
         if main_amount is not None:

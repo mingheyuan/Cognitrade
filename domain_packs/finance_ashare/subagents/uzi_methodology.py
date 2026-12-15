@@ -19,6 +19,8 @@ from domain_packs.finance_ashare.subagents.uzi_panel_registry import (
 from domain_packs.finance_ashare.subagents.uzi_panel_rules import evaluate_investor
 from research_system.adapters.vendors.market_router import MarketRouter
 
+from research_system.common.numbers import parse_percentage_points
+
 
 UZI_METHOD_VERSION = "3.9.4-adapted"
 UZI_SOURCE_COMMIT = "1306528f989987a79547d550f206ad93e48c5772"
@@ -285,18 +287,9 @@ def select_profile(inputs: dict[str, Any]) -> dict[str, Any]:
     return profile
 
 
-def _number(value: Any) -> float | None:
-    if isinstance(value, bool) or value is None:
-        return None
-    try:
-        return float(str(value).replace(",", "").replace("%", ""))
-    except (TypeError, ValueError):
-        return None
-
-
 def _first_number(mapping: dict[str, Any], keys: tuple[str, ...]) -> float | None:
     for key in keys:
-        value = _number(mapping.get(key))
+        value = parse_percentage_points(mapping.get(key))
         if value is not None:
             return value
     return None
@@ -309,10 +302,10 @@ def _metric_number(mapping: dict[str, Any], keys: tuple[str, ...]) -> float | No
         value = mapping.get(key)
         if isinstance(value, dict):
             for nested_key in ("value", "single", "latest", "current"):
-                number = _number(value.get(nested_key))
+                number = parse_percentage_points(value.get(nested_key))
                 if number is not None:
                     return number
-        number = _number(value)
+        number = parse_percentage_points(value)
         if number is not None:
             return number
     return None
@@ -327,7 +320,7 @@ def _amount_yi(value: Any) -> float | None:
     if not text or text.lower() in {"-", "--", "—", "none", "nan", "n/a"}:
         return None
     match = re.search(r"[-+]?\d+(?:\.\d+)?", text)
-    number = _number(match.group(0)) if match else None
+    number = parse_percentage_points(match.group(0)) if match else None
     if number is None:
         return None
     if "万亿" in text:
@@ -384,7 +377,7 @@ def _parse_date(value: Any) -> date | None:
 
 def _row_number(row: dict[str, Any], *keys: str) -> float | None:
     for key in keys:
-        number = _number(row.get(key))
+        number = parse_percentage_points(row.get(key))
         if number is not None:
             return number
     return None
@@ -973,7 +966,7 @@ def build_features(snapshot_rows: list[dict[str, Any]], symbol: str) -> dict[str
     consensus_eps_2026_values = [
         value
         for row in reports
-        if (value := _number(row.get("2026-盈利预测-收益") or row.get("consensus_eps_2026"))) is not None
+        if (value := parse_percentage_points(row.get("2026-盈利预测-收益") or row.get("consensus_eps_2026"))) is not None
     ]
     consensus_eps_2026 = (
         sum(consensus_eps_2026_values) / len(consensus_eps_2026_values)
@@ -995,8 +988,8 @@ def build_features(snapshot_rows: list[dict[str, Any]], symbol: str) -> dict[str
     ).strip()
 
     sentiment_items = _item_value_map(sentiment.get("hot_rank_latest"))
-    sentiment_rank = _number(sentiment_items.get("rank"))
-    sentiment_universe = _number(sentiment_items.get("marketAllCount"))
+    sentiment_rank = parse_percentage_points(sentiment_items.get("rank"))
+    sentiment_universe = parse_percentage_points(sentiment_items.get("marketAllCount"))
     sentiment_calc_date = _parse_date(sentiment_items.get("calcTime"))
     sentiment_snapshot_date = _parse_date((grouped.get("sentiment") or {}).get("snapshot_date"))
     sentiment_is_fresh = (

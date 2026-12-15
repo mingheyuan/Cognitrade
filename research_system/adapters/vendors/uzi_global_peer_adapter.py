@@ -23,6 +23,8 @@ import requests
 
 from research_system.adapters.vendors.market_router import MarketRouter
 
+from research_system.common.numbers import to_float
+
 
 UZI_GLOBAL_PEER_SOURCE_COMMIT = "1306528f989987a79547d550f206ad93e48c5772"
 
@@ -50,19 +52,9 @@ _COMPARABLE_METRICS = (
 )
 
 
-def _number(value: Any) -> float | None:
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return None
-    return number if math.isfinite(number) else None
-
-
 def _ratio(numerator: Any, denominator: Any) -> float | None:
-    num = _number(numerator)
-    den = _number(denominator)
+    num = to_float(numerator)
+    den = to_float(denominator)
     if num is None or den in (None, 0):
         return None
     return round(num / den * 100, 2)
@@ -104,7 +96,7 @@ def normalize_yahoo_timeseries(symbol: str, payload: dict[str, Any]) -> dict[str
             if not isinstance(point, dict) or point.get("periodType") not in (None, "12M"):
                 continue
             period = str(point.get("asOfDate") or "")[:10]
-            value = _number((point.get("reportedValue") or {}).get("raw"))
+            value = to_float((point.get("reportedValue") or {}).get("raw"))
             if not period or value is None:
                 continue
             currency = currency or point.get("currencyCode")
@@ -115,8 +107,8 @@ def normalize_yahoo_timeseries(symbol: str, payload: dict[str, Any]) -> dict[str
         facts["operating_margin"] = _ratio(facts.get("operating_income"), facts.get("revenue"))
         facts["net_margin"] = _ratio(facts.get("net_income"), facts.get("revenue"))
         facts["roe"] = _ratio(facts.get("net_income"), facts.get("equity"))
-        ocf = _number(facts.get("operating_cash_flow"))
-        capex = _number(facts.get("capital_expenditure"))
+        ocf = to_float(facts.get("operating_cash_flow"))
+        capex = to_float(facts.get("capital_expenditure"))
         if ocf is not None and capex is not None:
             facts["free_cash_flow"] = ocf + capex if capex < 0 else ocf - capex
     return {
@@ -140,7 +132,7 @@ def apply_yearly_fx(
     used_provenance = {}
     for period, raw_facts in (financials.get("periods") or {}).items():
         facts = dict(raw_facts or {})
-        rate = _number(yearly_rates.get(str(period)[:4]))
+        rate = to_float(yearly_rates.get(str(period)[:4]))
         if rate is not None and rate > 0:
             facts["fx_rate_to_base"] = rate
             if provenance.get(str(period)[:4]):
@@ -150,7 +142,7 @@ def apply_yearly_fx(
                 "revenue", "gross_profit", "operating_income", "net_income", "equity",
                 "operating_cash_flow", "capital_expenditure", "free_cash_flow",
             ):
-                value = _number(facts.get(metric))
+                value = to_float(facts.get(metric))
                 if value is not None:
                     facts[f"{metric}_base"] = round(value * rate, 4)
         periods[str(period)] = facts
@@ -177,8 +169,8 @@ def _candidate_score(target: dict[str, Any], candidate: dict[str, Any]) -> tuple
 
     target_has_base = target.get("market_cap_base") is not None
     candidate_has_base = candidate.get("market_cap_base") is not None
-    target_cap = _number(target.get("market_cap_base") if target_has_base else target.get("market_cap"))
-    candidate_cap = _number(candidate.get("market_cap_base") if candidate_has_base else candidate.get("market_cap"))
+    target_cap = to_float(target.get("market_cap_base") if target_has_base else target.get("market_cap"))
+    candidate_cap = to_float(candidate.get("market_cap_base") if candidate_has_base else candidate.get("market_cap"))
     same_currency = bool(
         target.get("currency") and candidate.get("currency")
         and target.get("currency") == candidate.get("currency")
@@ -190,12 +182,12 @@ def _candidate_score(target: dict[str, Any], candidate: dict[str, Any]) -> tuple
         score += max(0.0, 20.0 * (1.0 - distance / 3.0))
         if distance <= 1:
             reasons.append("规模可比")
-    coverage = _number(candidate.get("data_coverage"))
+    coverage = to_float(candidate.get("data_coverage"))
     if coverage is not None:
         score += max(0.0, min(1.0, coverage)) * 15
         if coverage >= 0.7:
             reasons.append("财务数据完整")
-    provider_score = _number(candidate.get("provider_score"))
+    provider_score = to_float(candidate.get("provider_score"))
     if provider_score is not None:
         score += max(0.0, min(1.0, provider_score)) * 10
     if candidate.get("is_secondary"):
@@ -417,7 +409,7 @@ class YahooFxProvider:
         closes = ((((series.get("indicators") or {}).get("quote") or [{}])[0]).get("close") or [])
         points, conflicts = {}, set()
         for timestamp, close in zip(timestamps, closes):
-            value = _number(close)
+            value = to_float(close)
             if value is None or value <= 0 or isinstance(timestamp, bool):
                 continue
             try:
@@ -470,7 +462,7 @@ class YahooFxProvider:
                 continue
             filled = []
             for year in sorted(needed - result.keys()):
-                rate = _number(observed.get(year))
+                rate = to_float(observed.get(year))
                 if rate is None or rate <= 0:
                     continue
                 rate = round(1 / rate, 8) if inverse else rate
@@ -505,7 +497,7 @@ def _benchmarks(peers: list[dict[str, Any]]) -> dict[str, Any]:
             if len(year) != 4 or not isinstance(facts, dict):
                 continue
             for metric in _COMPARABLE_METRICS:
-                value = _number(facts.get(metric))
+                value = to_float(facts.get(metric))
                 if value is not None:
                     grouped.setdefault(metric, {}).setdefault(year, []).append(value)
     result: dict[str, Any] = {}
@@ -538,13 +530,13 @@ def _target_percentile(target_financials: dict[str, Any], peers: list[dict[str, 
     year = target_period[:4]
     result: dict[str, float] = {}
     for metric in _COMPARABLE_METRICS:
-        target_value = _number(target_facts.get(metric))
+        target_value = to_float(target_facts.get(metric))
         values = []
         for peer in peers:
             periods = (peer.get("financials") or {}).get("periods") or {}
             matching = [facts for period, facts in periods.items() if str(period).startswith(year)]
             if matching:
-                value = _number(matching[-1].get(metric))
+                value = to_float(matching[-1].get(metric))
                 if value is not None:
                     values.append(value)
         if target_value is not None and len(values) >= 3:
@@ -687,8 +679,8 @@ def global_peers_to_comps(comparison: dict[str, Any]) -> list[dict[str, Any]]:
         latest = periods[ordered[-1]] or {}
         growth = None
         if len(ordered) >= 2:
-            previous = _number((periods[ordered[-2]] or {}).get("revenue_base"))
-            current = _number(latest.get("revenue_base"))
+            previous = to_float((periods[ordered[-2]] or {}).get("revenue_base"))
+            current = to_float(latest.get("revenue_base"))
             if previous not in (None, 0) and current is not None:
                 growth = round((current / previous - 1) * 100, 2)
         result.append({

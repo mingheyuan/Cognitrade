@@ -9,9 +9,11 @@ from types import SimpleNamespace
 import akshare as ak
 import requests
 
-from .tushare_margin import SHANGHAI, _day, _number, coverage_base, margin_cutoff, project_margin
+from .tushare_margin import SHANGHAI, _day, coverage_base, margin_cutoff, project_margin
 from .tushare_utils import tushare_code, frame_records
 from .uzi_request_timeout import remaining_request_budget, uzi_request_timeout_scope
+
+from research_system.common.numbers import to_nonnegative_float
 
 DOCUMENT = "https://akshare.akfamily.xyz/data/stock/stock.html"
 FIELDS = {"融资余额": "rzye", "融资买入额": "rzmre", "融资偿还额": "rzche",
@@ -60,7 +62,7 @@ def _daily(api, day, ticker):
             value = row.get(source)
             if isinstance(value, str):
                 value = value.replace(",", "").strip()
-            number = _number(value)
+            number = to_nonnegative_float(value)
             if number is not None:
                 mapped[dest] = number
         if "rzye" not in mapped:

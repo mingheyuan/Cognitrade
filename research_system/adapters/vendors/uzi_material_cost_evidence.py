@@ -11,11 +11,13 @@ import time
 from collections import OrderedDict
 from copy import deepcopy
 from datetime import date, datetime, timedelta
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, ROUND_HALF_UP
 from io import BytesIO
 from threading import Lock
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
+
+from research_system.common.numbers import parse_decimal_amount
 
 _COST_SHARE_PARSE_CACHE_MAXSIZE = 256
 _COST_SHARE_PARSE_CACHE_TTL_SECONDS = 3600.0
@@ -31,14 +33,6 @@ def clear_cost_share_cache() -> None:
 POLICY_VERSION = "material-cost-disclosure-v1"
 _MONEY = r"((?:\d{1,3}(?:,\d{3})+|\d+)\s*\.\s*\d{2})(?!\d|%)"
 _ROW = re.compile(r"(?:材料费|直接材料|原材料)\s+" + _MONEY + r"\s+(\d+(?:\.\d+)?)%")
-
-
-def _number(value):
-    try:
-        number = Decimal(re.sub(r"[\s,]", "", str(value)))
-        return number if number.is_finite() else None
-    except (InvalidOperation, ValueError, TypeError):
-        return None
 
 
 def parse_cost_table(pages, *, year):
@@ -65,7 +59,7 @@ column. Ambiguous multi-table/industry-and-product breakdowns remain missing.
     if not unit:
         return None
     scale = {"元": Decimal(1), "万元": Decimal(10000), "亿元": Decimal(100000000)}[unit.group(1)]
-    rows = [{"amount_cny": _number(amount)*scale, "printed_share_pct": _number(share)}
+    rows = [{"amount_cny": parse_decimal_amount(amount)*scale, "printed_share_pct": parse_decimal_amount(share)}
             for amount, share in _ROW.findall(block)]
     if not rows or any(row["amount_cny"] < 0 or not 0 <= row["printed_share_pct"] <= 100 for row in rows):
         return None
@@ -74,9 +68,9 @@ column. Ambiguous multi-table/industry-and-product breakdowns remain missing.
         return None
     if sum(row["printed_share_pct"] for row in rows) > 100:
         return None
-    totals = [_number(x)*scale for x in re.findall(r"(?:总计|合计)\s+" + _MONEY, block)]
-    subtotals = [_number(x)*scale for x in re.findall(r"小计\s+" + _MONEY, block)]
-    other = [_number(x)*scale for x in re.findall(r"其他业务成本\s+" + _MONEY, block)]
+    totals = [parse_decimal_amount(x)*scale for x in re.findall(r"(?:总计|合计)\s+" + _MONEY, block)]
+    subtotals = [parse_decimal_amount(x)*scale for x in re.findall(r"小计\s+" + _MONEY, block)]
+    other = [parse_decimal_amount(x)*scale for x in re.findall(r"其他业务成本\s+" + _MONEY, block)]
     if len(totals) == 1:
         denominator = totals[0]
     elif subtotals:
@@ -286,7 +280,7 @@ def collect_cost_share(symbol, target, *, settings, deadline, notice_search=None
                          and re.fullmatch(r"\d{8}", str(item.get("ann_date") or ""))
                          and str(item["ann_date"]) <= target.strftime("%Y%m%d")
                          and (not item.get("f_ann_date") or str(item["f_ann_date"]) <= target.strftime("%Y%m%d"))]
-                values = {_number(item.get("oper_cost")) for item in valid}
+                values = {parse_decimal_amount(item.get("oper_cost")) for item in valid}
                 values.discard(None)
                 pdf_total = table["pdf_operating_cost_cny"]
                 if len(values) == 1:

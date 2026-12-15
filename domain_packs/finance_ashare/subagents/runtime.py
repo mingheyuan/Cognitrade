@@ -30,6 +30,7 @@ from domain_packs.finance_ashare.subagents.uzi_portfolio_contract import (
 )
 from domain_packs.finance_ashare.tools.snapshot_collector import collect_snapshot_bundle
 from research_system.adapters.vendors.akshare_utils import coerce_numeric
+from research_system.common.numbers import parse_float_with_missing_zero
 from research_system.market_data.report_inputs import (
     ReportInputError,
     validate_bundle_only_input,
@@ -258,7 +259,7 @@ def compose_fund_report(context):
         returns = dict(candidate.get("returns_pct") or {})
         annualized_label = (
             "近三年年化收益"
-            if _number(returns.get("year_3")) is not None
+            if coerce_numeric(returns.get("year_3")) is not None
             else "成立以来年化收益"
         )
         observed = []
@@ -269,7 +270,7 @@ def compose_fund_report(context):
             ("样本期最大回撤", "max_drawdown"),
             ("年化波动", "volatility"),
         ):
-            value = _number(metrics.get(key))
+            value = coerce_numeric(metrics.get(key))
             if value is not None:
                 observed.append(f"{label} {value:+.2f}%")
         metric_summary = "，".join(observed) or "已采集字段不足以形成风险收益摘要"
@@ -1852,7 +1853,7 @@ def _sector_pack_summary(*, sector: str, analysis: dict, findings: list, heatmap
         if not isinstance(row, dict):
             continue
         name = str(row.get("name") or sector).strip()
-        score = _to_float(row.get("score"))
+        score = parse_float_with_missing_zero(row.get("score"))
         if score is not None:
             fragments.append(f"{name} 热力评分 {score:g}")
 
@@ -1935,7 +1936,7 @@ def compose_thesis_review_report(context):
 
 
 def _artifact_confidence(value: object) -> float:
-    numeric = _number(value)
+    numeric = coerce_numeric(value)
     return numeric if numeric is not None else 0.2
 
 
@@ -1944,10 +1945,6 @@ def _required_investment_cycle(inputs: dict) -> str:
     if value not in {"short_term", "mid_term", "long_term"}:
         raise ValueError("investment_cycle is required; choose short_term, mid_term or long_term")
     return value
-
-
-def _number(value: object) -> float | None:
-    return coerce_numeric(value)
 
 
 def _integer_or_default(value: object, default: int) -> int:
@@ -2274,17 +2271,17 @@ def screen_stocks(context):
         fundamental = ((by_type.get("fundamental") or {}).get("facts") or {}).get("financial_abstract") or {}
         notice = ((by_type.get("notice") or {}).get("facts") or {})
         universe_row = universe.get(symbol) or {}
-        pct_change = _to_float(
+        pct_change = parse_float_with_missing_zero(
             market.get("pct_change")
             if market.get("pct_change") is not None
             else spot.get("pct_change") or spot.get("涨跌幅") or universe_row.get("pct_change")
         )
-        amount = _to_float(
+        amount = parse_float_with_missing_zero(
             market.get("amount")
             if market.get("amount") is not None
             else spot.get("amount") or spot.get("成交额") or universe_row.get("amount")
         )
-        notice_count = int(_to_float(notice.get("notice_count")) or 0)
+        notice_count = int(parse_float_with_missing_zero(notice.get("notice_count")) or 0)
         missing = [
             label for label, present in (
                 ("market", bool(by_type.get("market"))),
@@ -2333,7 +2330,7 @@ def screen_stocks(context):
                 or (by_type.get("market") or {}).get("name")
                 or symbol
             ),
-            "latest_price": _to_float(
+            "latest_price": parse_float_with_missing_zero(
                 market.get("latest_price")
                 if market.get("latest_price") is not None
                 else spot.get("latest_price") or spot.get("最新价") or universe_row.get("latest_price")
@@ -2371,11 +2368,11 @@ def screen_stocks(context):
     candidates.sort(key=lambda item: (item["score"], item.get("latest_amount") or 0.0), reverse=True)
     cycle = _required_investment_cycle(inputs)
     cycle_min_score = {"short_term": 0.0, "mid_term": 0.0, "long_term": 0.15}[cycle]
-    min_score = _to_float(inputs.get("min_score"))
+    min_score = parse_float_with_missing_zero(inputs.get("min_score"))
     min_score = cycle_min_score if min_score is None else min_score
     top_k = max(_integer_or_default(inputs.get("top_k"), 5), 1)
     watchlist_top_k = max(_integer_or_default(inputs.get("watchlist_top_k"), 2), 0)
-    watchlist_min_score = _to_float(inputs.get("watchlist_min_score"))
+    watchlist_min_score = parse_float_with_missing_zero(inputs.get("watchlist_min_score"))
     watchlist_min_score = min_score - 0.75 if watchlist_min_score is None else watchlist_min_score
     screened = [item for item in candidates if item["score"] >= min_score][:top_k]
     watchlist = [item for item in candidates if item not in screened and item["score"] >= watchlist_min_score][:watchlist_top_k]
@@ -2433,13 +2430,6 @@ def screen_stocks(context):
         confidence=0.8 if rows else 0.0,
         risk_flags=["screening_requires_fresh_market_data"],
     )
-
-
-def _to_float(value):
-    try:
-        return None if value in (None, "", False) else float(value)
-    except (TypeError, ValueError):
-        return None
 
 
 def _candidate_methodology(*, screen_style, market, fundamental, notice, missing_evidence):
@@ -2572,8 +2562,8 @@ def _sector_heatmap(
 ) -> list[dict]:
     rows: list[dict] = []
     latest_hist = facts.get("latest_hist") if isinstance(facts.get("latest_hist"), dict) else {}
-    sector_change = _to_float(latest_hist.get("pct_change"))
-    source_fact_score = _to_float(
+    sector_change = parse_float_with_missing_zero(latest_hist.get("pct_change"))
+    source_fact_score = parse_float_with_missing_zero(
         facts.get("research_heat") or facts.get("heat_score") or facts.get("evidence_coverage")
     )
     if sector:
@@ -2590,11 +2580,11 @@ def _sector_heatmap(
         rows.append(sector_row)
     ranked = sorted(
         constituents,
-        key=lambda row: _to_float(row.get("pct_change")) if _to_float(row.get("pct_change")) is not None else -10_000.0,
+        key=lambda row: parse_float_with_missing_zero(row.get("pct_change")) if parse_float_with_missing_zero(row.get("pct_change")) is not None else -10_000.0,
         reverse=True,
     )
     for constituent in ranked[:6]:
-        change = _to_float(constituent.get("pct_change"))
+        change = parse_float_with_missing_zero(constituent.get("pct_change"))
         rows.append(
             {
                 "name": str(constituent.get("name") or constituent.get("code") or "constituent"),

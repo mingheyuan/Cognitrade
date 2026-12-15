@@ -13,6 +13,8 @@ from functools import lru_cache
 import math
 from pathlib import Path
 
+from research_system.common.numbers import to_float
+
 
 def _day(value):
     text = str(value or "").replace("-", "")[:8]
@@ -25,16 +27,6 @@ def _day(value):
 def _iso(value):
     value = _day(value)
     return f"{value[:4]}-{value[4:6]}-{value[6:]}" if value else None
-
-
-def _number(value):
-    if isinstance(value, bool):
-        return None
-    try:
-        result = float(value)
-        return result if math.isfinite(result) else None
-    except (ValueError, TypeError):
-        return None
 
 
 def _present(value):
@@ -103,12 +95,12 @@ def enrich_basic(q, code, historical, data):
             ("turnover_rate", "turnover_rate", 1), ("dv_ttm", "dividend_yield_ttm", 1),
             ("pe", "pe_static", 1),
         ):
-            value = _number(latest.get(source))
+            value = to_float(latest.get(source))
             if value is not None:
                 _put(result, field, value * scale, api="daily_basic", inputs=[source, "trade_date"],
                      method="wan_shares_to_shares" if scale == 10000 else None)
         for source, field in (("total_mv", "market_cap"), ("circ_mv", "circulating_cap")):
-            value = _number(latest.get(source))
+            value = to_float(latest.get(source))
             if value is not None:
                 _put(result, field, f"{round(value / 10000, 1)}亿", api="daily_basic", inputs=[source, "trade_date"], method="wan_cny_to_display_yi")
                 _put(result, "market_cap_raw" if source == "total_mv" else "circulating_cap_raw", value * 10000,
@@ -121,14 +113,14 @@ def enrich_basic(q, code, historical, data):
             ("pre_close", "prev_close", 1), ("pct_chg", "change_pct", 1),
             ("vol", "volume", 1), ("amount", "turnover", 1000),
         ):
-            value = _number(bar.get(source))
+            value = to_float(bar.get(source))
             if value is not None:
                 _put(result, field, value * scale, api="daily", inputs=[source, "trade_date"],
                      method="thousand_cny_to_cny" if scale == 1000 else None)
                 if source == "vol" and result.get("volume") == value:
                     # Native push2 f47 and host daily bars both use hands.
                     result.setdefault("volume_unit", "hands")
-        high, low, prior = (_number(bar.get(k)) for k in ("high", "low", "pre_close"))
+        high, low, prior = (to_float(bar.get(k)) for k in ("high", "low", "pre_close"))
         if high is not None and low is not None and prior is not None and prior > 0 and high >= low:
             _put(result, "amplitude", (high - low) / prior * 100, api="daily", inputs=["high", "low", "pre_close"], method="intraday_range_percent")
     if not historical:
@@ -144,9 +136,9 @@ def enrich_basic(q, code, historical, data):
                               ("employees", "staff_num"), ("main_business", "main_business"),
                               ("business_scope", "business_scope"), ("website", "website"),
                               ("office", "office_address"), ("province", "province"), ("chairman", "legal_rep")):
-            value = _number(profile.get(source)) if source == "employees" else profile.get(source)
+            value = to_float(profile.get(source)) if source == "employees" else profile.get(source)
             _put(result, field, value, api="stock_company", inputs=[source])
-        capital = _number(profile.get("reg_capital"))
+        capital = to_float(profile.get("reg_capital"))
         if capital is not None and capital >= 0:
             _put(result, "registered_capital_cny", capital * 10000, api="stock_company", inputs=["reg_capital"], method="wan_cny_to_cny")
     result.pop("_tushare_stock_basic", None)
@@ -177,7 +169,7 @@ def _apply_realtime_quote(result, rows, code, target):
     shanghai = ZoneInfo("Asia/Shanghai")
     candidates = []
     for row in rows:
-        if str(row.get("ts_code")) != code or (_number(row.get("close")) or 0) <= 0:
+        if str(row.get("ts_code")) != code or (to_float(row.get("close")) or 0) <= 0:
             continue
         stamp = str(row.get("trade_time") or "").strip()
         try:
@@ -200,14 +192,14 @@ def _apply_realtime_quote(result, rows, code, target):
         ("pre_close", ("prev_close",), 1), ("vol", ("volume",), .01),
         ("amount", ("turnover", "amount"), 1),
     ):
-        value = _number(row.get(source))
+        value = to_float(row.get(source))
         if value is None or value < 0:
             continue
         for field in fields:
             _put(quote, field, value * scale, api="rt_k", inputs=[source, "trade_time"],
                  method="shares_to_hands" if scale == .01 else None)
-    close, prior = _number(row.get("close")), _number(row.get("pre_close"))
-    high, low = _number(row.get("high")), _number(row.get("low"))
+    close, prior = to_float(row.get("close")), to_float(row.get("pre_close"))
+    high, low = to_float(row.get("high")), to_float(row.get("low"))
     if prior is not None and prior > 0:
         for field in ("change_pct", "pct_change"):
             _put(quote, field, (close / prior - 1) * 100, api="rt_k", inputs=["close", "pre_close"], method="price_change_percent")
@@ -236,7 +228,7 @@ def _enrich_basic_history(q, code, result):
     indicators = _visible_financial(indicators, q.target)
     for source in ("bps", "eps"):
         if indicators:
-            _put(result, source, _number(indicators[0].get(source)), api="fina_indicator", inputs=[source, "end_date", "ann_date"])
+            _put(result, source, to_float(indicators[0].get(source)), api="fina_indicator", inputs=[source, "end_date", "ann_date"])
     if all(_present(result.get(field)) for field in ("high_52w", "low_52w", "ytd_return_pct")):
         return
     observed = _iso(result.get("observed_at"))
@@ -251,13 +243,13 @@ def _enrich_basic_history(q, code, result):
     if not quotes:
         return
     factors = _rows(q, "adj_factor", ts_code=code, start_date=start.strftime("%Y%m%d"), end_date=end.strftime("%Y%m%d"), limit=1000)
-    factors = {_day(r.get("trade_date")): _number(r.get("adj_factor")) for r in factors if _day(r.get("trade_date")) <= end.strftime("%Y%m%d")}
+    factors = {_day(r.get("trade_date")): to_float(r.get("adj_factor")) for r in factors if _day(r.get("trade_date")) <= end.strftime("%Y%m%d")}
     anchor = factors.get(_day(quotes[-1]["trade_date"]))
     if anchor is None or anchor <= 0:
         return  # raw-price jumps across splits are not investment returns
     window = [r for r in quotes if _day(r["trade_date"]) >= week_start.strftime("%Y%m%d")]
     def adjusted(row, field):
-        value, factor = _number(row.get(field)), factors.get(_day(row["trade_date"]))
+        value, factor = to_float(row.get(field)), factors.get(_day(row["trade_date"]))
         return value * factor / anchor if value is not None and factor is not None and factor > 0 else None
     if window:
         for source, field, reducer in (("high", "high_52w", max), ("low", "low_52w", min)):
@@ -294,8 +286,8 @@ def _compute_ttm_fcf(cashflow_rows, target):
         period = _day(row.get("end_date"))
         if not period:
             continue
-        ocf = _number(row.get("n_cashflow_act"))
-        capex = _number(row.get("c_pay_acq_const_fiolta"))
+        ocf = to_float(row.get("n_cashflow_act"))
+        capex = to_float(row.get("c_pay_acq_const_fiolta"))
         if ocf is None or capex is None:
             continue
         # Keep the latest announced row per reporting period.
@@ -392,7 +384,7 @@ def enrich_valuation(q, code, data):
             start_date=f"{q.target.year - 7}0101", end_date=q.target.strftime("%Y%m%d"),
             fields="ts_code,ann_date,f_ann_date,end_date,report_type,n_income_attr_p"), q.target)
         annual = next((r for r in income if _day(r.get("end_date")).endswith("1231")), {})
-        profit = _number(annual.get("n_income_attr_p"))
+        profit = to_float(annual.get("n_income_attr_p"))
         if profit is None or profit <= 0:
             return result
         fcf_input = profit * .8
@@ -415,13 +407,13 @@ def enrich_valuation(q, code, data):
     _put(result, "dcf_simple", dcf, api=dcf_api, inputs=dcf_inputs, method=dcf_method)
     _put(result, "dcf", f"¥{dcf['intrinsic_value_total'] / 1e8:.1f}亿", api=dcf_api, inputs=dcf_inputs[:2], method="reported_fcf_dcf_display" if dcf_api == "cashflow" else "native_dcf_display")
     _put(result, "dcf_basis", basis, api=dcf_api, inputs=dcf_inputs, method="dcf_model_provenance")
-    shares = _number(result.get("shares_outstanding"))
-    price = _number(result.get("price"))
+    shares = to_float(result.get("shares_outstanding"))
+    price = to_float(result.get("price"))
     # Router's valuation history contains PE/PB, not a stock price. Never use
     # PE as price or assume native's historical 1e9-share convenience default.
     if isinstance(cached, dict) and _day(cached.get("trade_date")) and _day(cached["trade_date"]) <= q.target.strftime("%Y%m%d"):
-        price = price if price is not None else _number(cached.get("close"))
-        raw_shares = _number(cached.get("total_share"))
+        price = price if price is not None else to_float(cached.get("close"))
+        raw_shares = to_float(cached.get("total_share"))
         shares = shares if shares is not None else raw_shares * 10000 if raw_shares is not None else None
     if shares is not None and shares > 0 and price is not None and price > 0:
         matrix = sensitivity(fcf_input, [8, 9, 10, 11, 12], [6, 8, 10, 12], price, shares_out=shares)
@@ -495,7 +487,7 @@ def enrich_research(q, code, data):
         if not report_day or report_day > cutoff:
             continue
         key = tuple(str(row.get(k) or "") for k in ("report_date", "org_name", "report_title", "author_name"))
-        minimum, maximum = _number(row.get("min_price")), _number(row.get("max_price"))
+        minimum, maximum = to_float(row.get("min_price")), to_float(row.get("max_price"))
         if (minimum is not None and minimum <= 0) or (maximum is not None and maximum <= 0):
             continue
         if minimum is None and maximum is None or minimum is not None and maximum is not None and minimum > maximum:
@@ -512,13 +504,13 @@ def enrich_research(q, code, data):
     targets = [r for r in by_report.values() if not r.get("conflicting_bounds")]
     targets.sort(key=lambda r: (r["date"], str(r["broker"])), reverse=True)
     _put(result, "broker_target_price_ranges", targets, api="report_rc", inputs=["report_date", "org_name", "report_title", "author_name", "min_price", "max_price"], method="deduplicated_quoted_target_ranges")
-    target = _number(result.get("target_price_avg"))
+    target = to_float(result.get("target_price_avg"))
     if target is not None and target > 0:
         _put(result, "target_avg", f"¥{target}", api="report_rc", inputs=["eps", "pe", "quarter"], method="native_implied_target_display")
         if not _present(result.get("upside")):
             quotes = _rows(q, "daily", ts_code=code, start_date=(q.target - timedelta(days=15)).strftime("%Y%m%d"), end_date=cutoff)
             quotes = sorted((r for r in quotes if _day(r.get("trade_date")) and _day(r["trade_date"]) <= cutoff), key=lambda r: _day(r["trade_date"]), reverse=True)
-            price = _number(quotes[0].get("close")) if quotes else None
+            price = to_float(quotes[0].get("close")) if quotes else None
             if price is not None and price > 0:
                 _put(result, "upside", f"{(target / price - 1) * 100:+.1f}%", api="report_rc+daily", inputs=["report_rc.eps", "report_rc.pe", "daily.close", "daily.trade_date"], method="native_implied_target_to_latest_visible_close_return")
                 result["upside_basis"] = {"price": price, "price_date": _iso(quotes[0]["trade_date"]), "target_basis": "native EPS × PE implied target, not a broker quoted target"}
@@ -529,7 +521,7 @@ def enrich_research(q, code, data):
                    and (not recent.get("author") or row.get("author_name") == recent["author"])
                    and _day(row.get("report_date")) <= cutoff and str(row.get("quarter")) == f"{q.target.year}Q4"]
         for source in ("eps", "pe"):
-            values = {_number(row.get(source)) for row in matches if _number(row.get(source)) is not None}
+            values = {to_float(row.get(source)) for row in matches if to_float(row.get(source)) is not None}
             field = f"{source}_{q.target.year}"
             if len(values) == 1 and not _present(recent.get(field)):
                 recent[field] = values.pop()
@@ -591,10 +583,10 @@ def financial_extra_projection(rows, native):
     periods = [str(y) + "1231" for y in native.get("financial_years", [])]
     by_period = {_day(r.get("end_date")): r for r in rows.get("indicator", [])}
     for field, source in (("gross_margin_history", "grossprofit_margin"), ("net_margin_history", "netprofit_margin")):
-        values = [_number(by_period.get(period, {}).get(source)) for period in periods]
+        values = [to_float(by_period.get(period, {}).get(source)) for period in periods]
         if any(v is not None for v in values):
             _put(native, field, values, api="fina_indicator", inputs=[source, "end_date"], method="annual_series_aligned_to_financial_years")
-    margin, turnover, debt = (_number(annual.get(k)) for k in ("netprofit_margin", "assets_turn", "debt_to_assets"))
+    margin, turnover, debt = (to_float(annual.get(k)) for k in ("netprofit_margin", "assets_turn", "debt_to_assets"))
     multiplier = 100 / (100 - debt) if debt is not None and debt != 0 and debt < 100 else None
     if margin is not None and turnover is not None and multiplier is not None:
         dupont = {"net_margin_pct": round(margin, 2), "asset_turnover": round(turnover, 3),
@@ -604,7 +596,7 @@ def financial_extra_projection(rows, native):
     dividends = rows.get("dividends", [])
     by_year = {}
     for row in dividends:
-        amount = _number(row.get("cash_div_tax"))
+        amount = to_float(row.get("cash_div_tax"))
         # Native UZI groups cash distributions by announcement year, not the
         # financial year to which the dividend is attributed.
         announced = _day(row.get("ann_date")) or _day(row.get("imp_ann_date"))
@@ -681,13 +673,13 @@ def enrich_peers(q, code, data):
     for source, field, label, column in (("roe_waa", "roe_vs", "ROE", "roe"),
         ("grossprofit_margin", "gross_margin_vs", "毛利率", "gross_margin"), ("or_yoy", "growth_vs", "营收同比增长", "revenue_growth")):
         for period in sorted(own_periods, reverse=True):
-            self_value = _number(own_periods[period].get(source))
+            self_value = to_float(own_periods[period].get(source))
             if self_value is None:
                 continue
             observations = []
             for peer in peers:
                 ticker = str(peer.get("symbol") or peer.get("code"))
-                value = _number(by_company.get(ticker, {}).get(period, {}).get(source))
+                value = to_float(by_company.get(ticker, {}).get(period, {}).get(source))
                 if value is not None:
                     observations.append((peer, value))
             if not observations:

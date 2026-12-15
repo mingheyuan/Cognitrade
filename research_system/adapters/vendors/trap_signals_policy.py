@@ -13,20 +13,11 @@ and refusing to declare a stock safe when social-promotion search coverage is ze
 from __future__ import annotations
 
 from copy import deepcopy
-import math
 from typing import Any
 
+from research_system.common.numbers import to_float
+
 POLICY = "trap-quant-and-search-guard-v1"
-
-
-def _num(value: Any) -> float | None:
-    if isinstance(value, bool):
-        return None
-    try:
-        v = float(value)
-        return v if math.isfinite(v) else None
-    except (TypeError, ValueError):
-        return None
 
 
 def evaluate_quant_trap_signals(supplementary_inputs: dict[str, Any] | None) -> dict[str, Any]:
@@ -42,9 +33,9 @@ def evaluate_quant_trap_signals(supplementary_inputs: dict[str, Any] | None) -> 
         "financial_periods_count": len(fins),
     }
 
-    closes = [_num(r.get("close")) for r in bars]
+    closes = [to_float(r.get("close")) for r in bars]
     closes = [c for c in closes if c is not None and c > 0]
-    pct_chgs = [_num(r.get("pct_chg")) for r in bars]
+    pct_chgs = [to_float(r.get("pct_chg")) for r in bars]
     pct_chgs = [p for p in pct_chgs if p is not None]
 
     ret_20d: float | None = None
@@ -79,10 +70,10 @@ def evaluate_quant_trap_signals(supplementary_inputs: dict[str, Any] | None) -> 
     latest_np_yoy: float | None = None
     if fins:
         latest_fin = fins[0]
-        latest_roe = _num(latest_fin.get("roe"))
+        latest_roe = to_float(latest_fin.get("roe"))
         if latest_roe is None:
-            latest_roe = _num(latest_fin.get("roe_waa"))
-        latest_np_yoy = _num(latest_fin.get("netprofit_yoy"))
+            latest_roe = to_float(latest_fin.get("roe_waa"))
+        latest_np_yoy = to_float(latest_fin.get("netprofit_yoy"))
         metrics.update(
             latest_financial_period=latest_fin.get("end_date"),
             latest_roe=latest_roe,

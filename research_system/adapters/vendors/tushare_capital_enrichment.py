@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 
+from research_system.common.numbers import to_float
+
 
 def _read(q, api, **params):
     try:
@@ -46,7 +48,7 @@ def enrich_capital_flow(q, ticker, data):
     and records source-local errors. Never create a numerical zero from an empty
     response, unavailable permission, missing ratio or unpublished disclosure.
     """
-    from .tushare_dimension_router import _iso, _number, has_data
+    from .tushare_dimension_router import _iso, has_data
 
     result = dict(data)
     provenance = dict(result.get("_field_provenance") or {})
@@ -88,8 +90,8 @@ def enrich_capital_flow(q, ticker, data):
         # post-reform quarterly snapshots so historical PIT never leaks ahead.
         if row_day > date(2024, 8, 19) and row_day + timedelta(days=10) > q.target:
             continue
-        vol = _number(row.get("vol"))
-        ratio = _number(row.get("ratio"))
+        vol = to_float(row.get("vol"))
+        ratio = to_float(row.get("ratio"))
         if vol is None and ratio is None:
             continue
         hk_visible.append({
@@ -175,7 +177,7 @@ def enrich_capital_flow(q, ticker, data):
         # Official vol is 10,000 shares. Keep raw API amount unchanged; do not
         # turn its undocumented unit into CNY or conflate trade price/discount.
         records = [{**r, "交易日期": _iso(r["trade_date"]), "证券代码": ticker.split(".")[0],
-                    "成交价": _number(r.get("price")), "volume_unit": "10000_shares"} for r in blocks[:20]]
+                    "成交价": to_float(r.get("price")), "volume_unit": "10000_shares"} for r in blocks[:20]]
         put("block_trades_recent", records,
             _provenance("block_trade", ["trade_date", "price", "vol", "amount", "buyer", "seller"],
                         _iso(blocks[0]["trade_date"]), "observed_stock_block_trades_60_calendar_days_latest20"))
@@ -195,7 +197,7 @@ def enrich_capital_flow(q, ticker, data):
     unlocks.sort(key=lambda r: _date(r["float_date"]))
     if unlocks:
         normalized = [{**r, "解禁日期": _iso(r["float_date"]), "公告日期": _iso(r["ann_date"]),
-                       "解禁股份数量": _number(r.get("float_share")), "share_unit": "shares"} for r in unlocks]
+                       "解禁股份数量": to_float(r.get("float_share")), "share_unit": "shares"} for r in unlocks]
         past = [r for r in normalized if _date(r["float_date"]) <= end]
         future = [r for r in normalized if _date(r["float_date"]) > end]
         meta = _provenance("share_float", ["ann_date", "float_date", "float_share", "float_ratio", "holder_name"],
@@ -220,7 +222,7 @@ def enrich_capital_flow(q, ticker, data):
             if query["status"] == "query_success":
                 query["status"] = "observed" if rows else "no_cutoff_visible_data"
             fund_rows.extend(rows)
-            values = [_number(r.get("stk_float_ratio")) for r in rows]
+            values = [to_float(r.get("stk_float_ratio")) for r in rows]
             if not rows or any(v is None or v < 0 for v in values) or sum(v for v in values if v is not None) > 100:
                 if rows:
                     query["status"] = "ratio_missing_or_ambiguous"

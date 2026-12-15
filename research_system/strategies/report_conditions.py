@@ -8,6 +8,7 @@ from copy import deepcopy
 from datetime import date
 from typing import Any
 
+from research_system.common.numbers import to_float
 from research_system.strategies.contracts import (
     FactorEntryPolicy,
     StrategyDocumentV2,
@@ -34,16 +35,6 @@ def _record(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
-def _number(value: Any) -> float | None:
-    if isinstance(value, bool):
-        return None
-    try:
-        result = float(value)
-    except (TypeError, ValueError):
-        return None
-    return result if math.isfinite(result) else None
-
-
 def _price(value: Any) -> float | None:
     """Only upstream scalar CNY values are executable, not ranges or prose."""
     if isinstance(value, str):
@@ -51,7 +42,7 @@ def _price(value: Any) -> float | None:
         if not re.fullmatch(r"[¥￥]?\s*\d+(?:\.\d+)?", value):
             return None
         value = value.lstrip("¥￥").strip()
-    price = _number(value)
+    price = to_float(value)
     return price if price is not None and price > 0 else None
 
 
@@ -90,7 +81,7 @@ def _evaluate_factor_entry(source: dict[str, Any], policy: FactorEntryPolicy) ->
     failed_rules: list[dict[str, Any]] = []
     observed_factors: dict[str, float | None] = {}
 
-    active_ratio = _number(values.get("uzi_panel_active_ratio"))
+    active_ratio = to_float(values.get("uzi_panel_active_ratio"))
     if policy.min_active_panel_ratio is not None:
         observed_factors["uzi_panel_active_ratio"] = active_ratio
         ratio_entry = {
@@ -105,7 +96,7 @@ def _evaluate_factor_entry(source: dict[str, Any], policy: FactorEntryPolicy) ->
             failed_rules.append({**ratio_entry, "reason": "missing" if active_ratio is None else "below_min_active_ratio"})
 
     for rule in policy.rules:
-        actual = _number(values.get(rule.factor_id))
+        actual = to_float(values.get(rule.factor_id))
         observed_factors[rule.factor_id] = actual
         entry = {
             "factor_id": rule.factor_id,
@@ -196,7 +187,7 @@ def report_condition_calculation(
         errors.append("holding_report_unavailable")
     if source.get("report_allowed") is not True:
         errors.append("report_not_allowed")
-    if (_number(source.get("critical_count")) or 0) > 0:
+    if (to_float(source.get("critical_count")) or 0) > 0:
         errors.append("critical_issues_present")
     gaps = {
         *map(str, node.data_gaps_json or []),
@@ -237,7 +228,7 @@ def report_condition_calculation(
         prices=prices,
     )
     errors.extend(price_errors)
-    weight = _number(node.disclosed_weight_pct)
+    weight = to_float(node.disclosed_weight_pct)
     if weight is None or not 0 <= weight <= 100:
         errors.append("original_disclosed_weight_unavailable")
     policy = document.report_signal.factor_entry
@@ -297,7 +288,7 @@ def report_condition_calculation(
         "execution_rules": document.report_signal.model_dump(mode="json"),
         **({"factor_evaluation": factor_eval} if factor_eval is not None else {}),
     }
-    score = _number(synthesis.get("overall_score"))
+    score = to_float(synthesis.get("overall_score"))
     state = "BLOCKED" if errors else "ALLOW_BUY" if plan["entry_permitted"] else "WATCH"
     if factor_eval is not None:
         reason_ok = (

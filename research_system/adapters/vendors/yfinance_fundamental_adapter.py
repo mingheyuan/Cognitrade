@@ -2,10 +2,11 @@ from __future__ import annotations
 
 from importlib import import_module
 from datetime import UTC, date, datetime
-import math
 from typing import Any
 
 from research_system.adapters.vendors.akshare_utils import normalize_value
+
+from research_system.common.numbers import parse_finite_float_with_flags
 
 
 class YFinanceFundamentalAdapter:
@@ -168,7 +169,7 @@ class YFinanceFundamentalAdapter:
                 continue
             series = frame.loc[row_name]
             for column, raw in series.items():
-                value = cls._number(raw)
+                value = parse_finite_float_with_flags(raw)
                 if value is None:
                     continue
                 period = str(column)[:10]
@@ -193,22 +194,14 @@ class YFinanceFundamentalAdapter:
                 # Use label-based row lookup. Positional .iloc previously read
                 # unrelated facts when Yahoo changed statement row ordering.
                 for raw in balance_frame.loc[row_name]:
-                    value = cls._number(raw)
+                    value = parse_finite_float_with_flags(raw)
                     if value is not None:
                         result[target] = value
                         break
-        result["total_debt"] = result.get("total_debt") or cls._number(info.get("totalDebt"))
-        result["cash"] = result.get("cash") or cls._number(info.get("totalCash"))
+        result["total_debt"] = result.get("total_debt") or parse_finite_float_with_flags(info.get("totalDebt"))
+        result["cash"] = result.get("cash") or parse_finite_float_with_flags(info.get("totalCash"))
         result["source"] = "yfinance.balance_sheet"
         return result
-
-    @staticmethod
-    def _number(value: Any) -> float | None:
-        try:
-            number = float(value)
-        except (TypeError, ValueError):
-            return None
-        return number if math.isfinite(number) else None
 
     @staticmethod
     def _staleness_days(period: str | None) -> int | None:

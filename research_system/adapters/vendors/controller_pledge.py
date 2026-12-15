@@ -17,6 +17,8 @@ import math
 import re
 import unicodedata
 
+from research_system.common.numbers import parse_bounded_float
+
 
 INTERFACE = "stock_basic+pledge_detail"
 METHOD = "controller_cumulative_pledge_ratio"
@@ -73,18 +75,8 @@ def _day(value):
     return None
 
 
-def _number(value):
-    if isinstance(value, bool):
-        return None
-    try:
-        number = float(value)
-        return number if math.isfinite(number) else None
-    except (ValueError, TypeError, OverflowError):
-        return None
-
-
 def _totals(row):
-    held, pledged = _number(row.get("holding_amount")), _number(row.get("pledged_amount"))
+    held, pledged = parse_bounded_float(row.get("holding_amount")), parse_bounded_float(row.get("pledged_amount"))
     if held is None or pledged is None or held <= 0 or pledged < 0 or pledged > held:
         return None
     return held, pledged
@@ -234,8 +226,8 @@ def _verified_record(row):
     held, pledged = totals
     expected = pledged / held * 100
     return all(
-        _number(row.get(key)) is not None
-        and math.isclose(_number(row[key]), expected, rel_tol=1e-9, abs_tol=1e-9)
+        parse_bounded_float(row.get(key)) is not None
+        and math.isclose(parse_bounded_float(row[key]), expected, rel_tol=1e-9, abs_tol=1e-9)
         for key in ("pledge_ratio", "质押比例")
     )
 
@@ -246,13 +238,13 @@ def _statistic(row, ticker=None):
         return None
     day = _day(row.get("end_date"))
     code = str(row.get("ts_code") or "").strip().upper()
-    count = _number(row.get("pledge_count"))
-    unrest, rest = _number(row.get("unrest_pledge")), _number(row.get("rest_pledge"))
+    count = parse_bounded_float(row.get("pledge_count"))
+    unrest, rest = parse_bounded_float(row.get("unrest_pledge")), parse_bounded_float(row.get("rest_pledge"))
     if not code or day is None or any(value is None or value < 0 for value in (count, unrest, rest)):
         return None
     if not count.is_integer() or (count == 0 and (unrest != 0 or rest != 0)):
         return None
-    ratio = _number(row.get("pledge_ratio"))
+    ratio = parse_bounded_float(row.get("pledge_ratio"))
     if "pledge_ratio" in row and (ratio is None or ratio < 0 or (count == 0 and ratio != 0)):
         return None
     return {
@@ -426,7 +418,7 @@ def _verified_zero_record(row):
         or row.get("ratio_unit") != "%"
         or row.get("ratio_semantics") != "zero_outstanding_status_not_personal_holding_ratio"
         or "holding_amount" in row or "pledged_amount" in row
-        or any(_number(row.get(key)) != 0 for key in ("pledge_ratio", "质押比例"))
+        or any(parse_bounded_float(row.get(key)) != 0 for key in ("pledge_ratio", "质押比例"))
     ):
         return False
     cutoff, day = _day(row.get("target_cutoff")), _day(row.get("statistics_date"))

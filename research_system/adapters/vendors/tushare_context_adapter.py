@@ -8,11 +8,17 @@ from __future__ import annotations
 from datetime import timedelta
 from typing import Any
 
+from research_system.common.numbers import scaled_float, to_float
+
 
 def _helpers():
     # Imported only while the router is executing, avoiding a module cycle.
-    from research_system.adapters.vendors.tushare_dimension_router import _compact_date, _iso, _number, _visible
-    return _compact_date, _iso, _number, _visible
+    from research_system.adapters.vendors.tushare_dimension_router import (
+        _compact_date,
+        _iso,
+        _visible,
+    )
+    return _compact_date, _iso, to_float, _visible
 
 
 def _published(rows, target):
@@ -189,7 +195,7 @@ def _peers(dimension, q, code, historical):
         ticker = str(row["ts_code"])
         return {"symbol": ticker, "code": ticker, "name": names.get(ticker) or ticker,
                 "price": number(row.get("close")), "pe": number(row.get("pe_ttm")), "pe_basis": "TTM",
-                "pb": number(row.get("pb")), "market_cap": number(row.get("total_mv"), 10000),
+                "pb": number(row.get("pb")), "market_cap": scaled_float(row.get("total_mv"), 10000),
                 "observed_at": iso(row["trade_date"]), "currency": "CNY", "is_self": ticker == code}
 
     ranked = sorted((normalized(row) for row in same_day.values() if number(row.get("total_mv")) is not None), key=lambda row: (-row["market_cap"], row["symbol"]))

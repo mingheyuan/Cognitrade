@@ -6,10 +6,11 @@ exchange's next-trading-session pre-open disclosure rule conservatively at
 """
 from __future__ import annotations
 
-import math
 from collections import Counter
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
+
+from research_system.common.numbers import to_nonnegative_float
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 POLICY = "capital-margin-akshare-v4"
@@ -47,16 +48,6 @@ def margin_cutoff(q):
             raise ValueError("invalid margin disclosure cutoff")
         return min(stamp, end)
     return min(datetime.now(SHANGHAI), end)
-
-
-def _number(value):
-    if isinstance(value, bool):
-        return None
-    try:
-        result = float(value)
-        return result if math.isfinite(result) and result >= 0 else None
-    except (TypeError, ValueError):
-        return None
 
 
 def margin_trend(rows):
@@ -137,7 +128,7 @@ def project_margin(raw, ticker, target, cutoff, calendar_records, *,
             excluded["other_security"] += 1
         elif point is None or not start <= point <= target:
             excluded["outside_trade_date_window"] += 1
-        elif _number(row.get("rzye")) is None:
+        elif to_nonnegative_float(row.get("rzye")) is None:
             excluded["invalid_financing_balance"] += 1
         else:
             candidates.append(row)
@@ -176,7 +167,7 @@ def project_margin(raw, ticker, target, cutoff, calendar_records, *,
         if available > cutoff:
             excluded["not_yet_disclosed_at_cutoff"] += 1
             continue
-        normalized = {**row, "trade_date": point.strftime("%Y%m%d"), "rzye": _number(row["rzye"]),
+        normalized = {**row, "trade_date": point.strftime("%Y%m%d"), "rzye": to_nonnegative_float(row["rzye"]),
                       "available_at": available.isoformat(), "publication_time_basis": basis,
                       "publication_time_exact": exact, "amount_unit": "CNY"}
         if point in rows and rows[point] != normalized:

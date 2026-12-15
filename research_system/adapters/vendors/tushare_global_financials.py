@@ -5,16 +5,18 @@ supported statement facts are acquired independently before Yahoo fills holes.
 Amounts retain their reporting currency; parent-only profit is not silently
 substituted for the global comparison's net-income field.
 """
+import re
 from copy import deepcopy
 from datetime import date
-import re
+
+from research_system.common.numbers import to_float
 
 from .tushare_client import create_tushare_client
 
 
 def merge_annual_facts(primary, secondary, *, provider):
     """Fill identified (fiscal period, field) holes, only in the same currency."""
-    from .uzi_global_peer_adapter import _number, _ratio
+    from .uzi_global_peer_adapter import _ratio
     out = deepcopy(primary or {})
     other = secondary or {}
     if not other.get("periods"):
@@ -30,7 +32,7 @@ def merge_annual_facts(primary, secondary, *, provider):
     for period, fields in other["periods"].items():
         retained = out.setdefault("periods", {}).setdefault(period, {})
         for field, value in fields.items():
-            if _number(value) is not None and _number(retained.get(field)) is None:
+            if to_float(value) is not None and to_float(retained.get(field)) is None:
                 retained[field] = value
                 key = f"periods.{period}.{field}"
                 provenance[key] = deepcopy((other.get("field_provenance") or {}).get(key) or
@@ -46,7 +48,7 @@ def merge_annual_facts(primary, secondary, *, provider):
                 fields[field] = value
                 provenance[f"periods.{period}.{field}"] = {"origin": "derived", "method": f"{num}/{den}*100",
                     "source_fields": [f"periods.{period}.{num}", f"periods.{period}.{den}"]}
-        ocf, capex = _number(fields.get("operating_cash_flow")), _number(fields.get("capital_expenditure"))
+        ocf, capex = to_float(fields.get("operating_cash_flow")), to_float(fields.get("capital_expenditure"))
         if ocf is not None and capex is not None:
             fields["free_cash_flow"] = ocf - abs(capex)
             provenance[f"periods.{period}.free_cash_flow"] = {"origin": "derived", "method": "operating_cash_flow-abs(capital_expenditure)",
@@ -55,9 +57,16 @@ def merge_annual_facts(primary, secondary, *, provider):
 
 
 def collect_preferred_global_financials(symbol, years=6, *, settings=None, as_of_date=None, trace=None, deadline=None):
-    from .tushare_dimension_router import _Queries, _visible, _number, _iso
-    from .tushare_foreign_equity_adapter import classify_foreign_ticker, _financial_rows, _annual, _currency, _day
     from research_system.runtime.platform.settings import Settings
+
+    from .tushare_dimension_router import _iso, _Queries, _visible
+    from .tushare_foreign_equity_adapter import (
+        _annual,
+        _currency,
+        _day,
+        _financial_rows,
+        classify_foreign_ticker,
+    )
     normalized = str(symbol).upper().replace(".SS", ".SH")
     is_a = bool(re.fullmatch(r"\d{6}\.(SH|SZ|BJ)", normalized))
     foreign = classify_foreign_ticker(normalized) if not is_a else None
@@ -103,7 +112,7 @@ def collect_preferred_global_financials(symbol, years=6, *, settings=None, as_of
                     data.setdefault("currency", currency)
                     period = _iso(row.get("financial_date") or row["end_date"])
                     for source, field in mapping.items():
-                        value = _number(row.get(source))
+                        value = to_float(row.get(source))
                         if value is None:
                             continue
                         data["periods"].setdefault(period, {})[field] = value
@@ -112,7 +121,7 @@ def collect_preferred_global_financials(symbol, years=6, *, settings=None, as_of
                             "publication": row.get("notice_date") or row.get("f_ann_date") or row.get("ann_date"),
                             "publication_basis": "disclosed" if is_a or foreign[0] == "US" else "current_snapshot"}
                     if is_a and api == "income":
-                        revenue, cost = _number(row.get("revenue")), _number(row.get("oper_cost"))
+                        revenue, cost = to_float(row.get("revenue")), to_float(row.get("oper_cost"))
                         if revenue is not None and cost is not None:
                             data["periods"].setdefault(period, {})["gross_profit"] = revenue - cost
                             data["field_provenance"][f"periods.{period}.gross_profit"] = {"provider": provider,

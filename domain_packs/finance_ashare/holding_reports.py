@@ -5,6 +5,8 @@ from collections.abc import Iterable
 from datetime import date, datetime, timezone
 from typing import Any
 
+from research_system.common.numbers import parse_non_boolean_float
+
 _EQUITY_CODE = re.compile(r"^(?:SH|SZ|BJ)?(\d{6})(?:\.(?:SH|SZ|BJ))?$", re.IGNORECASE)
 _A_SHARE_PREFIXES = (
     "000",
@@ -200,13 +202,13 @@ def _normalize_holdings(
                 "market": market,
                 "supported": supported,
                 "status": "queued" if supported else "unsupported",
-                "fund_weight_pct": _number(
+                "fund_weight_pct": parse_non_boolean_float(
                     raw.get("effective_weight_pct")
                     if is_fund_of_funds
                     else raw.get("weight_pct")
                 ),
                 "target_security_weight_pct": (
-                    _number(raw.get("weight_pct")) if is_fund_of_funds else None
+                    parse_non_boolean_float(raw.get("weight_pct")) if is_fund_of_funds else None
                 ),
                 "holding_source": holding_source,
                 "disclosure_date": disclosure_date,
@@ -348,17 +350,8 @@ def _record(value: object) -> dict[str, Any]:
     return dict(value) if isinstance(value, dict) else {}
 
 
-def _number(value: object) -> float | None:
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
-
-
 def _integer(value: object) -> int | None:
-    number = _number(value)
+    number = parse_non_boolean_float(value)
     return int(number) if number is not None and number >= 1 else None
 
 

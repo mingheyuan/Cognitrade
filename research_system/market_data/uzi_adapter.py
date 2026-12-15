@@ -23,6 +23,8 @@ from research_system.market_data.historical import capability_for_dimension, his
 from research_system.market_data.native_projection import EMPTY_INPUT_VERSION
 from research_system.market_data.native_field_contracts import native_empty_value, native_field_quality
 
+from research_system.common.numbers import first_yi_float
+
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
 _UTC_OFFSET_RE = re.compile(
     r"^(?:(?:UTC|GMT)\s*)?(?P<sign>[+-])(?P<hours>\d{1,2})(?::?(?P<minutes>\d{2}))?$",
@@ -828,9 +830,9 @@ class UziSnapshotAdapter:
             if isinstance(execution.get("search_budget"), Mapping):
                 payload["_uzi_execution"]["search_budget"] = deepcopy(dict(execution["search_budget"]))
         if dimension == "0_basic":
-            price = self._number(raw.get("price"))
-            market_cap = self._number(raw.get("market_cap_raw"), raw.get("market_cap"))
-            shares = self._number(
+            price = first_yi_float(raw.get("price"))
+            market_cap = first_yi_float(raw.get("market_cap_raw"), raw.get("market_cap"))
+            shares = first_yi_float(
                 raw.get("shares_outstanding"), raw.get("total_shares")
             )
             if shares is None and price not in (None, 0) and market_cap is not None:
@@ -1942,19 +1944,6 @@ class UziSnapshotAdapter:
             else:
                 output.append(value)
         return output
-
-    @staticmethod
-    def _number(*values: Any) -> float | None:
-        for value in values:
-            if value in (None, "") or isinstance(value, bool):
-                continue
-            try:
-                if isinstance(value, str):
-                    value = value.replace(",", "").replace("亿", "")
-                return float(value)
-            except (TypeError, ValueError):
-                continue
-        return None
 
     @staticmethod
     def _path_present(payload: Mapping[str, Any], path: str) -> bool:

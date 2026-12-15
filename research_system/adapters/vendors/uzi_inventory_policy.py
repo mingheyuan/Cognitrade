@@ -7,22 +7,13 @@ from __future__ import annotations
 
 from copy import deepcopy
 from datetime import date, datetime, timedelta
-import math
 from zoneinfo import ZoneInfo
+
+from research_system.common.numbers import to_nonnegative_float
 
 POLICY_VERSION = "registered-warehouse-inventory-v2"
 BASIS = "registered_warehouse_receipt_inventory"
 LABEL = "仓单对应库存"
-
-
-def _number(value):
-    if isinstance(value, bool):
-        return None
-    try:
-        result = float(value)
-        return result if math.isfinite(result) and result >= 0 else None
-    except (TypeError, ValueError):
-        return None
 
 
 def _day(value):
@@ -60,7 +51,7 @@ def _reported_inventory(detail, contract, target):
             return None, "inventory_scope_unverified"
         if any(not isinstance(row, dict) or _day(row.get("date")) != observed for row in records):
             return None, "inventory_table_scope_mismatch"
-        quantities = {_number(row.get("total")) for row in records}
+        quantities = {to_nonnegative_float(row.get("total")) for row in records}
         if len(quantities) != 1 or None in quantities:
             return None, "no_unambiguous_reported_grand_total"
         unit = detail.get("unit")
@@ -81,12 +72,12 @@ def _reported_inventory(detail, contract, target):
     if len(totals) != 1:
         return None, "no_unambiguous_reported_grand_total"
     row = totals[0]
-    subtotal = _number(row.get("cur_total"))
+    subtotal = to_nonnegative_float(row.get("cur_total"))
     unit = str(row.get("unit") or "").strip()
     expected = "千克" if contract in {"AU", "AG"} else "吨"
     if unit != expected:
         return None, "reported_total_or_unit_invalid"
-    registered = _number(row.get("cur_futures"))
+    registered = to_nonnegative_float(row.get("cur_futures"))
     if registered is None:
         return None, "registered_inventory_missing_or_invalid"
     if subtotal is not None and registered > subtotal:

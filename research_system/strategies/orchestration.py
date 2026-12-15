@@ -54,6 +54,8 @@ from research_system.strategies.repository import StrategyRepository
 from research_system.strategies.service import OwnerScope
 from research_system.strategies.trading_calendar import is_trading_day, trading_dates
 
+from research_system.common.numbers import first_float
+
 
 class _JobControlRequested(RuntimeError):
     def __init__(self, status: str) -> None:
@@ -1788,8 +1790,8 @@ class ReportOrchestrationService:
                         subject_code=symbol,
                         subject_name=str(item.get("name") or symbol),
                         rank=_integer(item.get("rank")),
-                        disclosed_weight_pct=_number(item.get("fund_weight_pct")),
-                        effective_weight_pct=_number(
+                        disclosed_weight_pct=first_float(item.get("fund_weight_pct")),
+                        effective_weight_pct=first_float(
                             item.get("fund_weight_pct"),
                             item.get("target_security_weight_pct"),
                         ),
@@ -3028,19 +3030,8 @@ def _hash(payload: Any) -> str:
     ).hexdigest()
 
 
-def _number(*values: Any) -> float | None:
-    for value in values:
-        if value is None or value == "" or isinstance(value, bool):
-            continue
-        try:
-            return float(value)
-        except (TypeError, ValueError):
-            continue
-    return None
-
-
 def _integer(value: Any) -> int | None:
-    number = _number(value)
+    number = first_float(value)
     return int(number) if number is not None else None
 
 
