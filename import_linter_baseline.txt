@@ -52,6 +52,4 @@ packs research_system/market_data/research_prompt_views.py -> domain_packs.finan
 packs research_system/market_data/service.py -> domain_packs.finance_ashare.tools.fund_master
 packs research_system/market_data/uzi_gate.py -> domain_packs.finance_ashare.vendor.uzi_3_9_2.runtime
 packs research_system/runtime/diagnostics/status/uzi_provider_smoke.py -> domain_packs.finance_ashare.tools.snapshot_collector
-packs research_system/strategies/contracts.py -> domain_packs.finance_ashare.vendor.uzi_3_9_2.runtime
 packs research_system/strategies/orchestration.py -> domain_packs.finance_ashare.holding_reports
-packs research_system/strategies/runtime_pins.py -> domain_packs.finance_ashare.prompt_contract

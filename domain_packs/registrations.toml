@@ -1,0 +1,2 @@
+[providers]
+finance = "domain_packs.finance_ashare.services:AShareServices"

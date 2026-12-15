@@ -509,13 +509,14 @@ class ReportExecutionRules(BaseModel):
 
 
 def _native_report_pins() -> StrategyPins:
-    from domain_packs.finance_ashare.vendor.uzi_3_9_2.runtime import (
-        UZI_REPORT_VERSION,
-        UZI_SOURCE_COMMIT,
-    )
+    from research_system.runtime.domain_packs.finance import finance
 
-    return StrategyPins(uzi_methodology_version=UZI_REPORT_VERSION, uzi_source_commit=UZI_SOURCE_COMMIT,
-                        factor_extractor_version="uzi-battle-plan-v1")
+    source = finance.methodology
+    return StrategyPins(
+        uzi_methodology_version=source.UZI_REPORT_VERSION,
+        uzi_source_commit=source.UZI_SOURCE_COMMIT,
+        factor_extractor_version="uzi-battle-plan-v1",
+    )
 
 
 class StrategyDocumentV2(BaseModel):

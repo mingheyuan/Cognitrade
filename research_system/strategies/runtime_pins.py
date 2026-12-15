@@ -7,14 +7,10 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, ConfigDict
 
-from domain_packs.finance_ashare.prompt_contract import (
-    UZI_REPORT_VERSION,
-    UZI_SOURCE_COMMIT,
-    prompt_contract,
-)
 from research_system.market_data.contracts import canonical_hash
 from research_system.market_data.native_projection import PROJECTION_VERSION
 from research_system.market_data.quant_auxiliary import REPLAY_POLICY
+from research_system.runtime.domain_packs.finance import finance
 from research_system.runtime.providers.codex_transport import execution_identity
 
 if TYPE_CHECKING:
@@ -22,6 +18,10 @@ if TYPE_CHECKING:
 
 # Bump when model inputs or outputs change outside the declared templates and schemas.
 BEHAVIOR_VERSION = 1
+_publication = finance.publication
+UZI_REPORT_VERSION = _publication.UZI_REPORT_VERSION
+UZI_SOURCE_COMMIT = _publication.UZI_SOURCE_COMMIT
+prompt_contract = _publication.prompt_contract
 
 
 class PublicationModel(BaseModel):
