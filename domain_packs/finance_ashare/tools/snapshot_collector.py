@@ -57,9 +57,7 @@ from domain_packs.finance_ashare.tools.snapshots.cache import SnapshotCache
 from domain_packs.finance_ashare.tools.snapshots.pit import (
     parse_point_in_time_snapshot as _annotate_point_in_time_snapshot,
     bind_historical_failure as _bind_historical_failure,
-    calculate_kline_indicators,
     historical_capability_gap_snapshot,
-    declared_ohlcv_adjustment,
     parse_financial_facts,
     parse_historical_facts,
 )
@@ -89,6 +87,7 @@ from domain_packs.finance_ashare.tools.snapshots.recovery import (
 )
 from domain_packs.finance_ashare.tools.snapshots.recovery.capital_flow import recover_capital_flow_snapshot
 from domain_packs.finance_ashare.tools.snapshots.recovery.governance import recover_governance_snapshot
+from domain_packs.finance_ashare.tools.snapshots.recovery.kline import recover_kline_snapshot
 from domain_packs.finance_ashare.tools.snapshots.recovery.lhb import recover_lhb_snapshot
 from domain_packs.finance_ashare.tools.snapshots.recovery.valuation import (
     recover_valuation_snapshot,
@@ -2800,265 +2799,12 @@ def _recover_kline_snapshot(
             )
         )
     if recovery is None:
-        failed = append_recovery_failure(
-            snapshot,
-            "kline_history_fallback",
-            error_type or "ProviderError",
+        return record_recovery_failure(
+            snapshot, "2_kline", "kline_history_fallback", as_of_date, error_type or "ProviderError",
         )
-        if as_of_date is not None:
-            return reject_historical_recovery(
-                failed,
-                dimension="2_kline",
-                as_of_date=as_of_date,
-                rejection_reason=error_type or "ProviderError",
-            )
-        return failed
-    recovery_facts = (
-        recovery.get("facts") if isinstance(recovery.get("facts"), dict) else {}
+    return recover_kline_snapshot(
+        snapshot=snapshot, symbol=symbol, recovery=recovery, as_of_date=as_of_date,
     )
-    recovery_source = (
-        dict(recovery.get("source") or {})
-        if isinstance(recovery.get("source"), dict)
-        else {}
-    )
-    recovery_provider_id = str(
-        recovery_source.get("provider_id")
-        or recovery_source.get("source_id")
-        or "kline_history_fallback"
-    )
-    dual_ohlcv = (
-        list(recovery_facts.get("ohlcv") or [])
-        if isinstance(recovery_facts.get("ohlcv"), list)
-        else []
-    )
-    history = (
-        dict(recovery_facts.get("history") or {})
-        if isinstance(recovery_facts.get("history"), dict)
-        else {}
-    )
-    history_bars = list(history.get("bars") or [])
-    native_bars = dual_ohlcv if len(dual_ohlcv) >= 260 else history_bars
-
-    if as_of_date is not None:
-        if str(recovery_facts.get("availability") or "").lower() not in {"available", ""}:
-            return reject_historical_recovery(
-                snapshot,
-                dimension="2_kline",
-                as_of_date=as_of_date,
-                rejection_reason="recovery_unavailable",
-                recovery=recovery,
-                provider_id=recovery_provider_id,
-            )
-        source_mode = str(
-            history.get("source_mode")
-            or recovery_facts.get("source_mode")
-            or ""
-        ).strip()
-        if source_mode == "quote_snapshot_fallback":
-            return reject_historical_recovery(
-                snapshot,
-                dimension="2_kline",
-                as_of_date=as_of_date,
-                rejection_reason="quote_snapshot_fallback_not_pit_safe",
-                recovery=recovery,
-                provider_id=recovery_provider_id,
-            )
-        if len(native_bars) < 260:
-            return reject_historical_recovery(
-                snapshot,
-                dimension="2_kline",
-                as_of_date=as_of_date,
-                rejection_reason="kline_bars_lt_260",
-                recovery=recovery,
-                provider_id=recovery_provider_id,
-            )
-        future_violations = find_future_dated_paths(
-            {
-                "ohlcv": dual_ohlcv,
-                "history": history,
-                "_unadjusted_ohlcv": recovery_facts.get("_unadjusted_ohlcv"),
-                "query_window": recovery_facts.get("query_window"),
-            },
-            as_of_date,
-        )
-        if future_violations:
-            return reject_historical_recovery(
-                snapshot,
-                dimension="2_kline",
-                as_of_date=as_of_date,
-                rejection_reason=f"future_dated_field:{future_violations[0]}",
-                recovery=recovery,
-                provider_id=recovery_provider_id,
-            )
-        for series_name, series in (
-            ("ohlcv", native_bars),
-            ("_unadjusted_ohlcv", list(recovery_facts.get("_unadjusted_ohlcv") or [])),
-        ):
-            for row in series:
-                if not isinstance(row, Mapping):
-                    return reject_historical_recovery(
-                        snapshot,
-                        dimension="2_kline",
-                        as_of_date=as_of_date,
-                        rejection_reason=f"invalid_{series_name}_bar",
-                        recovery=recovery,
-                        provider_id=recovery_provider_id,
-                    )
-                bar_day = parse_recovery_date(
-                    row.get("date") or row.get("trade_date")
-                )
-                if bar_day is None or bar_day > as_of_date:
-                    return reject_historical_recovery(
-                        snapshot,
-                        dimension="2_kline",
-                        as_of_date=as_of_date,
-                        rejection_reason=f"{series_name}_bar_date_invalid_or_future",
-                        recovery=recovery,
-                        provider_id=recovery_provider_id,
-                    )
-
-        authentic_unadjusted: list[dict[str, Any]] = []
-        if dual_ohlcv and len(dual_ohlcv) >= 260:
-            declared_adj = str(recovery_facts.get("ohlcv_adjustment") or "qfq").strip().lower()
-            projected_kline: dict[str, Any] = {
-                "ohlcv": dual_ohlcv,
-                "kline_daily": deepcopy(dual_ohlcv),
-                "ohlcv_adjustment": declared_adj or "qfq",
-            }
-            raw_unadjusted = recovery_facts.get("_unadjusted_ohlcv")
-            if isinstance(raw_unadjusted, list) and len(raw_unadjusted) >= 260:
-                authentic_unadjusted = [dict(row) for row in raw_unadjusted if isinstance(row, Mapping)]
-            elif declared_adj in {"none", "unadjusted", "raw_unadjusted", ""}:
-                authentic_unadjusted = [dict(row) for row in dual_ohlcv if isinstance(row, Mapping)]
-            indicator_source = (
-                dict((recovery_facts.get("_uzi_raw_result") or {}).get("data") or {})
-                if isinstance(recovery_facts.get("_uzi_raw_result"), dict)
-                else {}
-            )
-            for field in (
-                "indicators",
-                "stage",
-                "ma_align",
-                "macd",
-                "rsi",
-                "ma5",
-                "ma20",
-                "ma60",
-                "ma200",
-                "candles_60d",
-                "ma20_60d",
-                "ma60_60d",
-                "close_60d",
-                "kline_stats",
-                "volume_ratio",
-                "price_position",
-                "trend_signals",
-                "price_change_1m",
-                "price_change_3m",
-            ):
-                value = recovery_facts.get(field)
-                if value is None:
-                    value = indicator_source.get(field)
-                if not missing_dimension_value(value):
-                    projected_kline[field] = value
-            from research_system.adapters.vendors.uzi_kline_projection import native_kline_data
-
-            derived_kline = {
-                **calculate_kline_indicators(dual_ohlcv),
-                **native_kline_data(dual_ohlcv),
-            }
-            for field, derived_val in derived_kline.items():
-                if missing_dimension_value(projected_kline.get(field)) and not missing_dimension_value(derived_val):
-                    projected_kline[field] = derived_val
-        else:
-            from research_system.adapters.vendors.uzi_kline_projection import native_kline_data
-
-            adj = declared_ohlcv_adjustment(history) or "none"
-            projected_kline = {
-                **calculate_kline_indicators(history_bars),
-                **native_kline_data(history_bars),
-                "ohlcv": history_bars,
-                "kline_daily": deepcopy(history_bars),
-                "history": history,
-                "ohlcv_adjustment": adj,
-            }
-            if adj in {"none", ""}:
-                authentic_unadjusted = [dict(row) for row in history_bars if isinstance(row, Mapping)]
-
-        if isinstance(recovery_facts.get("query_window"), dict):
-            q_end = parse_recovery_date(recovery_facts["query_window"].get("end"))
-            if q_end == as_of_date:
-                projected_kline["query_window"] = dict(recovery_facts["query_window"])
-
-        merged = merge_recovered_fields(
-            snapshot,
-            recovery=recovery,
-            projected=projected_kline,
-            partial_reason="uzi_kline_historical_pit_recovery_applied",
-            force_fields={"ohlcv", "kline_daily", "ohlcv_adjustment"},
-        )
-        if authentic_unadjusted:
-            merged["facts"]["_unadjusted_ohlcv"] = authentic_unadjusted
-        extra_env = (
-            {"_unadjusted_ohlcv": authentic_unadjusted}
-            if authentic_unadjusted
-            else None
-        )
-        swapped = replace_failed_result(
-            merged,
-            symbol=symbol,
-            recovered_data={
-                key: merged["facts"][key]
-                for key in projected_kline
-                if key not in {"history", "query_window"}
-                and key in merged["facts"]
-            },
-            recovery_source=recovery_source,
-            recovery_provider_id=recovery_provider_id,
-            extra_envelope=extra_env,
-            always_update_source=True,
-        )
-        accepted = list(projected_kline.keys())
-        if authentic_unadjusted:
-            accepted.append("_unadjusted_ohlcv")
-        receipt = build_recovery_receipt(
-            status="passed",
-            dimension="2_kline",
-            as_of_date=as_of_date,
-            accepted_fields=accepted,
-            provider_id=recovery_provider_id,
-        )
-        return attach_recovery_receipt(swapped, receipt)
-
-    if len(history_bars) < 260 and len(dual_ohlcv) < 260:
-        return append_recovery_trace(snapshot, recovery)
-    if len(dual_ohlcv) >= 260:
-        projected_live: dict[str, Any] = {
-            "ohlcv": dual_ohlcv,
-            "ohlcv_adjustment": str(recovery_facts.get("ohlcv_adjustment") or "qfq"),
-        }
-    else:
-        projected_live = {
-            "ohlcv": history_bars,
-            "history": history,
-            "ohlcv_adjustment": declared_ohlcv_adjustment(history),
-        }
-    merged_live = merge_recovered_fields(
-        snapshot,
-        recovery=recovery,
-        projected=projected_live,
-        partial_reason="uzi_kline_display_window_recovered_as_full_unadjusted_history",
-        force_fields={"ohlcv", "history", "ohlcv_adjustment"},
-    )
-    if (snapshot.get("facts") or {}).get("_uzi_raw_result", {}).get("_timeout"):
-        merged_live = replace_failed_result(
-            merged_live,
-            symbol=symbol,
-            recovered_data=projected_live,
-            recovery_source=recovery_source,
-            recovery_provider_id=recovery_provider_id,
-        )
-    return merged_live
 
 
 def _recover_lhb_snapshot(
