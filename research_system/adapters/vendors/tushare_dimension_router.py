@@ -671,7 +671,7 @@ def collect_preferred_dimension(
                 from .tushare_context_adapter import collect_context_dimension
                 data = collect_context_dimension(dimension, query, code, dependencies=dependencies, historical=historical)
             elif dimension in {"13_policy", "15_events", "17_sentiment"}:
-                from .tushare_text_adapter import collect_text_dimension
+                from ..tushare.text import collect_text_dimension
                 data = collect_text_dimension(dimension, query, code, dependencies=dependencies, historical=historical)
             elif dimension in {"8_materials", "9_futures"}:
                 from ..tushare.commodity import collect_commodity_dimension

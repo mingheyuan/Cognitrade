@@ -3,7 +3,7 @@ from __future__ import annotations
 import unittest
 from datetime import date
 
-from research_system.adapters.vendors.tushare_text_adapter import (
+from research_system.adapters.tushare.text import (
     collect_text_dimension,
     fetch_bounded_rows,
 )

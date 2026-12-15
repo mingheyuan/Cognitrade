@@ -11,12 +11,12 @@ from research_system.adapters.tushare.native_rules import (
     native_policy_signals,
     trusted_snippet,
 )
-from research_system.adapters.vendors.tushare_context_adapter import (
-    collect_context_dimension,
-)
-from research_system.adapters.vendors.tushare_text_adapter import (
+from research_system.adapters.tushare.text import (
     collect_macro_evidence,
     collect_text_dimension,
+)
+from research_system.adapters.vendors.tushare_context_adapter import (
+    collect_context_dimension,
 )
 
 
