@@ -3,7 +3,6 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import date, datetime
-from inspect import Parameter, signature
 from threading import Event, RLock, Thread
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -42,6 +41,15 @@ from research_system.market_data.fund_collection_controls import (
     enqueue_recovery,
     request_fund_cancellation,
     select_fund_retry,
+)
+from research_system.market_data.fund_collection_interfaces import (
+    CurrentHoldingsQuery,
+    HistoricalHoldingsQuery,
+    child_cancellation,
+    current_loader,
+    historical_loader,
+    load_external_holdings,
+    resume_external_children,
 )
 from research_system.market_data.fund_collection_jobs import (
     FUND_EXCHANGE_TIMEZONE,
@@ -406,8 +414,8 @@ class FundHoldingCollectionCoordinator:
             # event linearizes cancellation ahead of any later completion.
             self._cancellations.setdefault(job_id, Event()).set()
 
-        cancel_child = getattr(self.equity_collection, "cancel", None)
-        if callable(cancel_child):
+        cancel_child = child_cancellation(self.equity_collection)
+        if cancel_child is not None:
             for child_id in child_ids:
                 try:
                     cancel_child(
@@ -436,8 +444,8 @@ class FundHoldingCollectionCoordinator:
                 plan = select_pending(
                     session, now=self._collection_time(), resume_subscription_jobs=resume_subscription_jobs,
                 )
-            cancel_child = getattr(self.equity_collection, "cancel", None)
-            if callable(cancel_child):
+            cancel_child = child_cancellation(self.equity_collection)
+            if cancel_child is not None:
                 for cancel_spec in plan.cancellations:
                     try:
                         cancel_child(**cancel_spec)
@@ -457,20 +465,9 @@ class FundHoldingCollectionCoordinator:
             )
 
     def _resume_equity_agent_children(self, child_ids: Iterable[str]) -> int:
-        resume_children = getattr(
-            self.equity_collection,
-            "resume_agent_recovery_jobs",
-            None,
-        )
-        if not callable(resume_children):
-            resume_children = getattr(
-                getattr(self.equity_collection, "delegate", None),
-                "resume_agent_recovery_jobs",
-                None,
-            )
-        if not callable(resume_children):
-            return 0
-        return int(resume_children(list(dict.fromkeys(child_ids))) or 0)
+        if type(self.equity_collection) is MarketDataCollectionCoordinator:
+            return self.equity_collection.resume_agent_recovery_jobs(list(dict.fromkeys(child_ids)))
+        return resume_external_children(self.equity_collection, child_ids)
 
     def close(self) -> None:
         with self._lock:
@@ -645,19 +642,7 @@ class FundHoldingCollectionCoordinator:
         cancellation: Event | CancellationView,
     ) -> Mapping[str, Any]:
         loader = self.fund_snapshot_loader
-        if loader is None:
-            FundSnapshotSkill = finance.fund_snapshots.FundSnapshotSkill
-
-            loader = FundSnapshotSkill()
-        call = getattr(loader, "run_holdings_as_of", None)
-        if not callable(call):
-            raise FundExpansionFailure(
-                "fund_historical_pit_unavailable",
-                "历史日没有已落库快照，且基金数据源不支持带公告证据的历史重建",
-                provider_status="pit_not_supported",
-                retryable=False,
-            )
-        call_kwargs: dict[str, Any] = {
+        request: HistoricalHoldingsQuery = {
             "query": (
                 f"重建基金 {claimed['fund_code']} 在 "
                 f"{claimed['as_of_date'].isoformat()} 可见的前十大持仓"
@@ -666,19 +651,14 @@ class FundHoldingCollectionCoordinator:
             "as_of_date": claimed["as_of_date"],
             "investment_cycle": claimed["investment_cycle"],
         }
-        try:
-            parameters = tuple(signature(call).parameters.values())
-        except (TypeError, ValueError):
-            parameters = ()
-        if any(
-            parameter.name == "cancellation" or parameter.kind == Parameter.VAR_KEYWORD
-            for parameter in parameters
-        ):
-            call_kwargs["cancellation"] = cancellation
-        payload = call(**call_kwargs)
-        if not isinstance(payload, Mapping):
-            raise TypeError("historical fund snapshot loader must return a mapping")
-        return payload
+        if loader is None:
+            return finance.fund_snapshots.FundSnapshotSkill().run_holdings_as_of(
+                **request, cancellation=cancellation,
+            )
+        return load_external_holdings(
+            historical_loader(loader), cancellation,
+            "historical fund snapshot loader must return a mapping", **request,
+        )
 
     def _collect_current_fund_snapshot(
         self,
@@ -687,34 +667,19 @@ class FundHoldingCollectionCoordinator:
         cancellation: Event | CancellationView,
     ) -> Mapping[str, Any]:
         loader = self.fund_snapshot_loader
-        if loader is None:
-            FundSnapshotSkill = finance.fund_snapshots.FundSnapshotSkill
-
-            loader = FundSnapshotSkill()
-        run = getattr(loader, "run", None)
-        call = run if callable(run) else loader
-        if not callable(call):
-            raise TypeError("fund_snapshot_loader must be callable or expose run()")
-        call_kwargs: dict[str, Any] = {
+        request: CurrentHoldingsQuery = {
             "query": f"显式采集基金 {claimed['fund_code']} 前十大持仓",
             "fund_codes": [claimed["fund_code"]],
             "fund_category": None,
             "candidate_pool_size": 1,
             "investment_cycle": claimed["investment_cycle"],
         }
-        try:
-            parameters = tuple(signature(call).parameters.values())
-        except (TypeError, ValueError):
-            parameters = ()
-        if any(
-            parameter.name == "cancellation" or parameter.kind == Parameter.VAR_KEYWORD
-            for parameter in parameters
-        ):
-            call_kwargs["cancellation"] = cancellation
-        payload = call(**call_kwargs)
-        if not isinstance(payload, Mapping):
-            raise TypeError("FundSnapshotSkill must return a mapping")
-        return payload
+        if loader is None:
+            return finance.fund_snapshots.FundSnapshotSkill().run(**request)
+        return load_external_holdings(
+            current_loader(loader), cancellation,
+            "FundSnapshotSkill must return a mapping", **request,
+        )
 
     def _missing_equity_dimensions(
         self,

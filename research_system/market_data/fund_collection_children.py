@@ -19,6 +19,7 @@ from research_system.market_data.collection_jobs import (
 )
 from research_system.market_data.collection_settlement import job_tasks
 from research_system.market_data.contracts import CollectionStatus, canonical_hash
+from research_system.market_data.fund_collection_interfaces import archive_enabled
 from research_system.market_data.fund_collection_jobs import (
     FundChildRun,
     FundClaim,
@@ -162,11 +163,7 @@ class FundCollectionChildren:
                 )
                 self.execute_child(claimed, run, cancellation)
             return pending
-        # Injected equity coordinators may omit research archiving.
-        archive_requested = bool(
-            claimed["origin"] == "manual"
-            and getattr(self.equity_collection, "research_archive_enabled", False)
-        )
+        archive_requested = claimed["origin"] == "manual" and archive_enabled(self.equity_collection)
         groups = self.group_holdings(claimed, holdings, archive_requested)
         launched: list[FundChildRun] = []
         for dimensions, symbols in sorted(groups.items(), key=lambda item: item[1]):
