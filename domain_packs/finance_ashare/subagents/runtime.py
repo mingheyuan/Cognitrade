@@ -36,6 +36,8 @@ from research_system.market_data.report_inputs import (
     validate_bundle_only_input,
 )
 from research_system.runtime.core.artifact_board import ArtifactBoard
+from research_system.runtime.event_store import record_runtime_failure
+from research_system.runtime.execution.core.execution_context import GraphExecutionError
 from research_system.schemas.artifacts import ArtifactDraft
 from research_system.schemas.execution_runtime import NodeExecutionOutput
 
@@ -806,7 +808,9 @@ def _context_artifacts(context, artifact_type: str) -> list:
         return list(reader(artifact_type))
     try:
         return [context.require_artifact(artifact_type)]
-    except Exception:
+    except (GraphExecutionError, KeyError) as exc:
+        # Single-artifact contexts signal absence by raising instead of returning an empty list.
+        record_runtime_failure("finance.optional_artifact", exc)
         return []
 
 

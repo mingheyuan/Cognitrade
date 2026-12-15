@@ -189,6 +189,9 @@ class _CollectContext:
             source_refs=[],
         )
 
+    def artifacts(self, artifact_type: str) -> list[SimpleNamespace]:
+        return [self._query] if artifact_type == "normalized_query" else []
+
     def require_artifact(self, artifact_type: str):
         if artifact_type != "normalized_query":
             raise AssertionError(artifact_type)

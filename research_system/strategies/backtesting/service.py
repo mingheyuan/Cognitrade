@@ -11,6 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from research_system.runtime.core.id_utils import generate_ulid
+from research_system.runtime.event_store import record_runtime_failure
 from research_system.strategies.backtesting.adapters import (
     ExchangeExecutionAdapter,
     OTCExecutionAdapter,
@@ -541,7 +542,8 @@ class StrategyBacktestService:
                     row.completed_at = datetime.now(UTC)
                     row.lease_owner = None
                     row.lease_until = None
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - Only the worker can persist the failure of this run.
+            record_runtime_failure("backtest.worker", exc)
             with self.database.session() as session:
                 row = session.get(BacktestRun, backtest_id)
                 if row is not None:
@@ -1074,8 +1076,8 @@ class StrategyBacktestService:
                     ):
                         return
                     row.lease_until = datetime.now(UTC) + timedelta(seconds=self._lease_seconds)
-            except Exception:
-                continue
+            except Exception as exc:  # noqa: BLE001 - Lease renewal must survive a failed tick.
+                record_runtime_failure("backtest.heartbeat", exc)
 
     def _check_control(self, backtest_id: str) -> None:
         with self.database.session() as session:
@@ -1233,8 +1235,8 @@ class StrategyBacktestService:
                     recover.append(row.id)
             for backtest_id in recover:
                 self._submit(backtest_id)
-        except Exception:
-            return
+        except Exception as exc:  # noqa: BLE001 - Startup recovery runs independently of new submissions.
+            record_runtime_failure("backtest.recovery", exc)
 
     @staticmethod
     def _payload(row: BacktestRun) -> dict[str, Any]:

@@ -1,21 +1,23 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import UTC, date, datetime, time
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import json
 from pathlib import Path
 import sqlite3
 from threading import RLock
 from typing import Any
 
-from research_system.api.finance_market_data_service import FinanceMarketDataService
+from research_system.api.finance_market_data_service import FinanceMarketDataError, FinanceMarketDataService
 from research_system.api.trading_calendar import AShareTradingCalendar
 from research_system.api.veighna_paper_adapter import VeighNaPaperAdapter
 from research_system.runtime.core.id_utils import generate_ulid
+from research_system.runtime.event_store import record_runtime_failure
 from research_system.runtime.presentation.display import localize_runtime_error
 
+from research_system.common.numbers import parse_bounded_float
 from research_system.common.timeutil import timestamp_iso
 
 
@@ -562,7 +564,9 @@ class PaperTradingService:
                 )
                 mark_price = self._decimal(quote["latest_price"])
                 quote_stale = False
-            except Exception:
+            except (FinanceMarketDataError, PaperTradingError, OSError, KeyError) as exc:
+                # The existing stale flag distinguishes cost valuation from a fresh quote.
+                record_runtime_failure("paper.mark", exc)
                 mark_price = (
                     Decimal(position["cost_basis_micros"]) / Decimal(shares_micros)
                 ) if shares_micros > 0 else Decimal("0")
@@ -832,7 +836,8 @@ class PaperTradingService:
                         engine=match.engine,
                     )
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - Other open orders can still be matched independently.
+                record_runtime_failure("paper.match_order", exc)
                 errors.append(
                     {
                         "order_id": str(order["order_id"]),
@@ -1297,15 +1302,8 @@ class PaperTradingService:
 
     @contextmanager
     def _connection(self):
-        connection = self._connect()
-        try:
+        with closing(self._connect()) as connection, connection:
             yield connection
-            connection.commit()
-        except Exception:
-            connection.rollback()
-            raise
-        finally:
-            connection.close()
 
     def _active_account(self, connection: sqlite3.Connection, *, tenant_id: str, user_id: str) -> sqlite3.Row:
         account = self._find_active_account(connection, tenant_id=tenant_id, user_id=user_id)
@@ -1548,7 +1546,7 @@ class PaperTradingService:
         ):
             try:
                 number = Decimal(str(values[key]))
-            except Exception as exc:
+            except (InvalidOperation, KeyError, ValueError) as exc:
                 raise PaperTradingError("invalid_execution_profile", f"执行规则 {key} 必须是数字") from exc
             upper = Decimal("1") if key != "minimum_commission" else Decimal("1000000")
             if not number.is_finite() or number < 0 or number > upper:
@@ -1735,7 +1733,7 @@ class PaperTradingService:
     def _decimal(value: Any) -> Decimal:
         try:
             result = Decimal(str(value))
-        except Exception as exc:
+        except (InvalidOperation, ValueError) as exc:
             raise PaperTradingError("invalid_number", "金额或价格格式无效") from exc
         if not result.is_finite():
             raise PaperTradingError("invalid_number", "金额或价格必须是有限数值")
@@ -2031,7 +2029,8 @@ class PaperTradingService:
                         now=now,
                     )
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - One NAV settlement must not cancel the remaining orders.
+                record_runtime_failure("paper.settle_order", exc)
                 errors.append(
                     {
                         "order_id": order_id,
@@ -2263,10 +2262,12 @@ class PaperTradingService:
                     prev_dt = datetime.fromisoformat(str(latest["created_at"]))
                     cur_dt = datetime.fromisoformat(as_of)
                     elapsed = abs((cur_dt - prev_dt).total_seconds())
-                except Exception:
-                    elapsed = 999.0
-                if int(latest["equity_cents"]) != equity_cents or elapsed >= 60.0:
+                except (TypeError, ValueError) as exc:
+                    # A malformed historical timestamp cannot suppress the next equity sample.
+                    record_runtime_failure("paper.equity_time", exc)
                     should_insert = True
+                else:
+                    should_insert = int(latest["equity_cents"]) != equity_cents or elapsed >= 60.0
             if should_insert:
                 connection.execute(
                     """
@@ -2310,13 +2311,7 @@ class PaperTradingService:
 
     @staticmethod
     def _optional_float(value: Any) -> float | None:
-        if isinstance(value, bool) or value in (None, ""):
-            return None
-        try:
-            num = float(value)
-            return num if Decimal(str(num)).is_finite() else None
-        except Exception:
-            return None
+        return parse_bounded_float(value)
 
     def _validate_tradable_quote(self, quote: dict[str, Any], *, side: str) -> None:
         if quote.get("tradable") is False or quote.get("suspended") is True:

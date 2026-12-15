@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from importlib import import_module, metadata
 from importlib.util import find_spec
 import os
@@ -12,6 +12,7 @@ from tempfile import gettempdir
 from threading import RLock
 from typing import Any
 
+from research_system.runtime.event_store import record_runtime_failure
 from research_system.runtime.presentation.display import localize_runtime_error
 
 
@@ -57,7 +58,8 @@ class VeighNaPaperAdapter:
             try:
                 self._native = self._load_native_bindings()
                 self._available = True
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - Native VeighNa initialization is an optional third-party boundary.
+                record_runtime_failure("paper.load_engine", exc)
                 self._load_error = localize_runtime_error(
                     exc,
                     fallback="VeighNa 撮合依赖加载失败。",
@@ -118,7 +120,8 @@ class VeighNaPaperAdapter:
                     latest=latest,
                     moment=moment or datetime.now(UTC),
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - Isolate the third-party crossing engine for this order.
+                record_runtime_failure("paper.native_match", exc)
                 # A framework import/runtime issue must not make the paper
                 # account unusable. The status endpoint exposes the fallback.
                 self._available = False
@@ -330,7 +333,9 @@ class VeighNaPaperAdapter:
             return None
         try:
             result = Decimal(str(value))
-        except Exception:
+        except (InvalidOperation, ValueError) as exc:
+            # Only parseable positive order-book levels may override the existing spread.
+            record_runtime_failure("paper.book_level", exc)
             return None
         return result if result.is_finite() and result > 0 else None
 

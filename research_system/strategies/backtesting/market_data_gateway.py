@@ -7,6 +7,7 @@ from typing import Any, Callable, Iterable
 
 from research_system.common.numbers import first_float
 from research_system.common.timeutil import parse_optional_date
+from research_system.runtime.event_store import record_runtime_failure
 from research_system.strategies.backtesting.instruments import (
     AssetType,
     TradableInstrument,
@@ -267,8 +268,9 @@ class MarketDataGateway:
                 rows = self._kline_rows(payload)
                 if rows:
                     return rows, dict(payload.get("sources", {}).get("kline") or {})
-            except Exception:
-                pass
+            except (ValueError, OSError, StrategyDomainError) as exc:
+                # Only an unavailable published history should trigger the configured sources.
+                record_runtime_failure("backtest.fund_bundle", exc)
         try:
             import akshare as ak
         except ImportError as exc:
@@ -300,7 +302,8 @@ class MarketDataGateway:
                         "endpoint": endpoint,
                         "adjustment": "raw",
                     }
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - ETF and LOF endpoints expose independent histories.
+                record_runtime_failure("backtest.fund_history", exc)
                 diagnostics.append(f"{endpoint}:{exc.__class__.__name__}")
         raise StrategyDomainError(
             "fund_market_history_unavailable",
@@ -374,7 +377,8 @@ class MarketDataGateway:
                         "endpoint": endpoint,
                         "adjustment": "raw",
                     }
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - Benchmark sources can fail independently.
+                record_runtime_failure("backtest.index_history", exc)
                 diagnostics.append(f"{endpoint}:{exc.__class__.__name__}")
         raise StrategyDomainError(
             "benchmark_history_unavailable",

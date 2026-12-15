@@ -5,6 +5,7 @@ import json
 from typing import Any
 
 from research_system.runtime.domain_packs.registry import DomainPackRegistry
+from research_system.runtime.event_store import record_runtime_failure
 from research_system.runtime.intake.pack_intake import PackIntakeService
 from research_system.schemas.core_runtime import (
     IntakeClassificationProposal,
@@ -380,23 +381,23 @@ class RequestIntakeService:
         provider = self.llm_provider
         if provider is None:
             return None
+        if not bool(getattr(provider, "available", False)):
+            return None
+        catalog = [
+            {
+                "domain_id": manifest.domain_id,
+                "intents": [
+                    {
+                        "intent_id": intent.intent_id,
+                        "description": intent.description,
+                        "examples": intent.examples,
+                    }
+                    for intent in manifest.intake.intents
+                ],
+            }
+            for manifest in self.registry.list()
+        ]
         try:
-            if not bool(getattr(provider, "available", False)):
-                return None
-            catalog = [
-                {
-                    "domain_id": manifest.domain_id,
-                    "intents": [
-                        {
-                            "intent_id": intent.intent_id,
-                            "description": intent.description,
-                            "examples": intent.examples,
-                        }
-                        for intent in manifest.intake.intents
-                    ],
-                }
-                for manifest in self.registry.list()
-            ]
             proposal = provider.parse(
                 system_prompt=(
                     "You are the Agent OS request classifier. Return only a JSON object "
@@ -417,9 +418,10 @@ class RequestIntakeService:
                 schema=IntakeClassificationProposal,
                 temperature=0.0,
             )
-            return proposal if proposal.confidence > 0.0 and proposal.intent else None
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 - The external classifier is optional for deterministic routing.
+            record_runtime_failure("intake.classify", exc)
             return None
+        return proposal if proposal.confidence > 0.0 and proposal.intent else None
 
 
 __all__ = ["RequestIntakeService"]

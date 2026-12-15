@@ -6,7 +6,7 @@ import json
 import logging
 import re
 from collections.abc import Callable
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials
+from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 
 from research_system.api.agent_os_run_service import AgentOSRunService
@@ -25,7 +26,7 @@ from research_system.api.dependencies import (
     _authenticate_principal,
     require_principal,
 )
-from research_system.api.errors import install_exception_handlers
+from research_system.api.errors import ApiError, install_exception_handlers
 from research_system.api.finance_market_data_service import FinanceMarketDataService
 from research_system.api.fund_holding_report_service import FundHoldingReportService
 from research_system.api.paper_trading_service import PaperTradingService
@@ -134,11 +135,10 @@ async def _call_with_idempotency(request: Request, call_next):
         )
     assert isinstance(reservation, MutationReservation)
 
-    try:
+    async with AsyncExitStack() as rollback:
+        rollback.push_async_callback(_release_idempotency, service, scope, reservation)
         response = await call_next(request)
-    except Exception:
-        await _release_idempotency(service, scope, reservation)
-        raise
+        rollback.pop_all()
     response_body = b"".join([chunk async for chunk in response.body_iterator])
     response_headers = dict(response.headers)
     rebuilt = Response(
@@ -168,7 +168,7 @@ async def _call_with_idempotency(request: Request, call_next):
             payload=payload,
             headers=retained_headers,
         )
-    except Exception:
+    except (ValueError, SQLAlchemyError, StrategyDomainError):
         LOGGER.exception("Failed to persist API idempotency response for %s", target)
     return rebuilt
 
@@ -187,14 +187,16 @@ def _idempotency_principal(request: Request, runtime: Any):
             )
     try:
         return _authenticate_principal(request, runtime.config, credentials)
-    except Exception:
+    except ApiError:
+        # The route's auth dependency owns the original HTTP error.
+        LOGGER.debug("Skipping idempotency reservation for an unauthenticated request")
         return None
 
 
 async def _release_idempotency(service, scope, reservation: MutationReservation) -> None:
     try:
         await run_in_threadpool(service.release, scope, reservation)
-    except Exception:
+    except SQLAlchemyError:
         LOGGER.exception("Failed to release API idempotency reservation %s", reservation.record_id)
 
 

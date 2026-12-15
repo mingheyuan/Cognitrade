@@ -3,14 +3,17 @@ from __future__ import annotations
 import json
 import math
 import re
+import sqlite3
 import uuid
 from collections import Counter
 from typing import Any
 
 from qdrant_client import QdrantClient
 from qdrant_client.http import models
+from qdrant_client.http.exceptions import ApiException
 from qdrant_client.local.persistence import CollectionPersistence
 
+from research_system.runtime.event_store import record_runtime_failure
 from research_system.runtime.platform.settings import Settings
 from research_system.schemas.artifacts import ArtifactRecord
 from research_system.schemas.memory import MemoryRecord
@@ -271,8 +274,8 @@ class QdrantAdapter:
             if CollectionPersistence.CHECK_SAME_THREAD is None:
                 CollectionPersistence.CHECK_SAME_THREAD = True
             return QdrantClient(path=str(local_path))
-        except Exception as exc:
-            raise QdrantUnavailableError(str(exc)) from exc
+        except (ApiException, OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+            raise QdrantUnavailableError(f"Failed to open the local Qdrant collection {self.collection_name!r}") from exc
 
     def _ensure_collection(self) -> None:
         if self.client is None:
@@ -297,8 +300,11 @@ class QdrantAdapter:
             return None
         try:
             collection = self.client.get_collection(self.collection_name)
-        except Exception:
-            return None
+        except Exception as exc:  # noqa: BLE001 - Failed Qdrant metadata reads must never trigger deletion.
+            record_runtime_failure("search.collection_metadata", exc)
+            raise QdrantUnavailableError(
+                f"Failed to read metadata for collection {self.collection_name!r}"
+            ) from None
         config = getattr(collection, "config", None)
         params = getattr(config, "params", None)
         vectors = getattr(params, "vectors", None)
@@ -800,7 +806,8 @@ class QdrantAdapter:
                 texts=[text],
                 model=self.settings.embedding_model,
             )
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 - The external embedding provider is optional for lexical indexing.
+            record_runtime_failure("search.embedding", exc)
             return None
         if not vectors:
             return None

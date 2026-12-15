@@ -8,9 +8,12 @@ from threading import Event
 from time import monotonic
 from typing import Any
 
+from pydantic import ValidationError
+
 from research_system.runtime.core.approvals import HumanApprovalStore
 from research_system.runtime.core.artifact_board import ArtifactBoard
 from research_system.runtime.core.tool_registry import CoreToolContext
+from research_system.runtime.event_store import record_runtime_failure
 from research_system.runtime.presentation.display import localize_runtime_error
 from research_system.runtime.storage.jsonl import read_json, write_json
 from research_system.runtime.turn_context import TurnContext
@@ -74,7 +77,8 @@ class CoreLoopExecutor:
             # one provider/tool safe point, so control, hooks and Graph share
             # the same continuation boundary.
             return self._step(context, session)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - A single turn owns its terminal task failure.
+            record_runtime_failure("core.step", exc)
             return self._failed(context, session, exc)
 
     def _supports_incremental_main_agent(self) -> bool:
@@ -437,7 +441,8 @@ class CoreLoopExecutor:
                     operation_id=operation_id,
                     response_kind=response.kind,
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - Keep provider failure isolated to the current turn checkpoint.
+                record_runtime_failure("core.model_turn", exc)
                 self._write_provider_checkpoint(
                     context,
                     status="failed",
@@ -1123,8 +1128,9 @@ class CoreLoopExecutor:
                 continue
             try:
                 results.append(CoreToolResult.model_validate(item))
-            except Exception:
-                continue
+            except ValidationError as exc:
+                # Older checkpoint rows are independent of other completed tool calls.
+                record_runtime_failure("core.tool_checkpoint", exc)
         return results
 
     def _write_provider_checkpoint(

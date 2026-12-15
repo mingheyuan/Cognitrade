@@ -25,6 +25,7 @@ from zoneinfo import ZoneInfo
 import requests
 from bs4 import BeautifulSoup
 from pypdf import PdfReader
+from pypdf.errors import PyPdfError
 
 from research_system.adapters.vendors.uzi_web_search_adapter import (
     TRUSTED_DOMAINS_BY_DIM,
@@ -35,6 +36,7 @@ from research_system.market_data.research_archive_text import (
     archive_text,
     extract_pdf_text,
 )
+from research_system.runtime.event_store import record_runtime_failure
 
 ARCHIVE_VERSION = "research-archive-v4-document-body"
 RESEARCH_SOURCES = {
@@ -212,7 +214,9 @@ class ResearchDocumentStore:
             return None
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-        except Exception:  # noqa: BLE001
+        except (OSError, ValueError) as exc:
+            # An unreadable URL index cannot prove an immutable source match.
+            record_runtime_failure("archive.url_index", exc)
             return None
         if not isinstance(data, dict):
             return None
@@ -392,7 +396,8 @@ class ResearchArchiveCollector:
                                 list(rows),
                                 dict(attempt_record),
                             )
-            except Exception as exc:  # noqa: BLE001 - source failures are isolated and disclosed
+            except Exception as exc:  # noqa: BLE001 - Each discovery source reports its own availability.
+                record_runtime_failure("archive.discover", exc)
                 attempt_record = {
                     "source": source,
                     "stage": "discovery",
@@ -447,7 +452,8 @@ class ResearchArchiveCollector:
                     rows, trace = self._browser_candidates(dimension, symbol, subject)
                     attempts.extend(trace)
                     yield from with_attachments(rows)
-                except Exception as exc:  # noqa: BLE001 - controlled optional source remains isolated
+                except Exception as exc:  # noqa: BLE001 - The optional browser is an isolated discovery source.
+                    record_runtime_failure("archive.browser", exc)
                     attempts.append(
                         {
                             "source": "controlled_browser",
@@ -498,7 +504,8 @@ class ResearchArchiveCollector:
                         "content_hash": item.content_hash,
                     }
                 )
-            except Exception as exc:  # noqa: BLE001 - preserve per-source diagnostics
+            except Exception as exc:  # noqa: BLE001 - A rejected candidate must not prevent archiving other documents.
+                record_runtime_failure("archive.document", exc)
                 attempts.append(
                     {
                         "url": urlparse(candidate.url)._replace(query="", fragment="").geturl()
@@ -678,17 +685,13 @@ class ResearchArchiveCollector:
         response = self.http.get(
             candidate.url, timeout=(10, 25), stream=True, allow_redirects=False
         )
+        chunks, size = [], 0
         try:
             response.raise_for_status()
             if 300 <= response.status_code < 400:
                 raise ArchiveEvidenceError(
                     "archive_redirect_unverified", "原文重定向目标尚未核验"
                 )
-        except Exception:
-            response.close()
-            raise
-        chunks, size = [], 0
-        try:
             for chunk in response.iter_content(chunk_size=65536):
                 if (
                     cancellation is not None and cancellation.is_set()
@@ -717,7 +720,7 @@ class ResearchArchiveCollector:
                 text, extraction = extract_pdf_text(reader, cancellation=cancellation, deadline=deadline)
             except ResearchTextError as exc:
                 raise ArchiveEvidenceError(exc.code, exc.code) from None
-            except Exception:  # noqa: BLE001 - PDF backends expose heterogeneous errors; return only a static reason
+            except (PyPdfError, OSError, ValueError, KeyError, IndexError, RecursionError):
                 raise ArchiveEvidenceError("archive_text_extraction_failed", "archive_text_extraction_failed") from None
             suffix, mime = "pdf", "application/pdf"
             version_proven = bool(

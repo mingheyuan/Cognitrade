@@ -9,6 +9,8 @@ from research_system.runtime.core.approvals import (
     approval_policy_fingerprint,
 )
 from research_system.runtime.core.artifact_board import ArtifactBoard
+from research_system.runtime.core.tool_registry import CoreToolError
+from research_system.runtime.event_store import record_runtime_failure
 from research_system.runtime.storage.runs.retention import RunRetentionService
 from research_system.runtime.presentation.display import localize_runtime_error
 from research_system.runtime.storage.jsonl import read_json
@@ -411,7 +413,9 @@ class AgentOSAdminService:
     def _tool_requires_approval(self, tool_name: str) -> bool:
         try:
             return self.agent_os.tool_registry.definition(tool_name).requires_approval
-        except Exception:
+        except CoreToolError as exc:
+            # A pack tool can be absent from the core registry. Node governance still applies.
+            record_runtime_failure("admin.tool_definition", exc)
             return False
 
 

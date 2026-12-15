@@ -68,12 +68,11 @@ def _replace_with_retry(temp_path: Path, target_path: Path, retries: int = 5, de
         with target_path.open("w", encoding="utf-8") as handle:
             handle.write(content)
         temp_path.unlink(missing_ok=True)
-        return
-    except Exception:
-        pass
-
-    if last_error is not None:
-        raise last_error
+    except (OSError, UnicodeError) as exc:
+        # Retain both the original rename failure and the failed copy for diagnosis.
+        if last_error is not None:
+            raise last_error from exc
+        raise
 
 
 def _read_text_with_retry(path: Path, retries: int = 5, delay_seconds: float = 0.05) -> str:

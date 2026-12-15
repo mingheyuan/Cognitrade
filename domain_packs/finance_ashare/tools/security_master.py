@@ -11,6 +11,7 @@ import akshare as ak
 
 from research_system.adapters.vendors.akshare_utils import call_with_retry, coerce_numeric, normalize_value
 from research_system.common.symbols import SIX_DIGIT_CODE, parse_security_symbol
+from research_system.runtime.event_store import record_runtime_failure
 
 
 _HK_PATTERN = re.compile(
@@ -174,7 +175,6 @@ class AShareSecurityMaster:
         return [dict(row) for row in rows]
 
     def _load_provider_rows(self) -> list[dict[str, Any]]:
-        errors: list[str] = []
         for loader in (
             lambda: call_with_retry(ak.stock_info_a_code_name, retries=2, delay_seconds=0.25),
             lambda: call_with_retry(ak.stock_zh_a_spot_em, retries=2, delay_seconds=0.25),
@@ -184,10 +184,8 @@ class AShareSecurityMaster:
                 frame = loader()
                 if frame is not None and not frame.empty:
                     return [self._normalize_row(row) for row in frame.to_dict("records")]
-            except Exception as exc:  # provider fallback is intentionally best-effort
-                errors.append(f"{exc.__class__.__name__}:{exc}")
-        if errors:
-            return []
+            except Exception as exc:  # noqa: BLE001 - Independent provider catalogues are queried in priority order.
+                record_runtime_failure("securities.catalog", exc)
         return []
 
     def _load_market_rows(self) -> list[dict[str, Any]]:
@@ -199,8 +197,8 @@ class AShareSecurityMaster:
                 frame = loader()
                 if frame is not None and not frame.empty:
                     return [self._normalize_row(row) for row in frame.to_dict("records")]
-            except Exception:
-                continue
+            except Exception as exc:  # noqa: BLE001 - Spot quote providers fail independently.
+                record_runtime_failure("securities.market", exc)
         return []
 
     def _normalize_row(self, row: dict[str, Any]) -> dict[str, Any]:

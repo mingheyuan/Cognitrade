@@ -37,6 +37,7 @@ from research_system.adapters.vendors.uzi_web_search_adapter import UziWebSearch
 from research_system.adapters.vendors.yfinance_fundamental_adapter import (
     YFinanceFundamentalAdapter,
 )
+from research_system.runtime.event_store import record_runtime_failure
 from research_system.schemas.snapshots import SnapshotSource, VerifiedSnapshot
 from research_system.market_data.instruments import SecurityIdentityResolver
 
@@ -165,7 +166,8 @@ class UziSourceSnapshotSkill:
                 source_trace=source_trace,
                 field_sources=dict(facts.pop("_field_sources", {}) or {}),
             ).model_dump(mode="json")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - One snapshot task publishes its own failure state.
+            record_runtime_failure("snapshots.task", exc)
             source = SnapshotSource(
                 skill=self.skill_name,
                 vendor=provider.vendor_name if provider is not None else "finance_pack",
@@ -483,7 +485,8 @@ class UziSourceSnapshotSkill:
                         "count": len(reports),
                     }
                 ]
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - Research discovery is isolated from the independent search sources.
+                record_runtime_failure("snapshots.reports", exc)
                 reports = []
                 trace = [
                     {
@@ -553,7 +556,8 @@ class UziSourceSnapshotSkill:
                         "status": "available" if benchmark else "no_data",
                     }
                 ]
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - The external benchmark has a separate availability trace.
+                record_runtime_failure("snapshots.benchmark", exc)
                 benchmark = {}
                 trace = [
                     {
@@ -613,7 +617,8 @@ class UziSourceSnapshotSkill:
                         sector_name=str(resolved.get("sector_name") or ""),
                         sector_type=str(resolved.get("sector_type") or "industry"),
                     )
-                except Exception:
+                except Exception as exc:  # noqa: BLE001 - The upstream sector service is optional for chain research.
+                    record_runtime_failure("snapshots.chain_sector", exc)
                     sector = {}
             search = self._historical_safe_search(
                 query=f"{query} 产业链 上游 下游 供应商 客户",
@@ -884,7 +889,8 @@ class UziSourceSnapshotSkill:
                         "count": len(catalyst_news),
                     }
                 ]
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - Catalyst news has its own provider status.
+                record_runtime_failure("snapshots.catalysts", exc)
                 catalyst_news = []
                 trace = [
                     {
@@ -1006,7 +1012,8 @@ class UziSourceSnapshotSkill:
                         else "no_data",
                         "count": int(global_comparison.get("peer_count") or 0),
                     }
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - Foreign peer data comes from an independent provider.
+                    record_runtime_failure("snapshots.global_peers", exc)
                     global_comparison = {
                         "conclusion_status": "unavailable",
                         "peer_count": 0,
@@ -1048,7 +1055,8 @@ class UziSourceSnapshotSkill:
                         if context.get("industry")
                         else {}
                     )
-                except Exception:
+                except Exception as exc:  # noqa: BLE001 - A sector query is isolated from peer lookups.
+                    record_runtime_failure("snapshots.peer_sector", exc)
                     sector = {}
             sector_facts = (
                 dict(sector.get("facts") or {}) if isinstance(sector, dict) else {}
@@ -1154,7 +1162,8 @@ class UziSourceSnapshotSkill:
                 frame = call_with_retry(
                     lambda: fetcher(symbol=code), retries=1, delay_seconds=0.2
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - The fund-holders source reports its own acquisition gap.
+                record_runtime_failure("snapshots.fund_holders", exc)
                 return {
                     "availability": "data_gap",
                     "data_gap": ["fund_holders_provider_unavailable"],
@@ -1229,7 +1238,8 @@ class UziSourceSnapshotSkill:
                         if context.get("industry")
                         else {}
                     )
-                except Exception:
+                except Exception as exc:  # noqa: BLE001 - Sector data can be missing from an industry report.
+                    record_runtime_failure("snapshots.industry_sector", exc)
                     sector = {}
             facts = dict(sector.get("facts") or {}) if isinstance(sector, dict) else {}
             similar = [
@@ -1347,7 +1357,8 @@ class UziSourceSnapshotSkill:
                         "status": "available" if info else "no_data",
                     }
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - The domestic profile is one of several network sources.
+                record_runtime_failure("snapshots.company_info", exc)
                 trace.append(
                     {
                         "source_id": "em_data",
@@ -1375,7 +1386,8 @@ class UziSourceSnapshotSkill:
                             "status": "available" if profile_info else "no_data",
                         }
                     )
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - The CNInfo profile is queried independently.
+                    record_runtime_failure("snapshots.company_profile", exc)
                     trace.append(
                         {
                             "source_id": "cninfo",
@@ -1395,7 +1407,8 @@ class UziSourceSnapshotSkill:
                         "status": "available" if info else "no_data",
                     }
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - The overseas company profile comes from an external provider.
+                record_runtime_failure("snapshots.foreign_profile", exc)
                 trace.append(
                     {
                         "source_id": "yfinance",
@@ -1445,7 +1458,8 @@ class UziSourceSnapshotSkill:
         if not resolved:
             try:
                 resolved = AkShareSectorAdapter().resolve_sector(query=industry)
-            except Exception:
+            except Exception as exc:  # noqa: BLE001 - Sector-name lookup calls a third-party catalogue.
+                record_runtime_failure("snapshots.resolve_sector", exc)
                 resolved = {}
         return {
             "industry": industry,
@@ -1563,7 +1577,8 @@ class UziSourceSnapshotSkill:
                         "count": len(normalized_rows),
                     }
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - Each governance dataset is collected and disclosed separately.
+                record_runtime_failure("snapshots.governance", exc)
                 coverage[field] = "provider_unavailable"
                 trace.append(
                     {
@@ -1613,7 +1628,8 @@ class UziSourceSnapshotSkill:
                     ]
                 ),
             }
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - An optional external web search has a separate source trace.
+            record_runtime_failure("snapshots.search", exc)
             return {
                 "results": [],
                 "source_trace": [
@@ -1649,7 +1665,8 @@ class UziSourceSnapshotSkill:
     def _safe_news(*, symbol: str, name: str) -> dict[str, Any]:
         try:
             return UziNewsAdapter().get_news(symbol=symbol, name=name, limit=20)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - News feeds fail independently of other evidence.
+            record_runtime_failure("snapshots.news", exc)
             return {
                 "sources": {},
                 "source_trace": [
@@ -1665,7 +1682,8 @@ class UziSourceSnapshotSkill:
     def _safe_hottrend(*, name: str, symbol: str) -> dict[str, Any]:
         try:
             return UziHotTrendAdapter().get_mentions(name=name, extra_keywords=[symbol])
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - Trend data is an optional network input.
+            record_runtime_failure("snapshots.hottrend", exc)
             return {
                 "mentions": {},
                 "total_hits": 0,
@@ -1758,7 +1776,8 @@ class UziSourceSnapshotSkill:
                     retries=1,
                     delay_seconds=0.2,
                 )
-            except Exception:
+            except Exception as exc:  # noqa: BLE001 - Each candidate date makes an independent CNInfo query.
+                record_runtime_failure("snapshots.industry_pe", exc)
                 continue
             if frame is None or getattr(frame, "empty", True):
                 continue
@@ -1922,7 +1941,8 @@ class UziSourceSnapshotSkill:
                     retries=1,
                     delay_seconds=0.2,
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - Each contract series has its own external request and trace.
+                record_runtime_failure("snapshots.futures", exc)
                 attempt.update(
                     status="provider_unavailable", **_safe_disclosure_error(exc)
                 )
@@ -2165,7 +2185,8 @@ class UziSourceSnapshotSkill:
                     roe = coerce_numeric(annual.iloc[-1].get("ROEJQ"))
                     roe = round(float(roe), 2) if roe is not None else None
                     status = "available" if roe is not None else "no_data"
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - Each peer has an independent financial indicator request.
+                record_runtime_failure("snapshots.peer_roe", exc)
                 roe = None
                 status = "provider_unavailable"
                 trace.append(
