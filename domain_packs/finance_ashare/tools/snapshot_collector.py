@@ -55,6 +55,8 @@ from domain_packs.finance_ashare.tools.snapshots import (
 )
 from domain_packs.finance_ashare.tools.snapshots.cache import SnapshotCache
 from domain_packs.finance_ashare.tools.snapshots.fetch import (
+    build_fetch_options,
+    parse_fetcher_snapshot,
     project_uzi_symbol_snapshot as _project_uzi_symbol_snapshot,
 )
 from domain_packs.finance_ashare.tools.snapshots.pit import (
@@ -72,7 +74,6 @@ from domain_packs.finance_ashare.tools.snapshots.quality import (
     parse_dimension_observations,
     parse_pipeline_quality,
     parse_raw_result,
-    positive_dimension_value,
 )
 from domain_packs.finance_ashare.tools.snapshots.recovery import (
     append_recovery_failure,
@@ -89,7 +90,6 @@ from domain_packs.finance_ashare.tools.snapshots.recovery.lhb import recover_lhb
 from domain_packs.finance_ashare.tools.snapshots.recovery.market import recover_market_snapshot
 from domain_packs.finance_ashare.tools.snapshots.recovery.valuation import (
     recover_valuation_snapshot,
-    valuation_has_core,
 )
 from domain_packs.finance_ashare.tools.uzi_data_recovery import (
     assess_integrity,
@@ -1692,30 +1692,7 @@ def _run_uzi_fetcher_snapshot(
             DEFAULT_BAOSTOCK_SOCKET_TIMEOUT_SECONDS,
         )
     )
-    options: dict[str, Any] | None = None
-    if fetcher_id == "6_fund_holders":
-        profile_stats_top_n = {"lite": 5, "medium": 20, "deep": 100}
-        options = {
-            "fund_stats_top_n": profile_stats_top_n.get(
-                str(research_profile or "").strip().lower(),
-                20,
-            )
-        }
-    elif fetcher_id == "19_contests":
-        allowlist = {
-            str(item).strip().lower() for item in settings.sensitive_source_allowlist
-        }
-        xueqiu_enabled = (
-            settings.sensitive_sources_enabled
-            and "xueqiu" in allowlist
-            and bool(settings.xueqiu_cookie)
-        )
-        options = {
-            "cognitrade_xueqiu_policy": {
-                "enabled": xueqiu_enabled,
-                "cookie": settings.xueqiu_cookie if xueqiu_enabled else None,
-            }
-        }
+    options = build_fetch_options(fetcher_id, settings, research_profile)
     collect_kwargs = {
         "ticker": str(symbol or "").strip(),
         "industry": industry,
@@ -1730,138 +1707,17 @@ def _run_uzi_fetcher_snapshot(
             result = runtime.collect(fetcher_id, **collect_kwargs)
     else:
         result = runtime.collect(fetcher_id, **collect_kwargs)
-    data = (
-        dict(result.get("data") or {}) if isinstance(result.get("data"), dict) else {}
+    fetched = parse_fetcher_snapshot(
+        query=query, symbol=symbol, industry=industry, snapshot_type=snapshot_type, result=result,
     )
-    error = str(result.get("error") or "").strip()
-    availability = "available" if data and not error else "data_gap"
-    source_text = str(result.get("source") or f"uzi:{fetcher_id}").strip()
-    actual_source = dict(result.get("_source") or {})
-    facts: dict[str, Any] = {
-        **data,
-        "availability": availability,
-        "_uzi_fetcher_id": fetcher_id,
-        "_uzi_raw_result": result,
-    }
-    # Compatibility projections are derived only from the exact UZI payload;
-    # no values are invented. Downstream UZI parity work reads the raw object.
-    if snapshot_type == "market":
-        facts["market_overview"] = {
-            "security_name": data.get("name"),
-            "industry": data.get("industry"),
-            "latest_bar": {
-                "close": data.get("price"),
-                "pct_change": data.get("change_pct"),
-            },
-            "valuation": {
-                "pe_ttm": data.get("pe_ttm"),
-                "pb": data.get("pb"),
-                "market_cap": data.get("market_cap_raw") or data.get("market_cap"),
-            },
-        }
-    elif snapshot_type == "fundamental":
-        facts["financial_abstract"] = data
-    elif snapshot_type == "kline":
-        facts["history"] = data
-    retrieved_at = datetime.now(timezone.utc).isoformat()
-    # UZI fetchers do not all return the same ticker spelling: some return
-    # ``002371.SZ`` while others echo ``002371``.  The ArtifactBoard entity
-    # key must remain the caller's requested symbol so the twenty dimensions
-    # are not split into separate stock analyses.  The untouched upstream
-    # ticker remains available inside ``_uzi_raw_result``.
-    target_symbol = str(symbol or result.get("ticker") or "").strip() or None
-    snapshot = {
-        "snapshot_type": snapshot_type,
-        "symbol": target_symbol,
-        "sector": industry
-        if snapshot_type in {"macro", "industry", "policy"}
-        else None,
-        "query": query,
-        "snapshot_date": retrieved_at[:10],
-        "retrieved_at": retrieved_at,
-        "facts": facts,
-        "quality_status": availability,
-        "degraded": availability != "available",
-        "degrade_reason": error or (None if data else f"{fetcher_id}_data_missing"),
-        "missing_fields": [] if availability == "available" else [snapshot_type],
-        "fallback_applied": bool(result.get("fallback")),
-        "field_sources": dict(result.get("field_sources") or {}),
-        "source": {
-            "skill": f"uzi_{snapshot_type}_snapshot_skill",
-            "vendor": "UZI-Skill",
-            "provider_id": actual_source.get("provider_id") or f"uzi_3_9_2.{fetcher_id}",
-            "source_id": source_text,
-            "chain_position": 0,
-            "dim": snapshot_type,
-            "from_cache": False,
-            **actual_source,
-        },
-        "source_trace": list(result.get("_source_trace") or []) + [
-            {
-                "source_id": source_text,
-                "provider_id": actual_source.get("provider_id") or f"uzi_3_9_2.{fetcher_id}",
-                "status": availability,
-                "fallback": bool(result.get("fallback")),
-                **({"error_type": error.split(":", 1)[0]} if error else {}),
-            }
-        ],
-    }
-    if snapshot_type == "market" and not positive_dimension_value(data.get("price")):
-        snapshot = _recover_market_snapshot(
-            snapshot=snapshot,
-            query=query,
-            symbol=target_symbol,
-            provider_registry=provider_registry,
-        )
-    elif (
-        snapshot_type == "kline"
-        and len(data.get("ohlcv") or data.get("bars") or data.get("candles_60d") or [])
-        < 260
-    ):
-        snapshot = _recover_kline_snapshot(
-            snapshot=snapshot,
-            query=query,
-            symbol=target_symbol,
-            provider_registry=provider_registry,
-        )
-    elif snapshot_type == "valuation" and not valuation_has_core(data):
-        snapshot = recover_valuation_snapshot(
-            snapshot=snapshot,
-            dependencies=dependencies,
-        )
-    elif (
-        snapshot_type == "capital_flow"
-        and "main_fund_flow_20d" in data
-        and not list(data.get("main_fund_flow_20d") or [])
-    ):
-        snapshot = _recover_capital_flow_snapshot(
-            snapshot=snapshot,
-            query=query,
-            symbol=target_symbol,
-            provider_registry=provider_registry,
-        )
-    elif (
-        snapshot_type == "governance"
-        and ("pledge" in data or "insider_trades_1y" in data)
-        and not isinstance(data.get("source_coverage"), dict)
-    ):
-        snapshot = _recover_governance_snapshot(
-            snapshot=snapshot,
-            query=query,
-            symbol=target_symbol,
-            provider_registry=provider_registry,
-        )
-    elif (
-        snapshot_type == "lhb"
-        and data.get("lhb_count_30d") == 0
-        and not list(data.get("lhb_records") or [])
-    ):
-        snapshot = _recover_lhb_snapshot(
-            snapshot=snapshot,
-            query=query,
-            symbol=target_symbol,
-            provider_registry=provider_registry,
-        )
+    snapshot = fetched.snapshot
+    if fetched.needs_recovery:
+        if snapshot_type == "valuation":
+            snapshot = recover_valuation_snapshot(snapshot=snapshot, dependencies=dependencies)
+        else:
+            snapshot = _PROVIDER_RECOVERIES[snapshot_type](
+                snapshot=snapshot, query=query, symbol=fetched.target_symbol, provider_registry=provider_registry,
+            )
     return _apply_dimension_quality_contract(snapshot)
 
 
@@ -2395,6 +2251,15 @@ def _recover_capital_flow_snapshot(
     return recover_capital_flow_snapshot(
         snapshot=snapshot, symbol=symbol, recovery=recovery, as_of_date=as_of_date,
     )
+
+
+_PROVIDER_RECOVERIES = {
+    "market": _recover_market_snapshot,
+    "kline": _recover_kline_snapshot,
+    "capital_flow": _recover_capital_flow_snapshot,
+    "governance": _recover_governance_snapshot,
+    "lhb": _recover_lhb_snapshot,
+}
 
 
 def _peer_observation_count(data: dict[str, Any]) -> int:

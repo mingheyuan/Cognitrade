@@ -7,8 +7,11 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, NotRequired, TypedDict
 
+from research_system.runtime.platform.settings import Settings
+
 from . import UZI_FETCHER_BY_SNAPSHOT_TYPE
-from .quality import parse_pipeline_quality
+from .quality import parse_pipeline_quality, positive_dimension_value
+from .recovery.valuation import valuation_has_core
 
 _BONUS_FIELDS = {"fund_holders": "fund_managers", "similar_stocks": "similar_stocks"}
 _ROOT_FIELDS = ("ticker", "market", "code", "full", "fetched_at")
@@ -296,3 +299,119 @@ def project_uzi_symbol_snapshot(
         "source": source,
         "source_trace": trace,
     }
+
+
+def build_fetch_options(
+    fetcher_id: str,
+    settings: Settings,
+    research_profile: str | None,
+) -> dict[str, object] | None:
+    if fetcher_id == "6_fund_holders":
+        counts = {"lite": 5, "medium": 20, "deep": 100}
+        profile = (
+            research_profile.strip().lower()
+            if research_profile is not None
+            else "medium"
+        )
+        return {"fund_stats_top_n": counts.get(profile, 20)}
+    if fetcher_id == "19_contests":
+        allowlist = {
+            str(item).strip().lower() for item in settings.sensitive_source_allowlist
+        }
+        enabled = (
+            settings.sensitive_sources_enabled
+            and "xueqiu" in allowlist
+            and bool(settings.xueqiu_cookie)
+        )
+        return {
+            "cognitrade_xueqiu_policy": {
+                "enabled": enabled,
+                "cookie": settings.xueqiu_cookie if enabled else None,
+            }
+        }
+    return None
+
+
+@dataclass(frozen=True)
+class FetchedDimension:
+    snapshot: dict[str, object]
+    target_symbol: str | None
+    needs_recovery: bool
+
+
+def _parse_recovery_request(snapshot_type: str, data: Mapping[str, Any]) -> bool:
+    if snapshot_type == "market":
+        return not positive_dimension_value(data.get("price"))
+    if snapshot_type == "kline":
+        rows = data.get("ohlcv") or data.get("bars") or data.get("candles_60d") or []
+        return len(rows) < 260
+    if snapshot_type == "valuation":
+        return not valuation_has_core(data)
+    if snapshot_type == "capital_flow":
+        return "main_fund_flow_20d" in data and not list(
+            data.get("main_fund_flow_20d") or []
+        )
+    if snapshot_type == "governance":
+        return ("pledge" in data or "insider_trades_1y" in data) and not isinstance(
+            data.get("source_coverage"), dict
+        )
+    if snapshot_type == "lhb":
+        return data.get("lhb_count_30d") == 0 and not list(
+            data.get("lhb_records") or []
+        )
+    return False
+
+
+def parse_fetcher_snapshot(
+    *,
+    query: str,
+    symbol: str | None,
+    snapshot_type: str,
+    industry: str | None,
+    result: Mapping[str, Any],
+) -> FetchedDimension:
+    fetcher_id = UZI_FETCHER_BY_SNAPSHOT_TYPE[snapshot_type]
+    data = _parse_dimension_data(result)
+    error = str(result.get("error") or "").strip()
+    status = "available" if data and not error else "data_gap"
+    outcome = _Outcome(
+        status,
+        error,
+        str(result.get("source") or f"uzi:{fetcher_id}").strip(),
+        bool(result.get("fallback")),
+    )
+    source, trace, fields = _parse_source(
+        result, snapshot_type, fetcher_id, outcome, False
+    )
+    facts: dict[str, object] = {
+        **data,
+        "availability": status,
+        "_uzi_fetcher_id": fetcher_id,
+        "_uzi_raw_result": result,
+    }
+    _add_native_fields(facts, snapshot_type, data)
+    retrieved_at = datetime.now(UTC).isoformat()
+    # Keep all dimensions on the requested entity even when individual providers omit the exchange suffix.
+    target = str(symbol or result.get("ticker") or "").strip() or None
+    snapshot: dict[str, object] = {
+        "snapshot_type": snapshot_type,
+        "symbol": target,
+        "sector": industry
+        if snapshot_type in {"macro", "industry", "policy"}
+        else None,
+        "query": query,
+        "snapshot_date": retrieved_at[:10],
+        "retrieved_at": retrieved_at,
+        "facts": facts,
+        "quality_status": status,
+        "degraded": status != "available",
+        "degrade_reason": error or (None if data else f"{fetcher_id}_data_missing"),
+        "missing_fields": [] if status == "available" else [snapshot_type],
+        "fallback_applied": outcome.fallback,
+        "field_sources": fields,
+        "source": source,
+        "source_trace": trace,
+    }
+    return FetchedDimension(
+        snapshot, target, _parse_recovery_request(snapshot_type, data)
+    )
