@@ -1,16 +1,18 @@
 from __future__ import annotations
 
-import importlib.util
 import hashlib
+import importlib.util
 import json
 import shutil
 import tempfile
+from contextlib import ExitStack
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, TracebackType
 from typing import Callable
 
 import yaml
 
+from research_system.runtime.event_store import record_runtime_failure
 from research_system.schemas.domain_pack import (
     CapabilityDefinition,
     DomainPackManifest,
@@ -18,6 +20,32 @@ from research_system.schemas.domain_pack import (
     SkillDefinition,
 )
 from research_system.schemas.evaluation import PackEvaluationDefinition
+
+
+def _on_rollback(stack: ExitStack, operation: str, undo: Callable[[], object]) -> None:
+    def rollback(
+        _kind: type[BaseException] | None, original: BaseException | None, _traceback: TracebackType | None,
+    ) -> None:
+        try:
+            undo()
+        except OSError as exc:
+            record_runtime_failure(operation, exc)
+            if original is None:
+                raise
+            # A secondary cleanup failure must not hide the reason activation failed.
+            original.add_note(f"{operation} failed: {exc}")
+
+    stack.push(rollback)
+
+
+def _move_active_pack(destination: Path, parent: Path, prefix: str, rollback: ExitStack) -> Path:
+    backup_parent = Path(tempfile.mkdtemp(prefix=prefix, dir=parent))
+    # Never recursively remove a directory which might still contain the only active copy.
+    _on_rollback(rollback, "packs.remove_empty_backup", backup_parent.rmdir)
+    backup = backup_parent / destination.name
+    destination.replace(backup)
+    _on_rollback(rollback, "packs.restore_backup", lambda: backup.replace(destination))
+    return backup
 
 
 class DomainPackRegistry:
@@ -250,61 +278,31 @@ class DomainPackRegistry:
             )
         old_manifest = self._manifests.get(manifest.domain_id)
         self.root.mkdir(parents=True, exist_ok=True)
-        staging_parent = Path(tempfile.mkdtemp(prefix=".pack-staging-", dir=str(self.root)))
-        staging = staging_parent / manifest.domain_id
-        backup: Path | None = None
-        backup_parent: Path | None = None
-        archive_path: Path | None = None
-        destination_replaced = False
-        try:
+        with tempfile.TemporaryDirectory(prefix=".pack-staging-", dir=self.root) as temporary, ExitStack() as rollback:
+            staging = Path(temporary) / manifest.domain_id
             shutil.copytree(source, staging)
-            if destination.exists() and not replace:
-                raise ValueError(f"domain pack is already installed: {manifest.domain_id}")
-            if destination.exists() and old_manifest is not None and old_manifest.version == manifest.version:
-                raise ValueError(
-                    f"Pack replacement must change version: {manifest.domain_id}@{manifest.version}"
-                )
+            backup = None
             if destination.exists():
-                backup_parent = Path(
-                    tempfile.mkdtemp(
-                        prefix=f".pack-backup-{manifest.domain_id}-",
-                        dir=str(self.root.parent),
-                    )
-                )
-                backup = backup_parent / manifest.domain_id
-                destination.replace(backup)
-            staging.replace(destination)
-            destination_replaced = True
-            if old_manifest is not None and backup is not None:
-                archive_path = self._archive_path(
-                    old_manifest.domain_id,
-                    old_manifest.version,
-                )
-                if archive_path.exists():
+                if not replace:
+                    raise ValueError(f"domain pack is already installed: {manifest.domain_id}")
+                if old_manifest is not None and old_manifest.version == manifest.version:
                     raise ValueError(
-                        f"archived Pack version already exists: "
-                        f"{old_manifest.domain_id}@{old_manifest.version}"
+                        f"Pack replacement must change version: {manifest.domain_id}@{manifest.version}"
                     )
-                archive_path.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copytree(backup, archive_path)
+                backup = _move_active_pack(
+                    destination, self.root.parent, f".pack-backup-{manifest.domain_id}-", rollback,
+                )
+            staging.replace(destination)
+            _on_rollback(rollback, "packs.remove_replacement", lambda: destination.replace(staging))
+            if old_manifest is not None and backup is not None:
+                self._archive_backup(old_manifest, backup, rollback)
             refreshed = self.reload()
+            installed = refreshed.get(manifest.domain_id)
             self._adopt(refreshed)
-            if backup is not None:
-                shutil.rmtree(backup_parent or backup)
-            return self.get(manifest.domain_id)
-        except Exception:
-            if archive_path is not None and archive_path.exists():
-                shutil.rmtree(archive_path)
-            if destination.exists() and backup is not None:
-                shutil.rmtree(destination)
-                backup.replace(destination)
-            elif destination_replaced and destination.exists() and backup is None:
-                shutil.rmtree(destination)
-            raise
-        finally:
-            shutil.rmtree(staging_parent, ignore_errors=True)
-            if backup_parent is not None:
-                shutil.rmtree(backup_parent, ignore_errors=True)
+            rollback.pop_all()
+        if backup is not None:
+            shutil.rmtree(backup.parent)
+        return installed
 
     def uninstall(self, domain_id: str) -> DomainPackManifest:
         """Deactivate a Pack while archiving its version for old Run replay."""
@@ -316,33 +314,26 @@ class DomainPackRegistry:
         root = self.root.resolve()
         if root not in destination.parents:
             raise ValueError("Pack path escapes the configured registry root")
-        backup_parent = Path(
-            tempfile.mkdtemp(
-                prefix=f".pack-uninstall-{domain_id}-",
-                dir=str(root.parent),
-            )
-        )
-        backup = backup_parent / domain_id
-        archive_path: Path | None = None
-        destination.replace(backup)
-        try:
-            archive_path = self._archive_path(manifest.domain_id, manifest.version)
-            if archive_path.exists():
-                raise ValueError(
-                    f"archived Pack version already exists: {manifest.domain_id}@{manifest.version}"
-            )
-            archive_path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(backup, archive_path)
+        with ExitStack() as rollback:
+            backup = _move_active_pack(destination, root.parent, f".pack-uninstall-{domain_id}-", rollback)
+            self._archive_backup(manifest, backup, rollback)
             refreshed = self.reload()
             self._adopt(refreshed)
-            shutil.rmtree(backup_parent)
-            return manifest
-        except Exception:
-            if archive_path is not None and archive_path.exists():
-                shutil.rmtree(archive_path)
-            backup.replace(destination)
-            shutil.rmtree(backup_parent, ignore_errors=True)
-            raise
+            rollback.pop_all()
+        shutil.rmtree(backup.parent)
+        return manifest
+
+    def _archive_backup(self, manifest: DomainPackManifest, backup: Path, rollback: ExitStack) -> None:
+        archive = self._archive_path(manifest.domain_id, manifest.version)
+        try:
+            archive.mkdir(parents=True)
+        except FileExistsError as exc:
+            raise ValueError(
+                f"archived Pack version already exists: {manifest.domain_id}@{manifest.version}"
+            ) from exc
+        # Exclusive creation proves that only our partial archive is eligible for removal.
+        _on_rollback(rollback, "packs.remove_partial_archive", lambda: shutil.rmtree(archive))
+        shutil.copytree(backup, archive, dirs_exist_ok=True)
 
     def pack_digest(self, domain_id: str, *, version: str | None = None) -> str:
         manifest = self.get(domain_id, version=version)
