@@ -8,8 +8,7 @@ from research_system.api.chat_store import ChatThreadStore
 from research_system.api.errors import ApiError
 from research_system.runtime.platform.settings import Settings
 from research_system.runtime.presentation.display import localize_public_error_fields
-from research_system.schemas.protocol import RequestEnvelope, ResponseEnvelope
-
+from research_system.schemas import RequestEnvelope, ResponseEnvelope
 
 _CHAT_STORE_LOCK = RLock()
 

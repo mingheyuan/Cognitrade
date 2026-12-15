@@ -7,8 +7,7 @@ from datetime import date
 from typing import Any
 
 from research_system.api.errors import ApiError
-from research_system.schemas.protocol import RequestEnvelope
-
+from research_system.schemas import RequestEnvelope
 
 SUPPORTED_RESEARCH_INTENTS = frozenset(
     {

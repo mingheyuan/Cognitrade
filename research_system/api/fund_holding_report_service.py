@@ -37,8 +37,7 @@ from research_system.runtime.presentation.display import (
     localize_runtime_error,
 )
 from research_system.runtime.storage.jsonl import append_jsonl, read_json, write_json
-from research_system.schemas.artifacts import ArtifactProducer, ArtifactRecord
-from research_system.schemas.protocol import RequestEnvelope
+from research_system.schemas import ArtifactProducer, ArtifactRecord, RequestEnvelope
 
 _BATCH_FILE = "fund_holding_batch.json"
 _TERMINAL_ITEM_STATUSES = {

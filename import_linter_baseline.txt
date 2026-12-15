@@ -64,8 +64,6 @@ api research_system.api.agent_os_admin_service -> research_system.runtime.event_
 api research_system.api.agent_os_admin_service -> research_system.runtime.presentation.display
 api research_system.api.agent_os_admin_service -> research_system.runtime.storage.jsonl
 api research_system.api.agent_os_admin_service -> research_system.runtime.storage.runs.retention
-api research_system.api.agent_os_admin_service -> research_system.schemas.execution_runtime
-api research_system.api.agent_os_admin_service -> research_system.schemas.memory
 api research_system.api.agent_os_dashboard_service -> research_system.runtime.agent_os
 api research_system.api.agent_os_dashboard_service -> research_system.runtime.core.artifact_board
 api research_system.api.agent_os_dashboard_service -> research_system.runtime.storage.jsonl
@@ -75,9 +73,6 @@ api research_system.api.agent_os_run_service -> research_system.runtime.core.tim
 api research_system.api.agent_os_run_service -> research_system.runtime.event_store
 api research_system.api.agent_os_run_service -> research_system.runtime.presentation.display
 api research_system.api.agent_os_run_service -> research_system.runtime.storage.jsonl
-api research_system.api.agent_os_run_service -> research_system.schemas.core_runtime
-api research_system.api.agent_os_run_service -> research_system.schemas.execution_runtime
-api research_system.api.agent_os_run_service -> research_system.schemas.protocol
 api research_system.api.app -> research_system.market_data.report_inputs
 api research_system.api.app -> research_system.market_data.service
 api research_system.api.app -> research_system.runtime.agent_os
@@ -97,7 +92,6 @@ api research_system.api.app -> research_system.strategies.signals
 api research_system.api.app -> research_system.strategies.verification
 api research_system.api.chat_service -> research_system.runtime.platform.settings
 api research_system.api.chat_service -> research_system.runtime.presentation.display
-api research_system.api.chat_service -> research_system.schemas.protocol
 api research_system.api.chat_store -> research_system.runtime.platform.settings
 api research_system.api.chat_store -> research_system.runtime.storage.jsonl
 api research_system.api.config -> research_system.runtime.config.settings_env
@@ -113,8 +107,6 @@ api research_system.api.fund_holding_report_service -> research_system.runtime.c
 api research_system.api.fund_holding_report_service -> research_system.runtime.event_store
 api research_system.api.fund_holding_report_service -> research_system.runtime.presentation.display
 api research_system.api.fund_holding_report_service -> research_system.runtime.storage.jsonl
-api research_system.api.fund_holding_report_service -> research_system.schemas.artifacts
-api research_system.api.fund_holding_report_service -> research_system.schemas.protocol
 api research_system.api.fund_holding_report_service -> research_system.strategies.runtime_pins
 api research_system.api.fund_holding_report_service -> research_system.strategies.runtime_pins
 api research_system.api.paper_trading_service -> research_system.runtime.core.id_utils
@@ -124,7 +116,6 @@ api research_system.api.route_support -> research_system.runtime.presentation.di
 api research_system.api.route_support -> research_system.strategies.errors
 api research_system.api.route_support -> research_system.strategies.service
 api research_system.api.routes.chat -> research_system.runtime.presentation.display
-api research_system.api.routes.chat -> research_system.schemas.protocol
 api research_system.api.routes.dashboard -> research_system.runtime.presentation.display
 api research_system.api.routes.finance -> research_system.runtime.presentation.display
 api research_system.api.routes.market_data_center -> research_system.market_data.service
@@ -132,7 +123,6 @@ api research_system.api.routes.report_signals -> research_system.runtime.platfor
 api research_system.api.routes.report_signals -> research_system.strategies.contracts
 api research_system.api.routes.report_signals -> research_system.strategies.factors
 api research_system.api.routes.runs -> research_system.runtime.presentation.display
-api research_system.api.routes.runs -> research_system.schemas.protocol
 api research_system.api.routes.strategies -> research_system.strategies.contracts
 api research_system.api.routes.strategies -> research_system.strategies.service
 api research_system.api.routes.strategy_backtests -> research_system.strategies.contracts
@@ -142,6 +132,5 @@ api research_system.api.routes.system -> research_system.runtime.presentation.di
 api research_system.api.sse -> research_system.runtime.platform.settings
 api research_system.api.sse -> research_system.runtime.presentation.display
 api research_system.api.sse -> research_system.runtime.storage.jsonl
-api research_system.api.validation -> research_system.schemas.protocol
 api research_system.api.veighna_paper_adapter -> research_system.runtime.event_store
 api research_system.api.veighna_paper_adapter -> research_system.runtime.presentation.display

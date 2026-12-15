@@ -19,12 +19,10 @@ from research_system.runtime.presentation.display import (
     runtime_status_message,
 )
 from research_system.runtime.storage.jsonl import read_json, read_jsonl, write_json
-from research_system.schemas.core_runtime import MainAgentState
-from research_system.schemas.execution_runtime import (
+from research_system.schemas import (
     ExecutionRunResult,
     ExecutionRunSnapshot,
-)
-from research_system.schemas.protocol import (
+    MainAgentState,
     ProgressState,
     RequestEnvelope,
     ResponseEnvelope,
