@@ -25,6 +25,7 @@ from research_system.adapters.tushare.observations import (
     select_visible_rows,
 )
 from research_system.adapters.tushare.session import DimensionQueries
+from research_system.adapters.tushare.snapshots import collect_industry, collect_valuation, collect_adapter_snapshot
 from research_system.adapters.vendors.provider_execution import safe_provider_error_type
 from research_system.adapters.vendors.tushare_client import create_tushare_client
 from research_system.adapters.vendors.tushare_utils import tushare_code
@@ -51,55 +52,6 @@ SUPPORTED_DIMENSIONS = {
     "14_moat": "moat", "15_events": "events", "17_sentiment": "sentiment",
     "18_trap": "trap", "19_contests": "contests", "similar_stocks": "similar_stocks",
 }
-
-
-def collect_industry(q: DimensionQueries, ticker: str) -> dict:
-    # The API defaults to current members only. A historical date can belong
-    # to an earlier classification, so query both generations before applying
-    # the membership interval.
-    members = [row for is_new in ("Y", "N")
-               for row in q.rows("index_member_all", ts_code=ticker,
-                                 is_new=is_new, optional=True)]
-    boundary = q.target.strftime("%Y%m%d")
-    candidates = [row for row in members
-                  if str(row.get("ts_code")) == ticker
-                  and compact_date(row.get("in_date"))
-                  and compact_date(row.get("in_date")) <= boundary
-                  and (not row.get("out_date") or compact_date(row.get("out_date")) > boundary)]
-    if not candidates:
-        return {}
-    row = max(candidates, key=lambda value: compact_date(value.get("in_date")))
-    industry_code = row.get("l3_code") or row.get("l2_code") or row.get("l1_code")
-    data = {"industry": row.get("l3_name") or row.get("l2_name") or row.get("l1_name"),
-            "industry_code": industry_code, "classification_version": "SW2021",
-            "classification_membership": row,
-            "_field_provenance": {"industry": {
-                "origin": "direct", "source_interface": "index_member_all",
-                "source_fields": ["l3_name", "l2_name", "l1_name", "in_date", "out_date"],
-                "classification_system": "SW2021", "industry_code": industry_code,
-                "as_of_date": q.target.isoformat(),
-            }}}
-    if industry_code:
-        valuations = q.rows("sw_daily", ts_code=industry_code,
-                            start_date=(q.target - timedelta(days=10)).strftime("%Y%m%d"),
-                            end_date=boundary, optional=True)
-        valuations = [value for value in select_visible_rows(valuations, q.target, "trade_date")
-                      if value.get("ts_code") == industry_code
-                      and compact_date(value.get("trade_date")) >=
-                          (q.target - timedelta(days=10)).strftime("%Y%m%d")]
-        if valuations:
-            latest = max(valuations, key=lambda value: value["trade_date"])
-            data.update(industry_pe=to_float(latest.get("pe")), industry_pb=to_float(latest.get("pb")),
-                        industry_valuation_date=parse_date_prefix_iso(latest.get("trade_date")),
-                        industry_valuation_basis={"classification_system": "SW2021",
-                            "industry_code": industry_code, "industry_name": latest.get("name") or data["industry"],
-                            "data_date": parse_date_prefix_iso(latest.get("trade_date")), "source_interface": "sw_daily"})
-            data["_field_provenance"].update({field: {
-                "origin": "direct", "source_interface": "sw_daily", "source_fields": [source_field],
-                **data["industry_valuation_basis"],
-            } for field, source_field in (("industry_pe", "pe"), ("industry_pb", "pb"))
-                if data[field] is not None})
-    return data
 
 
 def _basic(q: DimensionQueries, ticker: str, historical: bool) -> dict:
@@ -148,32 +100,6 @@ def _basic(q: DimensionQueries, ticker: str, historical: bool) -> dict:
     return data if any(has_data(data.get(k)) for k in ("name", "price", "industry", "pe_ttm", "pb", "eps", "listed_date", "full_name", "actual_controller")) else {}
 
 
-def _valuation(q: DimensionQueries, ticker: str) -> dict:
-    from ..tushare.valuation import enrich_valuation
-    start = q.target - timedelta(days=1826)
-    rows = select_visible_rows(q.rows("daily_basic", ts_code=ticker, start_date=start.strftime("%Y%m%d"),
-                           end_date=q.target.strftime("%Y%m%d"), paginate=True, optional=True), q.target, "trade_date")
-    rows = [row for row in rows if compact_date(row.get("trade_date")) >= start.strftime("%Y%m%d")]
-    rows = sorted({row["trade_date"]: row for row in rows}.values(), key=lambda row: row["trade_date"])
-    # An unavailable PE/PB history must not suppress independently available
-    # industry valuations or the income input for native DCF.
-    latest = rows[-1] if rows else {}
-    history = [{"date": parse_date_prefix_iso(r["trade_date"]), "pe_ttm": to_float(r.get("pe_ttm")), "pb": to_float(r.get("pb"))} for r in rows]
-    pe, pb = to_float(latest.get("pe_ttm")), to_float(latest.get("pb"))
-    def percentile(key, current):
-        values = [r[key] for r in history if r[key] is not None and r[key] > 0]
-        return round(sum(value < current for value in values) / len(values) * 100, 4) if values and current is not None else None
-    pe_q, pb_q = percentile("pe_ttm", pe), percentile("pb", pb)
-    industry = collect_industry(q, ticker)
-    data = {"pe": pe, "pb": pb, "pe_ttm": pe, "pe_basis": "TTM", "history": history,
-            "pe_history": [r["pe_ttm"] for r in history if r["pe_ttm"] is not None and r["pe_ttm"] > 0],
-            "pe_quantile": pe_q, "pb_quantile": pb_q, "percentiles": {"pe": pe_q, "pb": pb_q},
-            "shares_outstanding": scaled_float(latest.get("total_share"), 10000),
-            "query_window": {"start": start.isoformat(), "end": q.target.isoformat()},
-            "_tushare_daily_basic": latest, **industry}
-    return enrich_valuation(q, ticker, data)
-
-
 def _research(q: DimensionQueries, ticker: str) -> dict:
     start = q.target - timedelta(days=365)
     rows = select_visible_rows(q.rows("report_rc", ts_code=ticker,
@@ -212,55 +138,6 @@ def _research(q: DimensionQueries, ticker: str) -> dict:
     data["_tushare_report_rows"] = rows
     from ..tushare.research import enrich_research
     return enrich_research(q, ticker, data)
-
-
-def _core(dimension: str, ticker: str, token: str, endpoint: str | None, timeout: float, source_id: str, target: date) -> dict:
-    kwargs = {"endpoint": endpoint, "timeout": timeout, "source_id": source_id}
-    if dimension == "1_financials":
-        from research_system.adapters.tushare.fundamental import (
-            TuShareFundamentalAdapter,
-        )
-        facts = TuShareFundamentalAdapter(token, **kwargs).get_fundamental_snapshot(symbol=ticker, as_of_date=target)
-        return dict(facts.get("financial_data") or {})
-    if dimension == "2_kline":
-        from research_system.adapters.finance import finance
-        from research_system.adapters.tushare.market import TuShareMarketAdapter
-
-        parse_historical_facts = finance.dimensions.parse_historical_facts
-        history = TuShareMarketAdapter(token, **kwargs).get_market_snapshot(
-            symbol=ticker, start_date=(target - timedelta(days=550)).strftime("%Y%m%d"),
-            end_date=target.strftime("%Y%m%d"), adjust="qfq")
-        from .uzi_kline_projection import rolling_price_changes
-
-        data = parse_historical_facts("kline", {"history": history})
-        data.update(rolling_price_changes(history["bars"], as_of_date=target))
-        adjustment = history["price_adjustment"]
-        provenance = data.setdefault("_field_provenance", {})
-        price_source = {
-            "origin": "derived", "source_interface": "daily+adj_factor",
-            "source_fields": ["daily.open", "daily.high", "daily.low", "daily.close", "daily.vol", "adj_factor.adj_factor"],
-            "adjustment": "qfq", "adjustment_anchor_date": adjustment["anchor_date"],
-            "adjustment_anchor_factor": adjustment["anchor_factor"],
-        }
-        for field in ("ohlcv", "kline_daily"):
-            provenance[field] = {**price_source, "method": adjustment["method"]}
-        for field in ("indicators", "stage", "ma_align", "macd", "rsi", "ma5", "ma20", "ma60", "ma200",
-                      "candles_60d", "ma20_60d", "ma60_60d", "close_60d", "kline_stats"):
-            if has_data(data.get(field)):
-                provenance[field] = {**price_source, "method": "pinned_uzi_kline_calculation_on_qfq_prices"}
-        for field in ("price_change_1m", "price_change_3m"):
-            if field in provenance:
-                provenance[field] = {**price_source, **provenance[field],
-                                     "source_interface": "daily+adj_factor"}
-        data["query_window"] = {"start": history["start_date"], "end": history["end_date"]}
-        if history.get("unadjusted_bars"):
-            data["_unadjusted_ohlcv"] = history["unadjusted_bars"]
-        return data
-    if dimension == "16_lhb":
-        from research_system.adapters.tushare.lhb import TuShareLHBAdapter
-        facts = TuShareLHBAdapter(token, **kwargs).get_lhb_snapshot(symbol=ticker, as_of_date=target)
-        return facts
-    return {}
 
 
 def collect_preferred_dimension(
@@ -402,7 +279,7 @@ def collect_preferred_dimension(
             elif dimension == "0_basic":
                 data = _basic(query, code, historical)
             elif dimension == "10_valuation":
-                data = _valuation(query, code)
+                data = collect_valuation(query, code)
             elif dimension == "6_research":
                 data = _research(query, code)
             elif dimension == "7_industry":
@@ -428,7 +305,7 @@ def collect_preferred_dimension(
                 from ..tushare.commodity import collect_trap_inputs
                 data = collect_trap_inputs(query, code, dependencies=dependencies, historical=historical)
             else:
-                data = _core(dimension, code, token, endpoint, settings.tushare_request_timeout_seconds, source, target)
+                data = collect_adapter_snapshot(dimension, code, token, endpoint, settings.tushare_request_timeout_seconds, source, target)
                 if dimension == "2_kline":
                     query.interfaces.extend(("daily", "adj_factor"))
             if dimension == "2_kline" and not foreign_supported:
