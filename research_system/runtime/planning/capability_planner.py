@@ -44,43 +44,46 @@ def _parse_method_ids(items: Iterable[object] | None) -> list[str]:
     return [str(item).strip().lower() for item in items or () if str(item).strip()]
 
 
+def _parse_profile_defaults(manifest: DomainPackManifest) -> dict[str, object]:
+    return dict(manifest.planner_policies.get("intent_profiles") or {})
+
+
 @dataclass(frozen=True)
 class _ProfileRequest:
     intent: str
-    inputs: dict[str, object]
     profile_intents: set[str]
+    profile_intent: bool
     use_profile_defaults: bool
     raw_profile: object
     explicit: str
-    default_profile: object
 
     @classmethod
     def from_request(
-        cls, manifest: DomainPackManifest, request: CapabilityPlanningRequest
+        cls,
+        manifest: DomainPackManifest,
+        request: CapabilityPlanningRequest,
+        inputs: Mapping[str, object],
+        intent: str,
+        intents: set[str],
     ) -> _ProfileRequest:
-        intent = str(request.metadata.get("intent") or "").strip()
-        inputs = dict(request.metadata.get("intent_inputs") or {})
-        policies = manifest.planner_policies
-        intents = _parse_intents(policies.get("profile_intents"))
-        defaults = dict(policies.get("intent_profiles") or {})
-        output_intents = _parse_intents(policies.get("profile_output_intents"))
+        output_intents = _parse_intents(manifest.planner_policies.get("profile_output_intents"))
         raw_profile = inputs.get("research_profile") or request.metadata.get("research_profile")
-        default_profile = None
-        if intent in intents or intent.startswith("domain:"):
-            default_profile = defaults.get(intent) or policies.get("default_profile")
+        domain = intent.startswith("domain:")
         return cls(
             intent,
-            inputs,
             intents,
-            intent in output_intents or intent.startswith("domain:"),
+            intent in intents or domain,
+            intent in output_intents or domain,
             raw_profile,
             str(raw_profile or "").strip().lower(),
-            default_profile,
         )
 
-    def parse_methods(self) -> Iterable[object] | None:
-        values = self.inputs.get("requested_methods") or self.inputs.get("methodologies")
-        return [values] if isinstance(values, str) else cast(Iterable[object] | None, values)
+    def default_for_intent(
+        self, manifest: DomainPackManifest, defaults: Mapping[str, object]
+    ) -> object:
+        if self.profile_intent:
+            return defaults.get(self.intent) or manifest.planner_policies.get("default_profile")
+        return None
 
 
 @dataclass(frozen=True)
@@ -98,7 +101,7 @@ class _PlanProfile:
         profile: _ProfileRequest,
         choice: object,
     ) -> _PlanProfile:
-        selected = str(choice or profile.default_profile or "").strip().lower()
+        selected = str(choice or "").strip().lower()
         planner._require_explicit_profile(
             manifest=manifest,
             intent=profile.intent,
@@ -169,12 +172,117 @@ def _prefer_capabilities(
     )
 
 
-def _validate_methods(
-    requested_methods: list[str], method_catalog: dict[str, MethodDefinition]
-) -> None:
-    unknown_methods = sorted(set(requested_methods) - set(method_catalog))
-    if unknown_methods:
-        raise CapabilityPlanningError(f"unknown Pack method contract(s): {', '.join(unknown_methods)}")
+def _parse_intent_inputs(request: CapabilityPlanningRequest) -> dict[str, object]:
+    return dict(request.metadata.get("intent_inputs") or {})
+
+
+def _parse_choices(value: object) -> Iterable[object] | None:
+    return [value] if isinstance(value, str) else cast(Iterable[object] | None, value)
+
+
+@dataclass(frozen=True)
+class _RequestedMethods:
+    catalog: dict[str, MethodDefinition]
+    names: list[str]
+    supplied: bool
+
+    @classmethod
+    def from_request(
+        cls, manifest: DomainPackManifest, inputs: Mapping[str, object]
+    ) -> _RequestedMethods:
+        catalog = manifest.method_definitions()
+        choices = _parse_choices(inputs.get("requested_methods") or inputs.get("methodologies"))
+        return cls(catalog, _parse_method_ids(choices), bool(choices))
+
+    def validate(self) -> None:
+        unknown = sorted(set(self.names) - self.catalog.keys())
+        if unknown:
+            raise CapabilityPlanningError(f"unknown Pack method contract(s): {', '.join(unknown)}")
+
+
+def _parse_declared_outputs(
+    manifest: DomainPackManifest, request: CapabilityPlanningRequest, intent: str
+) -> list[str]:
+    required = list(dict.fromkeys(request.required_artifact_types))
+    definition = next((item for item in manifest.intake.intents if item.intent_id == intent), None)
+    intent_outputs = manifest.planner_policies.get("intent_outputs") or {}
+    declared = [
+        *(definition.output_artifact_types if definition else ()),
+        *(intent_outputs.get(intent) or ()),
+    ]
+    for name in dict.fromkeys(declared):
+        if name not in required:
+            required.append(str(name))
+    return required
+
+
+def _parse_output_names(items: Iterable[object] | None) -> list[str]:
+    return [str(item).strip() for item in items or () if str(item).strip()]
+
+
+def _select_outputs(
+    manifest: DomainPackManifest,
+    required: list[str],
+    inputs: Mapping[str, object],
+    methods: _RequestedMethods,
+    profile: _ProfileRequest,
+    output_profile: object,
+) -> list[str]:
+    explicit = _parse_choices(
+        inputs.get("required_artifact_types") or inputs.get("research_deliverables")
+    )
+    if explicit:
+        selected = _parse_output_names(explicit)
+    elif methods.names:
+        # A method replaces the default report only for a profile intent.
+        if profile.profile_intent:
+            required = [name for name in required if name != "research_report"]
+        selected = [
+            output
+            for method in methods.names
+            for output in methods.catalog[method].output_artifact_types
+        ]
+    elif profile.use_profile_defaults:
+        selected = _parse_profile_outputs(manifest, output_profile)
+    else:
+        return required
+    for name in selected:
+        if name not in required:
+            required.append(name)
+    return required
+
+
+def _parse_profile_outputs(manifest: DomainPackManifest, output_profile: object) -> list[str]:
+    profiles = manifest.planner_policies.get("profile_outputs") or {}
+    name = str(output_profile or "").strip().lower()
+    return _parse_output_names(profiles.get(name))
+
+
+@dataclass(frozen=True)
+class _OutputPlan:
+    required: list[str]
+    methods: _RequestedMethods
+    profile: _ProfileRequest
+    defaults: dict[str, object] | None
+
+    @classmethod
+    def from_request(
+        cls, manifest: DomainPackManifest, request: CapabilityPlanningRequest
+    ) -> _OutputPlan:
+        intent = str(request.metadata.get("intent") or "").strip()
+        inputs = _parse_intent_inputs(request)
+        required = _parse_declared_outputs(manifest, request, intent)
+        intents = _parse_intents(manifest.planner_policies.get("profile_intents"))
+        profile = _ProfileRequest.from_request(manifest, request, inputs, intent, intents)
+        output_profile = request.metadata.get("research_profile") or inputs.get("research_profile")
+        defaults = None
+        if not output_profile and profile.profile_intent:
+            defaults = _parse_profile_defaults(manifest)
+            output_profile = profile.default_for_intent(manifest, defaults)
+        methods = _RequestedMethods.from_request(manifest, inputs)
+        methods.validate()
+        outputs = _select_outputs(manifest, required, inputs, methods, profile, output_profile)
+        return cls(outputs, methods, profile, defaults)
 
 
 def _plan_governance(
@@ -240,6 +348,13 @@ class _GraphAssembly:
                 },
             ),
             *self.selected_by_subagent.values(),
+        ]
+
+    def method_gate_ids(self) -> list[str]:
+        return [
+            gate_id
+            for node in self.selected_by_subagent.values()
+            for gate_id in node.metadata["method_gate_ids"]
         ]
 
     def resolve_artifact(self, artifact_type: str) -> str | None:
@@ -435,13 +550,15 @@ class CapabilityPlanner:
         """Create the root compound and defer leaf selection to a safe point."""
         requested_version = str(request.metadata.get("domain_version") or "").strip() or None
         manifest = self.registry.get(request.domain_id, version=requested_version)
-        required_outputs = self._required_artifact_types(manifest, request)
+        plan = _OutputPlan.from_request(manifest, request)
+        required_outputs, methods, profile = plan.required, plan.methods, plan.profile
         metadata = dict(request.metadata)
-        profile = _ProfileRequest.from_request(manifest, request)
-        # Lazy expansion tests the original value before it trims a profile.
-        limits = _PlanProfile.from_request(self, manifest, profile, profile.raw_profile)
+        # Lazy expansion validates outputs before reading any unused profile defaults.
+        policies = plan.defaults if plan.defaults is not None else _parse_profile_defaults(manifest)
+        choice = profile.raw_profile or profile.default_for_intent(manifest, policies)
+        limits = _PlanProfile.from_request(self, manifest, profile, choice)
         defaults = limits.policy.get("methods") if profile.use_profile_defaults else None
-        selected_method_ids = _parse_method_ids(profile.parse_methods() or defaults)
+        selected_method_ids = methods.names if methods.supplied else _parse_method_ids(defaults)
         metadata.update(
             {
                 "domain_version": manifest.version,
@@ -466,14 +583,12 @@ class CapabilityPlanner:
                 "planning_request": request.model_dump(mode="json"),
             }
         )
-        method_catalog = manifest.method_definitions()
         method_gate_ids = [
-            str(gate_id).strip()
-            for method in method_catalog.values()
+            gate_id
+            for method in methods.catalog.values()
             if any(output in required_outputs for output in method.output_artifact_types)
             and (not selected_method_ids or method.method_id in selected_method_ids)
             for gate_id in method.required_gate_ids
-            if str(gate_id).strip()
         ]
         governance = _plan_governance(
             manifest, request, required_outputs, method_gate_ids, limits.timeout
@@ -504,44 +619,45 @@ class CapabilityPlanner:
     def build_graph(self, request: CapabilityPlanningRequest) -> ExecutionGraph:
         requested_version = str(request.metadata.get("domain_version") or "").strip() or None
         manifest = self.registry.get(request.domain_id, version=requested_version)
-        profile = _ProfileRequest.from_request(manifest, request)
-        limits = _PlanProfile.from_request(self, manifest, profile, profile.explicit)
+        intent = str(request.metadata.get("intent") or "").strip()
+        inputs = _parse_intent_inputs(request)
+        intents = _parse_intents(manifest.planner_policies.get("profile_intents"))
+        defaults = _parse_profile_defaults(manifest)
+        profile = _ProfileRequest.from_request(manifest, request, inputs, intent, intents)
+        default_profile = profile.default_for_intent(manifest, defaults)
+        limits = _PlanProfile.from_request(self, manifest, profile, profile.explicit or default_profile)
         request = limits.apply_limits(request)
         request = _prefer_capabilities(request, _parse_preferred_capabilities(manifest, profile.intent))
-        method_catalog = manifest.method_definitions()
-        requested_methods = _parse_method_ids(profile.parse_methods())
+        methods = _RequestedMethods.from_request(manifest, inputs)
         profile_methods = _parse_method_ids(
             limits.policy.get("methods") if profile.use_profile_defaults else None
         )
-        selected_method_ids = requested_methods or profile_methods
-        _validate_methods(requested_methods, method_catalog)
+        selected_method_ids = methods.names or profile_methods
+        methods.validate()
         request = _prefer_capabilities(
-            request, [method_catalog[name].capability for name in requested_methods]
+            request, [methods.catalog[name].capability for name in methods.names]
         )
         available = set(request.available_artifact_types)
         available_refs = [dict(ref) for ref in request.available_artifact_refs]
-        required_outputs = self._required_artifact_types(manifest, request)
+        required = _parse_declared_outputs(manifest, request, intent)
+        output_profile = request.metadata.get("research_profile") or inputs.get("research_profile")
+        required_outputs = _select_outputs(
+            manifest, required, inputs, methods, profile, output_profile or default_profile
+        )
         assembly = _GraphAssembly(
             planner=self,
             manifest=manifest,
             request=request,
-            inputs=profile.inputs,
-            method_catalog=method_catalog,
+            inputs=inputs,
+            method_catalog=methods.catalog,
             selected_method_ids=selected_method_ids,
             available=available,
             available_refs=available_refs,
             required_outputs=required_outputs,
         )
         nodes = assembly.build_nodes()
-        method_gate_ids = [
-            str(gate_id).strip()
-            for node in nodes
-            if node.node_kind == "subagent"
-            for gate_id in node.metadata["method_gate_ids"]
-            if str(gate_id).strip()
-        ]
         governance = _plan_governance(
-            manifest, request, required_outputs, method_gate_ids, limits.timeout
+            manifest, request, required_outputs, assembly.method_gate_ids(), limits.timeout
         )
         return ExecutionGraph(
             domain_id=manifest.domain_id,
@@ -570,7 +686,7 @@ class CapabilityPlanner:
                 "profile_intents": sorted(profile.profile_intents),
                 "profile_policy": limits.policy,
                 "progress_policy": _parse_progress_policy(manifest),
-                "requested_methods": requested_methods,
+                "requested_methods": methods.names,
                 "selected_method_ids": selected_method_ids,
                 **request.metadata,
             },
@@ -591,138 +707,38 @@ class CapabilityPlanner:
             None,
         )
         requires_profile = bool(
-            intent_definition
-            and "research_profile" in intent_definition.required_slots
+            intent_definition and "research_profile" in intent_definition.required_slots
         )
         if requires_profile and not explicit_profile:
-            raise CapabilityPlanningError(
-                "research_profile is required; choose lite, medium or deep"
-            )
+            raise CapabilityPlanningError("research_profile is required; choose lite, medium or deep")
         if requires_profile and selected_profile not in {"lite", "medium", "deep"}:
-            raise CapabilityPlanningError(
-                "research_profile must be lite, medium or deep"
-            )
+            raise CapabilityPlanningError("research_profile must be lite, medium or deep")
 
     @staticmethod
     def _required_artifact_types(
-        manifest,
+        manifest: DomainPackManifest,
         request: CapabilityPlanningRequest,
     ) -> list[str]:
-        required_outputs = list(dict.fromkeys(request.required_artifact_types))
-        intent = str(request.metadata.get("intent") or "").strip()
-        intent_inputs = dict(request.metadata.get("intent_inputs") or {})
-        intent_definition = next(
-            (item for item in manifest.intake.intents if item.intent_id == intent),
-            None,
-        )
-        intent_outputs = manifest.planner_policies.get("intent_outputs") or {}
-        declared_intent_outputs = [
-            *(intent_definition.output_artifact_types if intent_definition else []),
-            *(intent_outputs.get(intent) or []),
-        ]
-        for artifact_type in list(dict.fromkeys(declared_intent_outputs)):
-            if artifact_type not in required_outputs:
-                required_outputs.append(str(artifact_type))
-
-        # Profile outputs are planning constraints, not a fixed graph template.
-        # They are applied only to the professional stock research intents and
-        # can be narrowed by an explicit methodology request.
-        profile_intents = {
-            str(item).strip()
-            for item in (manifest.planner_policies.get("profile_intents") or [])
-            if str(item).strip()
-        }
-        is_profile_intent = intent in profile_intents or intent.startswith("domain:")
-        profile_output_intents = {
-            str(item).strip()
-            for item in (manifest.planner_policies.get("profile_output_intents") or [])
-            if str(item).strip()
-        }
-        use_profile_defaults = intent in profile_output_intents or intent.startswith("domain:")
-        profile = str(
-            request.metadata.get("research_profile")
-            or intent_inputs.get("research_profile")
-            or (
-                dict(manifest.planner_policies.get("intent_profiles") or {}).get(intent)
-                or manifest.planner_policies.get("default_profile")
-                if is_profile_intent
-                else ""
-            )
-            or ""
-        ).strip().lower()
-        profile_outputs = manifest.planner_policies.get("profile_outputs") or {}
-        method_catalog = manifest.method_definitions()
-        methodology_outputs = manifest.planner_policies.get("methodology_outputs") or {}
-        requested_methods = intent_inputs.get("requested_methods") or intent_inputs.get(
-            "methodologies"
-        )
-        if isinstance(requested_methods, str):
-            requested_methods = [requested_methods]
-        requested_methods = [
-            str(item).strip().lower()
-            for item in list(requested_methods or [])
-            if str(item).strip()
-        ]
-        explicit_outputs = intent_inputs.get("required_artifact_types") or intent_inputs.get(
-            "research_deliverables"
-        )
-        if isinstance(explicit_outputs, str):
-            explicit_outputs = [explicit_outputs]
-        explicit_method_or_output_request = bool(explicit_outputs or requested_methods)
-        unknown_methods = sorted(set(requested_methods) - set(method_catalog))
-        if unknown_methods:
-            raise CapabilityPlanningError(
-                f"unknown Pack method contract(s): {', '.join(unknown_methods)}"
-            )
-        if explicit_outputs:
-            selected_outputs = [str(item).strip() for item in explicit_outputs if str(item).strip()]
-        elif requested_methods:
-            selected_outputs = [
-                str(artifact_type).strip()
-                for method in requested_methods
-                for artifact_type in list(
-                    method_catalog[method].output_artifact_types
-                    or methodology_outputs.get(method)
-                    or []
-                )
-                if str(artifact_type).strip()
-            ]
-        else:
-            selected_outputs = [
-                str(artifact_type).strip()
-                for artifact_type in list(
-                    (profile_outputs.get(profile) or []) if use_profile_defaults else []
-                )
-                if str(artifact_type).strip()
-            ]
-        if is_profile_intent and requested_methods and not explicit_outputs:
-            # A method-specific request replaces the manifest's default report
-            # contract. Main Agent synthesis remains a separate delivery step.
-            required_outputs = [
-                artifact_type
-                for artifact_type in required_outputs
-                if artifact_type != "research_report"
-            ]
-        if use_profile_defaults or explicit_method_or_output_request:
-            for artifact_type in selected_outputs:
-                if artifact_type not in required_outputs:
-                    required_outputs.append(artifact_type)
-        return required_outputs
+        return _OutputPlan.from_request(manifest, request).required
 
     @staticmethod
     def _profile_selection_reason(
         *,
-        metadata: Mapping[str,object],
+        metadata: Mapping[str, object],
         intent: str,
         selected_profile: str,
         profile_intents: set[str] | None = None,
     ) -> str:
-        intent_inputs=cast(Mapping[str,object] | None,metadata.get("intent_inputs"))
-        explicit = str(
-            (intent_inputs.get("research_profile") if intent_inputs else None)
-            or metadata.get("requested_research_profile")
-            or ""
-        ).strip().lower()
+        intent_inputs = cast(Mapping[str, object] | None, metadata.get("intent_inputs"))
+        explicit = (
+            str(
+                (intent_inputs.get("research_profile") if intent_inputs else None)
+                or metadata.get("requested_research_profile")
+                or ""
+            )
+            .strip()
+            .lower()
+        )
         if explicit and explicit == selected_profile:
             return "user_explicit_profile"
         if selected_profile:
