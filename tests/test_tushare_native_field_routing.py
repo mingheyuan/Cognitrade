@@ -8,7 +8,7 @@ import pytest
 from research_system.adapters.vendors.tushare_dimension_router import _merge_first, has_data
 from research_system.adapters.vendors.provider_execution import merge_preferred_fields
 from domain_packs.finance_ashare.vendor.uzi_3_9_2.source_priority import _merge_native_missing
-from domain_packs.finance_ashare.tools.snapshot_collector import _point_in_time_uzi_projection
+from domain_packs.finance_ashare.tools.snapshots.pit import parse_historical_facts
 
 
 @pytest.mark.parametrize("empty", [None, "", "  ", "—", "-", "n/a", "N/A", "无数据", "暂无", "null", "NaN", [], {}])
@@ -30,7 +30,7 @@ def test_retained_daily_bars_produce_native_technical_fields_without_network():
              "open": 100 + i, "high": 102 + i, "low": 98 + i,
              "close": 101 + i, "volume": 1000 + i} for i in range(300)]
     with patch("requests.sessions.Session.request", side_effect=AssertionError("network forbidden")):
-        result = _point_in_time_uzi_projection("kline", {"history": {"bars": bars, "adjust": ""}})
+        result = parse_historical_facts("kline", {"history": {"bars": bars, "adjust": ""}})
     assert result["ma5"] == mean(row["close"] for row in bars[-5:])
     assert result["rsi"] == "100"
     assert result["indicators"]["rsi_14"] == pytest.approx(100, abs=1e-5)
@@ -45,7 +45,7 @@ def test_retained_daily_bars_produce_native_technical_fields_without_network():
 
 
 def test_incomplete_bars_do_not_generate_fabricated_native_candles():
-    result = _point_in_time_uzi_projection("kline", {"history": {"bars": [{"date": "2026-09-24", "close": 10}]}})
+    result = parse_historical_facts("kline", {"history": {"bars": [{"date": "2026-09-24", "close": 10}]}})
     assert "candles_60d" not in result
     assert "indicators" not in result
 

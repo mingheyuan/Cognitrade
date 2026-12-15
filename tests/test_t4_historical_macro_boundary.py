@@ -19,9 +19,7 @@ import pytest
 import requests
 from sqlalchemy import select
 
-from domain_packs.finance_ashare.tools.snapshot_collector import (
-    _annotate_point_in_time_snapshot,
-)
+from domain_packs.finance_ashare.tools.snapshots.pit import parse_point_in_time_snapshot
 from research_system.market_data.collection import MarketDataCollectionCoordinator
 from research_system.market_data.contracts import SnapshotStatus, cutoff_at_for_date
 from research_system.market_data.models import MarketDataCollectionTaskResult
@@ -75,7 +73,7 @@ def historical_macro(monkeypatch):
     snapshot = SKILLS.MacroSnapshotSkill().run(
         query="海光信息", symbol=SYMBOL, as_of_date=AS_OF
     )
-    annotated = _annotate_point_in_time_snapshot(
+    annotated = parse_point_in_time_snapshot(
         snapshot,
         snapshot_type="macro",
         as_of_date=AS_OF,

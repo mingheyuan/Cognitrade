@@ -134,12 +134,14 @@ class ControllerPledgeBoundariesTests(unittest.TestCase):
         self.assertEqual(result.payload["raw"]["company_pledge_statistics"], [{"质押比例": 9}])
 
     def test_recovery_quality_contract_rejects_company_total(self):
-        from domain_packs.finance_ashare.tools.snapshot_collector import _apply_dimension_quality_contract
+        from domain_packs.finance_ashare.tools.snapshots.quality import (
+            apply_dimension_quality_contract,
+        )
 
         original = snapshot({"pledge": [{"质押比例": 9}]})
         original["facts"]["pledge"] = [{"pledge_count": 1, "pledge_ratio": 9}]
         original["facts"]["insider_trades_1y"] = [{"name": "张三"}]
-        result = _apply_dimension_quality_contract(original)
+        result = apply_dimension_quality_contract(original)
         self.assertNotIn("pledge", result["facts"])
         self.assertNotIn("pledge", result["facts"]["_uzi_raw_result"]["data"])
         self.assertIn("pledge", result["missing_fields"])

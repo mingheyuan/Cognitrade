@@ -5,9 +5,7 @@ import pandas as pd
 import pytest
 
 from domain_packs.finance_ashare.skills.uzi_source_snapshot import skill as source
-from domain_packs.finance_ashare.tools.snapshot_collector import (
-    _annotate_point_in_time_snapshot,
-)
+from domain_packs.finance_ashare.tools.snapshots.pit import parse_point_in_time_snapshot
 from research_system.market_data.contracts import cutoff_at_for_date
 from research_system.market_data.uzi_adapter import UziSnapshotAdapter
 
@@ -29,7 +27,7 @@ def no_business_network(monkeypatch):
 
 
 def _annotate(snapshot):
-    return _annotate_point_in_time_snapshot(
+    return parse_point_in_time_snapshot(
         snapshot,
         snapshot_type=snapshot["snapshot_type"],
         as_of_date=AS_OF,

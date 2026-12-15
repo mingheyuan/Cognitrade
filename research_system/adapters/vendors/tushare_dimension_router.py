@@ -471,13 +471,13 @@ def _core(dimension: str, ticker: str, token: str, endpoint: str | None, timeout
         return dict(facts.get("financial_data") or {})
     if dimension == "2_kline":
         from research_system.adapters.vendors.tushare_market_adapter import TuShareMarketAdapter
-        from domain_packs.finance_ashare.tools.snapshot_collector import _point_in_time_uzi_projection
+        from domain_packs.finance_ashare.tools.snapshots.pit import parse_historical_facts
         history = TuShareMarketAdapter(token, **kwargs).get_market_snapshot(
             symbol=ticker, start_date=(target - timedelta(days=550)).strftime("%Y%m%d"),
             end_date=target.strftime("%Y%m%d"), adjust="qfq")
         from .uzi_kline_projection import rolling_price_changes
 
-        data = _point_in_time_uzi_projection("kline", {"history": history})
+        data = parse_historical_facts("kline", {"history": history})
         data.update(rolling_price_changes(history["bars"], as_of_date=target))
         adjustment = history["price_adjustment"]
         provenance = data.setdefault("_field_provenance", {})

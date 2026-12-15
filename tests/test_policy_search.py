@@ -124,7 +124,7 @@ def test_complete_query_cache_separates_topics_industries_dates_and_reuses_exact
 
 def test_historical_skill_priority_search_and_native_ingestion(tmp_path, monkeypatch):
     from domain_packs.finance_ashare.skills.policy_snapshot.skill import PolicySnapshotSkill
-    from domain_packs.finance_ashare.tools.snapshot_collector import _annotate_point_in_time_snapshot
+    from domain_packs.finance_ashare.tools.snapshots.pit import parse_point_in_time_snapshot
     from research_system.adapters.vendors import tushare_dimension_router as router
     from research_system.market_data.native_field_contracts import native_field_quality
     order = []
@@ -144,7 +144,7 @@ def test_historical_skill_priority_search_and_native_ingestion(tmp_path, monkeyp
             "data": {"industry": "半导体设备"}, "_pit_context": {"safe": True, "requested_as_of_date": DAY.isoformat()}}})
     assert order == ["proxy", "official", "search", "cninfo"]
     assert len([r for r in result["source_trace"] if r.get("topic")]) == 4
-    result = _annotate_point_in_time_snapshot(result, snapshot_type="policy", as_of_date=DAY,
+    result = parse_point_in_time_snapshot(result, snapshot_type="policy", as_of_date=DAY,
                                             cutoff_at=cutoff_at_for_date(DAY, "Asia/Shanghai"))
     data = result["facts"]["_uzi_raw_result"]["data"]
     assert native_field_quality("13_policy", {"raw": data})["quality"] == "full"

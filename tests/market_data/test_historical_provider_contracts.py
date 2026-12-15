@@ -5,9 +5,7 @@ from unittest.mock import patch
 
 import pandas as pd
 
-from domain_packs.finance_ashare.tools.snapshot_collector import (
-    _point_in_time_uzi_projection,
-)
+from domain_packs.finance_ashare.tools.snapshots.pit import parse_historical_facts
 from research_system.adapters.vendors.akshare_fundamental_adapter import (
     AkShareFundamentalAdapter,
 )
@@ -87,7 +85,7 @@ def test_lhb_successful_empty_window_is_verified_empty() -> None:
 
 
 def test_historical_valuation_projection_preserves_target_multiples() -> None:
-    projected = _point_in_time_uzi_projection(
+    projected = parse_historical_facts(
         "valuation",
         {
             "valuation": {

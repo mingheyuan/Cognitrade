@@ -6,9 +6,7 @@ from datetime import date, datetime, timedelta, timezone
 import pytest
 from sqlalchemy import select
 
-from domain_packs.finance_ashare.tools.snapshot_collector import (
-    _annotate_point_in_time_snapshot,
-)
+from domain_packs.finance_ashare.tools.snapshots.pit import parse_point_in_time_snapshot
 from research_system.market_data.collection import MarketDataCollectionCoordinator
 from research_system.market_data.contracts import cutoff_at_for_date
 from research_system.market_data.historical import capability_for_dimension
@@ -40,7 +38,7 @@ def _snapshot(snapshot_type: str, source_status: str, *, as_of: date = AS_OF) ->
     )
     available = source_status == "available"
     facts["availability"] = "available" if available else "data_gap"
-    return _annotate_point_in_time_snapshot(
+    return parse_point_in_time_snapshot(
         {
             "snapshot_type": snapshot_type,
             "symbol": "688012.SH",

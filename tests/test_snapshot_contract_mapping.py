@@ -4,9 +4,9 @@ import unittest
 from unittest.mock import patch
 
 from domain_packs.finance_ashare.tools import snapshot_collector
-from domain_packs.finance_ashare.tools.snapshot_collector import (
-    _annotate_point_in_time_snapshot,
-    _point_in_time_uzi_projection,
+from domain_packs.finance_ashare.tools.snapshots.pit import (
+    parse_historical_facts,
+    parse_point_in_time_snapshot,
 )
 from research_system.adapters.vendors.baostock_market_adapter import BaoStockMarketAdapter
 from research_system.adapters.vendors.efinance_market_adapter import EFinanceMarketAdapter
@@ -46,7 +46,7 @@ class SnapshotContractMappingTests(unittest.TestCase):
             "listed_date": "2010-03-16",
         }}
         before = deepcopy(facts)
-        data = _point_in_time_uzi_projection("market", facts)
+        data = parse_historical_facts("market", facts)
         self.assertEqual(data["market_cap"], "4739.19亿")
         self.assertEqual(data["market_cap_raw"], 473_918_588_952.0)
         self.assertEqual(data["eps"], 4.6486)
@@ -56,11 +56,11 @@ class SnapshotContractMappingTests(unittest.TestCase):
         self.assertEqual(facts, before)
 
     def test_absent_observations_stay_absent_and_zero_eps_is_not_missing(self):
-        data = _point_in_time_uzi_projection("market", {"market_overview": {"eps": 0}})
+        data = parse_historical_facts("market", {"market_overview": {"eps": 0}})
         self.assertEqual(data["eps"], 0)
         self.assertIsNone(data["listed_date"])
         self.assertNotIn("market_cap", data)
-        kline = _point_in_time_uzi_projection("kline", {"history": {"bars": []}})
+        kline = parse_historical_facts("kline", {"history": {"bars": []}})
         self.assertNotIn("kline_daily", kline)
 
     def test_projection_provenance_follows_field_provider_not_primary_provider(self):
@@ -79,7 +79,7 @@ class SnapshotContractMappingTests(unittest.TestCase):
             },
         }
         before = deepcopy(snapshot)
-        annotated = _annotate_point_in_time_snapshot(
+        annotated = parse_point_in_time_snapshot(
             snapshot, snapshot_type="market", as_of_date=date(2026, 9, 24), cutoff_at=None,
         )
         native = annotated["facts"]["_uzi_raw_result"]
@@ -94,7 +94,7 @@ class SnapshotContractMappingTests(unittest.TestCase):
                 {"date": "2026-09-24", "close": 110, "amount": 1100}]
         facts = {"history": {"bars": bars, "adjust": ""}}
         before = deepcopy(facts)
-        data = _point_in_time_uzi_projection("kline", facts)
+        data = parse_historical_facts("kline", facts)
         self.assertEqual(data["kline_daily"], bars)
         self.assertEqual(data["ohlcv"], bars)
         self.assertEqual(data["ohlcv_adjustment"], "none")
@@ -114,7 +114,7 @@ class SnapshotContractMappingTests(unittest.TestCase):
             }},
         }
         before = deepcopy(snapshot)
-        annotated = _annotate_point_in_time_snapshot(
+        annotated = parse_point_in_time_snapshot(
             snapshot, snapshot_type="kline", as_of_date=date(2026, 9, 24), cutoff_at=None,
         )
         native = annotated["facts"]["_uzi_raw_result"]
@@ -124,7 +124,7 @@ class SnapshotContractMappingTests(unittest.TestCase):
         self.assertEqual(snapshot, before)
 
     def test_preferred_market_projection_keeps_existing_native_display(self):
-        data = _point_in_time_uzi_projection("market", {"_uzi_raw_result": {
+        data = parse_historical_facts("market", {"_uzi_raw_result": {
             "_source": {"source_id": "tushare_proxy"},
             "data": {"market_cap": "4739.19亿", "market_cap_raw": 473_918_588_952.0},
         }})
@@ -141,7 +141,7 @@ class SnapshotContractMappingTests(unittest.TestCase):
             }}},
         }
         before = deepcopy(snapshot)
-        result = _annotate_point_in_time_snapshot(
+        result = parse_point_in_time_snapshot(
             snapshot, snapshot_type="market", as_of_date=date(2026, 9, 24), cutoff_at=None,
         )
         native = result["facts"]["_uzi_raw_result"]["data"]

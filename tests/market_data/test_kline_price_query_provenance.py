@@ -5,9 +5,7 @@ from datetime import date
 
 import pytest
 
-from domain_packs.finance_ashare.tools.snapshot_collector import (
-    _point_in_time_uzi_projection,
-)
+from domain_packs.finance_ashare.tools.snapshots.pit import parse_historical_facts
 from research_system.market_data.uzi_adapter import UziSnapshotAdapter
 from tests.market_data import test_uzi_snapshot_adapter as adapter_fixtures
 from tests.market_data.test_pit_core import _query_proof
@@ -86,5 +84,5 @@ def test_only_real_field_scoped_query_results_are_preserved(historical, status):
     ],
 )
 def test_missing_adjust_metadata_is_not_declared_unadjusted(history, expected):
-    result = _point_in_time_uzi_projection("kline", {"history": history})
+    result = parse_historical_facts("kline", {"history": history})
     assert result["ohlcv_adjustment"] == expected

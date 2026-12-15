@@ -6,9 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from domain_packs.finance_ashare.tools.snapshot_collector import (
-    _annotate_point_in_time_snapshot,
-)
+from domain_packs.finance_ashare.tools.snapshots.pit import parse_point_in_time_snapshot
 from research_system.market_data.contracts import cutoff_at_for_date
 from research_system.market_data.native_projection import project_native_result
 from research_system.market_data.uzi_adapter import UziSnapshotAdapter
@@ -148,7 +146,7 @@ def test_present_native_report_with_missing_basic_price_is_not_called_a_mismatch
 
 def test_real_historical_annotation_adapter_and_projection_keep_original_bar_proof():
     as_of = date(2026, 9, 2)
-    snapshot = _annotate_point_in_time_snapshot(
+    snapshot = parse_point_in_time_snapshot(
         {
             "symbol": "688012.SH",
             "snapshot_type": "market",

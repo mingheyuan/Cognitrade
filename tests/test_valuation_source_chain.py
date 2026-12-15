@@ -128,8 +128,8 @@ def test_cninfo_survives_both_endpoint_failures_and_historical_projection(setup,
     result, _ = route(setup, monkeypatch, [PermissionError("secret"), TimeoutError("secret")], historical=historical)
     assert result["_source"]["source_id"] == "akshare_cninfo"
     assert result["data"]["industry_pe"] == 44.64
-    from domain_packs.finance_ashare.tools.snapshot_collector import _point_in_time_uzi_projection
-    assert _point_in_time_uzi_projection("valuation", {"_uzi_raw_result": result})["industry_pe"] == 44.64
+    from domain_packs.finance_ashare.tools.snapshots.pit import parse_historical_facts
+    assert parse_historical_facts("valuation", {"_uzi_raw_result": result})["industry_pe"] == 44.64
     assert "secret" not in repr(result)
 
 

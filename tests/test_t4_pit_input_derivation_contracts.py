@@ -18,9 +18,7 @@ from unittest.mock import Mock
 import pytest
 import requests
 
-from domain_packs.finance_ashare.tools.snapshot_collector import (
-    _annotate_point_in_time_snapshot,
-)
+from domain_packs.finance_ashare.tools.snapshots.pit import parse_point_in_time_snapshot
 from research_system.market_data.contracts import SnapshotStatus, cutoff_at_for_date
 from research_system.market_data.uzi_adapter import UziSnapshotAdapter
 
@@ -105,7 +103,7 @@ def test_actual_historical_skill_keeps_insufficient_pit_inputs_unavailable(
     snapshot = getattr(SKILLS, skill_name)().run(
         query="海光信息", symbol=SYMBOL, as_of_date=AS_OF
     )
-    annotated = _annotate_point_in_time_snapshot(
+    annotated = parse_point_in_time_snapshot(
         snapshot,
         snapshot_type=snapshot_type,
         as_of_date=AS_OF,
@@ -227,7 +225,7 @@ def test_malformed_nested_peer_shape_does_not_manufacture_rows(comparison):
 
 def test_one_nested_peer_remains_contract_incomplete_after_historical_adaptation():
     peer = {"symbol": "TEST_PEER", "roe": None}
-    snapshot = _annotate_point_in_time_snapshot(
+    snapshot = parse_point_in_time_snapshot(
         {
             "snapshot_type": "peers",
             "retrieved_at": "2026-09-11T00:00:00+00:00",

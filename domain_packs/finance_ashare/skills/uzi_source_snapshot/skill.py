@@ -210,10 +210,15 @@ class UziSourceSnapshotSkill:
             settings is None or not (settings.tushare_proxy_token or settings.tushare_token)
         )):
             return self._collect(query=query, symbol=symbol, dependencies=dependencies, as_of_date=as_of_date)
-        from domain_packs.finance_ashare.tools.snapshot_collector import (
-            _UZI_FETCHER_BY_SNAPSHOT_TYPE, _point_in_time_uzi_projection,
+        from domain_packs.finance_ashare.tools.snapshots import (
+            UZI_FETCHER_BY_SNAPSHOT_TYPE,
         )
-        from domain_packs.finance_ashare.vendor.uzi_3_9_2.source_priority import run_preferred_dimension
+        from domain_packs.finance_ashare.tools.snapshots.pit import (
+            parse_historical_facts,
+        )
+        from domain_packs.finance_ashare.vendor.uzi_3_9_2.source_priority import (
+            run_preferred_dimension,
+        )
 
         original_facts = {}
 
@@ -230,7 +235,7 @@ class UziSourceSnapshotSkill:
                           "source_id": provider.source_id if provider else "finance_pack"}
             return {
                 "ticker": symbol,
-                "data": _point_in_time_uzi_projection(self.snapshot_type, original_facts),
+                "data": parse_historical_facts(self.snapshot_type, original_facts),
                 "source": source["provider_id"], "_source": source,
                 "_source_trace": list(original_facts.get("_source_trace") or []),
                 "field_sources": dict(original_facts.get("_field_sources") or {}),
@@ -240,7 +245,7 @@ class UziSourceSnapshotSkill:
             }
 
         result = run_preferred_dimension(
-            _UZI_FETCHER_BY_SNAPSHOT_TYPE.get(self.snapshot_type, self.snapshot_type),
+            UZI_FETCHER_BY_SNAPSHOT_TYPE.get(self.snapshot_type, self.snapshot_type),
             symbol, fallback, settings=settings, dependencies=dependencies, as_of_date=as_of_date,
         )
         source = dict(result.get("_source") or {})

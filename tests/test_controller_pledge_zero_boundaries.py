@@ -100,10 +100,12 @@ def test_lower_native_company_total_cannot_override_or_mix_zero_status_evidence(
 
 
 def test_final_collection_quality_keeps_no_outstanding_as_present():
-    from domain_packs.finance_ashare.tools.snapshot_collector import _apply_dimension_quality_contract
+    from domain_packs.finance_ashare.tools.snapshots.quality import (
+        apply_dimension_quality_contract,
+    )
 
     data = no_outstanding_data()
-    result = _apply_dimension_quality_contract(snapshot(data, date(2026, 9, 24)))
+    result = apply_dimension_quality_contract(snapshot(data, date(2026, 9, 24)))
     assert "pledge" not in result["missing_fields"]
     assert result["facts"]["_uzi_raw_result"]["data"]["pledge"] == data["pledge"]
 
