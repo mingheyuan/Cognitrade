@@ -7,7 +7,7 @@ import pytest
 
 from research_system.adapters.vendors import tushare_margin as margin
 from research_system.adapters.vendors import tushare_dimension_router as router
-from research_system.adapters.vendors.provider_execution import _merge_preferred_fields
+from research_system.adapters.vendors.provider_execution import merge_preferred_fields
 from domain_packs.finance_ashare.vendor.uzi_3_9_2.source_priority import _merge_native_missing
 
 CODE = "002371.SZ"
@@ -133,7 +133,7 @@ def test_lower_source_trend_cannot_be_joined_to_preferred_single_observation():
     primary = margin.collect_margin(Queries([row("20260923", 100)]), CODE)
     secondary = margin.collect_margin(Queries([row("20260922", 100), row("20260923", 200)]), CODE)
     for merged in [router._merge_first(primary, secondary),
-                   _merge_preferred_fields(primary, secondary, "official", {})]:
+                   merge_preferred_fields(primary, secondary, "official", {})]:
         assert len(merged["margin_recent"]) == 1
         assert "margin_trend" not in merged
         assert merged["margin_trend_details"]["status"] == "insufficient_observations"

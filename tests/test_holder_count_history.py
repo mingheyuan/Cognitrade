@@ -5,7 +5,7 @@ import pytest
 
 from research_system.adapters.vendors import holder_count_history as holders
 from research_system.adapters.vendors import tushare_dimension_router as router
-from research_system.adapters.vendors.provider_execution import _merge_preferred_fields
+from research_system.adapters.vendors.provider_execution import merge_preferred_fields
 from research_system.adapters.vendors.tushare_signal_adapter import TuShareCapitalFlowAdapter
 from domain_packs.finance_ashare.vendor.uzi_3_9_2.source_priority import _merge_native_missing
 
@@ -110,7 +110,7 @@ def test_lower_source_cannot_mix_history_and_signal_and_native_wrong_label_is_bl
     primary = holders.collect_holder_history(Queries([row("20260918", 70)]), CODE)
     secondary = holders.collect_holder_history(Queries(quarterly()), CODE)
     for merged in [router._merge_first(primary, secondary),
-                   _merge_preferred_fields(primary, secondary, "official", {})]:
+                   merge_preferred_fields(primary, secondary, "official", {})]:
         assert len(merged["holder_count_history"]) == 1
         assert merged["holder_count_quarterly"] == []
         assert merged["holders_trend"].startswith("证据不足")
@@ -125,7 +125,7 @@ def test_empty_proxy_falls_back_to_official_as_one_observation():
     primary = holders.collect_holder_history(Queries([]), CODE)
     secondary = holders.collect_holder_history(Queries(quarterly()), CODE)
     for merged in [router._merge_first(primary, secondary),
-                   _merge_preferred_fields(primary, secondary, "official", {})]:
+                   merge_preferred_fields(primary, secondary, "official", {})]:
         assert merged["holder_count_coverage"]["status"] == "available"
         assert merged["holders_trend"] == "连续3个季度下降"
 

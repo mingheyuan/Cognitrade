@@ -6,7 +6,7 @@ from unittest.mock import patch
 import pytest
 
 from research_system.adapters.vendors.tushare_dimension_router import _merge_first, has_data
-from research_system.adapters.vendors.provider_execution import _merge_preferred_fields
+from research_system.adapters.vendors.provider_execution import merge_preferred_fields
 from domain_packs.finance_ashare.vendor.uzi_3_9_2.source_priority import _merge_native_missing
 from domain_packs.finance_ashare.tools.snapshot_collector import _point_in_time_uzi_projection
 
@@ -18,7 +18,7 @@ def test_native_empty_sentinels_allow_official_and_other_sources_to_fill(empty):
     assert not has_data(empty)
     assert _merge_first(first, second) == expected
     sources = {}
-    assert _merge_preferred_fields(first, second, "official", sources) == expected
+    assert merge_preferred_fields(first, second, "official", sources) == expected
     assert sources == {"value": "official"}
     result = _merge_native_missing({"data": first, "source": "proxy"}, {"data": second, "source": "other"})
     assert result["data"] == expected
@@ -78,12 +78,12 @@ def test_chip_date_without_observations_does_not_claim_data():
 def test_merge_preferred_fields_preserves_unadjusted_empty_string_adjust():
     primary = {"market_hist": {"adjust": "", "bars": [{"close": 100.0}]}}
     sources = {}
-    accumulated = _merge_preferred_fields({}, primary, "tushare_proxy_market", sources)
+    accumulated = merge_preferred_fields({}, primary, "tushare_proxy_market", sources)
     assert accumulated["market_hist"]["adjust"] == ""
     assert sources["market_hist.adjust"] == "tushare_proxy_market"
 
     secondary = {"market_hist": {"adjust": "qfq", "latest_bar": {"adjustflag": "3"}}}
-    accumulated = _merge_preferred_fields(accumulated, secondary, "baostock_market", sources)
+    accumulated = merge_preferred_fields(accumulated, secondary, "baostock_market", sources)
     assert accumulated["market_hist"]["adjust"] == ""
     assert sources["market_hist.adjust"] == "tushare_proxy_market"
     assert accumulated["market_hist"]["latest_bar"]["adjustflag"] == "3"

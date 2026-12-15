@@ -11,7 +11,7 @@ from research_system.adapters.vendors.main_fund_flow import (
 from domain_packs.finance_ashare.skills.capital_flow_snapshot.skill import CapitalFlowSnapshotSkill
 from domain_packs.finance_ashare.vendor.uzi_3_9_2.runtime import Uzi392FetcherRuntime
 from domain_packs.finance_ashare.vendor.uzi_3_9_2.source_priority import _merge_native_missing
-from research_system.adapters.vendors.provider_execution import _merge_preferred_fields
+from research_system.adapters.vendors.provider_execution import merge_preferred_fields
 from research_system.adapters.vendors.provider_registry import VendorProviderRegistry
 from research_system.runtime.platform.settings import Settings
 
@@ -102,7 +102,7 @@ def test_lower_source_cannot_mix_series_or_summaries():
     first = normalize_main_fund_flow({"recent_flows": rows()})
     second = normalize_main_fund_flow({"recent_flows": [{"date": "2026-09-25", AMOUNT: -999}]})
     sources = {key: "proxy" for key in GROUP}
-    merged = _merge_preferred_fields(first, second, "official", sources)
+    merged = merge_preferred_fields(first, second, "official", sources)
     for key in GROUP:
         assert merged[key] == first[key]
         assert sources[key] == "proxy"
@@ -110,7 +110,7 @@ def test_lower_source_cannot_mix_series_or_summaries():
     for key in GROUP:
         assert result["data"][key] == first[key]
     missing = normalize_main_fund_flow({"recent_flows": []})
-    recovered = _merge_preferred_fields(missing, second, "official", {})
+    recovered = merge_preferred_fields(missing, second, "official", {})
     assert recovered["main_fund_flow_20d"] == second["main_fund_flow_20d"]
 
 

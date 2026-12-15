@@ -53,7 +53,7 @@ class RegisteredProvider:
         if loader is None:
             raise SourceFailure("provider_unavailable", False, "adapter_not_installed")
         try:
-            raw = _load_remaining_source(loader) if self.bounded else parse_provider_facts(loader())
+            raw = load_remaining_source(loader) if self.bounded else parse_provider_facts(loader())
             facts = dict(raw)
         except ProviderError:
             raise
@@ -143,7 +143,7 @@ def execute_provider_chain(
                 )
             continue
         chain.selected = chain.selected or (provider, position)
-        chain.accumulated = _merge_preferred_fields(
+        chain.accumulated = merge_preferred_fields(
             chain.accumulated, facts, provider.provider_id, chain.field_sources, provenance=provenance
         )
         if (
@@ -258,7 +258,7 @@ def _prefer_secondary(key: str, current: object, incoming: object) -> bool:
     return _empty_field(current) and not _empty_field(incoming)
 
 
-def _merge_preferred_fields(
+def merge_preferred_fields(
     primary: Mapping[str, Any],
     secondary: Mapping[str, Any],
     provider_id: str,
@@ -275,7 +275,7 @@ def _merge_preferred_fields(
         path = f"{prefix}.{key}" if prefix else key
         current = result.get(key)
         if isinstance(value, dict) and (isinstance(current, dict) or _empty_field(current)):
-            result[key] = _merge_preferred_fields(
+            result[key] = merge_preferred_fields(
                 parse_provider_facts(current), value, provider_id, field_sources, path, provenance
             )
         elif _prefer_secondary(key, current, value):
@@ -306,7 +306,7 @@ def parse_provider_facts(raw: Mapping[str, Any] | None) -> Mapping[str, Any]:
     return raw or {}
 
 
-def _load_remaining_source(loader: Callable[[], Mapping[str, Any] | None]) -> Mapping[str, Any]:
+def load_remaining_source(loader: Callable[[], Mapping[str, Any] | None]) -> Mapping[str, Any]:
     from research_system.adapters.vendors.uzi_request_timeout import (
         remaining_request_budget,
     )

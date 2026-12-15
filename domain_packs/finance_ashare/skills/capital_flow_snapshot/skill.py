@@ -25,7 +25,7 @@ from research_system.adapters.vendors.tushare_adapter_config import configured_t
 from research_system.schemas.snapshots import SnapshotSource, VerifiedSnapshot
 from research_system.adapters.vendors.uzi_request_timeout import uzi_request_timeout_scope
 from research_system.adapters.vendors.akshare_margin_adapter import AkShareMarginAdapter
-from research_system.adapters.vendors.provider_execution import _load_remaining_source
+from research_system.adapters.vendors.provider_execution import load_remaining_source
 from research_system.adapters.vendors.main_fund_flow import normalize_main_fund_flow
 
 
@@ -136,7 +136,7 @@ class CapitalFlowSnapshotSkill:
                 kwargs["institutional_budget_seconds"] = INSTITUTIONAL_BUDGETS.get(source, 30.0)
             budget = SOURCE_BUDGETS.get(provider_id, SOURCE_BUDGETS.get(source, 5.0))
             with uzi_request_timeout_scope(total_timeout_seconds=budget):
-                facts = _load_remaining_source(lambda: adapter.get_capital_flow_snapshot(**kwargs))
+                facts = load_remaining_source(lambda: adapter.get_capital_flow_snapshot(**kwargs))
                 facts = normalize_main_fund_flow(facts, as_of_date=as_of_date)
                 if provider_id in {"akshare_capital_flow", "efinance_capital_flow"} and (
                     facts.get("main_flow_coverage") or {}
