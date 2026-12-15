@@ -87,6 +87,7 @@ from domain_packs.finance_ashare.tools.snapshots.recovery import (
     reject_historical_recovery,
     replace_failed_result,
 )
+from domain_packs.finance_ashare.tools.snapshots.recovery.governance import recover_governance_snapshot
 from domain_packs.finance_ashare.tools.snapshots.recovery.lhb import recover_lhb_snapshot
 from domain_packs.finance_ashare.tools.snapshots.recovery.valuation import (
     recover_valuation_snapshot,
@@ -3130,53 +3131,7 @@ def _recover_governance_snapshot(
             "governance_fallback",
             error_type or "ProviderError",
         )
-    recovery_facts = (
-        recovery.get("facts") if isinstance(recovery.get("facts"), dict) else {}
-    )
-    projected = {
-        "company_pledge_statistics": recovery_facts.get("company_pledge_statistics") or [],
-        "insider_trades_1y": recovery_facts.get("insider_trades_1y") or [],
-        "observation_status": recovery_facts.get("observation_status"),
-        "source_coverage": recovery_facts.get("source_coverage") or {},
-        "governance_evidence": recovery_facts.get("governance_evidence") or [],
-        "browser_evidence": recovery_facts.get("browser_evidence") or {},
-        "company_info": recovery_facts.get("info") or {},
-        "banking_metrics": recovery_facts.get("banking_metrics") or {},
-    }
-    from research_system.adapters.vendors.controller_pledge import sanitize_governance_pledge
-
-    # Older provider/cache payloads may still expose the pre-policy alias.
-    # Classify it before recovery so it cannot mix with a derived observation.
-    classified = sanitize_governance_pledge(recovery_facts)
-    for field in ("pledge", "actual_controller", "controller", "controller_pledge_coverage",
-                  "company_pledge_statistics", "pledge_observations"):
-        if field in classified:
-            projected[field] = classified[field]
-    controller_fields = {"pledge", "pledges", "actual_controller", "controller", "controller_pledge_coverage"}
-    current_facts = sanitize_governance_pledge(dict(snapshot.get("facts") or {}))
-    envelope = parse_raw_result(snapshot) or {}
-    current_native = sanitize_governance_pledge(
-        dict(envelope["data"]) if isinstance(envelope.get("data"), dict) else {}
-    )
-    if current_native.get("pledge") or current_facts.get("pledge") or not classified.get("pledge"):
-        # A lower source cannot replace a complete controller observation, nor
-        # merge its missing-coverage diagnostics into a higher source's ratio.
-        projected = {key: value for key, value in projected.items() if key not in controller_fields}
-    else:
-        # Select recovery's full identity/ratio/coverage group before the
-        # generic missing-field merge. Otherwise its valid pledge could retain
-        # the previous source's nonempty "missing" status or controller name.
-        facts = {key: value for key, value in (snapshot.get("facts") or {}).items()
-                 if key not in controller_fields}
-        snapshot = {**snapshot, "facts": facts}
-    if not any(not missing_dimension_value(value) for value in projected.values()):
-        return append_recovery_trace(snapshot, recovery)
-    return merge_recovered_fields(
-        snapshot,
-        recovery=recovery,
-        projected=projected,
-        partial_reason="uzi_governance_empty_public_evidence_recovery_applied",
-    )
+    return recover_governance_snapshot(snapshot=snapshot, recovery=recovery)
 
 
 def _recover_capital_flow_snapshot(
