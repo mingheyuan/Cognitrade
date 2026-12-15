@@ -13,6 +13,7 @@ from typing import Any
 from domain_packs.finance_ashare.subagents.uzi_llm_support import (
     EXHAUSTED_MODEL_FAILURES,
 )
+from research_system.contracts.report_sources import NativeReportContent
 
 
 def content_hash(value: Any) -> str:
@@ -79,47 +80,38 @@ def repairable_output_failures(records: list[dict[str, Any]]) -> list[dict[str, 
             and row.get("stage") not in blocked]
 
 
-def native_recovery(content: dict[str, Any], *, run_status: str = "") -> dict[str, Any]:
+def native_recovery(
+    content: dict[str, object] | NativeReportContent, *, run_status: str = "",
+) -> dict[str, Any]:
     """Project current and legacy native artifacts into the same decision."""
-    results = [row for row in content.get("results") or [] if isinstance(row, dict)]
-    issues = [issue for row in results for issue in (row.get("self_review") or {}).get("issues") or []
-              if isinstance(issue, dict) and issue.get("severity") == "critical"]
-    history = [row for row in content.get("recovery_history") or [] if isinstance(row, dict)]
-    exhausted = any(row.get("exhausted_reason") for row in history)
-    current_histories = [row["recovery_history"] for row in results
-                         if isinstance(row.get("recovery_history"), list)] or [history]
-    no_progress = any(rows and isinstance(rows[-1], dict)
-                      and rows[-1].get("exhausted_reason") == "unchanged_recovery_state_after_recompute"
-                      for rows in current_histories)
-    # A dimension named in an output error is not proof of absent source
-    # data. Only native data issues and actual input diagnostics authorize
-    # acquisition. In particular zero model citations may be repairable.
-    dimensions = sorted({str(row.get("dim") or "") for row in issues
-                         if row.get("category") == "data"
-                         and str(row.get("dim") or "").split("_", 1)[0].isdigit()})
-    dimensions = sorted(set(dimensions) | {
-        str(gap).split(":", 1)[0] for row in results
-        for gap in (row.get("qualitative_execution") or {}).get("input_gaps") or []
-        if str(gap).endswith(":frozen_citations_unavailable")
+    source = content if isinstance(content, NativeReportContent) else NativeReportContent.model_validate(content)
+    reviews = [row.self_review for row in source.results if row.self_review is not None]
+    qualitative = source.qualitative_stages
+    issues = [issue for review in reviews for issue in review.issues if issue.severity == "critical"]
+    history = source.recovery_history
+    exhausted = any(row.exhausted_reason for row in history)
+    # Only data issues and explicit evidence gaps authorize acquisition.
+    dimensions = sorted({
+        row.dim for row in issues
+        if row.category == "data" and row.dim and row.dim.split("_", 1)[0].isdigit()
+    } | {
+        gap.split(":", 1)[0] for outcome in qualitative for gap in outcome.input_gaps
+        if gap.endswith(":frozen_citations_unavailable")
     })
-    evidence = " ".join(str(row.get("evidence") or "") for row in issues)
+    evidence = " ".join(str(row.evidence) for row in issues if row.evidence)
+    statuses = [review.execution_status for review in reviews if review.execution_status is not None]
     failure_records = list({
-        (str(failure.get("stage")), str(failure.get("kind"))): dict(failure)
-        for owner in [*issues, *[
-            (row.get("self_review") or {}).get("execution_status") or {}
-            for row in results
-        ]]
-        for failure in owner.get("failure_records") or []
-        if isinstance(failure, dict)
+        (str(failure.get("stage")), str(failure.get("kind"))): failure
+        for owner in [*issues, *statuses] for failure in owner.failure_records
     }.values())
     failure_kinds = {row.get("kind") for row in failure_records}
     source_gap = "source_gap" in failure_kinds or bool(dimensions) or any(
-        row.get("category") == "data" or (
-            row.get("dim") == "qualitative_deep_dive"
-            and any(code in str(row.get("evidence") or "") for code in ("evidence_preflight_failed", "requires_two_cited_sources", "required_but_unavailable"))
+        row.category == "data" or (
+            row.dim == "qualitative_deep_dive"
+            and any(code in str(row.evidence) for code in ("evidence_preflight_failed", "requires_two_cited_sources", "required_but_unavailable"))
         ) for row in issues
     )
-    pending_evidence = any((row.get("qualitative_execution") or {}).get("pending_evidence") for row in results)
+    pending_evidence = any(outcome.pending_evidence for outcome in qualitative)
     if run_status == "cancelled" or "llm_cancelled" in failure_kinds:
         kind, action = "cancelled", "none"
     elif failure_kinds & {"llm_queue_timeout", "llm_stage_deadline", "llm_transport_timeout"} or (
@@ -134,13 +126,13 @@ def native_recovery(content: dict[str, Any], *, run_status: str = "") -> dict[st
         kind, action = "provider_unavailable", "inspect_provider"
     elif "pipeline_failure" in failure_kinds:
         kind, action = "pipeline_failure", "inspect"
-    elif content.get("report_allowed") is True and not issues:
+    elif source.report_allowed is True and not issues:
         kind, action = "complete", "none"
-    elif no_progress:
+    elif source.recovery_stalled:
         kind, action = "no_progress", "inspect"
     elif issues:
         kind, action = "output_invalid", "repair_stage"
-    elif not content and run_status in {"running", "paused"}:
+    elif not source.model_fields_set.difference({"schema_version"}) and run_status in {"running", "paused"}:
         kind, action = "worker_interrupted", "resume_stage"
     else:
         kind, action = "unknown", "inspect"
@@ -152,15 +144,16 @@ def native_recovery(content: dict[str, Any], *, run_status: str = "") -> dict[st
         "retryable": retryable, "manual_retryable": kind not in {"complete", "cancelled"},
         "dimensions": dimensions,
         "output_dimensions": sorted({
-            str(error).split(":", 1)[0] for row in results
-            for error in (row.get("qualitative_execution") or {}).get("errors") or []
-            if str(error).split("_", 1)[0].isdigit()
+            error.split(":", 1)[0] for outcome in qualitative for error in outcome.errors
+            if error.split("_", 1)[0].isdigit()
         } - set(dimensions)),
-        "stages": sorted({str(row.get("dim") or "") for row in issues if row.get("dim")}),
-        "input_hash": content_hash({"source_commit": content.get("source_commit"), "profile": content.get("profile"),
-                                     "raw": [row.get("raw") for row in results]}),
+        "stages": sorted({row.dim for row in issues if row.dim}),
+        "input_hash": content_hash({
+            "source_commit": source.source_commit, "profile": source.profile,
+            "raw": [row.raw for row in source.results],
+        }),
         "reason_codes": sorted({kind, *(["new_manifest_required"] if source_gap or pending_evidence else []),
-                                 *[str(row["exhausted_reason"]) for row in history if row.get("exhausted_reason")]}),
+                                *[row.exhausted_reason for row in history if row.exhausted_reason]}),
         "failure_records": failure_records,
         "repairable_stages": sorted({str(row["stage"]) for row in repairable_output_failures(failure_records)}),
         "exhausted_stages": sorted({str(row["stage"]) for row in failure_records if row.get("kind") in EXHAUSTED_MODEL_FAILURES}),

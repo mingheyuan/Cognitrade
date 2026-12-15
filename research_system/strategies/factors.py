@@ -5,6 +5,7 @@ from datetime import date
 from typing import Any, Iterable
 
 from research_system.common.numbers import parse_non_boolean_float
+from research_system.contracts.report_sources import HoldingReportSource
 from research_system.strategies.contracts import (
     REGISTERED_HOLDING_FACTORS,
     UZI_DIMENSION_FACTOR_SPECS,
@@ -357,6 +358,14 @@ def composite_fund_score(
     )
 
 
+def parse_factor_source(payload: dict[str, object]) -> HoldingReportSource | None:
+    source = _record(payload.get("source"))
+    if source:
+        return HoldingReportSource.from_db(source)
+    stored = payload.get("source_json")
+    return HoldingReportSource.from_db(stored) if stored is not None else None
+
+
 def extract_uzi_score(payload: dict[str, Any]) -> float | None:
     direct = _first_number(
         payload.get("uzi_overall_score"),
@@ -365,18 +374,19 @@ def extract_uzi_score(payload: dict[str, Any]) -> float | None:
     )
     if direct is not None:
         return _clamp(direct)
-    source = _record(payload.get("source")) or _record(payload.get("source_json"))
+    source = parse_factor_source(payload)
+    if source is None:
+        return None
     direct = _first_number(
-        source.get("uzi_overall_score"),
-        source.get("overall_score"),
-        _record(source.get("synthesis")).get("overall_score"),
+        source.uzi_overall_score,
+        source.overall_score,
+        source.synthesis.get("overall_score") if source.synthesis is not None else None,
     )
     if direct is not None:
         return _clamp(direct)
-    results = source.get("results")
-    if isinstance(results, list):
-        for result in results:
-            score = _first_number(_record(_record(result).get("synthesis")).get("overall_score"))
+    for result in source.results:
+        if result.synthesis is not None:
+            score = _first_number(result.synthesis.get("overall_score"))
             if score is not None:
                 return _clamp(score)
     return None
@@ -614,10 +624,13 @@ def _unwrap_uzi_stock_result(payload: dict[str, Any]) -> dict[str, Any]:
     record = _record(payload)
     if _record(record.get("dimensions")) or _record(record.get("synthesis")) or _record(record.get("panel")):
         return record
-    source = _record(record.get("source")) or _record(record.get("source_json"))
-    if _record(source.get("dimensions")) or _record(source.get("synthesis")) or _record(source.get("panel")):
-        return source
-    results = source.get("results") or record.get("results")
+    source = parse_factor_source(record)
+    if source is not None:
+        if source.dimensions or source.synthesis or source.panel:
+            return source.public_payload()
+        if source.results:
+            return source.results[0].model_dump(exclude_unset=True)
+    results = record.get("results")
     if isinstance(results, list) and results and isinstance(results[0], dict):
         return _record(results[0])
     return record

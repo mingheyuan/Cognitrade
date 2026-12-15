@@ -3,44 +3,49 @@
 This module creates no jobs. A consumer must explicitly submit collection,
 confirm publication, then request an input revision before report execution.
 """
+from collections.abc import Mapping
 from datetime import date
 from typing import Any
 
+from pydantic import ValidationError
+
 from domain_packs.finance_ashare.subagents.uzi_recovery import native_recovery
+from research_system.contracts.report_sources import HoldingReportSource
 from research_system.market_data.historical import capability_for_dimension
 from research_system.market_data.instruments import SecurityIdentityResolver
 from research_system.market_data.research_requests import ResearchDocumentRequest
+from research_system.runtime.event_store import record_runtime_failure
 
 
-def report_repair_plan(content: dict[str, Any], *, symbol: str, as_of: date,
+def report_repair_plan(content: Mapping[str, object], *, symbol: str, as_of: date,
                        today: date) -> dict[str, Any]:
-    recovery = native_recovery(content)
+    source = HoldingReportSource.from_db(content)
+    recovery = native_recovery(source)
+    evidence = source.qualitative_stages
     pending = {}
-    for result in content.get("results") or []:
-        for row in (result.get("qualitative_execution") or {}).get("pending_evidence") or []:
+    for stage in evidence:
+        for row in stage.pending_evidence:
             try:
-                request = ResearchDocumentRequest(dimension=row.get("dimension"), url=row.get("url"))
-            except (ValueError, AttributeError):
-                continue
-            pending[(request.dimension, request.url)] = request.model_dump()
+                lead = ResearchDocumentRequest.model_validate({
+                    "dimension": row.get("dimension"), "url": row.get("url"),
+                })
+            except ValidationError as exc:
+                # A rejected URL cannot authorize collection. Other leads remain independent.
+                record_runtime_failure("reports.invalid_evidence_lead", exc)
+            else:
+                pending[(lead.dimension, lead.url)] = lead.model_dump()
     document_requests = list(pending.values())[:12]
     pending_dimensions = {row["dimension"] for row in document_requests}
     dimensions = sorted(set(recovery["dimensions"]) | pending_dimensions)
     research_gaps = {
-        str(gap).split(":", 1)[0] for result in content.get("results") or []
-        for gap in (result.get("qualitative_execution") or {}).get("input_gaps") or []
-        if str(gap).endswith(":frozen_citations_unavailable")
+        gap.split(":", 1)[0] for stage in evidence for gap in stage.input_gaps
+        if gap.endswith(":frozen_citations_unavailable")
     }
     rows, collectable = [], []
     for dimension in dimensions:
         capability = capability_for_dimension(dimension)
         can_collect = as_of == today or capability.can_reconstruct or dimension in pending_dimensions
-        markers = [
-            (result.get("raw") or {}).get("dimensions", {}).get(dimension, {})
-            for result in content.get("results") or []
-        ]
-        missing_original = any((row.get("_market_data_observation") or {}).get("reason_code")
-                               == "native_empty_input_not_retained" for row in markers)
+        missing_original = any(result.parse_missing_original(dimension) for result in source.results)
         rows.append({
             "dimension": dimension,
             "action": "collect_data" if can_collect else "historical_archive_required",

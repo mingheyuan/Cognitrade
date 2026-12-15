@@ -10,6 +10,7 @@ from typing import Any, Callable
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
+from research_system.contracts.report_sources import HoldingReportSource
 from research_system.runtime.core.id_utils import generate_ulid
 from research_system.runtime.event_store import record_runtime_failure
 from research_system.strategies.backtesting.adapters import (
@@ -789,7 +790,7 @@ class StrategyBacktestService:
                 "report_as_of": report.as_of_date,
                 "source": next(
                     (
-                        dict(node.source_json or {})
+                        HoldingReportSource.from_db(node.source_json).public_payload()
                         for node in inputs.nodes_by_report[report.id]
                         if node.node_type == "fund_report"
                     ),
