@@ -55,7 +55,7 @@ def collect_policy_search(
     """
     import requests
 
-    from research_system.runtime.domain_packs.finance import finance
+    from research_system.adapters.finance import finance
 
     bounded_enrichment = finance.native_sources.bounded_enrichment
 
@@ -132,7 +132,7 @@ def _configured_search(workspace_root: str | Path) -> _PolicySearch:
     if configured_compliant_providers():
         return _CompliantSearch(Path(workspace_root) / "cache" / "unified_search")
 
-    from research_system.runtime.domain_packs.finance import finance
+    from research_system.adapters.finance import finance
 
     Uzi392FetcherRuntime = finance.methodology.Uzi392FetcherRuntime
 

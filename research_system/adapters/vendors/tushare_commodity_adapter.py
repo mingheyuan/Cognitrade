@@ -63,7 +63,7 @@ def _industry(q, code, dependencies, historical):
 def _materials(industry, dependencies, target, historical):
     # Reuse the host's existing UZI industry mapping. This is a derived
     # industry exposure, not a claim about a company's disclosed cost share.
-    from research_system.runtime.domain_packs.finance import finance
+    from research_system.adapters.finance import finance
 
     dimensions = finance.dimensions
     industry_materials = dimensions.industry_materials

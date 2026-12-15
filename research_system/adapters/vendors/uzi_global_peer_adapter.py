@@ -686,7 +686,7 @@ def fetch_global_peer_comparison(
     bounded_limit = max(3, min(int(limit), 12))
     # Existing cached Yahoo-only conversions must not bypass a newly enabled
     # preferred FX source. The policy fingerprint contains no credentials.
-    from research_system.runtime.domain_packs.finance import finance
+    from research_system.adapters.finance import finance
 
     source_policy_cache_key = finance.source_policy.source_policy_cache_key
     cache_key = (yahoo_symbol, bounded_limit, f"fx-priority-v1:{source_policy_cache_key() or 'yahoo'}")

@@ -324,7 +324,7 @@ def complete_cninfo(data, field_sources, *, ticker, target, trace):
     remaining = remaining_request_budget()
     budget = min(90.0, max(0.0, remaining - 10.0)) if remaining is not None else 90.0
     try:
-        from research_system.runtime.domain_packs.finance import finance
+        from research_system.adapters.finance import finance
 
         SOURCE_DEADLINE = finance.native_sources.SOURCE_DEADLINE
         worker_deadline = SOURCE_DEADLINE.get()

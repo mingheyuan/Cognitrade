@@ -471,7 +471,7 @@ def _core(dimension: str, ticker: str, token: str, endpoint: str | None, timeout
         return dict(facts.get("financial_data") or {})
     if dimension == "2_kline":
         from research_system.adapters.vendors.tushare_market_adapter import TuShareMarketAdapter
-        from research_system.runtime.domain_packs.finance import finance
+        from research_system.adapters.finance import finance
 
         parse_historical_facts = finance.dimensions.parse_historical_facts
         history = TuShareMarketAdapter(token, **kwargs).get_market_snapshot(
@@ -521,7 +521,7 @@ def collect_preferred_dimension(
     ):
         # One corrected source chain for native/full runs, scoped collection
         # and historical backfill; never reintroduce native all-market rows.
-        from research_system.runtime.domain_packs.finance import finance
+        from research_system.adapters.finance import finance
 
         from .provider_registry import VendorProviderRegistry
 
@@ -545,7 +545,7 @@ def collect_preferred_dimension(
         # Returning a failure envelope prevents the old sell-only native leaf
         # from reintroducing seat-count semantics after all sources fail.
         from research_system.adapters.vendors.provider_registry import VendorProviderRegistry
-        from research_system.runtime.domain_packs.finance import finance
+        from research_system.adapters.finance import finance
 
         LHBSnapshotSkill = finance.dimensions.lhb
         target = date.fromisoformat(str(as_of_date)[:10]) if isinstance(as_of_date, str) else as_of_date
@@ -599,7 +599,7 @@ def collect_preferred_dimension(
         def _timing_meta() -> dict[str, Any]:
             meta: dict[str, Any] = {"elapsed_ms": round((monotonic() - source_started) * 1000.0, 1)}
             try:
-                from research_system.runtime.domain_packs.finance import finance
+                from research_system.adapters.finance import finance
 
                 SOURCE_DEADLINE = finance.native_sources.SOURCE_DEADLINE
                 wd = SOURCE_DEADLINE.get()
@@ -624,7 +624,7 @@ def collect_preferred_dimension(
                 # the 120s worker process limit is never exceeded.
                 budget = min(source_limit, max(0.0, remaining - 100.0)) if remaining is not None else source_limit
                 try:
-                    from research_system.runtime.domain_packs.finance import finance
+                    from research_system.adapters.finance import finance
 
                     SOURCE_DEADLINE = finance.native_sources.SOURCE_DEADLINE
                     worker_deadline = SOURCE_DEADLINE.get()

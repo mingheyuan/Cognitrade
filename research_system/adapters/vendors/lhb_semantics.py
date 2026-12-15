@@ -69,7 +69,7 @@ def _row_amounts(row: dict[str, Any]) -> tuple[Decimal | None, Decimal | None, b
 
 
 def classify_lhb(records: list[dict], *, complete: bool) -> dict[str, Any]:
-    from research_system.runtime.domain_packs.finance import finance
+    from research_system.adapters.finance import finance
 
     matches = finance.dimensions.match_youzi_seats(records)
     result: dict[str, Any] = {

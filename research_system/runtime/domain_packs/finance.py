@@ -1,22 +1,14 @@
-"""Bind the installed finance provider at runtime startup."""
+"""Expose the full installed finance provider to the agent runtime."""
 
-import tomllib
 from collections.abc import Callable
-from importlib.metadata import EntryPoint
-from pathlib import Path
+from typing import cast
+
+from research_system import registrations
 
 from .providers import FinanceProvider
 
-
-def load_finance_provider() -> FinanceProvider:
-    # Only the application installation supplies executable entry points.
-    # Workspaces and individual requests cannot select a Python module.
-    catalog = Path(__file__).resolve().parents[3] / "domain_packs" / "registrations.toml"
-    with catalog.open("rb") as stream:
-        target = tomllib.load(stream)["providers"]["finance"]
-    entry = EntryPoint(name="finance", value=target, group="cognitrade.providers")
-    factory: Callable[[], FinanceProvider] = entry.load()
-    return factory()
-
-
-finance = load_finance_provider()
+# The runtime also consumes analysis and report capabilities of this entry point.
+load_finance_provider = cast(
+    Callable[[], FinanceProvider], registrations.load_finance_provider
+)
+finance = cast(FinanceProvider, registrations.finance)
