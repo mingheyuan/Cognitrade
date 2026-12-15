@@ -18,6 +18,19 @@ from research_system.contracts.providers import ProviderError
 _LOGGER = logging.getLogger(__name__)
 T = TypeVar("T")
 
+# A few tables project the original exception class or a redacted message
+# into existing traces. Keep their transport and frame parsing failures distinct.
+TABLE_ERRORS = (
+    OSError,
+    RuntimeError,
+    ValueError,
+    TypeError,
+    LookupError,
+    AttributeError,
+    OverflowError,
+    ImportError,
+)
+
 
 def table_failure(exc: Exception) -> ProviderError:
     if not isinstance(exc, ProviderError):
@@ -43,3 +56,7 @@ def record_table_failure(table: str, exc: Exception) -> ProviderError:
         failure.retryable,
     )
     return failure
+
+
+def table_error_type(exc: ProviderError) -> str:
+    return exc.error_type if isinstance(exc, SourceFailure) else type(exc).__name__

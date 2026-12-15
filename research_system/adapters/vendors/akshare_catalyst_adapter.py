@@ -8,6 +8,8 @@ from typing import Any
 import akshare as ak
 import requests
 
+from research_system.adapters.akshare import queries
+from research_system.adapters.akshare.queries import TABLE_ERRORS, record_table_failure
 from research_system.adapters.vendors.akshare_utils import (
     call_with_retry,
     normalize_value,
@@ -87,8 +89,9 @@ class AkShareCatalystAdapter:
             return []
 
         try:
-            main_df = call_with_retry(ak.stock_news_main_cx, retries=2, delay_seconds=0.5)
-        except Exception:
+            main_df = queries.call_with_retry(ak.stock_news_main_cx, retries=2, delay_seconds=0.5)
+        except TABLE_ERRORS as exc:
+            record_table_failure("theme_news", exc)
             main_df = None
 
         news_items: list[dict[str, Any]] = []
@@ -119,7 +122,8 @@ class AkShareCatalystAdapter:
                 continue
             try:
                 symbol_news = self.get_symbol_news(symbol=symbol, limit=3)
-            except Exception:
+            except TABLE_ERRORS as exc:
+                record_table_failure("symbol_news", exc)
                 continue
             for news in symbol_news:
                 title = str(news.get("新闻标题") or "")
@@ -155,8 +159,9 @@ class AkShareCatalystAdapter:
         theme_terms = self._theme_terms(theme)
 
         try:
-            main_df = call_with_retry(ak.stock_news_main_cx, retries=2, delay_seconds=0.5)
-        except Exception:
+            main_df = queries.call_with_retry(ak.stock_news_main_cx, retries=2, delay_seconds=0.5)
+        except TABLE_ERRORS as exc:
+            record_table_failure("policy_news", exc)
             main_df = None
 
         if main_df is None or main_df.empty:
@@ -247,7 +252,8 @@ class AkShareCatalystAdapter:
                     retries=2,
                     delay_seconds=0.5,
                 )
-            except Exception as exc:
+            except TABLE_ERRORS as exc:
+                record_table_failure("regulatory_disclosures", exc)
                 if diagnostics is not None:
                     diagnostics.append({**diagnostic, "status": "provider_unavailable", **_safe_disclosure_error(exc)})
                 continue

@@ -6,6 +6,7 @@ from typing import Any
 
 import akshare as ak
 
+from research_system.adapters.akshare.queries import TABLE_ERRORS, record_table_failure
 from research_system.adapters.vendors.akshare_utils import (
     call_with_retry,
     normalize_value,
@@ -104,7 +105,8 @@ class AkShareLHBAdapter:
                         row.update(上榜日=day, side=side, 榜单类型=flag, amount_unit="CNY")
                     records.extend(rows)
                     coverage["completed_side_queries"].append({"date": day, "side": side})
-                except Exception as exc:
+                except TABLE_ERRORS as exc:
+                    record_table_failure("lhb_detail", exc)
                     coverage["failed_listing_dates"].append({"date": day, "side": side, "error_type": type(exc).__name__})
                     last_error = exc
             if not any(row["date"] == day for row in coverage["failed_listing_dates"]):
@@ -123,7 +125,8 @@ class AkShareLHBAdapter:
                 )
                 statistics = [self._normalize_row(row) for row in stats_df.to_dict("records")
                               if self._matches_symbol(row, symbol)]
-            except Exception as exc:
+            except TABLE_ERRORS as exc:
+                record_table_failure("lhb_statistics", exc)
                 coverage["statistics_error_type"] = type(exc).__name__
 
         result = {
@@ -240,26 +243,3 @@ class AkShareLHBAdapter:
             return self._provider_symbol(normalized)
         except ValueError:
             return ""
-
-    def _sum_numeric_column(self, df) -> float | None:
-        if df is None or getattr(df, "empty", True):
-            return None
-        for column in df.columns:
-            normalized = str(column)
-            if (
-                "买入" in normalized
-                or "卖出" in normalized
-                or "金额" in normalized
-                or "净额" in normalized
-            ):
-                try:
-                    values = [
-                        float(normalize_value(item))
-                        for item in df[column].tolist()
-                        if item not in (None, "")
-                    ]
-                    if values:
-                        return round(sum(values), 2)
-                except Exception:
-                    continue
-        return None

@@ -7,12 +7,17 @@ from typing import Any
 
 import akshare as ak
 
-from research_system.adapters.vendors.akshare_utils import (
+from research_system.adapters.akshare.queries import (
     call_with_retry,
+    record_table_failure,
+    table_error_type,
+)
+from research_system.adapters.vendors.akshare_utils import (
     coerce_numeric,
     normalize_value,
 )
 from research_system.common.symbols import parse_six_digit_code
+from research_system.contracts.providers import ProviderError
 
 _REPORT_TITLE = re.compile(r"(?P<year>20\d{2})\s*年\s*(?P<half>半)?年度报告")
 _HTML_TAG = re.compile(r"<[^>]+>")
@@ -320,7 +325,8 @@ class AkSharePitContextAdapter:
                 retries=1,
                 delay_seconds=0.2,
             )
-        except Exception as exc:  # noqa: BLE001 - preserve provider failure in trace
+        except ProviderError as exc:
+            record_table_failure("business_composition", exc)
             return {
                 "availability": "data_gap",
                 "data_gap": ["historical_business_composition_provider_failure"],
@@ -330,7 +336,7 @@ class AkSharePitContextAdapter:
                     {
                         "source_id": "em_data.stock_zygc",
                         "status": "provider_unavailable",
-                        "error_type": exc.__class__.__name__,
+                        "error_type": table_error_type(exc),
                     }
                 ],
             }
@@ -431,12 +437,13 @@ class AkSharePitContextAdapter:
                 retries=1,
                 delay_seconds=0.2,
             )
-        except Exception as exc:  # noqa: BLE001 - preserve provider failure in trace
+        except ProviderError as exc:
+            record_table_failure("classification_history", exc)
             return [], [
                 {
                     "source_id": "cninfo.industry_change",
                     "status": "provider_unavailable",
-                    "error_type": exc.__class__.__name__,
+                    "error_type": table_error_type(exc),
                 }
             ]
         rows: list[dict[str, Any]] = []
@@ -479,7 +486,7 @@ class AkSharePitContextAdapter:
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         if not industry_name:
             return {}, [{"source_id": source_id, "status": "no_data", "count": 0}]
-        last_error: Exception | None = None
+        last_error: str | None = None
         for offset in range(10):
             snapshot_date = as_of_date - timedelta(days=offset)
             try:
@@ -493,8 +500,9 @@ class AkSharePitContextAdapter:
                     retries=1,
                     delay_seconds=0.2,
                 )
-            except Exception as exc:  # noqa: BLE001 - try prior market date
-                last_error = exc
+            except ProviderError as exc:
+                record_table_failure("industry_metrics", exc)
+                last_error = table_error_type(exc)
                 continue
             if frame is None or getattr(frame, "empty", True):
                 continue
@@ -533,7 +541,7 @@ class AkSharePitContextAdapter:
         if last_error is not None:
             trace.update(
                 status="provider_unavailable",
-                error_type=last_error.__class__.__name__,
+                error_type=last_error,
             )
         return {}, [trace]
 
@@ -623,12 +631,13 @@ class AkSharePitContextAdapter:
                 retries=1,
                 delay_seconds=0.2,
             )
-        except Exception as exc:  # noqa: BLE001 - conservative fallback stays PIT-safe
+        except ProviderError as exc:
+            record_table_failure("report_publications", exc)
             return {}, [
                 {
                     "source_id": "cninfo.disclosure_report",
                     "status": "provider_unavailable",
-                    "error_type": exc.__class__.__name__,
+                    "error_type": table_error_type(exc),
                 }
             ]
         publications: dict[date, dict[str, Any]] = {}

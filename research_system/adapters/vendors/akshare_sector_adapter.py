@@ -1,16 +1,20 @@
 from __future__ import annotations
 
+import re
+from copy import deepcopy
 from datetime import date, timedelta
 from difflib import SequenceMatcher
-from copy import deepcopy
-import re
 from threading import Lock
 from typing import Any, ClassVar
 
 import akshare as ak
 
-from research_system.adapters.vendors.akshare_utils import call_with_retry, normalize_value
-
+from research_system.adapters.akshare import queries
+from research_system.adapters.akshare.queries import TABLE_ERRORS, record_table_failure
+from research_system.adapters.vendors.akshare_utils import (
+    call_with_retry,
+    normalize_value,
+)
 from research_system.common.numbers import parse_sector_change
 
 
@@ -70,14 +74,16 @@ class AkShareSectorAdapter:
                 snapshot = self._get_sector_snapshot_em(
                     query=query, sector_name=sector_name, sector_type=sector_type
                 )
-            except Exception as exc:
+            except TABLE_ERRORS as exc:
+                record_table_failure("sector_em", exc)
                 em_error = str(exc)
                 try:
                     snapshot = self._get_sector_snapshot_ths(
                         query=query, sector_name=sector_name, sector_type=sector_type
                     )
                     snapshot["fallback_reason"] = em_error
-                except Exception as fallback_exc:
+                except TABLE_ERRORS as fallback_exc:
+                    record_table_failure("sector_ths", fallback_exc)
                     if em_error:
                         raise ValueError(
                             f"em_error={em_error}; ths_error={fallback_exc}"
@@ -140,7 +146,8 @@ class AkShareSectorAdapter:
             info_df = call_with_retry(lambda: ak.stock_board_concept_info_ths(symbol=sector_name))
             try:
                 cons_df = call_with_retry(lambda: ak.stock_board_concept_cons_em(symbol=sector_name))
-            except Exception:
+            except TABLE_ERRORS as exc:
+                record_table_failure("concept_constituents", exc)
                 cons_df = None
         else:
             hist_df = call_with_retry(
@@ -149,7 +156,8 @@ class AkShareSectorAdapter:
             info_df = call_with_retry(lambda: ak.stock_board_industry_info_ths(symbol=sector_name))
             try:
                 cons_df = call_with_retry(lambda: ak.stock_board_industry_cons_em(symbol=sector_name))
-            except Exception:
+            except TABLE_ERRORS as exc:
+                record_table_failure("industry_constituents", exc)
                 cons_df = None
 
         if hist_df.empty:
@@ -250,8 +258,9 @@ class AkShareSectorAdapter:
             candidates: dict[tuple[str, str], dict[str, Any]] = {}
 
             try:
-                concept_em_rows = call_with_retry(ak.stock_board_concept_name_em).to_dict("records")
-            except Exception:
+                concept_em_rows = queries.call_with_retry(ak.stock_board_concept_name_em, retries=3, delay_seconds=1.0).to_dict("records")
+            except TABLE_ERRORS as exc:
+                record_table_failure("concept_em", exc)
                 concept_em_rows = []
             for row in concept_em_rows:
                 self._add_candidate(
@@ -263,8 +272,9 @@ class AkShareSectorAdapter:
                 )
 
             try:
-                industry_em_rows = call_with_retry(ak.stock_board_industry_name_em).to_dict("records")
-            except Exception:
+                industry_em_rows = queries.call_with_retry(ak.stock_board_industry_name_em, retries=3, delay_seconds=1.0).to_dict("records")
+            except TABLE_ERRORS as exc:
+                record_table_failure("industry_em", exc)
                 industry_em_rows = []
             for row in industry_em_rows:
                 self._add_candidate(
@@ -280,8 +290,9 @@ class AkShareSectorAdapter:
             # dimension makes one slow mirror block otherwise usable data.
             if not candidates:
                 try:
-                    concept_ths_rows = call_with_retry(ak.stock_board_concept_name_ths).to_dict("records")
-                except Exception:
+                    concept_ths_rows = queries.call_with_retry(ak.stock_board_concept_name_ths, retries=3, delay_seconds=1.0).to_dict("records")
+                except TABLE_ERRORS as exc:
+                    record_table_failure("concept_ths", exc)
                     concept_ths_rows = []
                 for row in concept_ths_rows:
                     self._add_candidate(
@@ -293,8 +304,9 @@ class AkShareSectorAdapter:
                     )
 
                 try:
-                    industry_ths_rows = call_with_retry(ak.stock_board_industry_name_ths).to_dict("records")
-                except Exception:
+                    industry_ths_rows = queries.call_with_retry(ak.stock_board_industry_name_ths, retries=3, delay_seconds=1.0).to_dict("records")
+                except TABLE_ERRORS as exc:
+                    record_table_failure("industry_ths", exc)
                     industry_ths_rows = []
                 for row in industry_ths_rows:
                     self._add_candidate(

@@ -5,10 +5,12 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import date, datetime, time, timedelta
 from functools import lru_cache
 from types import SimpleNamespace
+from zipfile import BadZipFile
 
 import akshare as ak
 import requests
 
+from research_system.adapters.akshare.queries import TABLE_ERRORS, record_table_failure
 from .tushare_margin import SHANGHAI, _day, coverage_base, margin_cutoff, project_margin
 from .tushare_utils import tushare_code, frame_records
 from .uzi_request_timeout import remaining_request_budget, uzi_request_timeout_scope
@@ -90,7 +92,8 @@ class AkShareMarginAdapter:
                              "is_open": int(d in opened)} for i in range(61)]
                 eligible = [d for d, following in zip(sessions, sessions[1:])
                             if start <= d <= target and datetime.combine(following, time(9, 30), SHANGHAI) <= cutoff][-20:]
-            except Exception as exc:
+            except TABLE_ERRORS as exc:
+                record_table_failure("disclosure_calendar", exc)
                 return {"availability": "no_data", "margin_coverage": {**base, "status": "disclosure_calendar_unverified",
                         "error_type": type(exc).__name__}}
             rows, attempts = [], []
@@ -103,7 +106,8 @@ class AkShareMarginAdapter:
                         data, detail = future.result()
                         rows.extend(data)
                         attempts.append(detail)
-                    except Exception as exc:
+                    except (*TABLE_ERRORS, BadZipFile) as exc:
+                        record_table_failure("daily_margin", exc)
                         attempts.append({"trade_date": futures[future].isoformat(), "status": "request_failed",
                                          "error_type": type(exc).__name__})
                 for future in pending:
