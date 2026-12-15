@@ -6,7 +6,12 @@ from unittest.mock import Mock
 
 import pytest
 
-from research_system.market_data import collection, quant_auxiliary, research_enrichment
+from research_system.market_data import (
+    collection,
+    collection_store,
+    quant_auxiliary,
+    research_enrichment,
+)
 from research_system.market_data.collection import MarketDataCollectionCoordinator
 from research_system.strategies.database import StrategyDatabase
 
@@ -144,7 +149,7 @@ def test_settlement_keeps_independent_research_stage_results():
                        "native_quant_auxiliary": {"status": "unassessed"}},
         checkpoint_json={},
     )
-    MarketDataCollectionCoordinator._set_job_progress(job, [])
+    collection_store.set_job_progress(job, [])
     assert job.progress_json["research_enrichment"]["status"] == "partial"
     assert job.progress_json["native_quant_auxiliary"]["status"] == "unassessed"
 

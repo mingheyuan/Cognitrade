@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import logging
 import os
-from collections import defaultdict
 from collections.abc import Iterable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
@@ -17,17 +16,19 @@ from zoneinfo import ZoneInfo
 
 from pydantic import JsonValue
 from sqlalchemy import func, select, update
-from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
-from sqlalchemy.orm import Session
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
 from research_system.contracts.collection_jobs import (
-    ArchiveProgress,
     CollectionJobProgress,
     CollectionJobRequest,
     CollectionStage,
     ProviderProgress,
 )
-from research_system.market_data import collection_tasks
+from research_system.market_data import (
+    collection_queries,
+    collection_store,
+    collection_tasks,
+)
 from research_system.market_data.agent_recovery import (
     DraftAgentRecoveryError,
     recover_collection_job_draft,
@@ -41,20 +42,10 @@ from research_system.market_data.bundles import (
 from research_system.market_data.collection_jobs import (
     EQUITY_COLLECTION_JOB_TYPES,
     CollectionJobError,
-    CollectionLaunch,
-    claim_subscription,
-    insert_collection_job,
     market_scope,
     parse_collection_launch,
-    validate_collection_parent,
-    validate_idempotent_job,
 )
-from research_system.market_data.collection_queries import (
-    MAX_COLLECTION_CONCURRENCY,
-    MIN_COLLECTION_CONCURRENCY,
-    TERMINAL_COLLECTION_STATUSES,
-    collection_job_payload,
-)
+from research_system.market_data.collection_queries import collection_job_payload
 from research_system.market_data.collection_reuse import (
     can_reuse_existing,
     needs_provider,
@@ -119,7 +110,10 @@ collection_result_error = collection_tasks.collection_result_error
 
 LOGGER = logging.getLogger(__name__)
 collect_snapshots = finance.collect_snapshots
-DEFAULT_COLLECTION_CONCURRENCY = 5
+DEFAULT_COLLECTION_CONCURRENCY = collection_store.DEFAULT_COLLECTION_CONCURRENCY
+MIN_COLLECTION_CONCURRENCY = collection_queries.MIN_COLLECTION_CONCURRENCY
+MAX_COLLECTION_CONCURRENCY = collection_queries.MAX_COLLECTION_CONCURRENCY
+TERMINAL_COLLECTION_STATUSES = collection_queries.TERMINAL_COLLECTION_STATUSES
 # Long provider calls keep ownership alive through a dedicated heartbeat. A
 # short lease bounds how long a crashed process can leave a task looking active.
 COLLECTION_LEASE_DURATION = timedelta(minutes=3)
@@ -411,7 +405,7 @@ class CollectionWork:
                 count = len({spec["symbol"] for spec in self.claim.tasks})
                 self.deadline = monotonic() + self.coordinator._research_archive_budget_seconds(count)
             wave = DerivationWave(self.coordinator, as_of, self.deadline, self.cancellation, self.snapshots)
-            wave.prepare_all(active, self.coordinator._job_concurrency(self.job_id))
+            wave.prepare_all(active, self.coordinator.store.job_concurrency(self.job_id))
         return [
             spec
             for spec in specs
@@ -479,7 +473,7 @@ class CollectionWork:
             snapshot_types=types,
             cache_root=None,
             research_profile="deep",
-            max_workers=self.coordinator._job_concurrency(self.job_id),
+            max_workers=self.coordinator.store.job_concurrency(self.job_id),
             uzi_root_route=root_route,
             uzi_root_route_mode="skill",
             no_resume=root_route,
@@ -692,6 +686,7 @@ class MarketDataCollectionCoordinator:
         postfetch_sources: Any | None = None,
     ) -> None:
         self.database = database
+        self.store = collection_store.CollectionStore(database)
         self.collector = collector
         self.registry = registry
         self.settings = settings
@@ -759,71 +754,13 @@ class MarketDataCollectionCoordinator:
             include_research_archive=include_research_archive,
             research_document_requests=research_document_requests,
         )
-        job_id, created = self._create_or_replay(launch)
+        job_id, created = self.store.create_or_replay(launch)
         # An idempotency replay is observational: the original durable job owns
         # its worker lifecycle.  Re-submitting it here could rerun a terminal job
         # or race the worker already holding its lease.
         if submit and created:
             self.submit(job_id)
         return self.get_job(job_id, tenant_id=tenant_id, user_id=user_id)
-
-    @staticmethod
-    def _find_idempotent_job(
-        session: Session,
-        *,
-        tenant_id: str,
-        user_id: str,
-        idempotency_key: str,
-    ) -> MarketDataCollectionJob | None:
-        return session.scalar(
-            select(MarketDataCollectionJob).where(
-                MarketDataCollectionJob.tenant_id == tenant_id,
-                MarketDataCollectionJob.user_id == user_id,
-                MarketDataCollectionJob.idempotency_key == idempotency_key,
-            )
-        )
-
-    def _existing_job_id(self, session: Session, launch: CollectionLaunch) -> str | None:
-        job = self._find_idempotent_job(
-            session,
-            tenant_id=launch.tenant_id,
-            user_id=launch.user_id,
-            idempotency_key=launch.idempotency_key,
-        )
-        if job is None:
-            return None
-        validate_idempotent_job(job, request=launch.request)
-        return job.id
-
-    def _idempotent_replay_job_id(self, launch: CollectionLaunch) -> str | None:
-        with self.database.session() as session:
-            return self._existing_job_id(session, launch)
-
-    def _create_or_replay(self, launch: CollectionLaunch) -> tuple[str, bool]:
-        with self.database.session() as session:
-            existing = self._existing_job_id(session, launch)
-            if existing is not None:
-                return existing, False
-            validate_collection_parent(session, launch)
-
-        try:
-            with self.database.session() as session:
-                claim_subscription(session, launch)
-                job_id = insert_collection_job(session, launch)
-        except IntegrityError:
-            winner = self._idempotent_replay_job_id(launch)
-            if winner is None:
-                raise
-            return winner, False
-        except CollectionJobError as exc:
-            if exc.code != "collection_subscription_claim_lost":
-                raise
-            winner = self._idempotent_replay_job_id(launch)
-            if winner is None:
-                raise
-            return winner, False
-        else:
-            return job_id, True
 
     def submit(self, job_id: str) -> None:
         with self._lock:
@@ -1170,7 +1107,7 @@ class MarketDataCollectionCoordinator:
         job.lease_until = None
         job.updated_at = now
         job.completed_at = now
-        self._set_job_progress(job, tasks)
+        collection_store.set_job_progress(job, tasks)
 
     def _reconcile_terminal_job_tasks(self, session, *, now: datetime) -> None:
         """Repair active task rows left behind by an older terminal job.
@@ -1205,7 +1142,7 @@ class MarketDataCollectionCoordinator:
             )
         )
         for job in jobs:
-            locked_job = self._lock_equity_job(session, job.id)
+            locked_job = collection_store.lock_equity_job(session, job.id)
             if locked_job is None or locked_job.status not in {
                 CollectionStatus.FAILED.value,
                 CollectionStatus.PARTIAL.value,
@@ -1257,7 +1194,7 @@ class MarketDataCollectionCoordinator:
             job.lease_until = None
             job.updated_at = now
             job.completed_at = job.completed_at or now
-            self._set_job_progress(job, tasks)
+            collection_store.set_job_progress(job, tasks)
 
     def retry_failed(
         self,
@@ -1309,7 +1246,7 @@ class MarketDataCollectionCoordinator:
                 status_code=422,
             )
         with self.database.session() as session:
-            job = self._owned_job(
+            job = collection_store.owned_job(
                 session, job_id, tenant_id=tenant_id, user_id=user_id, lock=True
             )
             checkpoint = dict(job.checkpoint_json or {})
@@ -1392,7 +1329,7 @@ class MarketDataCollectionCoordinator:
                     )
                 )
             )
-            self._set_job_progress(job, tasks)
+            collection_store.set_job_progress(job, tasks)
         self.submit(job_id)
         return self.get_job(job_id, tenant_id=tenant_id, user_id=user_id)
 
@@ -1423,7 +1360,7 @@ class MarketDataCollectionCoordinator:
         del actor_id
         cancelling_recovery = False
         with self.database.session() as session:
-            job = self._owned_job(
+            job = collection_store.owned_job(
                 session, job_id, tenant_id=tenant_id, user_id=user_id, lock=True
             )
             checkpoint = dict(job.checkpoint_json or {})
@@ -1461,7 +1398,7 @@ class MarketDataCollectionCoordinator:
 
     def get_job(self, job_id: str, *, tenant_id: str, user_id: str) -> dict[str, Any]:
         with self.database.session() as session:
-            job = self._owned_job(session, job_id, tenant_id=tenant_id, user_id=user_id)
+            job = collection_store.owned_job(session, job_id, tenant_id=tenant_id, user_id=user_id)
             return collection_job_payload(session, job, include_tasks=True)
 
     def confirm_freeze(
@@ -1476,7 +1413,7 @@ class MarketDataCollectionCoordinator:
     ) -> dict[str, Any]:
         with self._lock:
             with self.database.session() as session:
-                self._owned_job(session, job_id, tenant_id=tenant_id, user_id=user_id)
+                collection_store.owned_job(session, job_id, tenant_id=tenant_id, user_id=user_id)
             # Refresh first so a stale client hash is compared with a durable,
             # current candidate that the next GET can expose after the 409.
             self._refresh_publication_candidate(job_id)
@@ -1515,7 +1452,7 @@ class MarketDataCollectionCoordinator:
         actor_id: str,
     ) -> dict[str, Any]:
         with self.database.session() as session:
-            job = self._owned_job(
+            job = collection_store.owned_job(
                 session,
                 job_id,
                 tenant_id=tenant_id,
@@ -1758,7 +1695,7 @@ class MarketDataCollectionCoordinator:
     def _renew_agent_recovery_lease(self, job_id: str, worker_id: str) -> bool:
         now = datetime.now(timezone.utc)
         with self.database.session() as session:
-            job = self._lock_equity_job(session, job_id)
+            job = collection_store.lock_equity_job(session, job_id)
             if job is None:
                 return False
             checkpoint = dict(job.checkpoint_json or {})
@@ -1807,7 +1744,7 @@ class MarketDataCollectionCoordinator:
 
     @classmethod
     def _fence_agent_worker(cls, session, job_id: str, worker_id: str) -> bool:
-        job = cls._lock_equity_job(session, job_id)
+        job = collection_store.lock_equity_job(session, job_id)
         if job is None:
             return False
         recovery = dict(dict(job.checkpoint_json or {}).get("agent_recovery") or {})
@@ -1936,7 +1873,7 @@ class MarketDataCollectionCoordinator:
                     settings=self.settings or Settings.from_env(),
                     registry=self.registry,
                     collector=self.collector,
-                    max_workers=self._job_concurrency(job_id),
+                    max_workers=self.store.job_concurrency(job_id),
                     cancellation=worker_cancellation,
                     archive_collector=self.archive_collector,
                     research_pipeline=lambda: self._run_research_archive_stage(
@@ -2196,8 +2133,8 @@ class MarketDataCollectionCoordinator:
             tasks = list(session.scalars(select(MarketDataCollectionTask).where(
                 MarketDataCollectionTask.job_id == job_id,
             )))
-            self._set_job_progress(job, tasks)
-            job.updated_at = datetime.now(timezone.utc)
+            collection_store.set_job_progress(job, tasks)
+            job.updated_at = datetime.now(UTC)
             return True
 
     def _run_research_archive_stage(
@@ -2499,7 +2436,7 @@ class MarketDataCollectionCoordinator:
             now = datetime.now(timezone.utc)
             was_cancelled = cancelled or job.cancel_requested
             final_status = settle_collection_tasks(tasks, was_cancelled, now)
-            archive_progress = self._set_job_progress(job, tasks)
+            archive_progress = collection_store.set_job_progress(job, tasks)
             if (
                 final_status == CollectionStatus.SUCCEEDED.value
                 and archive_progress is not None
@@ -2731,7 +2668,7 @@ class MarketDataCollectionCoordinator:
                 if cancelled
                 else f"{error_code}: {error_message}"
             )
-            self._set_job_progress(job, tasks)
+            collection_store.set_job_progress(job, tasks)
             job.lease_owner = None
             job.lease_until = None
             job.updated_at = now
@@ -2790,80 +2727,6 @@ class MarketDataCollectionCoordinator:
             job.checkpoint_json = checkpoint
             job.updated_at = now
 
-    @staticmethod
-    def _set_job_progress(
-        job: MarketDataCollectionJob,
-        tasks: list[MarketDataCollectionTask],
-    ) -> ArchiveProgress | None:
-        counts: dict[str, int] = defaultdict(int)
-        for task in tasks:
-            counts[task.status] += 1
-        finished = [
-            task.id for task in tasks if task.status in TERMINAL_COLLECTION_STATUSES
-        ]
-        progress = CollectionJobProgress.from_db(job.progress_json)
-        settled = progress.equity_settlement(completed=len(finished), total=len(tasks), by_status=dict(counts))
-        job.progress_json = settled.to_db()
-        checkpoint = dict(job.checkpoint_json or {})
-        checkpoint["finished_task_ids"] = finished
-        job.checkpoint_json = checkpoint
-        return settled.research_archive
-
-    def _job_concurrency(self, job_id: str) -> int:
-        with self.database.session() as session:
-            job = session.get(MarketDataCollectionJob, job_id)
-            return max(
-                MIN_COLLECTION_CONCURRENCY,
-                min(
-                    int(job.max_concurrency if job else DEFAULT_COLLECTION_CONCURRENCY),
-                    MAX_COLLECTION_CONCURRENCY,
-                ),
-            )
-
-    @staticmethod
-    def _lock_equity_job(session, job_id: str) -> MarketDataCollectionJob | None:
-        """Acquire a portable write/row lock and return freshly loaded state."""
-
-        locked = session.execute(
-            update(MarketDataCollectionJob)
-            .where(
-                MarketDataCollectionJob.id == job_id,
-                MarketDataCollectionJob.job_type.in_(EQUITY_COLLECTION_JOB_TYPES),
-            )
-            .values(updated_at=MarketDataCollectionJob.updated_at)
-        )
-        if locked.rowcount != 1:
-            return None
-        job = session.get(MarketDataCollectionJob, job_id)
-        if job is not None:
-            session.refresh(job)
-        return job
-
-    @staticmethod
-    def _owned_job(
-        session,
-        job_id: str,
-        *,
-        tenant_id: str,
-        user_id: str,
-        lock: bool = False,
-    ) -> MarketDataCollectionJob:
-        job = (
-            MarketDataCollectionCoordinator._lock_equity_job(session, job_id)
-            if lock
-            else session.get(MarketDataCollectionJob, job_id)
-        )
-        if (
-            job is None
-            or job.tenant_id != tenant_id
-            or job.user_id != user_id
-            or job.job_type not in EQUITY_COLLECTION_JOB_TYPES
-        ):
-            raise CollectionJobError(
-                "collection_job_not_found", "未找到采集任务", status_code=404
-            )
-        return job
-
     def _refresh_publication_candidate(self, job_id: str) -> dict[str, Any] | None:
         with self._lock:
             return self._refresh_publication_candidate_locked(job_id)
@@ -2872,7 +2735,7 @@ class MarketDataCollectionCoordinator:
         self, job_id: str
     ) -> dict[str, Any] | None:
         with self.database.session() as session:
-            job = self._lock_equity_job(session, job_id)
+            job = collection_store.lock_equity_job(session, job_id)
             if job is None or job.job_type not in EQUITY_COLLECTION_JOB_TYPES:
                 return None
             checkpoint = dict(job.checkpoint_json or {})
@@ -3022,7 +2885,7 @@ class MarketDataCollectionCoordinator:
         published_by: str,
     ) -> dict[str, Any]:
         with self.database.session() as session:
-            job = self._lock_equity_job(session, job_id)
+            job = collection_store.lock_equity_job(session, job_id)
             if job is None or job.job_type not in EQUITY_COLLECTION_JOB_TYPES:
                 raise CollectionJobError(
                     "collection_job_not_found", "未找到采集任务", status_code=404

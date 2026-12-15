@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from sqlalchemy.exc import OperationalError
 
+from research_system.market_data import collection_store
 from research_system.market_data.collection import MarketDataCollectionCoordinator
 from research_system.market_data.fund_holding_collection import (
     FUND_HOLDING_JOB_TYPE,
@@ -398,7 +399,7 @@ class FundMultiDayCollectionTests(unittest.TestCase):
             self.database, collector=lambda **kwargs: []
         )
         try:
-            with patch.object(coordinator, "_lock_equity_job") as lock_spy:
+            with patch.object(collection_store, "lock_equity_job") as lock_spy:
                 with self.database.session() as session:
                     coordinator._reconcile_terminal_job_tasks(session, now=now)
                 lock_spy.assert_not_called()

@@ -1386,8 +1386,8 @@ class CollectionCoordinatorTests(unittest.TestCase):
             second = MarketDataCollectionCoordinator(database, collector=self.collector)
             try:
                 today = datetime.now(timezone.utc).date()
-                original_first = first._find_idempotent_job
-                original_second = second._find_idempotent_job
+                original_first = first.store.find_idempotent_job
+                original_second = second.store.find_idempotent_job
 
                 def synchronize_initial_miss(coordinator, original, barrier):
                     def synchronized(session, **kwargs):
@@ -1396,7 +1396,7 @@ class CollectionCoordinatorTests(unittest.TestCase):
                             barrier.wait(timeout=5)
                         return existing
 
-                    coordinator._find_idempotent_job = synchronized  # type: ignore[method-assign]
+                    coordinator.store.find_idempotent_job = synchronized  # type: ignore[method-assign]
 
                 barrier = Barrier(2)
                 synchronize_initial_miss(first, original_first, barrier)
