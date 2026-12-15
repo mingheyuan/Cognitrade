@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
-from datetime import date, datetime, time, timezone
-from typing import Any
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, time
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
 
+from research_system.common.failures import record_runtime_failure
 from research_system.common.numbers import parse_non_boolean_float
 from research_system.common.timeutil import parse_calendar_date
+from research_system.contracts.instruments import SecurityIdentity
 from research_system.market_data.contracts import (
     EvidenceGrade,
     EvidenceInput,
@@ -50,6 +53,54 @@ class FundHoldingsAdapterError(ValueError):
         super().__init__(message)
         self.code = str(code)
         self.message = str(message)
+
+
+_Role = Literal["parent_holdings", "parent_target_allocation", "target_holdings"]
+_TimeBasis = Literal["observed_at_current_day", "provider_published_at", "immutable_first_seen_at"]
+
+
+@dataclass(frozen=True)
+class _FundDocument:
+    envelope: dict[str, object]
+    content: Mapping[str, Any]
+    candidate: Mapping[str, Any]
+    code: str
+    name: str
+    fund_type: str | None
+    identity: SecurityIdentity
+
+
+@dataclass(frozen=True)
+class _HoldingWindow:
+    as_of: date
+    zone: str
+    observed: datetime
+    ingested: datetime
+    local_date: date
+    cutoff: datetime
+
+    @property
+    def current(self) -> bool:
+        return self.local_date == self.as_of and self.observed <= self.cutoff
+
+
+@dataclass(frozen=True)
+class _Disclosure:
+    source: str
+    fund_of_funds: bool
+    parent_allocation: float | None
+    period: date | None
+    holdings: list[FundTopHolding]
+    artifact_id: object
+    target_code: object
+
+
+@dataclass(frozen=True)
+class _Provenance:
+    references: list[Mapping[str, Any]]
+    lineage: list[FundHoldingsLineage]
+    visibility: str
+    availability: datetime
 
 
 class FundTopHoldingsSnapshotAdapter:
@@ -99,7 +150,7 @@ class FundTopHoldingsSnapshotAdapter:
         resolved_as_of = parse_holdings_date(as_of_date)
         envelope, content = self._artifact(artifact_or_skill_output)
         observed = self._observed_at(envelope, content, override=observed_at)
-        ingested = max(datetime.now(timezone.utc), observed)
+        ingested = max(datetime.now(UTC), observed)
         observed_local_date = observed.astimezone(
             ZoneInfo(exchange_timezone)
         ).date()
@@ -108,194 +159,104 @@ class FundTopHoldingsSnapshotAdapter:
             if resolved_as_of == observed_local_date
             else cutoff_at_for_date(resolved_as_of, exchange_timezone)
         )
-        normalized_fund_code = self._fund_code(fund_code)
-        candidate = self._candidate(content, normalized_fund_code)
-        semantic_errors: list[str] = []
+        window = _HoldingWindow(resolved_as_of, exchange_timezone, observed, ingested, observed_local_date, cutoff)
+        document = self._parse_document(envelope, content, self._fund_code(fund_code))
+        errors: list[str] = []
+        disclosure = self._select_holdings(document, resolved_as_of, errors)
+        provenance = self._lineage(document, disclosure, window, errors)
+        evidence = self._evidence(
+            provenance=provenance, document=document, holdings=disclosure.holdings,
+            observed_at=observed, pit_safe=not errors,
+        )
+        manifest = self._query_manifest(
+            as_of_date=resolved_as_of, cutoff_at=cutoff, holding_source=disclosure.source,
+            holdings=disclosure.holdings, lineage=provenance.lineage,
+            visibility_mode=provenance.visibility, selection_complete=not errors,
+            source_refs=provenance.references,
+        )
+        status, payload = _parse_payload(document, disclosure, provenance, window, errors)
+        snapshot = _parse_ingest(
+            document, disclosure, provenance, window, status, payload, evidence, manifest, errors,
+            collection_task_id, provider_attempt_id,
+        )
+        if snapshot.status == SnapshotStatus.AVAILABLE:
+            # Evidence bindings are stricter than the payload's structural validation.
+            validate_fund_top_holdings_ingest(snapshot)
+        return snapshot
 
-        fund_name = str((candidate or {}).get("fund_name") or normalized_fund_code).strip()
-        fund_type = str((candidate or {}).get("fund_type") or "").strip() or None
+    def _parse_document(
+        self, envelope: dict[str, object], content: Mapping[str, Any], code: str,
+    ) -> _FundDocument:
+        candidate = self._candidate(content, code)
+        name = str(candidate.get("fund_name") or code).strip()
+        fund_type = str(candidate.get("fund_type") or "").strip() or None
         try:
-            fund_identity = self.identity_resolver.resolve_fund(
-                normalized_fund_code,
-                name=fund_name,
-                fund_type=fund_type,
-                resolution_source="fund_snapshot_artifact",
+            identity = self.identity_resolver.resolve_fund(
+                code, name=name, fund_type=fund_type, resolution_source="fund_snapshot_artifact",
             )
         except SecurityIdentityError as exc:
             raise FundHoldingsAdapterError(exc.code, exc.message) from exc
+        return _FundDocument(envelope, content, candidate, code, name, fund_type, identity)
 
+    def _select_holdings(
+        self, document: _FundDocument, as_of: date, errors: list[str],
+    ) -> _Disclosure:
+        envelope = document.envelope
         try:
             # Ask the existing freezer for up to twenty disclosed rows, then
             # select ten supported A-shares.  This allows an unsupported row to
             # be skipped without silently reducing a nominal top-ten report.
-            frozen = freeze_fund_holdings(
+            frozen: Mapping[str, Any] = freeze_fund_holdings(
                 [envelope],
-                fund_code=normalized_fund_code,
+                fund_code=document.code,
                 source_artifact_id=str(envelope.get("artifact_id") or "") or None,
-                now=resolved_as_of,
+                now=as_of,
                 top_n=20,
             )
         except FundHoldingReportError as exc:
-            semantic_errors.append(f"fund_holdings_unavailable:{exc.__class__.__name__}")
-            frozen = {
-                "source_artifact_id": str(envelope.get("artifact_id") or ""),
-                "fund_code": normalized_fund_code,
-                "fund_name": fund_name,
-                "fund_type": fund_type,
-                "holding_source": "direct_equity_disclosure",
-                "is_fund_of_funds": False,
-                "disclosure_date": None,
-                "holdings": [],
-                "data_gap": [str(exc)],
-            }
+            errors.append(f"fund_holdings_unavailable:{exc.__class__.__name__}")
+            errors.append("holding_disclosure_date_missing")
+            errors.append(f"supported_a_share_count:0;expected:{FUND_TOP_HOLDINGS_COUNT}")
+            # The data-gap payload identifies the requested direct disclosure.
+            return _Disclosure(
+                "direct_equity_disclosure", False, None, None, [],
+                str(envelope.get("artifact_id") or ""), None,
+            )
 
         disclosure_date = parse_calendar_date(frozen.get("disclosure_date"))
         if disclosure_date is None:
-            semantic_errors.append("holding_disclosure_date_missing")
-        elif disclosure_date > resolved_as_of:
-            semantic_errors.append("holding_disclosure_period_after_as_of")
+            errors.append("holding_disclosure_date_missing")
+        elif disclosure_date > as_of:
+            errors.append("holding_disclosure_period_after_as_of")
 
         holding_source = str(
             frozen.get("holding_source") or "direct_equity_disclosure"
         )
         is_fund_of_funds = bool(frozen.get("is_fund_of_funds"))
-        parent_allocation = self._parent_allocation(candidate, is_fund_of_funds)
+        target = _parse_target(document.candidate) if is_fund_of_funds or holding_source == "target_etf_lookthrough" else None
+        parent_allocation = (
+            parse_non_boolean_float(target.get("weight_pct"))
+            if is_fund_of_funds and target is not None else None
+        )
         if is_fund_of_funds and parent_allocation is None:
-            semantic_errors.append("target_fund_allocation_weight_missing")
+            errors.append("target_fund_allocation_weight_missing")
 
         holdings = self._holdings(
             frozen,
             disclosure_date=disclosure_date,
             holding_source=holding_source,
             parent_allocation=parent_allocation,
-            errors=semantic_errors,
+            errors=errors,
         )
         if len(holdings) != FUND_TOP_HOLDINGS_COUNT:
-            semantic_errors.append(
+            errors.append(
                 f"supported_a_share_count:{len(holdings)};expected:{FUND_TOP_HOLDINGS_COUNT}"
             )
 
-        source_refs = self._source_refs(envelope, content)
-        lineage, visibility_mode = self._lineage(
-            source_refs,
-            candidate=candidate,
-            fund_code=normalized_fund_code,
-            holding_source=holding_source,
-            disclosure_date=disclosure_date,
-            observed_at=observed,
-            as_of_date=resolved_as_of,
-            cutoff_at=cutoff,
-            errors=semantic_errors,
+        return _Disclosure(
+            holding_source, is_fund_of_funds, parent_allocation, disclosure_date,
+            holdings, frozen.get("source_artifact_id"), target.get("code") if target is not None else None,
         )
-        if resolved_as_of > observed_local_date:
-            semantic_errors.append("future_as_of_not_supported")
-        availability_at = max(
-            (item.published_at for item in lineage),
-            default=observed,
-        )
-        if availability_at > cutoff:
-            semantic_errors.append("fund_holdings_not_visible_by_cutoff")
-
-        evidence = self._evidence(
-            lineage=lineage,
-            source_refs=source_refs,
-            envelope=envelope,
-            content=content,
-            candidate=candidate,
-            holdings=holdings,
-            observed_at=observed,
-            pit_safe=not semantic_errors,
-            visibility_mode=visibility_mode,
-        )
-        query_manifest = self._query_manifest(
-            as_of_date=resolved_as_of,
-            cutoff_at=cutoff,
-            holding_source=holding_source,
-            holdings=holdings,
-            lineage=lineage,
-            visibility_mode=visibility_mode,
-            selection_complete=not semantic_errors,
-            source_refs=source_refs,
-        )
-
-        payload: dict[str, Any] = {
-            "fund_code": normalized_fund_code,
-            "fund_name": fund_name,
-            "fund_type": fund_type,
-            "asset_type": fund_identity.asset_type.value,
-            "market": fund_identity.market,
-            "holding_source": holding_source,
-            "is_fund_of_funds": is_fund_of_funds,
-            "requested_top_n": FUND_TOP_HOLDINGS_COUNT,
-            "analysis_as_of_date": resolved_as_of.isoformat(),
-            "cutoff_at": cutoff.isoformat(),
-            "disclosure_date": disclosure_date.isoformat() if disclosure_date else None,
-            "availability_at": availability_at.isoformat(),
-            "parent_allocation_weight_pct": parent_allocation,
-            "holdings": [item.model_dump(mode="json") for item in holdings],
-            "lineage": [item.model_dump(mode="json") for item in lineage],
-            "source_artifact_id": str(frozen.get("source_artifact_id") or "") or None,
-        }
-
-        status = SnapshotStatus.DATA_GAP
-        if not semantic_errors:
-            try:
-                strict_payload = FundTopHoldingsPayload.model_validate(payload)
-            except ValidationError as exc:
-                semantic_errors.append(f"strict_fund_payload_invalid:{exc}")
-            else:
-                payload = payload_as_json(strict_payload)
-                status = SnapshotStatus.AVAILABLE
-
-        effective_at = (
-            datetime.combine(disclosure_date, time.min, tzinfo=timezone.utc)
-            if disclosure_date is not None
-            else observed
-        )
-        snapshot = SnapshotIngestInput(
-            symbol=normalized_fund_code,
-            market="CN_FUND",
-            exchange_timezone=exchange_timezone,
-            dimension=FUND_TOP_HOLDINGS_DIMENSION,
-            contract_version=FUND_HOLDINGS_CONTRACT_VERSION,
-            as_of_date=resolved_as_of,
-            status=status,
-            payload=payload,
-            effective_at=effective_at,
-            published_at=availability_at if status == SnapshotStatus.AVAILABLE else observed,
-            observed_at=observed,
-            ingested_at=ingested,
-            source_version="fund-snapshot-skill-v1",
-            source_priority=20,
-            origin="provider",
-            query_manifest=query_manifest,
-            validation={
-                "adapter": "cognitrade_fund_top_holdings_pit_v1",
-                "semantic_errors": list(dict.fromkeys(semantic_errors)),
-                "pit_safe": status == SnapshotStatus.AVAILABLE,
-                "visibility_mode": visibility_mode,
-                "fund_identity": fund_identity.model_dump(mode="json"),
-                "historical_reconstruction": dict(
-                    content.get("historical_reconstruction") or {}
-                ),
-                "provider_errors": list(content.get("provider_errors") or []),
-            },
-            field_sources={"$": "fund_snapshot_skill"},
-            evidence=evidence,
-            observation_metadata={
-                "source_artifact_id": frozen.get("source_artifact_id"),
-                "native_quality_status": content.get("quality_status"),
-                "native_data_gap": list(content.get("data_gap") or []),
-            },
-            collection_task_id=collection_task_id,
-            provider_attempt_id=provider_attempt_id,
-        )
-        if snapshot.status == SnapshotStatus.AVAILABLE:
-            # This validator is intentionally stronger than DimensionContract
-            # and is also the stable hook that Bundle publish/materialize must
-            # call after reconstructing the persisted input.
-            validate_fund_top_holdings_ingest(snapshot)
-        return snapshot
 
     def _holdings(
         self,
@@ -311,23 +272,14 @@ class FundTopHoldingsSnapshotAdapter:
         for raw in list(frozen.get("holdings") or []):
             if not isinstance(raw, Mapping) or raw.get("supported") is not True:
                 continue
-            try:
-                identity = self.identity_resolver.resolve_stock(
-                    str(raw.get("symbol") or ""),
-                    name=str(raw.get("name") or "") or None,
-                )
-            except SecurityIdentityError:
-                continue
-            if identity.asset_type != AssetType.STOCK or identity.market != "CN_EQUITY":
-                continue
-            if identity.symbol in seen:
+            identity = self._parse_stock(raw)
+            if identity is None or identity.symbol in seen:
                 continue
             seen.add(identity.symbol)
             effective_weight = parse_non_boolean_float(raw.get("fund_weight_pct"))
-            disclosed_weight = parse_non_boolean_float(
-                raw.get("target_security_weight_pct")
-                if holding_source == "target_etf_lookthrough"
-                else raw.get("fund_weight_pct")
+            disclosed_weight = (
+                parse_non_boolean_float(raw.get("target_security_weight_pct"))
+                if holding_source == "target_etf_lookthrough" else effective_weight
             )
             if effective_weight is None or disclosed_weight is None:
                 errors.append(f"holding_weight_missing:{identity.symbol}")
@@ -336,18 +288,18 @@ class FundTopHoldingsSnapshotAdapter:
                 continue
             try:
                 rows.append(
-                    FundTopHolding(
-                        rank=len(rows) + 1,
-                        source_rank=max(1, int(raw.get("rank") or len(rows) + 1)),
-                        symbol=identity.symbol,
-                        code=identity.code,
-                        name=str(raw.get("name") or identity.name or identity.code).strip(),
-                        exchange=identity.exchange,
-                        fund_weight_pct=effective_weight,
-                        disclosed_weight_pct=disclosed_weight,
-                        holding_source=holding_source,
-                        disclosure_date=disclosure_date,
-                    )
+                    FundTopHolding.model_validate({
+                        "rank": len(rows) + 1,
+                        "source_rank": max(1, int(raw.get("rank") or len(rows) + 1)),
+                        "symbol": identity.symbol,
+                        "code": identity.code,
+                        "name": str(raw.get("name") or identity.name or identity.code).strip(),
+                        "exchange": identity.exchange,
+                        "fund_weight_pct": effective_weight,
+                        "disclosed_weight_pct": disclosed_weight,
+                        "holding_source": holding_source,
+                        "disclosure_date": disclosure_date,
+                    })
                 )
             except (TypeError, ValueError) as exc:
                 errors.append(f"holding_contract_invalid:{identity.symbol}:{exc}")
@@ -360,201 +312,132 @@ class FundTopHoldingsSnapshotAdapter:
                     errors.append(f"lookthrough_weight_mismatch:{row.symbol}")
         return rows
 
+    def _parse_stock(self, raw: Mapping[str, Any]) -> SecurityIdentity | None:
+        try:
+            identity = self.identity_resolver.resolve_stock(
+                str(raw.get("symbol") or ""), name=str(raw.get("name") or "") or None,
+            )
+        except SecurityIdentityError as exc:
+            # An unsupported disclosure row cannot count towards the required ten A-shares.
+            record_runtime_failure("fund.holdings.stock_identity", exc)
+            return None
+        if identity.asset_type != AssetType.STOCK or identity.market != "CN_EQUITY":
+            return None
+        return identity
+
     def _lineage(
-        self,
-        source_refs: list[dict[str, Any]],
-        *,
-        candidate: Mapping[str, Any] | None,
-        fund_code: str,
-        holding_source: str,
-        disclosure_date: date | None,
-        observed_at: datetime,
-        as_of_date: date,
-        cutoff_at: datetime,
+        self, document: _FundDocument, disclosure: _Disclosure, window: _HoldingWindow,
         errors: list[str],
-    ) -> tuple[list[FundHoldingsLineage], str]:
-        current_observation = (
-            observed_at.astimezone(ZoneInfo("Asia/Shanghai")).date() == as_of_date
-            and observed_at <= cutoff_at
-        )
-        roles = (
+    ) -> _Provenance:
+        source_refs = self._source_refs(document.envelope, document.content)
+        roles: tuple[tuple[_Role, str], ...] = (
             ("parent_target_allocation", "fund_target_disclosure"),
             ("target_holdings", "fund_target_etf_holdings"),
-        ) if holding_source == "target_etf_lookthrough" else (
+        ) if disclosure.source == "target_etf_lookthrough" else (
             ("parent_holdings", "fund_direct_equity_holdings"),
         )
         lineage: list[FundHoldingsLineage] = []
-        historical_proof = True
+        initial_errors = len(errors)
         for role, source_type in roles:
-            ref = next(
-                (row for row in source_refs if str(row.get("type") or "") == source_type),
-                None,
-            )
+            ref = next((row for row in source_refs if str(row.get("type") or "") == source_type), None)
             if ref is None:
                 errors.append(f"required_lineage_source_missing:{source_type}")
-                historical_proof = False
                 continue
-            source_id = str(
-                ref.get("id") or ref.get("uri") or ref.get("locator") or ""
-            ).strip()
+            source_id = _source_id(ref)
             provider = str(ref.get("provider") or "fund_snapshot_skill").strip()
             if not source_id or not provider:
                 errors.append(f"lineage_source_identity_missing:{source_type}")
-                historical_proof = False
                 continue
-            instrument_code = fund_code
-            period_end = disclosure_date
-            if role == "parent_target_allocation":
-                period_end = parse_calendar_date((candidate or {}).get("target_fund_period"))
-            elif role == "target_holdings":
-                target_rows = list((candidate or {}).get("target_fund_holdings") or [])
-                target = target_rows[0] if target_rows and isinstance(target_rows[0], Mapping) else {}
-                instrument_code = self._fund_code(target.get("code")) if target.get("code") else ""
-            if period_end is None or not instrument_code:
+            instrument, period = self._parse_instrument(document, disclosure, role)
+            if period is None or not instrument:
                 errors.append(f"lineage_period_or_instrument_missing:{role}")
-                historical_proof = False
                 continue
-
-            explicit_publication = self._source_publication(ref, candidate, role=role)
-            immutable = self._immutable_source(ref)
-            first_seen = self._timestamp(
-                ref.get("first_seen_at") or ref.get("retrieved_at") or ref.get("observed_at")
-            )
-            if current_observation:
-                published = observed_at
-                basis = "observed_at_current_day"
-            elif explicit_publication is not None and immutable:
-                published = explicit_publication
-                basis = "provider_published_at"
-            elif first_seen is not None and immutable:
-                published = first_seen
-                basis = "immutable_first_seen_at"
-            else:
+            proof = self._publication_proof(ref, document.candidate, role, window)
+            if proof is None:
                 errors.append(f"historical_lineage_proof_missing:{role}")
-                historical_proof = False
                 continue
-            if published > cutoff_at:
+            published, basis = proof
+            if published > window.cutoff:
                 errors.append(f"lineage_published_after_cutoff:{role}")
-                historical_proof = False
             lineage.append(
                 FundHoldingsLineage(
-                    role=role,
-                    instrument_code=instrument_code,
-                    period_end=period_end,
-                    published_at=published,
-                    source_id=source_id,
-                    provider=provider,
+                    role=role, instrument_code=instrument, period_end=period,
+                    published_at=published, source_id=source_id, provider=provider,
                     publication_time_basis=basis,
                 )
             )
-        visibility_mode = (
-            "observed_by_cutoff"
-            if current_observation
-            else "immutable_published_by_cutoff"
-        )
-        if not current_observation and not historical_proof:
+        visibility = "observed_by_cutoff" if window.current else "immutable_published_by_cutoff"
+        if not window.current and len(errors) != initial_errors:
             errors.append("historical_pit_reconstruction_not_proven")
-        return lineage, visibility_mode
+        if window.as_of > window.local_date:
+            errors.append("future_as_of_not_supported")
+        availability = max((item.published_at for item in lineage), default=window.observed)
+        if availability > window.cutoff:
+            errors.append("fund_holdings_not_visible_by_cutoff")
+        return _Provenance(source_refs, lineage, visibility, availability)
+
+    def _parse_instrument(
+        self, document: _FundDocument, disclosure: _Disclosure, role: _Role,
+    ) -> tuple[str | None, date | None]:
+        if role == "parent_target_allocation":
+            return document.code, parse_calendar_date(document.candidate.get("target_fund_period"))
+        if role == "target_holdings":
+            target_code = disclosure.target_code
+            return self._fund_code(target_code) if target_code else None, disclosure.period
+        return document.code, disclosure.period
+
+    def _publication_proof(
+        self, ref: Mapping[str, Any], candidate: Mapping[str, Any], role: _Role, window: _HoldingWindow,
+    ) -> tuple[datetime, _TimeBasis] | None:
+        explicit = self._source_publication(ref, candidate, role=role)
+        immutable = self._immutable_source(ref)
+        first_seen = self._timestamp(
+            ref.get("first_seen_at") or ref.get("retrieved_at") or ref.get("observed_at")
+        )
+        if window.current:
+            return window.observed, "observed_at_current_day"
+        if explicit is not None and immutable:
+            return explicit, "provider_published_at"
+        if first_seen is not None and immutable:
+            return first_seen, "immutable_first_seen_at"
+        return None
 
     @staticmethod
     def _evidence(
-        *,
-        lineage: list[FundHoldingsLineage],
-        source_refs: list[dict[str, Any]],
-        envelope: Mapping[str, Any],
-        content: Mapping[str, Any],
-        candidate: Mapping[str, Any] | None,
-        holdings: list[FundTopHolding],
-        observed_at: datetime,
-        pit_safe: bool,
-        visibility_mode: str,
+        *, provenance: _Provenance, document: _FundDocument, holdings: list[FundTopHolding],
+        observed_at: datetime, pit_safe: bool,
     ) -> list[EvidenceInput]:
-        rows: list[EvidenceInput] = []
+        if not provenance.lineage:
+            return [
+                EvidenceInput(
+                    provider="fund_snapshot_skill",
+                    source_kind="structured",
+                    content_hash=canonical_hash(dict(document.content)),
+                    published_at=observed_at,
+                    observed_at=observed_at,
+                    grade=EvidenceGrade.C,
+                    immutable_proof=False,
+                    metadata={
+                        "reason": "required holdings disclosure lineage is unavailable",
+                        "field_paths": ["holdings", "lineage"],
+                        "immutable_content": True,
+                    },
+                )
+            ]
         grade = (
             EvidenceGrade.A
-            if pit_safe and visibility_mode == "observed_by_cutoff"
+            if pit_safe and provenance.visibility == "observed_by_cutoff"
             else EvidenceGrade.B
             if pit_safe
             else EvidenceGrade.C
         )
-        for item in lineage:
-            source = next(
-                (
-                    ref
-                    for ref in source_refs
-                    if str(
-                        ref.get("id") or ref.get("uri") or ref.get("locator") or ""
-                    ).strip()
-                    == item.source_id
-                ),
-                {},
-            )
-            normalized_holdings_binding_hash = canonical_hash(
-                {
-                    "lineage": item.model_dump(mode="json"),
-                    "holdings": [row.model_dump(mode="json") for row in holdings],
-                }
-            )
-            native_pdf = FundTopHoldingsSnapshotAdapter._immutable_source(source)
-            content_hash = (
-                str(source.get("content_hash") or "").strip().lower()
-                if native_pdf
-                else canonical_hash(
-                    {
-                        "source_id": item.source_id,
-                        "role": item.role,
-                        "candidate": dict(candidate or {}),
-                        "artifact_content_hash": envelope.get("content_hash"),
-                        "content": dict(content),
-                    }
-                )
-            )
-            content_ref = (
-                str(source.get("content_ref") or "").strip() if native_pdf else None
-            )
-            rows.append(
-                EvidenceInput(
-                    provider=item.provider,
-                    source_url=content_ref,
-                    source_kind="official_disclosure",
-                    title=str(source.get("title") or source.get("report_id") or "").strip()
-                    or None,
-                    mime_type="application/pdf" if native_pdf else None,
-                    content_hash=content_hash,
-                    content_ref=content_ref,
-                    published_at=item.published_at,
-                    observed_at=max(observed_at, item.published_at),
-                    grade=grade,
-                    immutable_proof=grade in {EvidenceGrade.A, EvidenceGrade.B},
-                    metadata={
-                        "source_id": item.source_id,
-                        "role": item.role,
-                        "instrument_code": item.instrument_code,
-                        "period_end": item.period_end.isoformat(),
-                        "publication_time_basis": item.publication_time_basis,
-                        "field_paths": ["holdings", "lineage"],
-                        "immutable_content": True,
-                        "normalized_holdings_binding_hash": normalized_holdings_binding_hash,
-                    },
-                )
-            )
-        if rows:
-            return rows
+        records = [row.model_dump(mode="json") for row in holdings]
         return [
-            EvidenceInput(
-                provider="fund_snapshot_skill",
-                source_kind="structured",
-                content_hash=canonical_hash(dict(content)),
-                published_at=observed_at,
-                observed_at=observed_at,
-                grade=EvidenceGrade.C,
-                immutable_proof=False,
-                metadata={
-                    "reason": "required holdings disclosure lineage is unavailable",
-                    "field_paths": ["holdings", "lineage"],
-                    "immutable_content": True,
-                },
+            _bind_evidence(
+                item, next(ref for ref in provenance.references if _source_id(ref) == item.source_id),
+                document, records, observed_at, grade,
             )
+            for item in provenance.lineage
         ]
 
     @staticmethod
@@ -567,8 +450,8 @@ class FundTopHoldingsSnapshotAdapter:
         lineage: list[FundHoldingsLineage],
         visibility_mode: str,
         selection_complete: bool,
-        source_refs: list[dict[str, Any]],
-    ) -> dict[str, Any]:
+        source_refs: list[Mapping[str, Any]],
+    ) -> dict[str, object]:
         source_ids = [item.source_id for item in lineage]
         window = {"start": as_of_date.isoformat(), "end": as_of_date.isoformat()}
         source_results = [
@@ -621,7 +504,7 @@ class FundTopHoldingsSnapshotAdapter:
         }
 
     @staticmethod
-    def _artifact(value: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    def _artifact(value: Mapping[str, Any]) -> tuple[dict[str, object], Mapping[str, Any]]:
         raw = dict(value)
         if str(raw.get("artifact_type") or "") == "fund_snapshot":
             content = raw.get("content")
@@ -648,20 +531,21 @@ class FundTopHoldingsSnapshotAdapter:
         return envelope, raw
 
     @staticmethod
-    def _candidate(content: Mapping[str, Any], fund_code: str) -> dict[str, Any] | None:
+    def _candidate(content: Mapping[str, Any], fund_code: str) -> Mapping[str, Any]:
         for row in list(content.get("funds") or []):
             if not isinstance(row, Mapping):
                 continue
             code = str(row.get("fund_code") or "").strip().split(".", 1)[0].zfill(6)
             if code == fund_code:
                 return dict(row)
-        return None
+        # An unavailable disclosure is bound to an empty candidate in the original evidence hash.
+        return {}
 
     @staticmethod
     def _source_refs(
         envelope: Mapping[str, Any], content: Mapping[str, Any]
-    ) -> list[dict[str, Any]]:
-        rows: list[dict[str, Any]] = []
+    ) -> list[Mapping[str, Any]]:
+        rows: list[Mapping[str, Any]] = []
         seen: set[tuple[str, str]] = set()
         for value in [
             *list(envelope.get("source_refs") or []),
@@ -684,7 +568,7 @@ class FundTopHoldingsSnapshotAdapter:
     def _source_publication(
         cls,
         source: Mapping[str, Any],
-        candidate: Mapping[str, Any] | None,
+        candidate: Mapping[str, Any],
         *,
         role: str,
     ) -> datetime | None:
@@ -694,20 +578,18 @@ class FundTopHoldingsSnapshotAdapter:
             source.get("公告日期"),
         ]
         if role == "parent_target_allocation":
-            values.append((candidate or {}).get("target_fund_published_at"))
+            values.append(candidate.get("target_fund_published_at"))
         elif role == "target_holdings":
-            values.append((candidate or {}).get("lookthrough_published_at"))
+            values.append(candidate.get("lookthrough_published_at"))
         else:
-            values.append((candidate or {}).get("holdings_published_at"))
+            values.append(candidate.get("holdings_published_at"))
         return next((parsed for value in values if (parsed := cls._timestamp(value))), None)
 
     @staticmethod
     def _immutable_source(source: Mapping[str, Any]) -> bool:
         content_hash = str(source.get("content_hash") or "").strip()
         content_ref = str(source.get("content_ref") or "").strip()
-        source_id = str(
-            source.get("id") or source.get("uri") or source.get("locator") or ""
-        ).strip()
+        source_id = _source_id(source)
         return bool(
             source.get("immutable_proof") is True
             and re.fullmatch(r"[0-9a-fA-F]{64}", content_hash)
@@ -717,17 +599,6 @@ class FundTopHoldingsSnapshotAdapter:
                 content_ref,
             )
         )
-
-    @staticmethod
-    def _parent_allocation(
-        candidate: Mapping[str, Any] | None,
-        is_fund_of_funds: bool,
-    ) -> float | None:
-        if not is_fund_of_funds:
-            return None
-        rows = list((candidate or {}).get("target_fund_holdings") or [])
-        first = rows[0] if rows and isinstance(rows[0], Mapping) else {}
-        return parse_non_boolean_float(first.get("weight_pct"))
 
     @classmethod
     def _observed_at(
@@ -741,7 +612,7 @@ class FundTopHoldingsSnapshotAdapter:
             return require_aware_utc(override, field_name="observed_at")
         value = envelope.get("created_at") or content.get("retrieved_at")
         parsed = cls._timestamp(value)
-        return parsed or datetime.now(timezone.utc)
+        return parsed or datetime.now(UTC)
 
     @staticmethod
     def _timestamp(value: Any) -> datetime | None:
@@ -762,11 +633,13 @@ class FundTopHoldingsSnapshotAdapter:
                     )
                 else:
                     resolved = datetime.fromisoformat(text.replace("Z", "+00:00"))
-            except ValueError:
+            except ValueError as exc:
+                # A malformed timestamp is not a disclosure proof. Other dated fields remain eligible.
+                record_runtime_failure("fund.disclosure_timestamp", exc)
                 return None
         if resolved.tzinfo is None or resolved.utcoffset() is None:
             return None
-        return resolved.astimezone(timezone.utc)
+        return resolved.astimezone(UTC)
 
     @staticmethod
     def _fund_code(value: Any) -> str:
@@ -777,6 +650,149 @@ class FundTopHoldingsSnapshotAdapter:
                 f"基金代码必须为六位数字：{value}",
             )
         return raw
+
+
+def _bind_evidence(
+    item: FundHoldingsLineage, source: Mapping[str, Any], document: _FundDocument,
+    records: Sequence[Mapping[str, object]], observed_at: datetime, grade: EvidenceGrade,
+) -> EvidenceInput:
+    normalized_holdings_binding_hash = canonical_hash(
+        {
+            "lineage": item.model_dump(mode="json"),
+            "holdings": records,
+        }
+    )
+    native_pdf = FundTopHoldingsSnapshotAdapter._immutable_source(source)
+    content_hash = (
+        str(source.get("content_hash") or "").strip().lower()
+        if native_pdf
+        else canonical_hash(
+            {
+                "source_id": item.source_id,
+                "role": item.role,
+                "candidate": dict(document.candidate),
+                "artifact_content_hash": document.envelope.get("content_hash"),
+                "content": dict(document.content),
+            }
+        )
+    )
+    content_ref = (
+        str(source.get("content_ref") or "").strip() if native_pdf else None
+    )
+    return EvidenceInput(
+        provider=item.provider,
+        source_url=content_ref,
+        source_kind="official_disclosure",
+        title=str(source.get("title") or source.get("report_id") or "").strip()
+        or None,
+        mime_type="application/pdf" if native_pdf else None,
+        content_hash=content_hash,
+        content_ref=content_ref,
+        published_at=item.published_at,
+        observed_at=max(observed_at, item.published_at),
+        grade=grade,
+        immutable_proof=grade in {EvidenceGrade.A, EvidenceGrade.B},
+        metadata={
+            "source_id": item.source_id,
+            "role": item.role,
+            "instrument_code": item.instrument_code,
+            "period_end": item.period_end.isoformat(),
+            "publication_time_basis": item.publication_time_basis,
+            "field_paths": ["holdings", "lineage"],
+            "immutable_content": True,
+            "normalized_holdings_binding_hash": normalized_holdings_binding_hash,
+        },
+    )
+
+
+def _source_id(source: Mapping[str, Any]) -> str:
+    return str(source.get("id") or source.get("uri") or source.get("locator") or "").strip()
+
+
+def _parse_target(candidate: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    rows = list(candidate.get("target_fund_holdings") or [])
+    return rows[0] if rows and isinstance(rows[0], Mapping) else None
+
+
+def _parse_payload(
+    document: _FundDocument, disclosure: _Disclosure, provenance: _Provenance,
+    window: _HoldingWindow, errors: list[str],
+) -> tuple[SnapshotStatus, dict[str, object]]:
+    payload: dict[str, object] = {
+        "fund_code": document.code,
+        "fund_name": document.name,
+        "fund_type": document.fund_type,
+        "asset_type": document.identity.asset_type.value,
+        "market": document.identity.market,
+        "holding_source": disclosure.source,
+        "is_fund_of_funds": disclosure.fund_of_funds,
+        "requested_top_n": FUND_TOP_HOLDINGS_COUNT,
+        "analysis_as_of_date": window.as_of.isoformat(),
+        "cutoff_at": window.cutoff.isoformat(),
+        "disclosure_date": disclosure.period.isoformat() if disclosure.period else None,
+        "availability_at": provenance.availability.isoformat(),
+        "parent_allocation_weight_pct": disclosure.parent_allocation,
+        "holdings": [item.model_dump(mode="json") for item in disclosure.holdings],
+        "lineage": [item.model_dump(mode="json") for item in provenance.lineage],
+        "source_artifact_id": str(disclosure.artifact_id or "") or None,
+    }
+    if errors:
+        return SnapshotStatus.DATA_GAP, payload
+    try:
+        strict_payload = FundTopHoldingsPayload.model_validate(payload)
+    except ValidationError as exc:
+        errors.append(f"strict_fund_payload_invalid:{exc}")
+        return SnapshotStatus.DATA_GAP, payload
+    return SnapshotStatus.AVAILABLE, payload_as_json(strict_payload)
+
+
+def _parse_ingest(
+    document: _FundDocument, disclosure: _Disclosure, provenance: _Provenance,
+    window: _HoldingWindow, status: SnapshotStatus, payload: dict[str, object],
+    evidence: list[EvidenceInput], manifest: dict[str, object], errors: list[str],
+    collection_task_id: str | None, provider_attempt_id: str | None,
+) -> SnapshotIngestInput:
+    content = document.content
+    effective = (
+        datetime.combine(disclosure.period, time.min, tzinfo=UTC)
+        if disclosure.period is not None else window.observed
+    )
+    return SnapshotIngestInput(
+        symbol=document.code,
+        market="CN_FUND",
+        exchange_timezone=window.zone,
+        dimension=FUND_TOP_HOLDINGS_DIMENSION,
+        contract_version=FUND_HOLDINGS_CONTRACT_VERSION,
+        as_of_date=window.as_of,
+        status=status,
+        payload=payload,
+        effective_at=effective,
+        published_at=provenance.availability if status == SnapshotStatus.AVAILABLE else window.observed,
+        observed_at=window.observed,
+        ingested_at=window.ingested,
+        source_version="fund-snapshot-skill-v1",
+        source_priority=20,
+        origin="provider",
+        query_manifest=manifest,
+        validation={
+            "adapter": "cognitrade_fund_top_holdings_pit_v1",
+            "semantic_errors": list(dict.fromkeys(errors)),
+            "pit_safe": status == SnapshotStatus.AVAILABLE,
+            "visibility_mode": provenance.visibility,
+            "fund_identity": document.identity.model_dump(mode="json"),
+            "historical_reconstruction": dict(content.get("historical_reconstruction") or {}),
+            "provider_errors": list(content.get("provider_errors") or []),
+        },
+        field_sources={"$": "fund_snapshot_skill"},
+        evidence=evidence,
+        observation_metadata={
+            "source_artifact_id": disclosure.artifact_id,
+            "native_quality_status": content.get("quality_status"),
+            "native_data_gap": list(content.get("data_gap") or []),
+        },
+        collection_task_id=collection_task_id,
+        provider_attempt_id=provider_attempt_id,
+    )
 
 
 def parse_holdings_date(value: object) -> date:
