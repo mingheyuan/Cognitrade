@@ -7,7 +7,7 @@ from domain_packs.finance_ashare.skills.text_snapshot import (
     NativeTextSnapshot,
     TextRequest,
 )
-from research_system.adapters.vendors.akshare_events_adapter import AkShareEventsAdapter
+from research_system.adapters.akshare.events import AkShareEventsAdapter
 from research_system.adapters.vendors.market_router import MarketRouter
 from research_system.adapters.vendors.provider_registry import VendorProviderRegistry
 from research_system.adapters.vendors.uzi_news_adapter import UziNewsAdapter

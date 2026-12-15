@@ -6,8 +6,8 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from research_system.adapters.vendors import akshare_events_adapter as adapter_mod
-from research_system.adapters.vendors.akshare_events_adapter import AkShareEventsAdapter
+from research_system.adapters.akshare import events as adapter_mod
+from research_system.adapters.akshare.events import AkShareEventsAdapter
 from research_system.market_data.native_field_contracts import (
     native_allowed_empty_fields,
     native_field_quality,

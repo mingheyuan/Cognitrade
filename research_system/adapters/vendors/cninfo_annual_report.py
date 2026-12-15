@@ -21,7 +21,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 
-from research_system.adapters.vendors.akshare_events_adapter import (
+from research_system.adapters.akshare.events import (
     CNINFO_HEADERS,
     CNINFO_QUERY_URL,
     AkShareEventsAdapter,
@@ -274,7 +274,7 @@ def fetch_latest_annual_report(
 
     session = requests.Session()
     try:
-        org_id = AkShareEventsAdapter()._lookup_org_id(code, session)
+        org_id = AkShareEventsAdapter().lookup_org_id(code, session)
         resp = session.post(
             CNINFO_QUERY_URL,
             data={
