@@ -30,6 +30,10 @@ from pydantic import (
 
 from domain_packs.finance_ashare import prompt_templates as prompts
 from domain_packs.finance_ashare.subagents import reader_hints
+from domain_packs.finance_ashare.subagents.report_scope import (
+    parse_report_scope,
+    symbol_identity,
+)
 from domain_packs.finance_ashare.subagents.uzi_agent_roleplay import (
     LATEST_UZI_SOURCE_COMMIT,
 )
@@ -883,16 +887,6 @@ def _notify_qualitative_rejection(
     })
 
 
-def _symbol_identity(value: Any) -> tuple[str, str, str] | None:
-    from research_system.adapters.vendors.market_router import MarketRouter
-
-    symbol = str(value or "").strip().upper()
-    if not symbol:
-        return None
-    route = MarketRouter().classify(symbol=symbol)
-    return route.market, route.exchange, str(route.normalized_symbol or symbol)
-
-
 def _fixed_report_inputs(
     rows: list[dict[str, Any]], deep_analysis: dict[str, Any], *, bounded_view: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], list[dict[str, Any]]]:
@@ -906,51 +900,18 @@ def _fixed_report_inputs(
         compact_evidence_view,
     )
 
-    candidates = [row for row in rows if isinstance(row, dict)]
-    symbols = {_symbol_identity(row.get("symbol")): row.get("symbol") for row in candidates if row.get("symbol")}
-    symbol = deep_analysis.get("symbol") or deep_analysis.get("ticker")
-    if not symbol and len(symbols) == 1:
-        symbol = next(iter(symbols.values()))
-    target = _symbol_identity(symbol)
-    scoped = [row for row in candidates if (
-        not row.get("symbol") or (target is not None and _symbol_identity(row.get("symbol")) == target)
-    )]
-    dates = {str((row.get("query_manifest") or {}).get("requested_as_of_date") or row.get("snapshot_date"))
-             for row in scoped if (row.get("query_manifest") or {}).get("requested_as_of_date") or row.get("snapshot_date")}
-    as_of_date = deep_analysis.get("as_of_date") or (next(iter(dates)) if len(dates) == 1 else None)
-    scoped = [row for row in scoped if (
-        (row.get("query_manifest") or {}).get("pit_safe") is not False
-        and (not as_of_date or not row.get("snapshot_date") or str(row["snapshot_date"])[:10] <= str(as_of_date)[:10])
-    )]
-    cutoffs = {str((row.get("query_manifest") or {}).get("cutoff_at")) for row in scoped
-               if (row.get("query_manifest") or {}).get("cutoff_at")}
-    cutoff_at = next(iter(cutoffs)) if len(cutoffs) == 1 else None
+    scope = parse_report_scope(rows, deep_analysis)
     truncations: list[dict[str, Any]] = []
-    prompt_rows, shared_transport = _materialized_transport_view(scoped)
-    # Native task2.5 needs company/business/financial context, not every
-    # holdings map or price tick. Keep every input's identity and PIT metadata
-    # but project facts only for relevant fixed dimensions. Archived documents
-    # remain shareable regardless of which dimension originally stored them.
-    context_rows = []
-    for row in prompt_rows:
-        item = {key: row[key] for key in (
-            "snapshot_type", "dimension", "dimension_id", "symbol", "snapshot_id", "content_hash",
-            "snapshot_date", "data_period", "published_at", "observed_at", "effective_at",
-            "quality_status", "availability_status", "query_manifest", "materialized_transport_view",
-        ) if key in row}
-        if row.get("snapshot_type") in _COMPANY_CONTEXT_TYPES:
-            item["facts"] = row.get("facts")
-        else:
-            item["facts_view_status"] = "outside_company_background_view_not_missing"
-        context_rows.append(item)
+    prompt_rows, shared_transport = _materialized_transport_view(scope.rows)
+    context_rows = project_company_snapshots(prompt_rows)
     # The pre-projection hash binds even facts beyond a displayed text prefix
     # or sampled array, plus IDs, content hashes and PIT manifest metadata.
     context = {
-        "symbol": symbol, "as_of_date": as_of_date,
+        "symbol": scope.symbol, "as_of_date": scope.as_of_date,
         "as_of_date_source": "deep_analysis" if deep_analysis.get("as_of_date") else "fixed_snapshot_metadata",
-        "cutoff_at": cutoff_at,
-        "cutoff_status": "provided_by_fixed_manifest" if cutoff_at else "exact_cutoff_unavailable_or_conflicting",
-        "fixed_input_hash": sha256(json.dumps(scoped, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
+        "cutoff_at": scope.cutoff_at,
+        "cutoff_status": "provided_by_fixed_manifest" if scope.cutoff_at else "exact_cutoff_unavailable_or_conflicting",
+        "fixed_input_hash": sha256(json.dumps(scope.rows, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
         "shared_native_transport": compact_evidence_view(
             shared_transport, max_sequence_items=20, max_text_chars=800,
             path="company_context.shared_native_transport", truncations=truncations,
@@ -969,10 +930,10 @@ def _fixed_report_inputs(
     # Keep the original rows in fixed_input_hash. A new manifest may retain
     # both an old inline prefix and a verified full representation of the
     # same original PDF; that is provenance, not two independent fact bodies.
-    prompt_rows, representations = _document_representation_view(prompt_rows, target)
+    prompt_rows, representations = _document_representation_view(prompt_rows, scope.target)
     stock_documents = []
     for row in prompt_rows:
-        if target is not None and _symbol_identity(row.get("symbol")) == target:
+        if scope.target is not None and symbol_identity(row.get("symbol")) == scope.target:
             stock_documents.extend(_archived_document_records(row, preserve_full_text=True))
     for record in stock_documents:
         representation = representations.get((record["content_hash"], record["url"]))
@@ -993,6 +954,26 @@ def _fixed_report_inputs(
             }.values())
         documents[key] = record
     return prompt_rows, context, list(documents.values())
+
+
+def project_company_snapshots(prompt_rows: list[dict[str, object]]) -> list[dict[str, object]]:
+    # Native task2.5 needs company/business/financial context, not every
+    # holdings map or price tick. Keep every input's identity and PIT metadata
+    # but project facts only for relevant fixed dimensions. Archived documents
+    # remain shareable regardless of which dimension originally stored them.
+    context_rows = []
+    for row in prompt_rows:
+        item = {key: row[key] for key in (
+            "snapshot_type", "dimension", "dimension_id", "symbol", "snapshot_id", "content_hash",
+            "snapshot_date", "data_period", "published_at", "observed_at", "effective_at",
+            "quality_status", "availability_status", "query_manifest", "materialized_transport_view",
+        ) if key in row}
+        if row.get("snapshot_type") in _COMPANY_CONTEXT_TYPES:
+            item["facts"] = row.get("facts")
+        else:
+            item["facts_view_status"] = "outside_company_background_view_not_missing"
+        context_rows.append(item)
+    return context_rows
 
 
 def _materialized_transport_view(
@@ -1115,7 +1096,7 @@ def _document_representation_view(
 ) -> tuple[list[dict[str, Any]], dict[tuple[str, str], dict[str, Any]]]:
     candidates: dict[tuple[str, str], list[tuple[int, int, dict, dict | None]]] = {}
     for row_index, row in enumerate(rows):
-        if target is None or _symbol_identity(row.get("symbol")) != target:
+        if target is None or symbol_identity(row.get("symbol")) != target:
             continue
         for ref_index, ref in enumerate(row.get("source_refs") or []):
             # Reuse exactly the existing stock/archive scope requirements.
@@ -1194,7 +1175,7 @@ def _archived_document_records(
             and ref.get("source_kind") == "research_document"
             and ref.get("content") and ref.get("content_hash") and ref.get("content_ref")
             and ref.get("evidence_mode") in {"contemporaneous_archive", "public_archive_reconstruction"}
-            and (not ref.get("symbol") or _symbol_identity(ref["symbol"]) == _symbol_identity(row.get("symbol")))
+            and (not ref.get("symbol") or symbol_identity(ref["symbol"]) == symbol_identity(row.get("symbol")))
         ):
             # Archive proof binds this document, not arbitrary related links
             # nested in its metadata. Each shared document needs its own ref.
