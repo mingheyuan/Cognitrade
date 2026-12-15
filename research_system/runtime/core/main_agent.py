@@ -14,7 +14,7 @@ from research_system.runtime.core.tool_registry import (
     CoreToolRegistry,
     build_core_tool_registry,
 )
-from research_system.runtime.event_store import append_canonical_event
+from research_system.runtime.event_store import append_canonical_event, record_runtime_failure
 from research_system.runtime.follow_up import FollowUpRuntime
 from research_system.runtime.hooks import StopHookInput, StopHookOutcome
 from research_system.runtime.presentation.display import localize_runtime_error
@@ -228,7 +228,8 @@ class MainAgent:
                 user_prompt=f"运行事实：\n{prompt}",
                 temperature=0.2,
             )
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 - Provider I/O for an optional progress message must not stop the run.
+            record_runtime_failure("agent.progress", exc)
             return None
         payload = self._parse_json_object(raw)
         if not isinstance(payload, dict):
@@ -382,36 +383,36 @@ class MainAgent:
             ensure_ascii=False,
             default=str,
         )[:48_000]
-        try:
-            completion_kwargs: dict[str, Any] = {
-                "system_prompt": (
-                    "你是 Cognitrade Agent OS 的 Main Agent，负责交付研究结果。"
-                    "请根据提供的结构化证据、方法论输出、风险和数据缺口，独立组织一段中文结论。"
-                    "不要照抄固定模板，不要补造缺失数据，不要给出买卖指令。"
-                    "必须保留不确定性、降级项和不构成投资建议的边界。"
-                    "只返回 JSON："
-                    "{\"conclusion\":\"中文最终结论\","
-                    "\"assistant_message\":\"给用户的中文回答\","
-                    "\"follow_up\":[\"下一步研究动作\"]}。"
-                ),
-                "user_prompt": f"用户请求：{request}\n结构化研究事实：\n{facts}",
-                "temperature": 0.2,
-            }
-            if timeout_seconds is not None:
-                completion_kwargs["timeout_seconds"] = float(timeout_seconds)
-            if max_retries is not None:
-                completion_kwargs["max_retries"] = int(max_retries)
-            if max_continuation_attempts is not None:
-                completion_kwargs["max_continuation_attempts"] = int(
-                    max_continuation_attempts
-                )
-            raw = complete(
-                **completion_kwargs,
+        completion_kwargs: dict[str, Any] = {
+            "system_prompt": (
+                "你是 Cognitrade Agent OS 的 Main Agent，负责交付研究结果。"
+                "请根据提供的结构化证据、方法论输出、风险和数据缺口，独立组织一段中文结论。"
+                "不要照抄固定模板，不要补造缺失数据，不要给出买卖指令。"
+                "必须保留不确定性、降级项和不构成投资建议的边界。"
+                "只返回 JSON："
+                "{\"conclusion\":\"中文最终结论\","
+                "\"assistant_message\":\"给用户的中文回答\","
+                "\"follow_up\":[\"下一步研究动作\"]}。"
+            ),
+            "user_prompt": f"用户请求：{request}\n结构化研究事实：\n{facts}",
+            "temperature": 0.2,
+        }
+        if timeout_seconds is not None:
+            completion_kwargs["timeout_seconds"] = float(timeout_seconds)
+        if max_retries is not None:
+            completion_kwargs["max_retries"] = int(max_retries)
+        if max_continuation_attempts is not None:
+            completion_kwargs["max_continuation_attempts"] = int(
+                max_continuation_attempts
             )
-        except Exception:
-            if raise_on_error:
-                raise
-            return None
+        if raise_on_error:
+            raw = complete(**completion_kwargs)
+        else:
+            try:
+                raw = complete(**completion_kwargs)
+            except Exception as exc:  # noqa: BLE001 - Optional synthesis isolates failures from the external provider.
+                record_runtime_failure("agent.synthesis", exc)
+                return None
         payload = self._parse_json_object(raw)
         if not isinstance(payload, dict):
             if raise_on_error:
@@ -483,8 +484,8 @@ class MainAgent:
                 ).strip()
                 if response:
                     return response
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001 - An unavailable provider must not prevent the existing clarification.
+                record_runtime_failure("agent.clarification", exc)
         return self._fallback_intake_clarification(request=request, decision=decision)
 
     @staticmethod
@@ -939,6 +940,7 @@ class MainAgent:
             if context_answer:
                 return context_answer
         if self.llm_provider is not None and bool(getattr(self.llm_provider, "available", False)):
+            prompt = self._prompt(request=request, decision=decision)
             try:
                 return self.llm_provider.complete(
                     system_prompt=(
@@ -946,11 +948,11 @@ class MainAgent:
                         "Answer the user directly in the user's language. "
                         "Do not claim professional domain conclusions without a DomainPack run."
                     ),
-                    user_prompt=self._prompt(request=request, decision=decision),
+                    user_prompt=prompt,
                     temperature=0.2,
                 ).strip()
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001 - Keep the existing user-visible response to provider failure.
+                record_runtime_failure("agent.answer", exc)
         return (
             "Agent OS Core 已接收这个请求，但当前没有可用的 LLM Provider 或匹配的专业 DomainPack。"
             "你可以继续提供更具体的任务，或安装对应的 DomainPack。"

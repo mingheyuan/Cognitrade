@@ -10,6 +10,7 @@ import pytest
 from research_system.runtime.agent_os import AgentOS
 from research_system.runtime.domain_packs.registry import DomainPackRegistry
 from research_system.schemas.execution_graph import ExecutionGraph, ExecutionNode
+from research_system.schemas.tools import ToolDefinition
 
 
 def make_runner(tmp_path, monkeypatch, payload, events=None):
@@ -25,7 +26,10 @@ def make_runner(tmp_path, monkeypatch, payload, events=None):
     agent.provider = SimpleNamespace(parse=Mock(return_value={"analysis": "unchanged"}))
     agent.main_agent = SimpleNamespace(
         observe_graph_progress=Mock(return_value={"current": "模型进度摘要", "next": "继续处理结果"}),
-        tools=SimpleNamespace(invoke=Mock(return_value=SimpleNamespace(status="completed", output={"ok": True}, error=None))),
+        tools=SimpleNamespace(
+            definition=Mock(return_value=ToolDefinition(name="test.echo", description="Test echo")),
+            invoke=Mock(return_value=SimpleNamespace(status="completed", output={"ok": True}, error=None)),
+        ),
     )
     monkeypatch.setattr(module, "read_json", lambda _: payload)
     runner = agent._runner("run", event_callback=events.append if events is not None else None)

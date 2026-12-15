@@ -6,9 +6,9 @@ import math
 import sqlite3
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -17,13 +17,14 @@ from typing import Any, Iterable, Literal
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
-from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 
 from domain_packs.finance_ashare.holding_reports import freeze_fund_holdings
 from research_system.common import hashing
 from research_system.market_data.report_inputs import bundle_hashes_for_symbols
 from research_system.runtime.core.artifact_board import ArtifactBoard
 from research_system.runtime.core.id_utils import generate_ulid
+from research_system.runtime.event_store import record_runtime_failure
 from research_system.schemas.artifacts import ArtifactProducer, ArtifactRecord
 from research_system.strategies.contracts import (
     JobStatus,
@@ -55,6 +56,21 @@ from research_system.strategies.trading_calendar import is_trading_day, trading_
 
 from research_system.common.numbers import first_float
 from research_system.common.timeutil import optional_timestamp_utc, parse_optional_date
+
+
+class _BatchObservation:
+    """Keep the first storage failure until the owned child has actually exited."""
+
+    def __init__(self) -> None:
+        self.error: Exception | None = None
+
+    @contextmanager
+    def track(self, operation: str) -> Iterator[None]:
+        try:
+            yield
+        except Exception as exc:  # noqa: BLE001 - A failed batch observation does not release the child lease.
+            record_runtime_failure(operation, exc)
+            self.error = self.error or exc
 
 
 class _JobControlRequested(RuntimeError):
@@ -589,8 +605,9 @@ class ReportOrchestrationService:
                     if bool(row.get("supported"))
                 ]
                 source_available = True
-            except Exception:
-                source_available = False
+            except (OSError, ValueError, SQLAlchemyError) as exc:
+                # Estimates still report the size of an unavailable source.
+                record_runtime_failure("reports.estimate_source", exc)
         if not symbols:
             symbols = [f"unknown-{index + 1}" for index in range(document.report_inputs.top_n)]
         pin_hash = self._uzi_pin_hash(document)
@@ -1064,7 +1081,8 @@ class ReportOrchestrationService:
                     completed += 1
                 except _JobControlRequested:
                     raise
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - Each trading date has a separate outcome in a recoverable job.
+                    record_runtime_failure("reports.daily_task", exc)
                     failed += 1
                     errors.append(_job_error(exc, as_of.isoformat()))
                 with self.database.session() as session:
@@ -1121,7 +1139,8 @@ class ReportOrchestrationService:
                 job.lease_until = None
         except _JobControlRequested as control:
             self._settle_control_request(job_id, attempt_id, control.status)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - The worker must persist the failure and release the job lease.
+            record_runtime_failure("reports.job", exc)
             with self.database.session() as session:
                 job = session.get(OrchestrationJob, job_id)
                 attempt = session.get(JobAttempt, attempt_id)
@@ -2012,7 +2031,9 @@ class ReportOrchestrationService:
             return {}, None, None, 0.0, list(item.get("data_gap") or ["holding_uzi_missing"])
         try:
             artifacts = self._run_artifacts(run_id, scope)
-        except Exception:
+        except (OSError, ValueError, SQLAlchemyError) as exc:
+            # A missing or invalid child archive is a disclosed holding gap.
+            record_runtime_failure("reports.holding_artifacts", exc)
             return {}, None, None, 0.0, list(item.get("data_gap") or ["holding_uzi_unavailable"])
         native = next(
             (row for row in reversed(artifacts) if row.get("artifact_type") == "uzi_native_analysis"),
@@ -2415,57 +2436,50 @@ class ReportOrchestrationService:
         timed_out = False
         cancel_sent = False
         cancel_error: str | None = None
-        observation_error: Exception | None = None
+        observation = _BatchObservation()
         state: dict[str, Any] = {}
         while True:
             timed_out = timed_out or time.monotonic() >= deadline
             refresh_due = time.monotonic() >= next_heartbeat
             if refresh_due:
                 if not timed_out:
-                    try:
+                    with observation.track("reports.heartbeat"):
                         control = poll(self._heartbeat, job_id)
                         if control != JobStatus.RUNNING.value:
                             pending_control = control
-                    except Exception as exc:
-                        observation_error = observation_error or exc
-                try:
+                with observation.track("reports.canonical_heartbeat"):
                     poll(self._heartbeat_canonical, job_id, canonical_keys or set())
-                except Exception as exc:
-                    observation_error = observation_error or exc
                 next_heartbeat = time.monotonic() + 3.0
-            if (pending_control or timed_out or observation_error) and not cancel_sent and (refresh_due or not cancel_error):
+            if (pending_control or timed_out or observation.error) and not cancel_sent and (refresh_due or not cancel_error):
                 try:
                     self.holding_report_service.cancel(batch_id, **self._runtime_scope(scope))
                     cancel_sent = True
                     cancel_error = None
                     refresh_due = True
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - A failed cancellation request does not end the child task.
+                    record_runtime_failure("reports.cancel_child", exc)
                     # Keep ownership while the child is still active. A
                     # control failure is not evidence that transport exited.
                     cancel_error = f"{exc.__class__.__name__}: {exc}"
             if not refresh_due:
                 time.sleep(0.25)
                 continue
-            try:
+            with observation.track("reports.read_child"):
                 state = poll(self.holding_report_service.detail, batch_id, **self._runtime_scope(scope))
-            except Exception as exc:
-                observation_error = observation_error or exc
             terminal = self._batch_terminal(state)
-            try:
+            with observation.track("reports.write_progress"):
                 poll(
                     self._record_batch_execution_progress,
-                    job_id, state, stopping=not terminal and bool(pending_control or timed_out or observation_error),
+                    job_id, state, stopping=not terminal and bool(pending_control or timed_out or observation.error),
                     cancel_error=None if terminal else cancel_error,
-                    observation_error=str(observation_error) if observation_error else None,
+                    observation_error=str(observation.error) if observation.error else None,
                 )
-            except Exception as exc:
-                observation_error = observation_error or exc
             if terminal:
                 # Observation failure is not proof of child termination. Only
                 # this observed terminal state permits the parent to release
                 # ownership and re-raise the original failure (never rerun).
-                if observation_error is not None:
-                    raise observation_error
+                if observation.error is not None:
+                    raise observation.error
                 if pending_control:
                     raise _JobControlRequested(pending_control)
                 if timed_out:
@@ -2592,7 +2606,9 @@ class ReportOrchestrationService:
                 continue
             try:
                 artifacts = self._run_artifacts(run_id, scope, artifact_type="fund_snapshot")
-            except Exception:
+            except (OSError, ValueError, SQLAlchemyError) as exc:
+                # Older runs remain candidates if this stored run cannot be read.
+                record_runtime_failure("reports.read_fund_run", exc)
                 continue
             snapshot = artifacts[-1] if artifacts else None
             if snapshot and self._fund_candidate(snapshot, fund_code):
@@ -2917,8 +2933,8 @@ class ReportOrchestrationService:
             try:
                 self._recover_stale_leases()
                 self.run_due_schedules()
-            except Exception:
-                continue
+            except Exception as exc:  # noqa: BLE001 - Keep the background scheduler alive after a failed tick.
+                record_runtime_failure("reports.schedule", exc)
 
     @staticmethod
     def _trading_dates(start: date, end: date) -> list[date]:

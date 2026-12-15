@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
@@ -7,9 +8,11 @@ import hashlib
 import json
 import logging
 import os
+import sys
 from pathlib import Path
 from threading import RLock
 from time import monotonic
+from traceback import walk_tb
 from typing import Any, Iterator
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
@@ -19,6 +22,22 @@ from research_system.runtime.storage.jsonl import append_jsonl
 
 _LOCK_GUARD = RLock()
 _EVENT_LOCKS: dict[Path, RLock] = {}
+_FAILURE_COUNTS: Counter[str] = Counter()
+_LOGGER = logging.getLogger(__name__)
+
+
+def record_runtime_failure(operation: str, error: BaseException) -> None:
+    """Log a process-local count and stack without prompts, URLs or raw provider errors."""
+    with _LOCK_GUARD:
+        _FAILURE_COUNTS[operation] += 1
+        count = _FAILURE_COUNTS[operation]
+    frames = " -> ".join(
+        f"{frame.f_code.co_name}:{line}" for frame, line in walk_tb(error.__traceback__)
+    )
+    _LOGGER.error(
+        "%s failed type=%s count=%d frames=%s",
+        operation, type(error).__name__, count, frames, stacklevel=2,
+    )
 
 
 def append_canonical_event(path: Path, event: dict) -> dict:
@@ -162,13 +181,13 @@ def configure_telemetry() -> bool:
                           tracer=traces.get_tracer("cognitrade.instrumentation", "1"),
                           logger=logs.get_logger("cognitrade.instrumentation", "1"))
         return True
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 - The optional OTLP providers must not prevent application startup.
+        record_runtime_failure("telemetry.configure", exc)
         for provider in providers:
             try:
                 provider.shutdown()
-            except Exception:
-                pass
-        logging.getLogger(__name__).warning("OTel initialization failed; business processing continues")
+            except Exception as cleanup_error:  # noqa: BLE001 - Each partially configured exporter owns its own shutdown.
+                record_runtime_failure("telemetry.rollback_provider", cleanup_error)
         return False
 
 
@@ -180,8 +199,8 @@ def shutdown_telemetry() -> None:
             if key in state:
                 state[key].force_flush(timeout_millis=3000)
                 state[key].shutdown()
-        except Exception:
-            logging.getLogger(__name__).warning("OTel shutdown could not flush all records")
+        except Exception as exc:  # noqa: BLE001 - One failed exporter must not prevent the other from flushing.
+            record_runtime_failure("telemetry.flush_provider", exc)
 
 
 def telemetry_enabled() -> bool:
@@ -201,9 +220,8 @@ def telemetry_event(name: str, *, attributes: dict | None = None, body: dict | N
             event_name=name, severity_number=SeverityNumber.INFO,
             attributes=attrs, body=json.dumps(body or {}, ensure_ascii=False, default=str),
         )
-    except Exception:
-        # Telemetry must never turn a successful report/collection into a failure.
-        logging.getLogger(__name__).debug("OTel record could not be emitted")
+    except Exception as exc:  # noqa: BLE001 - Exporter I/O must not change a successful collection or report.
+        record_runtime_failure("telemetry.emit", exc)
 
 
 @contextmanager
@@ -222,16 +240,17 @@ def telemetry_span(name: str, **attributes: Any) -> Iterator[dict]:
         try:
             span = _TELEMETRY["tracer"].start_span(name)
             token = context.attach(trace.set_span_in_context(span))
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001 - Starting a provider span is independent of the observed task.
+            record_runtime_failure("telemetry.start_span", exc)
         telemetry_event(f"{name}.started")
+        completed = False
         try:
             yield result
             result.setdefault("outcome", "completed")
-        except BaseException as exc:
-            result.update(outcome="failed", error_type=type(exc).__name__)
-            raise
+            completed = True
         finally:
+            if not completed:
+                result.update(outcome="failed", error_type=type(sys.exception()).__name__)
             result["duration_seconds"] = round(monotonic() - started, 6)
             telemetry_event(name, attributes=result)
             if span is not None:
@@ -242,14 +261,14 @@ def telemetry_span(name: str, **attributes: Any) -> Iterator[dict]:
                     if result.get("outcome") == "failed":
                         span.set_status(trace.StatusCode.ERROR)
                     span.end()
-                except Exception:
-                    pass
+                except Exception as exc:  # noqa: BLE001 - Exporter finalization cannot replace a business exception.
+                    record_runtime_failure("telemetry.end_span", exc)
     finally:
         if token is not None:
             try:
                 context.detach(token)
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001 - A broken provider must not prevent restoration of the caller scope.
+                record_runtime_failure("telemetry.detach", exc)
         _SCOPE.reset(scope)
 
 
@@ -280,7 +299,8 @@ def report_telemetry(*, run_id: str, request: Any, resume: bool = False):
             if telemetry_enabled():
                 try:
                     observe_report_inputs(request)
-                except Exception:
+                except Exception as exc:  # noqa: BLE001 - Report input observation is an independent instrumentation task.
+                    record_runtime_failure("telemetry.report_inputs", exc)
                     result["input_observation_complete"] = False
             yield result
         finally:
@@ -298,7 +318,9 @@ def record_codex_usage(metadata: dict, result: dict) -> None:
         return
     try:
         _record_codex_usage(metadata, result)
-    except Exception:
+    except (AttributeError, TypeError, KeyError) as exc:
+        record_runtime_failure("telemetry.token_usage", exc)
+        # Invalid transport metadata cannot provide a trustworthy token total.
         result["usage_state"] = "unknown"
         aggregate = _USAGE.get()
         if aggregate is not None:
@@ -364,7 +386,9 @@ def observe_data_fields(*, payload: dict, field_sources: dict, attributes: dict,
     try:
         try:
             contracts, sentinels, native_version = _native_field_contracts()
-        except Exception:
+        except (ImportError, OSError, SyntaxError, StopIteration, AttributeError, TypeError, ValueError) as exc:
+            record_runtime_failure("telemetry.field_contract", exc)
+            # Registries without the optional native declarations still have their own field rules.
             contracts, sentinels, native_version = {}, (None, ""), "unavailable"
         native_dimension = attributes.get("dimension") in contracts
         spec = {} if attributes.get("series_key") else contracts.get(attributes.get("dimension"), {})
@@ -662,8 +686,8 @@ def observe_data_fields(*, payload: dict, field_sources: dict, attributes: dict,
                 "source_kind": proof.get("source_kind"), "evidence_hash": proof.get("content_hash")})
         telemetry_event("data.snapshot", attributes={**attributes, **counts,
             "field_count": len(records), "data_missing": str(attributes.get("availability", "")).lower() == "data_gap" or counts["missing_field_count"] > 0})
-    except Exception:
-        logging.getLogger(__name__).debug("OTel field projection failed", exc_info=True)
+    except Exception as exc:  # noqa: BLE001 - Field observation is isolated from snapshot persistence.
+        record_runtime_failure("telemetry.project_fields", exc)
 
 
 def observe_report_inputs(request: Any) -> None:
@@ -733,6 +757,17 @@ def observe_report_gaps(symbol: str, gaps: dict) -> None:
             aggregate["reported_gap_count"] += len(rows)
 
 
-__all__ = ["append_canonical_event", "configure_telemetry", "shutdown_telemetry",
-           "telemetry_enabled", "telemetry_event", "telemetry_span", "trace_collection",
-           "report_telemetry", "record_codex_usage", "observe_data_fields", "safe_source_url"]
+__all__ = [
+    "append_canonical_event",
+    "configure_telemetry",
+    "observe_data_fields",
+    "record_codex_usage",
+    "record_runtime_failure",
+    "report_telemetry",
+    "safe_source_url",
+    "shutdown_telemetry",
+    "telemetry_enabled",
+    "telemetry_event",
+    "telemetry_span",
+    "trace_collection",
+]

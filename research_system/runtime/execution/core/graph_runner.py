@@ -5,6 +5,7 @@ import json
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from dataclasses import dataclass
+from contextlib import ExitStack
 from contextvars import copy_context
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -20,9 +21,9 @@ from research_system.runtime.core.approvals import (
 )
 from research_system.runtime.core.artifact_board import ArtifactBoard
 from research_system.runtime.core.id_utils import generate_ulid
-from research_system.runtime.core.tool_registry import CoreToolRegistry
+from research_system.runtime.core.tool_registry import CoreToolError, CoreToolRegistry
 from research_system.runtime.domain_packs.registry import DomainPackRegistry
-from research_system.runtime.event_store import append_canonical_event
+from research_system.runtime.event_store import append_canonical_event, record_runtime_failure
 from research_system.runtime.execution.core.execution_context import (
     ExecutionNodeContext,
     GateEvaluationContext,
@@ -237,7 +238,7 @@ class ExecutionGraphRunner:
             if snapshot is not None:
                 try:
                     apply_execution_graph_patch(snapshot.graph, patch)
-                except Exception as exc:
+                except ValueError as exc:
                     self._emit(
                         "graph_patch_rejected",
                         patch_id=patch.patch_id,
@@ -628,26 +629,32 @@ class ExecutionGraphRunner:
             return self._result(snapshot)
         except _GraphPaused:
             return self._result(snapshot)
-        except Exception as exc:
-            if terminal_snapshot_persisted and snapshot.status in RUN_TERMINAL_STATUSES:
-                # The graph result and its artifacts are already durable. A
-                # best-effort observer (for example episodic memory or final
-                # event publication) must not retroactively turn a completed
-                # research run into a failure.
-                try:
-                    self._emit(
-                        "graph_post_completion_error",
-                        status=snapshot.status,
-                        error=f"{exc.__class__.__name__}: {str(exc)[:500]}",
-                    )
-                except Exception:
-                    pass
-                return self._result(snapshot)
-            if snapshot.status not in RUN_TERMINAL_STATUSES | {"paused"}:
-                self._set_run_status(snapshot, "failed")
-                snapshot.updated_at = utc_now()
-                self._persist(snapshot)
-            raise
+        except Exception as exc:  # noqa: BLE001 - The run owns durable terminal state and persists failure before propagation.
+            record_runtime_failure("graph.run", exc)
+            return self._resolve_run_failure(snapshot, exc, terminal_snapshot_persisted)
+
+    def _resolve_run_failure(
+        self, snapshot: ExecutionRunSnapshot, error: Exception, terminal_snapshot_persisted: bool
+    ) -> ExecutionRunResult:
+        if terminal_snapshot_persisted and snapshot.status in RUN_TERMINAL_STATUSES:
+            # The graph result and its artifacts are already durable. A
+            # best-effort observer (for example episodic memory or final
+            # event publication) must not retroactively turn a completed
+            # research run into a failure.
+            try:
+                self._emit(
+                    "graph_post_completion_error",
+                    status=snapshot.status,
+                    error=f"{type(error).__name__}: {str(error)[:500]}",
+                )
+            except Exception as delivery_error:  # noqa: BLE001 - An unavailable event sink cannot invalidate a committed graph.
+                record_runtime_failure("graph.terminal_event", delivery_error)
+            return self._result(snapshot)
+        if snapshot.status not in RUN_TERMINAL_STATUSES | {"paused"}:
+            self._set_run_status(snapshot, "failed")
+            snapshot.updated_at = utc_now()
+            self._persist(snapshot)
+        raise error
 
     def step(
         self,
@@ -984,8 +991,9 @@ class ExecutionGraphRunner:
             try:
                 if self.tool_registry.definition(tool_name).requires_approval:
                     return True
-            except Exception:
-                continue
+            except CoreToolError as exc:
+                # A pack-local tool may not be registered in Core. Check the remaining tools.
+                record_runtime_failure("graph.tool_definition", exc)
         return False
 
     def _prepare_approvals(
@@ -1410,11 +1418,10 @@ class ExecutionGraphRunner:
                             attempt=attempt,
                         )
                     self._reserve_output_budget(snapshot, node, output)
-                    try:
+                    with ExitStack() as rollback:
+                        rollback.callback(self._release_output_budget, output)
                         artifacts = self._commit_outputs(snapshot, node, inputs, output)
-                    except Exception:
-                        self._release_output_budget(output)
-                        raise
+                        rollback.pop_all()
                     state.output_artifact_ids = [artifact.artifact_id for artifact in artifacts]
                     self._set_node_status(state, "completed")
                     state.completed_at = utc_now()
@@ -1453,7 +1460,8 @@ class ExecutionGraphRunner:
                         error=f"{exc.__class__.__name__}: {exc}",
                     )
                     break
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - A node attempt must record failure under its existing retry policy.
+                    record_runtime_failure("graph.node_attempt", exc)
                     last_error = exc
                     self._emit(
                         "graph_node_attempt_failed",
@@ -2171,7 +2179,8 @@ class ExecutionGraphRunner:
                 evidence_refs=result.evidence_refs,
             )
             return result
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - A failing pack evaluator must leave this gate closed for review.
+            record_runtime_failure("graph.gate_evaluator", exc)
             self._emit(
                 "gate_evaluator_failed",
                 gate_id=gate.gate_id,
@@ -3323,7 +3332,8 @@ class ExecutionGraphRunner:
         self._progress_last_model_at = now
         try:
             return self.progress_observer(facts)
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 - A failed optional observer cannot change execution results.
+            record_runtime_failure("graph.progress_observer", exc)
             return None
 
     @staticmethod
