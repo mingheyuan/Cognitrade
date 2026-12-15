@@ -24,6 +24,8 @@ from research_system.adapters.vendors.uzi_request_timeout import (
 from research_system.runtime.event_store import record_runtime_failure
 
 from ..security_master import AShareSecurityMaster
+from . import UZI_FETCHER_BY_SNAPSHOT_TYPE
+from .cache import SnapshotResults
 from .fetch import build_fetcher_failure, project_uzi_symbol_snapshot
 from .quality import normalize_json_value
 
@@ -242,8 +244,8 @@ class CollectionScope(TypedDict):
 class ScopedRequest(CollectionScope):
     as_of_date: date | None
     cutoff_at: datetime | None
-    fixed_basic_by_symbol: Mapping[str, Mapping[str, object]] | None
-    fixed_materials_by_symbol: Mapping[str, Mapping[str, object]] | None
+    fixed_basic_by_symbol: Mapping[str, dict[str, object]] | None
+    fixed_materials_by_symbol: Mapping[str, dict[str, object]] | None
 
 
 class StockCollector(Protocol):
@@ -427,6 +429,39 @@ class SnapshotTask(NamedTuple):
     kind: str
 
 
+SnapshotFuture = Future[dict[str, object]]
+TaskSubmitter = Callable[
+    [ThreadPoolExecutor, SnapshotTask, SnapshotFuture | None], SnapshotFuture
+]
+
+
+@dataclass(frozen=True)
+class ScopedTasks:
+    basic: list[SnapshotTask]
+    serial: list[SnapshotTask]
+    numbered: list[SnapshotTask]
+    bonus: list[SnapshotTask]
+
+    @classmethod
+    def partition(
+        cls,
+        pending: Sequence[SnapshotTask],
+        bonus_types: frozenset[str],
+        serial_fetchers: frozenset[str],
+    ) -> ScopedTasks:
+        groups = cls([], [], [], [])
+        for task in pending:
+            if task.kind == "market":
+                groups.basic.append(task)
+            elif task.kind in bonus_types:
+                groups.bonus.append(task)
+            elif UZI_FETCHER_BY_SNAPSHOT_TYPE.get(task.kind) in serial_fetchers:
+                groups.serial.append(task)
+            else:
+                groups.numbered.append(task)
+        return groups
+
+
 @dataclass(frozen=True)
 class FetchWave:
     query: str
@@ -492,3 +527,42 @@ class FetchWave:
                 self.store(task.position, task.symbol, task.kind, result)
         except TimeoutError:
             self._finish_expired(futures, results)
+
+    def run(
+        self,
+        tasks: Sequence[SnapshotTask],
+        batch: SnapshotResults,
+        submit: TaskSubmitter,
+        *,
+        workers: int,
+        wait_for_sources: bool,
+    ) -> None:
+        prefix = (
+            "finance-snapshot-bonus"
+            if self.operation == "snapshots.skill"
+            else "finance-snapshot"
+        )
+        executor = ThreadPoolExecutor(
+            max_workers=min(workers, len(tasks)), thread_name_prefix=prefix
+        )
+        futures: dict[SnapshotFuture, SnapshotTask] = {}
+        materials: dict[str, SnapshotFuture] = {}
+        # Queue every producer before futures consumers, even with one worker.
+        for task in tasks:
+            if task.kind == "futures":
+                continue
+            future = submit(executor, task, None)
+            futures[future] = task
+            if task.kind == "materials":
+                materials[task.symbol] = future
+        for task in tasks:
+            if task.kind == "futures":
+                future = submit(executor, task, materials.get(task.symbol))
+                futures[future] = task
+        batch.emit_progress("collecting", tasks[0].kind)
+        try:
+            self.collect_results(futures, batch.rows)
+        finally:
+            # Live calls share a profile environment that cannot be restored
+            # until native workers finish. Historical sources have their own cutoff.
+            executor.shutdown(wait=wait_for_sources, cancel_futures=True)

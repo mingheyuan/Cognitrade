@@ -8,13 +8,13 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import contextmanager
 from copy import deepcopy
+from dataclasses import dataclass
 from datetime import date, datetime
 from functools import partial
 from pathlib import Path
 from threading import Event, Lock
 from time import monotonic, sleep
-from typing import Any, TypedDict, Unpack
-from zoneinfo import ZoneInfo
+from typing import Any, ParamSpec, Protocol, TypedDict, TypeVar, Unpack, cast
 
 import requests
 
@@ -54,65 +54,94 @@ from domain_packs.finance_ashare.tools.security_master import AShareSecurityMast
 from domain_packs.finance_ashare.tools.snapshots import (
     UZI_FETCHER_BY_SNAPSHOT_TYPE as _UZI_FETCHER_BY_SNAPSHOT_TYPE,
 )
-from domain_packs.finance_ashare.tools.snapshots.cache import SnapshotCache, SnapshotResults
+from domain_packs.finance_ashare.tools.snapshots.cache import (
+    SnapshotCache,
+    SnapshotResults,
+)
 from domain_packs.finance_ashare.tools.snapshots.fetch import (
     bind_recovery_evidence,
     build_fetch_options,
-    build_fetcher_failure as _fetcher_failure_snapshot,
     build_scoped_capital_snapshot,
     build_timeout_snapshot,
-    parse_fetcher_snapshot,
     build_xueqiu_policy,
+    parse_fetcher_snapshot,
     project_uzi_symbol_snapshot,
 )
+from domain_packs.finance_ashare.tools.snapshots.fetch import (
+    build_fetcher_failure as _fetcher_failure_snapshot,
+)
 from domain_packs.finance_ashare.tools.snapshots.pit import (
-    parse_point_in_time_snapshot as _annotate_point_in_time_snapshot,
-    bind_historical_failure as _bind_historical_failure,
+    SnapshotDependencies,
     historical_capability_gap_snapshot,
     parse_financial_facts,
     parse_historical_facts,
-    SnapshotDependencies,
+)
+from domain_packs.finance_ashare.tools.snapshots.pit import (
+    bind_historical_failure as _bind_historical_failure,
+)
+from domain_packs.finance_ashare.tools.snapshots.pit import (
+    parse_point_in_time_snapshot as _annotate_point_in_time_snapshot,
 )
 from domain_packs.finance_ashare.tools.snapshots.quality import (
-    summarize_collection_quality,
     apply_dimension_quality_contract as _apply_dimension_quality_contract,
+)
+from domain_packs.finance_ashare.tools.snapshots.quality import (
     normalize_json_value,
-    normalize_snapshot_quality as _normalize_snapshot_quality,
     parse_dimension_observations,
     parse_pipeline_quality,
+    summarize_collection_quality,
+)
+from domain_packs.finance_ashare.tools.snapshots.quality import (
+    normalize_snapshot_quality as _normalize_snapshot_quality,
 )
 from domain_packs.finance_ashare.tools.snapshots.recovery import (
     RecoveryStages,
     append_recovery_failure,
-    parse_recovery_summary as _recovery_summary,
-    select_recovery_inputs,
     disable_historical_recovery,
     record_recovery_failure,
     reject_historical_recovery,
+    select_recovery_inputs,
 )
-from domain_packs.finance_ashare.tools.snapshots.recovery.capital_flow import recover_capital_flow_snapshot
-from domain_packs.finance_ashare.tools.snapshots.recovery.governance import recover_governance_snapshot
-from domain_packs.finance_ashare.tools.snapshots.recovery.kline import recover_kline_snapshot
-from domain_packs.finance_ashare.tools.snapshots.recovery.lhb import recover_lhb_snapshot
-from domain_packs.finance_ashare.tools.snapshots.recovery.market import recover_market_snapshot
+from domain_packs.finance_ashare.tools.snapshots.recovery import (
+    parse_recovery_summary as _recovery_summary,
+)
+from domain_packs.finance_ashare.tools.snapshots.recovery.capital_flow import (
+    recover_capital_flow_snapshot,
+)
+from domain_packs.finance_ashare.tools.snapshots.recovery.governance import (
+    recover_governance_snapshot,
+)
+from domain_packs.finance_ashare.tools.snapshots.recovery.kline import (
+    recover_kline_snapshot,
+)
+from domain_packs.finance_ashare.tools.snapshots.recovery.lhb import (
+    recover_lhb_snapshot,
+)
+from domain_packs.finance_ashare.tools.snapshots.recovery.market import (
+    recover_market_snapshot,
+)
 from domain_packs.finance_ashare.tools.snapshots.recovery.valuation import (
     recover_valuation_snapshot,
 )
 from domain_packs.finance_ashare.tools.snapshots.router import (
     Cancellation,
-    ProgressCallback,
-    RootRoute,
-    is_cancelled as _cancelled,
     CollectionScope,
     FetchWave,
+    ProgressCallback,
+    RootRoute,
+    ScopedRequest,
+    ScopedTasks,
+    SnapshotFuture,
     SnapshotTask,
-    parse_constituents,
+    collect_scoped_symbols,
     parse_constituent_symbols,
+    parse_constituents,
     parse_unique_symbols,
     select_candidates,
     select_symbol_types,
-    ScopedRequest,
-    collect_scoped_symbols,
+)
+from domain_packs.finance_ashare.tools.snapshots.router import (
+    is_cancelled as _cancelled,
 )
 from domain_packs.finance_ashare.tools.uzi_data_recovery import (
     assess_integrity,
@@ -127,7 +156,9 @@ from domain_packs.finance_ashare.vendor.uzi_3_9_2 import (
 )
 from domain_packs.finance_ashare.vendor.uzi_3_9_2.search_budget import (
     ThreadStockSearchBudget,
-    submit_budget_context,
+)
+from domain_packs.finance_ashare.vendor.uzi_3_9_2.search_budget import (
+    submit_budget_context as submit_vendor_task,
 )
 from research_system.adapters.vendors.akshare_utils import initialize_akshare_js_runtime
 from research_system.adapters.vendors.baostock_socket_safety import (
@@ -140,6 +171,19 @@ from research_system.adapters.vendors.uzi_request_timeout import (
     uzi_request_timeout_scope,
 )
 from research_system.runtime.platform.settings import Settings
+
+P = ParamSpec("P")
+T = TypeVar("T")
+
+
+class _BudgetSubmitter(Protocol):
+    def __call__(
+        self, executor: ThreadPoolExecutor, function: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs,
+    ) -> Future[T]: ...
+
+
+# The pinned budget helper forwards the callable unchanged to executor.submit.
+submit_budget_context = cast(_BudgetSubmitter, submit_vendor_task)
 
 
 class _BasicMarketSnapshotSkill(MarketSnapshotSkill):
@@ -211,8 +255,11 @@ _UZI_MAX_WORKERS = 6
 _UZI_FETCHER_WAVE_TIMEOUT_SECONDS = 300.0
 _UZI_BONUS_WAVE_TIMEOUT_SECONDS = 180.0
 _UZI_DEFAULT_FETCHER_TIMEOUT_SECONDS = 90.0
-from research_system.adapters.vendors.institutional_query_budget import CAPITAL_FLOW_COLLECTOR_BUDGET_SECONDS
+from research_system.adapters.vendors.institutional_query_budget import (
+    CAPITAL_FLOW_COLLECTOR_BUDGET_SECONDS,
+)
 from research_system.runtime.event_store import record_runtime_failure
+
 _UZI_FETCHER_TIMEOUT_OVERRIDES = {
     # Four searches plus independent publisher-date checks after TuShare.
     "policy": 150.0,
@@ -584,6 +631,155 @@ def _collect_snapshots_with_uzi_root_router(
     return snapshots
 
 
+@dataclass(frozen=True)
+class _ScopedFetcher:
+    query: str
+    providers: VendorProviderRegistry
+    profile: str | None
+    as_of_date: date | None
+    cutoff_at: datetime | None
+
+    def collect_policy(self, sector: str) -> dict[str, object]:
+        try:
+            with uzi_request_timeout_scope():
+                return _run_uzi_fetcher_snapshot(
+                    query=self.query, symbol=None, snapshot_type="policy",
+                    provider_registry=self.providers, industry=sector,
+                )
+        except Exception as exc:  # noqa: BLE001 - A policy fetch must not invalidate previously completed symbols.
+            record_runtime_failure("snapshots.policy", exc)
+            return _fetcher_failure_snapshot(query=self.query, symbol=None, snapshot_type="policy", exc=exc)
+
+    def collect_basic(self, symbol: str) -> dict[str, object]:
+        if self.as_of_date is None:
+            return _run_snapshot_skill(self.query, symbol, "market", self.providers, None, self.profile)
+        return _run_snapshot_skill_with_deadline(
+            query=self.query, symbol=symbol, snapshot_type="market", provider_registry=self.providers,
+            dependencies=None, research_profile=self.profile, timeout_seconds=_uzi_per_fetcher_timeout_seconds("market"),
+            as_of_date=self.as_of_date, cutoff_at=self.cutoff_at,
+        )
+
+    def collect_serial(self, task: SnapshotTask, inputs: SnapshotDependencies, batch: SnapshotResults) -> dict[str, object]:
+        dependencies = inputs.for_symbol(task.symbol)
+        symbol = inputs.invocation_symbol(task.symbol)
+        batch.emit_progress("collecting", task.kind)
+        if task.kind == "capital_flow" and self.as_of_date is None:
+            # A blocked all-market scan would compete with the target-stock
+            # recovery for the same connection. Full root collections stay native.
+            return _scoped_capital_flow_recovery_snapshot(
+                query=self.query, symbol=symbol, provider_registry=self.providers,
+            )
+        if _UZI_MINI_RACER_TIMEOUT_ACTIVE.is_set():
+            return _fetcher_timeout_snapshot(
+                query=self.query, symbol=symbol, snapshot_type=task.kind,
+                timeout_seconds=_UZI_SERIAL_FETCHER_TIMEOUT_SECONDS, provider_registry=self.providers,
+                dependencies=dependencies, reason="native serial lane still occupied after an earlier timeout",
+                as_of_date=self.as_of_date, cutoff_at=self.cutoff_at,
+            )
+        seconds = _uzi_per_fetcher_timeout_seconds(task.kind) if task.kind == "capital_flow" else _UZI_SERIAL_FETCHER_TIMEOUT_SECONDS
+        return _run_snapshot_skill_with_deadline(
+            query=self.query, symbol=symbol, snapshot_type=task.kind, provider_registry=self.providers,
+            dependencies=dependencies, research_profile=self.profile, timeout_seconds=seconds,
+            occupies_mini_racer_lane=True, as_of_date=self.as_of_date, cutoff_at=self.cutoff_at,
+        )
+
+    def collect_futures(
+        self, symbol: str, inputs: SnapshotDependencies, material: SnapshotFuture | None,
+        cached: dict[str, object] | None,
+    ) -> dict[str, object]:
+        target = inputs.invocation_symbol(symbol)
+        row = material.result() if material is not None else cached
+        dependencies = inputs.for_futures(symbol, row, native=_uses_uzi_fetcher("futures"))
+        if dependencies is None:
+            result = _fetcher_failure_snapshot(
+                query=self.query, symbol=target, snapshot_type="futures", exc=ValueError("fixed_materials_dependency_missing"),
+            )
+            result["dependency_execution"] = {"status": "not_run", "reason_code": "fixed_materials_dependency_missing"}
+            return result
+        return _run_snapshot_skill(
+            self.query, target, "futures", self.providers, dependencies or None, self.profile,
+            *((self.as_of_date, self.cutoff_at) if self.as_of_date is not None else ()),
+        )
+
+    def submit_task(
+        self, executor: ThreadPoolExecutor, task: SnapshotTask, material: SnapshotFuture | None,
+        *, inputs: SnapshotDependencies, cached: Mapping[str, dict[str, object]],
+    ) -> SnapshotFuture:
+        if task.kind == "futures":
+            return submit_budget_context(
+                executor, self.collect_futures, task.symbol, inputs, material, cached.get(task.symbol),
+            )
+        dependencies = inputs.for_symbol(task.symbol)
+        bonus = task.kind in _UZI_BONUS_SNAPSHOT_TYPES
+        target = inputs.invocation_symbol(task.symbol) if bonus or _uses_uzi_fetcher(task.kind) else task.symbol
+        fetcher_id = _UZI_FETCHER_BY_SNAPSHOT_TYPE.get(task.kind)
+        if self.as_of_date is None and fetcher_id not in _UZI_INDIVIDUAL_DEADLINE_FETCHERS:
+            return submit_budget_context(
+                executor, _run_snapshot_skill, self.query, target, task.kind, self.providers, dependencies, self.profile,
+            )
+        # The LHB and governance source chains need their entire PDF allowance.
+        if bonus:
+            seconds = _UZI_BONUS_FETCHER_TIMEOUT_SECONDS
+        elif task.kind in {"lhb", "governance", "policy"}:
+            seconds = _uzi_per_fetcher_timeout_seconds(task.kind)
+        else:
+            seconds = _UZI_SERIAL_FETCHER_TIMEOUT_SECONDS
+        return submit_budget_context(
+            executor, _run_snapshot_skill_with_deadline, query=self.query, symbol=target,
+            snapshot_type=task.kind, provider_registry=self.providers, dependencies=dependencies,
+            research_profile=self.profile, timeout_seconds=seconds, as_of_date=self.as_of_date, cutoff_at=self.cutoff_at,
+        )
+
+    def collect_tasks(
+        self, tasks: list[SnapshotTask], groups: ScopedTasks, batch: SnapshotResults,
+        cancellation: Cancellation | None, max_workers: int | None,
+        fixed_basic: Mapping[str, dict[str, object]] | None, fixed_materials: Mapping[str, dict[str, object]] | None,
+    ) -> None:
+        wave_timeout = _uzi_fetcher_wave_timeout_seconds(self.profile)
+        initialize_akshare_js_runtime()
+        # Dependent sources need the industry and ticker from dimension 0.
+        for task in groups.basic:
+            if _cancelled(cancellation):
+                break
+            batch.emit_progress("collecting", task.kind)
+            batch.store(*task, self.collect_basic(task.symbol))
+
+        def completed(kind: str) -> dict[str, dict[str, object]]:
+            return {
+                task.symbol: batch.rows[task.position]
+                for task in tasks if task.kind == kind and task.position in batch.rows
+            }
+
+        inputs = SnapshotDependencies.from_snapshots(
+            completed("market"), fixed_basic, fixed_materials, self.as_of_date,
+        )
+        submit = partial(self.submit_task, inputs=inputs, cached=completed("materials"))
+
+        def timeout_result(task: SnapshotTask, seconds: float) -> dict[str, object]:
+            return _fetcher_timeout_snapshot(
+                query=self.query, symbol=task.symbol, snapshot_type=task.kind, timeout_seconds=seconds,
+                provider_registry=self.providers, dependencies=inputs.for_symbol(task.symbol),
+                as_of_date=self.as_of_date, cutoff_at=self.cutoff_at,
+            )
+
+        for task in groups.serial:
+            batch.store(*task, self.collect_serial(task, inputs, batch))
+        workers = _UZI_MAX_WORKERS if max_workers is None else max(int(max_workers), 1)
+        if groups.numbered:
+            wave = FetchWave(
+                query=self.query, timeout_seconds=wave_timeout, fetcher_timeout=_uzi_per_fetcher_timeout_seconds,
+                on_timeout=timeout_result, store=batch.store, operation="snapshots.fetch", cancellation=cancellation,
+            )
+            wave.run(groups.numbered, batch, submit, workers=workers, wait_for_sources=self.as_of_date is None)
+        if groups.bonus and not _cancelled(cancellation):
+            wave = FetchWave(
+                query=self.query, timeout_seconds=_UZI_BONUS_WAVE_TIMEOUT_SECONDS,
+                fetcher_timeout=lambda _kind: _UZI_BONUS_FETCHER_TIMEOUT_SECONDS,
+                on_timeout=timeout_result, store=batch.store, operation="snapshots.skill", cancellation=None,
+            )
+            wave.run(groups.bonus, batch, submit, workers=2, wait_for_sources=self.as_of_date is None)
+
+
 def _collect_snapshots(
     *,
     query: str,
@@ -598,58 +794,26 @@ def _collect_snapshots(
     progress_callback: ProgressCallback | None = None,
     as_of_date: date | None = None,
     cutoff_at: datetime | None = None,
-    fixed_basic_by_symbol: Mapping[str, dict[str, Any]] | None = None,
-    fixed_materials_by_symbol: Mapping[str, dict[str, Any]] | None = None,
-) -> list[dict[str, Any]]:
+    fixed_basic_by_symbol: Mapping[str, dict[str, object]] | None = None,
+    fixed_materials_by_symbol: Mapping[str, dict[str, object]] | None = None,
+) -> list[dict[str, object]]:
     """Collect the Finance Pack's declared snapshots through shared vendor adapters."""
-    requested = list(
-        dict.fromkeys(str(item).strip() for item in snapshot_types if str(item).strip())
-    )
+    requested = list(dict.fromkeys(str(item).strip() for item in snapshot_types if str(item).strip()))
     providers = provider_registry or _default_provider_registry()
+    fetcher = _ScopedFetcher(query, providers, research_profile, as_of_date, cutoff_at)
     resolved_symbols = parse_unique_symbols(symbols)
-    snapshots: list[dict[str, Any]] = []
-    sector_snapshot: dict[str, Any] | None = None
-
+    snapshots: list[dict[str, object]] = []
     if "sector" in requested and sector and not _cancelled(cancellation):
         sector_snapshot = _collect_sector(sector, providers, cache_root, research_profile)
         snapshots.append(sector_snapshot)
         for symbol in parse_constituent_symbols(parse_constituents(sector_snapshot)):
             if symbol not in resolved_symbols:
                 resolved_symbols.append(symbol)
-
     if "policy" in requested and sector and not _cancelled(cancellation):
-        policy_snapshot = _load_snapshot_cache(
-            cache_root=cache_root,
-            snapshot_type="policy",
-            target=sector,
-            profile=research_profile,
-        )
-        if policy_snapshot is None:
-            try:
-                with uzi_request_timeout_scope():
-                    policy_snapshot = _run_uzi_fetcher_snapshot(
-                        query=query,
-                        symbol=None,
-                        snapshot_type="policy",
-                        provider_registry=providers,
-                        industry=sector,
-                    )
-            except Exception as exc:  # noqa: BLE001 - A policy fetch must not invalidate previously completed symbols.
-                record_runtime_failure("snapshots.policy", exc)
-                policy_snapshot = _fetcher_failure_snapshot(
-                    query=query,
-                    symbol=None,
-                    snapshot_type="policy",
-                    exc=exc,
-                )
-            _save_snapshot_cache(
-                cache_root=cache_root,
-                snapshot_type="policy",
-                target=sector,
-                profile=research_profile,
-                snapshot=policy_snapshot,
-            )
-        snapshots.append(policy_snapshot)
+        snapshots.append(_collect_cached_snapshot(
+            snapshot_type="policy", target=sector, cache_root=cache_root, profile=research_profile,
+            load=lambda: fetcher.collect_policy(sector),
+        ))
 
     tasks = [
         SnapshotTask(index, symbol, kind)
@@ -665,292 +829,15 @@ def _collect_snapshots(
         progress=progress_callback,
         native=_uses_uzi_fetcher, resume=_uses_uzi_resume_cache, load=_load_snapshot_cache, save=_save_snapshot_cache,
     )
-    results = batch.rows
-    pending_tasks = [task for task in tasks if not batch.reuse(*task)]
-    if pending_tasks:
-        wave_timeout_seconds = _uzi_fetcher_wave_timeout_seconds(research_profile)
-        initialize_akshare_js_runtime()
-
-        # UZI runs dimension 0 first because the dependent macro/industry/
-        # futures/policy dimensions consume the resolved real industry.
-        basic_tasks = [task for task in pending_tasks if task.kind == "market"]
-        for index, symbol, snapshot_type in basic_tasks:
-            if _cancelled(cancellation):
-                break
-            batch.emit_progress("collecting", snapshot_type)
-            if as_of_date is not None:
-                result = _run_snapshot_skill_with_deadline(
-                    query=query,
-                    symbol=symbol,
-                    snapshot_type=snapshot_type,
-                    provider_registry=providers,
-                    dependencies=None,
-                    research_profile=research_profile,
-                    timeout_seconds=_uzi_per_fetcher_timeout_seconds(snapshot_type),
-                    as_of_date=as_of_date,
-                    cutoff_at=cutoff_at,
-                )
-            else:
-                result = _run_snapshot_skill(
-                    query,
-                    symbol,
-                    snapshot_type,
-                    providers,
-                    None,
-                    research_profile,
-                )
-            batch.store(index, symbol, snapshot_type, result)
-        pending_tasks = [task for task in pending_tasks if task.kind != "market"]
-        inputs = SnapshotDependencies.from_snapshots(
-            market={
-                symbol: results[index]
-                for index, symbol, kind in tasks
-                if kind == "market" and index in results
-            },
-            fixed_basic=fixed_basic_by_symbol, fixed_materials=fixed_materials_by_symbol, as_of_date=as_of_date,
+    pending = [task for task in tasks if not batch.reuse(*task)]
+    if pending:
+        fetcher.collect_tasks(
+            tasks, ScopedTasks.partition(pending, _UZI_BONUS_SNAPSHOT_TYPES, _UZI_MINI_RACER_FETCHERS),
+            batch, cancellation, max_workers, fixed_basic_by_symbol, fixed_materials_by_symbol,
         )
-
-        def timeout_result(task: SnapshotTask, seconds: float) -> dict[str, object]:
-            dependencies = inputs.for_symbol(task.symbol)
-            return _fetcher_timeout_snapshot(
-                query=query, symbol=task.symbol, snapshot_type=task.kind, timeout_seconds=seconds,
-                provider_registry=providers, dependencies=dependencies,
-                as_of_date=as_of_date, cutoff_at=cutoff_at,
-            )
-
-        cached_material_by_symbol = {
-            symbol: results[index]
-            for index, symbol, snapshot_type in tasks
-            if snapshot_type == "materials" and index in results
-        }
-        bonus_tasks = [
-            task for task in pending_tasks if task.kind in _UZI_BONUS_SNAPSHOT_TYPES
-        ]
-        wave2_tasks = [
-            task for task in pending_tasks if task.kind not in _UZI_BONUS_SNAPSHOT_TYPES
-        ]
-
-        # UZI's industry/valuation/capital-flow fetchers share one native
-        # mini-racer lane. Bound each call separately so a blocked provider
-        # cannot consume the entire wave and queue the remaining dimensions.
-        serial_tasks = [
-            task
-            for task in wave2_tasks
-            if _UZI_FETCHER_BY_SNAPSHOT_TYPE.get(task.kind) in _UZI_MINI_RACER_FETCHERS
-        ]
-        for index, symbol, snapshot_type in serial_tasks:
-            dependencies = inputs.for_symbol(symbol)
-            invocation_symbol = inputs.invocation_symbol(symbol)
-            batch.emit_progress("collecting", snapshot_type)
-            if snapshot_type == "capital_flow" and as_of_date is None:
-                # A scoped retry is allowed to differ from UZI's full Agent
-                # workflow.  The native fetcher scans several all-market
-                # institutional datasets before it reaches the target-stock
-                # flow endpoint; when that scan times out the Python thread
-                # cannot be killed and competes with the fallback for the same
-                # EastMoney connection.  Go directly to the bounded recovery
-                # chain here.  Full 22-dimension root runs above remain exact
-                # native UZI workflows.
-                result = _scoped_capital_flow_recovery_snapshot(
-                    query=query,
-                    symbol=invocation_symbol,
-                    provider_registry=providers,
-                )
-            elif _UZI_MINI_RACER_TIMEOUT_ACTIVE.is_set():
-                result = _fetcher_timeout_snapshot(
-                    query=query,
-                    symbol=invocation_symbol,
-                    snapshot_type=snapshot_type,
-                    timeout_seconds=_UZI_SERIAL_FETCHER_TIMEOUT_SECONDS,
-                    provider_registry=providers,
-                    dependencies=dependencies,
-                    reason="native serial lane still occupied after an earlier timeout",
-                    as_of_date=as_of_date,
-                    cutoff_at=cutoff_at,
-                )
-            else:
-                result = _run_snapshot_skill_with_deadline(
-                    query=query,
-                    symbol=invocation_symbol,
-                    snapshot_type=snapshot_type,
-                    provider_registry=providers,
-                    dependencies=dependencies,
-                    research_profile=research_profile,
-                    timeout_seconds=_uzi_per_fetcher_timeout_seconds("capital_flow") if snapshot_type == "capital_flow" else _UZI_SERIAL_FETCHER_TIMEOUT_SECONDS,
-                    occupies_mini_racer_lane=True,
-                    as_of_date=as_of_date,
-                    cutoff_at=cutoff_at,
-                )
-            batch.store(index, symbol, snapshot_type, result)
-        wave2_tasks = [task for task in wave2_tasks if task not in serial_tasks]
-
-        # UZI's numbered fetchers all belong to one six-worker wave.  Futures
-        # remains in that wave but consumes the materials future for the same
-        # symbol, so its native call receives the intended dimension-8 input.
-        requested_workers = (
-            _UZI_MAX_WORKERS if max_workers is None else max(int(max_workers), 1)
-        )
-        if wave2_tasks:
-            executor = ThreadPoolExecutor(
-                max_workers=min(requested_workers, len(wave2_tasks)),
-                thread_name_prefix="finance-snapshot",
-            )
-            futures: dict[Any, SnapshotTask] = {}
-            material_futures: dict[str, Future[dict[str, object]]] = {}
-            futures_tasks = [task for task in wave2_tasks if task.kind == "futures"]
-            other_wave2_tasks = [task for task in wave2_tasks if task.kind != "futures"]
-
-            for index, symbol, snapshot_type in other_wave2_tasks:
-                dependencies = inputs.for_symbol(symbol)
-                invocation_symbol = (
-                    inputs.invocation_symbol(symbol)
-                    if _uses_uzi_fetcher(snapshot_type)
-                    else symbol
-                )
-                if (
-                    as_of_date is not None
-                    or _UZI_FETCHER_BY_SNAPSHOT_TYPE.get(snapshot_type)
-                    in _UZI_INDIVIDUAL_DEADLINE_FETCHERS
-                ):
-                    future = submit_budget_context(executor,
-                        _run_snapshot_skill_with_deadline,
-                        query=query,
-                        symbol=invocation_symbol,
-                        snapshot_type=snapshot_type,
-                        provider_registry=providers,
-                        dependencies=dependencies,
-                        research_profile=research_profile,
-                        # LHB and governance have their own bounded source
-                        # chains. Use their full per-fetcher allowance here;
-                        # a 45s outer wait would override the inner PDF budget.
-                        timeout_seconds=(_uzi_per_fetcher_timeout_seconds(snapshot_type)
-                                         if snapshot_type in {"lhb", "governance", "policy"} else _UZI_SERIAL_FETCHER_TIMEOUT_SECONDS),
-                        as_of_date=as_of_date,
-                        cutoff_at=cutoff_at,
-                    )
-                else:
-                    future = submit_budget_context(executor,
-                        _run_snapshot_skill,
-                        query,
-                        invocation_symbol,
-                        snapshot_type,
-                        providers,
-                        dependencies,
-                        research_profile,
-                        *((as_of_date, cutoff_at) if as_of_date is not None else ()),
-                    )
-                futures[future] = SnapshotTask(index, symbol, snapshot_type)
-                if snapshot_type == "materials":
-                    material_futures[symbol] = future
-
-            def run_futures_task(
-                symbol: str,
-                invocation_symbol: str,
-                material_future: Future[dict[str, object]] | None,
-            ) -> dict[str, object]:
-                material = (
-                    material_future.result() if material_future is not None
-                    else cached_material_by_symbol.get(symbol)
-                )
-                dependencies = inputs.for_futures(symbol, material, native=_uses_uzi_fetcher("futures"))
-                if dependencies is None:
-                    result = _fetcher_failure_snapshot(query=query, symbol=invocation_symbol,
-                        snapshot_type="futures", exc=ValueError("fixed_materials_dependency_missing"))
-                    result["dependency_execution"] = {"status": "not_run", "reason_code": "fixed_materials_dependency_missing"}
-                    return result
-                return _run_snapshot_skill(
-                    query,
-                    invocation_symbol,
-                    "futures",
-                    providers,
-                    dependencies or None,
-                    research_profile,
-                    *((as_of_date, cutoff_at) if as_of_date is not None else ()),
-                )
-
-            for index, symbol, snapshot_type in futures_tasks:
-                future = submit_budget_context(executor,
-                    run_futures_task,
-                    symbol,
-                    inputs.invocation_symbol(symbol),
-                    material_futures.get(symbol),
-                )
-                futures[future] = SnapshotTask(index, symbol, snapshot_type)
-
-            batch.emit_progress("collecting", wave2_tasks[0].kind)
-            wave = FetchWave(
-                query=query, timeout_seconds=wave_timeout_seconds, fetcher_timeout=_uzi_per_fetcher_timeout_seconds,
-                on_timeout=timeout_result, store=batch.store,
-                operation="snapshots.fetch", cancellation=cancellation,
-            )
-            try:
-                wave.collect_results(futures, results)
-            finally:
-                # Pinned UZI uses a ThreadPoolExecutor context manager, which
-                # waits for already-running calls before the profile env can be
-                # restored.  Keep the same lifetime guarantee here.
-                executor.shutdown(
-                    wait=as_of_date is None,
-                    cancel_futures=True,
-                )
-
-        # Wave 3 is deliberately separate from the 19 numbered fetchers.  The
-        # two bonus collectors run for every profile with two workers and the
-        # pinned 180-second overall timeout.
-        if bonus_tasks and not _cancelled(cancellation):
-            executor = ThreadPoolExecutor(
-                max_workers=min(2, len(bonus_tasks)),
-                thread_name_prefix="finance-snapshot-bonus",
-            )
-            futures = {}
-            for index, symbol, snapshot_type in bonus_tasks:
-                dependencies = inputs.for_symbol(symbol)
-                invocation_symbol = inputs.invocation_symbol(symbol)
-                if as_of_date is not None:
-                    future = submit_budget_context(executor,
-                        _run_snapshot_skill_with_deadline,
-                        query=query,
-                        symbol=invocation_symbol,
-                        snapshot_type=snapshot_type,
-                        provider_registry=providers,
-                        dependencies=dependencies,
-                        research_profile=research_profile,
-                        timeout_seconds=_UZI_BONUS_FETCHER_TIMEOUT_SECONDS,
-                        as_of_date=as_of_date,
-                        cutoff_at=cutoff_at,
-                    )
-                else:
-                    future = submit_budget_context(executor,
-                        _run_snapshot_skill,
-                        query,
-                        invocation_symbol,
-                        snapshot_type,
-                        providers,
-                        dependencies,
-                        research_profile,
-                    )
-                futures[future] = SnapshotTask(index, symbol, snapshot_type)
-            batch.emit_progress("collecting", bonus_tasks[0].kind)
-            wave = FetchWave(
-                query=query, timeout_seconds=_UZI_BONUS_WAVE_TIMEOUT_SECONDS, fetcher_timeout=lambda _kind: _UZI_BONUS_FETCHER_TIMEOUT_SECONDS,
-                on_timeout=timeout_result, store=batch.store,
-                operation="snapshots.skill", cancellation=None,
-            )
-            try:
-                wave.collect_results(futures, results)
-            finally:
-                executor.shutdown(
-                    wait=as_of_date is None,
-                    cancel_futures=True,
-                )
-    snapshots.extend(
-        results[index] for index, _symbol, _snapshot_type in tasks if index in results
-    )
-    snapshots.extend(
-        _missing_scope_snapshot(query=query, snapshot_type=snapshot_type)
-        for snapshot_type in requested
-        if snapshot_type == "sector" and not sector
-    )
+    snapshots.extend(batch.rows[task.position] for task in tasks if task.position in batch.rows)
+    if "sector" in requested and not sector:
+        snapshots.append(_missing_scope_snapshot(query=query, snapshot_type="sector"))
     return snapshots
 
 

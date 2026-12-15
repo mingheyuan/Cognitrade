@@ -435,7 +435,7 @@ class _FailureSource:
 def _build_gap_snapshot(
     *,
     query: str,
-    symbol: str,
+    symbol: str | None,
     snapshot_type: str,
     reason: str,
     facts: Mapping[str, object],
@@ -563,7 +563,7 @@ def build_scoped_capital_snapshot(*, query: str, symbol: str) -> dict[str, objec
 def build_fetcher_failure(
     *,
     query: str,
-    symbol: str,
+    symbol: str | None,
     snapshot_type: str,
     exc: Exception,
     symbol_route_failed: bool = False,
@@ -575,7 +575,7 @@ def build_fetcher_failure(
     # Provider boundaries expose the exception type and stable taxonomy only;
     # raw transport text may contain credentials or private upstream details.
     reason = f"{exc.__class__.__name__}: {status}"
-    raw_result = {
+    raw_result: dict[str, object] = {
         "ticker": symbol,
         "data": {},
         "fallback": True,
