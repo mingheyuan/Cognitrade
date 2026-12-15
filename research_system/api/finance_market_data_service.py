@@ -7,11 +7,15 @@ from threading import RLock
 import time
 from typing import Any
 
+from sqlalchemy.exc import SQLAlchemyError
+
 from domain_packs.finance_ashare.tools.fund_master import FundSecurityMaster
 from domain_packs.finance_ashare.tools.security_master import AShareSecurityMaster
 from domain_packs.finance_ashare.tools.snapshot_collector import collect_snapshots
 
 from research_system.common.numbers import first_float
+from research_system.market_data.service import MarketDataServiceError
+from research_system.runtime.event_store import record_runtime_failure
 
 
 _EXCHANGE_FUND_PREFIXES = ("50", "51", "52", "56", "58", "15", "16")
@@ -213,21 +217,20 @@ class FinanceMarketDataService:
         if self._market_data_center is not None:
             try:
                 workspace = self._workspace_market_data(code)
-                if str(workspace.get("asset_family") or "").lower() == "fund":
+            except FinanceMarketDataError as exc:
+                # The catalogue can identify funds without a published Bundle.
+                record_runtime_failure("quotes.classify_bundle", exc)
+            else:
+                if str(workspace.get("asset_family")).lower() == "fund":
                     return True
-            except Exception:
-                pass
-        try:
-            res = self.fund_master.resolve(code, supplied_codes=(code,), allow_network=True)
-            for match in res.matches:
-                if str(match.get("fund_code") or "") == code:
-                    ftype = str(match.get("fund_type") or "").upper()
-                    if "ETF联接" in ftype or "ETF FEEDER" in ftype or (
-                        "ETF" not in ftype and "LOF" not in ftype
-                    ):
-                        return True
-        except Exception:
-            pass
+        res = self.fund_master.resolve(code, supplied_codes=(code,), allow_network=True)
+        for match in res.matches:
+            if match.get("fund_code") == code:
+                ftype = str(match.get("fund_type")).upper()
+                if "ETF联接" in ftype or "ETF FEEDER" in ftype or (
+                    "ETF" not in ftype and "LOF" not in ftype
+                ):
+                    return True
         # Standard A-share stocks without suffix usually start with 000/001/002/003/60/68/30; 01x/02x/004-009/01x+ are OTC funds.
         return not code.startswith(("000", "001", "002", "003", "600", "601", "603", "605", "688", "689", "300", "301", "430", "83", "87", "92"))
 
@@ -245,20 +248,20 @@ class FinanceMarketDataService:
                 return dict(cached[1])
 
         name = code
-        try:
-            res = self.fund_master.resolve(code, supplied_codes=(code,), allow_network=refresh)
-            for match in res.matches:
-                if str(match.get("fund_code") or "") == code and match.get("fund_name"):
-                    name = str(match["fund_name"])
-                    break
-        except Exception:
-            pass
+        res = self.fund_master.resolve(code, supplied_codes=(code,), allow_network=refresh)
+        for match in res.matches:
+            if match.get("fund_code") == code and match.get("fund_name"):
+                name = str(match["fund_name"])
+                break
 
         if refresh:
             try:
                 import akshare as ak
 
                 df = ak.fund_open_fund_info_em(symbol=code, indicator="单位净值走势")
+            except Exception as exc:  # noqa: BLE001 - AKShare NAV failures must leave a previously cached NAV usable.
+                record_runtime_failure("quotes.fund_nav", exc)
+            else:
                 if df is not None and not df.empty:
                     last = df.iloc[-1].to_dict()
                     unit_nav = first_float(last.get("单位净值"), last.get("unit_nav"), last.get("nav"))
@@ -285,8 +288,6 @@ class FinanceMarketDataService:
                         with self._lock:
                             self._live_quote_cache[cache_key] = (time.monotonic(), dict(payload))
                         return payload
-            except Exception:
-                pass
 
         # Fall back to workspace bundle if fund NAV was captured there, or stale cache.
         with self._lock:
@@ -313,40 +314,40 @@ class FinanceMarketDataService:
                 return dict(cached[1])
 
         if refresh:
-            try:
-                rows = self._cached_etf_spot_rows()
-                sina_code = f"{exchange.lower()}{bare}"
-                match = next(
-                    (
-                        r for r in rows
-                        if str(r.get("代码") or "").lower() in {sina_code, bare}
-                    ),
-                    None,
-                )
-                if match is not None:
-                    price = first_float(match.get("最新价"), match.get("今开"), match.get("昨收"))
-                    if price is not None and price > 0:
-                        payload = {
-                            "symbol": canonical,
-                            "name": str(match.get("名称") or canonical),
-                            "asset_type": "exchange_fund",
-                            "latest_price": float(price),
-                            "bid_price_1": first_float(match.get("买入")),
-                            "ask_price_1": first_float(match.get("卖出")),
-                            "pct_change": first_float(match.get("涨跌幅")),
-                            "as_of": datetime.now(UTC).isoformat(),
-                            "source": {"provider_id": "akshare_fund_etf_category_sina"},
-                            "quality_status": "available",
-                        }
-                        with self._lock:
-                            self._live_quote_cache[cache_key] = (time.monotonic(), dict(payload))
-                        return payload
-            except Exception:
-                pass
+            rows = self._cached_etf_spot_rows()
+            sina_code = f"{exchange.lower()}{bare}"
+            match = next(
+                (
+                    r for r in rows
+                    if str(r.get("代码")).lower() in {sina_code, bare}
+                ),
+                None,
+            )
+            if match is not None:
+                price = first_float(match.get("最新价"), match.get("今开"), match.get("昨收"))
+                if price is not None and price > 0:
+                    payload = {
+                        "symbol": canonical,
+                        "name": str(match.get("名称") or canonical),
+                        "asset_type": "exchange_fund",
+                        "latest_price": float(price),
+                        "bid_price_1": first_float(match.get("买入")),
+                        "ask_price_1": first_float(match.get("卖出")),
+                        "pct_change": first_float(match.get("涨跌幅")),
+                        "as_of": datetime.now(UTC).isoformat(),
+                        "source": {"provider_id": "akshare_fund_etf_category_sina"},
+                        "quality_status": "available",
+                    }
+                    with self._lock:
+                        self._live_quote_cache[cache_key] = (time.monotonic(), dict(payload))
+                    return payload
             try:
                 import akshare as ak
 
                 df = ak.fund_etf_hist_em(symbol=bare, period="daily", adjust="")
+            except Exception as exc:  # noqa: BLE001 - AKShare history is the final external source before cached ETF prices.
+                record_runtime_failure("quotes.etf_history", exc)
+            else:
                 if df is not None and not df.empty:
                     last = df.iloc[-1].to_dict()
                     price = first_float(last.get("收盘"), last.get("close"))
@@ -366,8 +367,6 @@ class FinanceMarketDataService:
                         with self._lock:
                             self._live_quote_cache[cache_key] = (time.monotonic(), dict(payload))
                         return payload
-            except Exception:
-                pass
 
         with self._lock:
             cached = self._live_quote_cache.get(cache_key)
@@ -389,10 +388,11 @@ class FinanceMarketDataService:
         for cat in ("ETF基金", "LOF基金"):
             try:
                 df = ak.fund_etf_category_sina(symbol=cat)
+            except Exception as exc:  # noqa: BLE001 - ETF and LOF quotes are independent external requests.
+                record_runtime_failure("quotes.etf_category", exc)
+            else:
                 if df is not None and not df.empty:
                     rows.extend(df.to_dict(orient="records"))
-            except Exception:
-                continue
         if rows:
             with self._lock:
                 self._etf_spot_cache = (time.monotonic(), rows)
@@ -411,9 +411,11 @@ class FinanceMarketDataService:
         if refresh:
             try:
                 return self.get_live_quote(symbol, refresh=True, asset_type=resolved)
-            except Exception:
+            except (FinanceMarketDataError, OSError) as exc:
                 if resolved == "otc_fund":
                     raise
+                # Stocks and listed funds can be valued from a published quote.
+                record_runtime_failure("quotes.refresh", exc)
         if resolved == "otc_fund":
             return self.get_live_fund_nav(symbol, refresh=False)
         return self.get_quote(symbol, refresh=False)
@@ -515,7 +517,7 @@ class FinanceMarketDataService:
         *,
         as_of_date: date | None = None,
     ) -> dict[str, Any]:
-        last_error: Exception | None = None
+        last_error: MarketDataServiceError | None = None
         for candidate in self._database_symbol_candidates(symbol):
             try:
                 return dict(
@@ -526,16 +528,17 @@ class FinanceMarketDataService:
                         as_of_date=as_of_date,
                     )
                 )
-            except Exception as exc:
+            except MarketDataServiceError as exc:
+                if exc.code != "published_bundle_missing":
+                    raise FinanceMarketDataError(exc.code, exc.message) from exc
+                # A bare code may be published under its exchange-qualified symbol.
                 last_error = exc
-                if str(getattr(exc, "code", "")) != "published_bundle_missing":
-                    break
+            except (OSError, SQLAlchemyError) as exc:
+                raise FinanceMarketDataError(
+                    "market_data_bundle_unavailable", "数据库中没有可读取的完整行情 Bundle"
+                ) from exc
         assert last_error is not None
-        code = str(getattr(last_error, "code", "market_data_bundle_unavailable"))
-        message = str(
-            getattr(last_error, "message", "数据库中没有可读取的完整行情 Bundle")
-        )
-        raise FinanceMarketDataError(code, message) from last_error
+        raise FinanceMarketDataError(last_error.code, last_error.message) from last_error
 
     @staticmethod
     def _database_symbol_candidates(symbol: str) -> tuple[str, ...]:
@@ -557,7 +560,9 @@ class FinanceMarketDataService:
         try:
             workspace = self._workspace_market_data(symbol)
             quote = self._quote_from_workspace(workspace)
-        except FinanceMarketDataError:
+        except FinanceMarketDataError as exc:
+            # Search still returns the resolved security without an optional Bundle quote.
+            record_runtime_failure("quotes.search_bundle", exc)
             return {}
         return {
             "symbol": quote["symbol"],
@@ -656,14 +661,11 @@ class FinanceMarketDataService:
             )
 
     def _security_rows_by_symbol(self) -> dict[str, dict[str, Any]]:
-        try:
-            return {
-                str(row.get("symbol") or ""): dict(row)
-                for row in self.security_master.rows()
-                if str(row.get("symbol") or "")
-            }
-        except Exception:
-            return {}
+        return {
+            str(row["symbol"]): dict(row)
+            for row in self.security_master.rows()
+            if row.get("symbol")
+        }
 
     @staticmethod
     def _facts(snapshot: dict[str, Any] | None) -> dict[str, Any]:

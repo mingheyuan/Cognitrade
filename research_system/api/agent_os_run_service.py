@@ -12,6 +12,7 @@ from typing import Any
 from research_system.runtime.agent_os import AgentOS
 from research_system.runtime.core.id_utils import generate_ulid
 from research_system.runtime.core.time_utils import parse_utc_datetime
+from research_system.runtime.event_store import record_runtime_failure
 from research_system.runtime.presentation.display import (
     localize_runtime_error,
     localize_runtime_event,
@@ -253,7 +254,8 @@ class AgentOSRunService:
                     )
                 self.agent_os.adopt_prepared_run(run_root.name)
                 self._submit_background_worker(run_root.name, request)
-            except Exception:
+            except Exception as exc:  # noqa: BLE001 - Recovery of one pending run must not stop the scan.
+                record_runtime_failure("runs.recover", exc)
                 self._mark_background_failed(
                     run_root.name,
                     request_id=str((request_payload or {}).get("request_id") or "unknown"),
@@ -287,7 +289,8 @@ class AgentOSRunService:
             response = self._response(request, result)
             self._persist_background_response(response)
             return response
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - A background worker owns the terminal failure record.
+            record_runtime_failure("runs.background", exc)
             self._mark_background_failed(
                 run_id,
                 request_id=request.request_id,
@@ -320,9 +323,8 @@ class AgentOSRunService:
             ).strip()
             if thread_id:
                 callback(thread_id=thread_id, response=response)
-        except Exception:
-            # A transport persistence failure must not change the Agent OS run result.
-            return
+        except Exception as exc:  # noqa: BLE001 - Chat transport cannot invalidate a committed response.
+            record_runtime_failure("runs.notify_chat", exc)
 
     def _claim_background_lease(self, run_id: str) -> bool:
         try:
@@ -350,13 +352,12 @@ class AgentOSRunService:
             )
         except FileExistsError:
             return False
-        try:
+        with contextlib.ExitStack() as rollback:
+            rollback.callback(lease_path.unlink, missing_ok=True)
             with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
                 json.dump(payload, handle, ensure_ascii=True, indent=2)
                 handle.write("\n")
-        except Exception:
-            lease_path.unlink(missing_ok=True)
-            raise
+            rollback.pop_all()
         return True
 
     def _release_background_lease(self, run_id: str) -> None:
@@ -526,12 +527,11 @@ class AgentOSRunService:
         return rows
 
     def _run_stat_fingerprint(self, run_id: str) -> tuple[Any, ...] | None:
-        run_store = getattr(self.agent_os, "run_store", None)
-        if run_store is None or not hasattr(run_store, "load_run_paths"):
-            return None
         try:
-            root = run_store.load_run_paths(run_id).root
-        except Exception:
+            root = self.agent_os.run_store.load_run_paths(run_id).root
+        except OSError as exc:
+            # Bypass the replay cache so the authoritative read decides run availability.
+            record_runtime_failure("runs.stat_replay", exc)
             return None
         parts: list[Any] = []
         for name in self._REPLAY_WATCHED_FILES:
@@ -542,17 +542,6 @@ class AgentOSRunService:
             except OSError:
                 parts.append(None)
         return tuple(parts)
-
-    def _artifact_count(self, run_id: str, detail: dict[str, Any]) -> int:
-        counter = getattr(self.agent_os, "count_artifacts", None)
-        if callable(counter):
-            try:
-                value = counter(run_id)
-                if isinstance(value, int):
-                    return value
-            except Exception:
-                pass
-        return len(detail.get("artifacts") or [])
 
     def replay(
         self,
@@ -1023,7 +1012,7 @@ class AgentOSRunService:
                     "subagents": 0,
                     "completed_nodes": 0,
                     "failed_nodes": 1 if status == "failed" else 0,
-                    "artifacts": self._artifact_count(run_id, detail),
+                    "artifacts": self.agent_os.count_artifacts(run_id),
                     "gates": 0,
                     "tool_calls": len(state.tool_call_ids),
                 },
@@ -1048,7 +1037,7 @@ class AgentOSRunService:
                 ),
                 "completed_nodes": node_status_counts.get("completed", 0),
                 "failed_nodes": node_status_counts.get("failed", 0),
-                "artifacts": self._artifact_count(run_id, detail),
+                "artifacts": self.agent_os.count_artifacts(run_id),
                 "gates": len(snapshot.gate_evaluations),
                 "tool_calls": snapshot.tool_call_count,
             },

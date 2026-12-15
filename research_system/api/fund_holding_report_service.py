@@ -31,6 +31,7 @@ from research_system.market_data.report_inputs import (
 )
 from research_system.runtime.core.artifact_board import ArtifactBoard
 from research_system.runtime.core.id_utils import generate_ulid
+from research_system.runtime.event_store import record_runtime_failure
 from research_system.runtime.presentation.display import (
     localize_public_error_fields,
     localize_runtime_error,
@@ -867,8 +868,8 @@ class FundHoldingReportService:
                     user_id=user_id,
                     tenant_id=tenant_id,
                 )
-            except Exception:
-                continue
+            except Exception as exc:  # noqa: BLE001 - Each child must receive its own cancellation request.
+                record_runtime_failure("holdings.cancel_child", exc)
         return self.detail(batch_id, user_id=user_id, tenant_id=tenant_id)
 
     def retry(
@@ -976,7 +977,8 @@ class FundHoldingReportService:
                     filename = self._report_filename(item)
                     archive.writestr(filename, pdf)
                     included += 1
-                except Exception:
+                except Exception as exc:  # noqa: BLE001 - One PDF failure is listed separately in the archive.
+                    record_runtime_failure("holdings.export_pdf", exc)
                     zip_errors.append(f"{item['symbol']} {item['name']}：PDF 打包失败")
             archive.writestr("README.txt", self._zip_readme(state, included=included, zip_errors=zip_errors))
         if included == 0:
@@ -1288,7 +1290,8 @@ class FundHoldingReportService:
                         "failure_reason_code": self._failure_reason_code(detail, recovery),
                     })
                     self._write_batch(state, event_type="fund_holding_child_auto_retry")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - Each holding worker owns its terminal batch item.
+            record_runtime_failure("holdings.execute_child", exc)
             failure_reason_code = (
                 "timeout" if isinstance(exc, TimeoutError) else getattr(exc, "code", None) or type(exc).__name__
             )
@@ -1307,29 +1310,22 @@ class FundHoldingReportService:
             # response/synthesis post-processing step failed.  Reconcile from
             # the durable ArtifactBoard so a usable stock report is not
             # discarded merely because the outer response could not finalize.
-            try:
-                if isinstance(exc, ReportInputError):
-                    raise exc
-                detail = self.agent_os.inspect_run(child_run_id)
-                terminal_detail = detail
-                reconciled_report, reconciled_gaps = self._report_state(detail)
-                graph_status = str((detail.get("snapshot") or {}).get("status") or "")
-                reconciled_status = (
-                    graph_status
-                    if reconciled_report and graph_status == "completed"
-                    else self._detail_status(detail)
-                )
-            except Exception:
-                reconciled_status = None
-                reconciled_report = False
-                reconciled_gaps = []
-            if reconciled_report and reconciled_status == "completed":
-                final_status = reconciled_status
-                report_available = True
-                data_gap = list(dict.fromkeys(reconciled_gaps))
-                error = None
-            else:
-                final_status = "failed"
+            final_status = "failed"
+            if not isinstance(exc, ReportInputError):
+                try:
+                    terminal_detail = self.agent_os.inspect_run(child_run_id)
+                    complete, gaps = self._report_state(terminal_detail)
+                    snapshot = terminal_detail.get("snapshot")
+                    graph_complete = snapshot is not None and snapshot.get("status") == "completed"
+                    if complete and (graph_complete or self._detail_status(terminal_detail) == "completed"):
+                        final_status = "completed"
+                        report_available = True
+                        data_gap = gaps
+                        error = None
+                except (OSError, KeyError, ValueError) as read_error:
+                    # Missing or unreadable committed state cannot supersede the worker failure.
+                    record_runtime_failure("holdings.reconcile_child", read_error)
+            if final_status == "failed":
                 error = localize_runtime_error(exc, fallback="持仓股票报告执行失败，请稍后重试。")
                 data_gap = ["holding_stock_report_execution_failed"]
 
@@ -2069,9 +2065,11 @@ class FundHoldingReportService:
                 continue
             try:
                 detail = self.agent_os.inspect_run(child_run_id)
-            except Exception:
-                continue
-            item["error"] = self._terminal_report_error(detail, "gated")
+            except (OSError, KeyError, ValueError) as exc:
+                # Retain the stored gate error if its archive cannot be reopened.
+                record_runtime_failure("holdings.read_gate", exc)
+            else:
+                item["error"] = self._terminal_report_error(detail, "gated")
         return localize_public_error_fields(payload)
 
     @staticmethod
