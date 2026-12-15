@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from contextlib import AbstractContextManager
-from contextvars import ContextVar
 from datetime import date, datetime
 from pathlib import Path
 from typing import (
@@ -16,6 +14,8 @@ from typing import (
     TypedDict,
     TypeVar,
 )
+
+from research_system.contracts import finance_sources
 
 if TYPE_CHECKING:
     from threading import Event
@@ -96,9 +96,7 @@ class SecurityMaster(Protocol):
     def rows(self) -> list[dict[str, object]]: ...
 
 
-class Methodology(Protocol):
-    UZI_REPORT_VERSION: str
-    UZI_SOURCE_COMMIT: str
+Methodology = finance_sources.Methodology
 
 
 class PublicationProvider(Methodology, Protocol):
@@ -258,77 +256,21 @@ class FundSnapshots(Protocol):
     def FundSnapshotSkill(self) -> type[FundSnapshot]: ...
 
 
-class NativeRuntime(Methodology, Protocol):
-    @property
-    def UZI_ENVIRONMENT_LOCK(self) -> AbstractContextManager[object]: ...
-
-    def Uzi392FetcherRuntime(self, *, workspace_root: Path) -> object: ...
-
-
-class NativeSources(Protocol):
-    @property
-    def SOURCE_DEADLINE(self) -> ContextVar[float | None]: ...
-
-    def bounded_enrichment(
-        self, fallback: Callable[[], object], *, timeout: float | None,
-    ) -> Mapping[str, object]: ...
-
-    def merge_native_missing(
-        self, preferred: dict[str, object], native: object,
-    ) -> dict[str, object]: ...
-
-
-class SourcePolicy(Protocol):
-    def source_policy_cache_key(self) -> str | None: ...
-
-
-class CapitalFlowSnapshot(Protocol):
-    def run(
-        self, *, query: str, symbol: str | None = ..., as_of_date: date | None = ...,
-        cutoff_at: datetime | None = ...,
-    ) -> dict[str, object]: ...
-
-
-class LhbSnapshot(Protocol):
-    def run(
-        self, *, query: str, symbol: str | None = ..., as_of_date: date | None = ...,
-        cutoff_at: datetime | None = ...,
-        dependencies: dict[str, dict[str, object]] | None = ...,
-    ) -> dict[str, object]: ...
-
-
-class HistoricalMaterialCheck(Protocol):
-    def __call__(self, row: dict[str, object], *, as_of_date: date) -> bool: ...
-
-
-MaterialContracts = tuple[tuple[str, str], ...]
-SeatMatcher = Callable[[list[dict[str, object]]], dict[str, list[dict[str, object]]]]
-HistoricalProjection = Callable[[str, Mapping[str, object]], dict[str, object]]
+NativeRuntime = finance_sources.NativeRuntime
+NativeSources = finance_sources.NativeSources
+SourcePolicy = finance_sources.SourcePolicy
+CapitalFlowSnapshot = finance_sources.CapitalFlowSnapshot
+LhbSnapshot = finance_sources.LhbSnapshot
+HistoricalMaterialCheck = finance_sources.HistoricalMaterialCheck
+MaterialContracts = finance_sources.MaterialContracts
+SeatMatcher = finance_sources.SeatMatcher
+HistoricalProjection = finance_sources.HistoricalProjection
 CapitalFlowFactory = Callable[["VendorProviderRegistry"], CapitalFlowSnapshot]
 LhbFactory = Callable[["VendorProviderRegistry"], LhbSnapshot]
 
 
-class DimensionSkills(Protocol):
-    @property
-    def match_youzi_seats(self) -> SeatMatcher: ...
-
-    @property
-    def industry_materials(self) -> Mapping[str, MaterialContracts]: ...
-
-    @property
-    def material_contracts(self) -> Callable[[str], MaterialContracts]: ...
-
-    @property
-    def historical_material_row_safe(self) -> HistoricalMaterialCheck: ...
-
-    @property
-    def parse_historical_facts(self) -> HistoricalProjection: ...
-
-    @property
-    def capital_flow(self) -> CapitalFlowFactory: ...
-
-    @property
-    def lhb(self) -> LhbFactory: ...
+class DimensionSkills(finance_sources.DimensionSkills["VendorProviderRegistry"], Protocol):
+    """Runtime dimension factories accept the configured vendor registry."""
 
 
 class BonusSelection(TypedDict):
@@ -459,7 +401,7 @@ class QualitativeResearch(Protocol[GroupModel]):
     ) -> None: ...
 
 
-class FinanceProvider(Protocol):
+class FinanceProvider(finance_sources.FinanceSources["VendorProviderRegistry"], Protocol):
     @property
     def input_views(self) -> InputViews: ...
 
@@ -485,12 +427,6 @@ class FinanceProvider(Protocol):
 
     @property
     def synthesize_native(self) -> NativeSynthesis: ...
-
-    @property
-    def native_sources(self) -> NativeSources: ...
-
-    @property
-    def source_policy(self) -> SourcePolicy: ...
 
     @property
     def draft_recovery(self) -> DraftRecovery: ...
@@ -521,9 +457,6 @@ class FinanceProvider(Protocol):
 
     @property
     def security_master(self) -> type[SecurityMaster]: ...
-
-    @property
-    def methodology(self) -> NativeRuntime: ...
 
     @property
     def publication(self) -> PublicationProvider: ...
