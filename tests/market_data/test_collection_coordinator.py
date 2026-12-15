@@ -33,7 +33,7 @@ from research_system.market_data.models import (
 from research_system.strategies.database import StrategyDatabase
 
 
-class _Collector:
+class SnapshotCollectorStub:
     def __init__(self) -> None:
         self.calls: list[dict] = []
 
@@ -129,7 +129,7 @@ class _HistoricalResearchCollector:
         ]
 
 
-class _HistoricalOutcomeCollector:
+class HistoricalOutcomeCollector:
     def __init__(self, outcome: str) -> None:
         self.outcome = outcome
         self.calls: list[dict] = []
@@ -186,7 +186,7 @@ class CollectionCoordinatorTests(unittest.TestCase):
     def setUp(self) -> None:
         self.database = StrategyDatabase("sqlite://")
         self.database.create_schema()
-        self.collector = _Collector()
+        self.collector = SnapshotCollectorStub()
         self.coordinator = MarketDataCollectionCoordinator(
             self.database,
             collector=self.collector,
@@ -856,7 +856,7 @@ class CollectionCoordinatorTests(unittest.TestCase):
 
     def test_historical_partial_is_usable_but_not_reported_as_complete(self) -> None:
         historical = datetime.now(timezone.utc).date() - timedelta(days=30)
-        collector = _HistoricalOutcomeCollector("partial")
+        collector = HistoricalOutcomeCollector("partial")
         coordinator = MarketDataCollectionCoordinator(
             self.database,
             collector=collector,
@@ -897,7 +897,7 @@ class CollectionCoordinatorTests(unittest.TestCase):
 
     def test_historical_provider_failure_stays_retryable(self) -> None:
         historical = datetime.now(timezone.utc).date() - timedelta(days=30)
-        collector = _HistoricalOutcomeCollector("retryable_failure")
+        collector = HistoricalOutcomeCollector("retryable_failure")
         coordinator = MarketDataCollectionCoordinator(
             self.database,
             collector=collector,
@@ -1828,7 +1828,7 @@ class CollectionCoordinatorTests(unittest.TestCase):
             database.create_schema()
             started = Event()
             release = Event()
-            delegate = _Collector()
+            delegate = SnapshotCollectorStub()
 
             def blocking_collector(**kwargs):
                 started.set()
@@ -2228,10 +2228,10 @@ class CollectionCoordinatorTests(unittest.TestCase):
             database.create_schema()
             registry = DimensionRegistry([DEFAULT_DIMENSION_REGISTRY[0]])
             refresher = MarketDataCollectionCoordinator(
-                database, collector=_Collector(), registry=registry
+                database, collector=SnapshotCollectorStub(), registry=registry
             )
             controller = MarketDataCollectionCoordinator(
-                database, collector=_Collector(), registry=registry
+                database, collector=SnapshotCollectorStub(), registry=registry
             )
             release = Event()
             try:

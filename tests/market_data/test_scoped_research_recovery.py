@@ -36,7 +36,7 @@ from research_system.market_data.service import (
 from research_system.strategies.database import StrategyDatabase
 from tests.market_data.test_pit_core import AS_OF, _input
 from tests.market_data.test_research_archive import CUTOFF, LATER, collector, page
-from tests.market_data.test_research_enrichment import _response
+from tests.market_data.test_research_enrichment import make_research_response
 
 
 @pytest.fixture(autouse=True)
@@ -48,7 +48,7 @@ def offline(monkeypatch):
     monkeypatch.setattr("socket.create_connection", forbidden)
 
 
-def _service(coordinator):
+def build_recovery_service(coordinator):
     service = object.__new__(MarketDataCenterService)
     service.collection = coordinator
     service.settings = SimpleNamespace(market_data_collection_concurrency=5)
@@ -58,7 +58,7 @@ def _service(coordinator):
     return service
 
 
-def _client(service):
+def build_recovery_client(service):
     app = FastAPI()
     app.include_router(router, prefix="/api/v2")
     app.dependency_overrides[get_market_data_center] = lambda: service
@@ -89,7 +89,7 @@ def test_api_passes_explicit_archive_option_without_changing_default(option):
         create_job=Mock(return_value={"id": "scope", "status": "queued"})
     )
     body = _request(**({} if option is None else {"include_research_archive": option}))
-    with _client(_service(coordinator)) as client:
+    with build_recovery_client(build_recovery_service(coordinator)) as client:
         response = client.post("/api/v2/finance/market-data/collection-jobs", json=body)
     assert response.status_code == 202, response.text
     assert (
@@ -140,7 +140,7 @@ def test_coordinator_preserves_existing_archive_defaults(
 @pytest.mark.parametrize("option", [False, True])
 def test_fund_request_cannot_silently_ignore_archive_option(option):
     coordinator = SimpleNamespace(create_job=Mock())
-    service = _service(coordinator)
+    service = build_recovery_service(coordinator)
     service._resolve_collection_identity = lambda *args, **kwargs: SimpleNamespace(
         is_fund=True, code="020464"
     )
@@ -327,7 +327,7 @@ def test_single_industry_recovery_reuses_raw_and_other_archives_then_runs_only_g
                 if key != "cancellation"
             }
         )
-        response = _response(None, archived["7_industry"].source_url)
+        response = make_research_response(None, archived["7_industry"].source_url)
         response["proposals"] = []
         return response
 
@@ -393,7 +393,7 @@ def test_single_industry_recovery_reuses_raw_and_other_archives_then_runs_only_g
                 },
             }
 
-        with _client(_service(coordinator)) as client:
+        with build_recovery_client(build_recovery_service(coordinator)) as client:
             response = client.post(
                 "/api/v2/finance/market-data/collection-jobs",
                 json=_request(include_research_archive=True),

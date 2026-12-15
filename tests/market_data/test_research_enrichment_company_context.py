@@ -17,8 +17,14 @@ from tests.market_data.research_suggestion_fixtures import fact_suggestion
 from tests.market_data.research_prompt_fixtures import restore_background
 from tests.market_data.test_pit_core import AS_OF, _evidence, _input, _payload
 from tests.market_data.test_research_archive import LATER
-from tests.market_data.test_research_enrichment import _job, _response, source
+from tests.market_data.test_research_enrichment import (
+    create_research_job,
+    make_research_response,
+    source,
+)
 
+
+__all__ = ["source"]
 
 CONTEXT_MARKER = "\nREAD_ONLY_RESEARCH_CONTEXT="
 
@@ -50,7 +56,7 @@ def company(source):
             financial_id=financial.id, macro_id=macro.id,
             url=evidence[0].source_url,
         )
-    state.job_id = _job(database, dimensions=("3_macro",))
+    state.job_id = create_research_job(database, dimensions=("3_macro",))
     return state
 
 
@@ -65,7 +71,7 @@ class CapturingProvider:
 
     def parse(self, **kwargs):
         self.calls.append(deepcopy(kwargs))
-        response = _response(None, self.company.url)
+        response = make_research_response(None, self.company.url)
         response["research"]["group_label"] = "A · Macro-Policy"
         for row, dimension in zip(
             response["research"]["dimensions"], ("3_macro", "13_policy"), strict=True

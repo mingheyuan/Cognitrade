@@ -20,11 +20,11 @@ from research_system.strategies.errors import StrategyDomainError
 from research_system.strategies.orchestration import frozen_analysis_input_hashes
 from tests.market_data.test_pit_core import AS_OF, _input, _payload
 from tests.test_fund_holding_reports import FakeAgentOS, FakeRunService
-from tests.test_market_data_report_inputs import _manifest
+from tests.test_market_data_report_inputs import build_report_manifest
 
 
 def test_analysis_cache_tracks_frozen_evidence_not_unrelated_manifest_metadata():
-    original = _manifest("600001")
+    original = build_report_manifest("600001")
     original["workflow_pins"] = {"snapshot_projection_version": "uzi-dim-result-v2", "research_profile": "medium"}
     original["items"][0]["context"] = {"evidence_bindings": [{"evidence_id": "one", "content_hash": "a" * 64}]}
     baseline = frozen_analysis_input_hashes(original, ["600001"])
@@ -69,7 +69,7 @@ def test_bundle_only_batch_does_not_read_a_legacy_fund_run(tmp_path: Path):
     agent = FakeAgentOS(tmp_path / "runs")
     runs = FakeRunService([], agent)
     symbols = [f"600{i:03d}" for i in range(1, 11)]
-    manifest = _manifest(*symbols)
+    manifest = build_report_manifest(*symbols)
     for index, item in enumerate(manifest["items"]):
         item["weight"] = 10 - index
     manifest["dependencies"] = [{"dependency_kind": "fund_top_holdings", "bundle_id": "fund-bundle-1"}]

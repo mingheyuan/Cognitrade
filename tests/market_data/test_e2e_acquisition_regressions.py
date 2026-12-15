@@ -16,7 +16,7 @@ from research_system.market_data.models import (
     MarketDataSnapshot,
 )
 from research_system.strategies.database import StrategyDatabase
-from tests.market_data.test_collection_coordinator import _HistoricalOutcomeCollector
+from tests.market_data.test_collection_coordinator import HistoricalOutcomeCollector
 
 AS_OF = date(2026, 9, 2)
 
@@ -25,7 +25,7 @@ AS_OF = date(2026, 9, 2)
 def test_historical_eligible_gap_is_requested_before_it_is_processed(outcome):
     database = StrategyDatabase("sqlite://")
     database.create_schema()
-    provider = _HistoricalOutcomeCollector(outcome)
+    provider = HistoricalOutcomeCollector(outcome)
     if outcome == "retryable_failure":
         original_call = provider.__call__
 

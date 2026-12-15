@@ -9,7 +9,10 @@ from pydantic import ValidationError
 from domain_packs.finance_ashare.subagents import uzi_392_analysis as host
 from research_system.strategies.contracts import StrategyDocumentV2
 from research_system.strategies.report_conditions import report_condition_calculation
-from tests.test_report_condition_backtesting import _node, _report
+from tests.test_report_condition_backtesting import (
+    make_condition_report,
+    make_report_node,
+)
 from tests.test_uzi_synthesis_qualitative_context import (
     CaptureProvider,
     execute,
@@ -102,17 +105,17 @@ def test_numeric_price_still_requires_real_numeric_basis():
 
 
 def test_report_conditions_never_substitute_research_buy_zones_for_battle_plan():
-    node = _node()
-    original = report_condition_calculation(node, _report(), StrategyDocumentV2())
+    node = make_report_node()
+    original = report_condition_calculation(node, make_condition_report(), StrategyDocumentV2())
     node.source_json["synthesis"]["buy_zones"] = {
         key: {"price": None, "rationale": MISSING["rationale"]}
         for key in ("value", "growth", "technical", "youzi")
     }
-    actual = report_condition_calculation(node, _report(), StrategyDocumentV2())
+    actual = report_condition_calculation(node, make_condition_report(), StrategyDocumentV2())
     assert actual == original
     node.source_json["synthesis"]["dashboard"]["battle_plan"]["entry"] = None
     node.source_json["synthesis"]["buy_zones"]["value"]["price"] = 9.20
-    invalid = report_condition_calculation(node, _report(), StrategyDocumentV2())
+    invalid = report_condition_calculation(node, make_condition_report(), StrategyDocumentV2())
     assert invalid["execution_plan"]["executable"] is False
 
 

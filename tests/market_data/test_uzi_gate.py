@@ -42,7 +42,7 @@ def _snapshot(dimension: str, data: dict, *, quality: str = "available"):
     )
 
 
-def _native_rows(*, optional_fields: bool = True):
+def make_native_rows(*, optional_fields: bool = True):
     data = {dimension: {"content": dimension} for dimension in DIMENSIONS}
     data["0_basic"] = {
         "name": "贵州茅台",
@@ -74,7 +74,7 @@ def _native_rows(*, optional_fields: bool = True):
 
 
 def test_uzi_gate_uses_native_fields_and_ignores_extra_pit_contracts() -> None:
-    report = evaluate_uzi_collection_gate(_native_rows(), profile="medium")
+    report = evaluate_uzi_collection_gate(make_native_rows(), profile="medium")
 
     assert report["gate_passed"] is True
     assert report["coverage_pct"] == 100
@@ -82,7 +82,7 @@ def test_uzi_gate_uses_native_fields_and_ignores_extra_pit_contracts() -> None:
 
 
 def test_uzi_missing_native_critical_field_is_recovery_input_not_a_separate_gate() -> None:
-    rows = _native_rows()
+    rows = make_native_rows()
     rows["0_basic"].payload_json["raw"].pop("name")
 
     report = evaluate_uzi_collection_gate(rows, profile="medium")
@@ -93,7 +93,7 @@ def test_uzi_missing_native_critical_field_is_recovery_input_not_a_separate_gate
 
 
 def test_uzi_warnings_do_not_block_medium_or_deep_html_gate() -> None:
-    rows = _native_rows(optional_fields=False)
+    rows = make_native_rows(optional_fields=False)
     rows["0_basic"].payload_json["raw"].update(pe_ttm=25, pb=8)
     rows["1_financials"].payload_json["raw"]["revenue_history"] = [1, 2, 3]
 
@@ -107,7 +107,7 @@ def test_uzi_warnings_do_not_block_medium_or_deep_html_gate() -> None:
 
 
 def test_uzi_lite_downgrades_low_coverage_but_medium_blocks_it() -> None:
-    rows = _native_rows(optional_fields=False)
+    rows = make_native_rows(optional_fields=False)
     rows["0_basic"].payload_json["raw"] = {"name": "贵州茅台"}
     rows["1_financials"].payload_json["raw"] = {"content": "财务来源返回但关键字段缺失"}
     rows["2_kline"].payload_json["raw"] = {"content": "行情来源返回但关键字段缺失"}
@@ -122,7 +122,7 @@ def test_uzi_lite_downgrades_low_coverage_but_medium_blocks_it() -> None:
 
 
 def test_uzi_inexplicably_empty_enabled_dimension_blocks() -> None:
-    rows = _native_rows()
+    rows = make_native_rows()
     rows["7_industry"].payload_json["raw"] = {}
 
     report = evaluate_uzi_collection_gate(rows, profile="medium")
@@ -137,7 +137,7 @@ def test_uzi_inexplicably_empty_enabled_dimension_blocks() -> None:
 
 
 def test_historical_disclosure_does_not_override_native_empty_dimension_gate() -> None:
-    rows = _native_rows()
+    rows = make_native_rows()
     rows["19_contests"] = SimpleNamespace(
         status="data_gap",
         source_version="cognitrade-historical-disclosure-v1",
@@ -170,7 +170,7 @@ def test_historical_disclosure_does_not_override_native_empty_dimension_gate() -
 
 
 def test_empty_dimension_preserves_native_error_location_semantics() -> None:
-    pipeline_rows = _native_rows()
+    pipeline_rows = make_native_rows()
     pipeline_rows["7_industry"].payload_json = {
         "raw": {},
         "_uzi_raw_result": {
@@ -182,7 +182,7 @@ def test_empty_dimension_preserves_native_error_location_semantics() -> None:
     pipeline_rows["7_industry"].query_manifest_json = {
         "native_quality_status": "error"
     }
-    legacy_rows = _native_rows()
+    legacy_rows = make_native_rows()
     legacy_rows["7_industry"].payload_json = {
         "raw": {},
         "_uzi_raw_result": {
@@ -209,7 +209,7 @@ def test_empty_dimension_preserves_native_error_location_semantics() -> None:
 
 
 def test_medium_empty_fund_holders_matches_native_prefix_semantics(monkeypatch) -> None:
-    rows = _native_rows()
+    rows = make_native_rows()
     rows["6_fund_holders"] = _snapshot("6_fund_holders", {})
 
     monkeypatch.setenv("UZI_DEPTH", "medium")
@@ -244,7 +244,7 @@ def test_medium_empty_fund_holders_matches_native_prefix_semantics(monkeypatch) 
 
 
 def test_number_six_bonus_presence_matches_native_all_dims_semantics(monkeypatch) -> None:
-    rows = _native_rows()
+    rows = make_native_rows()
     rows.pop("6_research")
     rows["6_fund_holders"] = _snapshot(
         "6_fund_holders", {"holders": [{"name": "示例基金"}]}
@@ -285,9 +285,9 @@ def test_collection_precheck_matches_pinned_native_data_self_review(monkeypatch)
     monkeypatch.delenv("CI", raising=False)
 
     scenarios = [
-        ("medium", _native_rows()),
-        ("medium", _native_rows(optional_fields=False)),
-        ("lite", _native_rows(optional_fields=False)),
+        ("medium", make_native_rows()),
+        ("medium", make_native_rows(optional_fields=False)),
+        ("lite", make_native_rows(optional_fields=False)),
     ]
     scenarios[2][1]["0_basic"].payload_json["raw"] = {"name": "贵州茅台"}
     scenarios[2][1]["1_financials"].payload_json["raw"] = {"content": "财务来源有响应"}

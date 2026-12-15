@@ -38,7 +38,7 @@ def database(tmp_path):
     db.close()
 
 
-def _source(extra):
+def make_native_source(extra):
     original = {"ticker": "600519", "market": "CN", "code": "600519", **extra,
                 "dimensions": {"0_basic": {"source": "offline", "data": {
                     "code": "600519", "name": "贵州茅台", "industry": "白酒", "price": 100,
@@ -59,7 +59,7 @@ def _source(extra):
 ])
 @pytest.mark.parametrize("projection_version", ["uzi-dim-result-v3", "uzi-dim-result-v4", "uzi-dim-result-v5", "uzi-dim-result-v6", "uzi-dim-result-v7", "uzi-dim-result-v8"])
 def test_native_root_presence_survives_ingestion_and_bundle(database, extra, projection_version):
-    original, source = _source(extra)
+    original, source = make_native_source(extra)
     value = UziSnapshotAdapter().adapt(source, symbol="600519.SH", market="CN_EQUITY", exchange_timezone="Asia/Shanghai", as_of_date=AS_OF)
     assert value.payload["_uzi_root_fields"] == source["facts"]["_uzi_root_fields"]
     assert value.payload["_uzi_top_level_fields"] == source["facts"]["_uzi_top_level_fields"]
@@ -120,7 +120,7 @@ def test_skill_bonus_error_survives_database_without_becoming_verified_empty(dat
 
 
 def test_historical_reconstruction_does_not_make_current_bonus_point_in_time_safe(database):
-    _, source = _source({"full": "600519.SH", "fund_managers": [{"fund_code": "current-only"}], "similar_stocks": []})
+    _, source = make_native_source({"full": "600519.SH", "fund_managers": [{"fund_code": "current-only"}], "similar_stocks": []})
     source["snapshot_type"] = "policy"
     source["retrieved_at"] = "2026-09-08T02:30:00+00:00"
     source["facts"]["_uzi_raw_result"] = {"source": "offline", "data": {
@@ -159,7 +159,7 @@ def test_old_snapshot_without_transport_keeps_legacy_materialization(database):
 
 
 def test_transport_requires_bound_content_proof_not_a_boolean_or_date_marker():
-    _, source = _source({"fund_managers": []})
+    _, source = make_native_source({"fund_managers": []})
     value = UziSnapshotAdapter().adapt(source, symbol="600519.SH", market="CN_EQUITY", exchange_timezone="Asia/Shanghai", as_of_date=AS_OF)
     snapshot = SimpleNamespace(payload_json=value.payload, query_manifest_json=value.query_manifest)
     cutoff = cutoff_at_for_date(AS_OF, "Asia/Shanghai")
@@ -188,7 +188,7 @@ def test_transport_requires_bound_content_proof_not_a_boolean_or_date_marker():
     {"content_hash": "f" * 64}, {"metadata": {"transport_version": "native-symbol-transport-v1"}},
 ])
 def test_hash_only_transport_still_requires_qualified_bound_proof(change):
-    _, source = _source({"fund_managers": []})
+    _, source = make_native_source({"fund_managers": []})
     value = UziSnapshotAdapter().adapt(source, symbol="600519.SH", market="CN_EQUITY", exchange_timezone="Asia/Shanghai", as_of_date=AS_OF)
     snapshot = SimpleNamespace(payload_json=value.payload, query_manifest_json=value.query_manifest)
     evidence = [row.model_copy(update=change) if row.source_kind == "native_symbol_transport" else row for row in value.evidence]
@@ -210,7 +210,7 @@ def test_full_751_fund_spill_does_not_overflow_inline_evidence_limit(database):
                 for index in range(751)]
     from research_system.market_data.contracts import canonical_json
     assert len(canonical_json(managers).encode()) > 262_144
-    original, source = _source({"fund_managers": managers, "similar_stocks": []})
+    original, source = make_native_source({"fund_managers": managers, "similar_stocks": []})
     value = UziSnapshotAdapter().adapt(source, symbol="600519.SH", market="CN_EQUITY", exchange_timezone="Asia/Shanghai", as_of_date=AS_OF)
     proof = next(row for row in value.evidence if row.source_kind == "native_symbol_transport")
     assert proof.inline_content is None

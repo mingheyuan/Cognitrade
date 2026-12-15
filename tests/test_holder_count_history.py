@@ -131,11 +131,11 @@ def test_empty_proxy_falls_back_to_official_as_one_observation():
 
 
 def test_normal_and_backfill_adapter_share_policy_and_announcement_cutoff(monkeypatch):
-    from tests.test_tushare_dimension_router import _Client
+    from tests.test_tushare_dimension_router import DimensionClientStub
     records = quarterly() + [row("20260930", 60, "20261020")]
     clients = []
     def client(*args, **kwargs):
-        clients.append(_Client({"stk_holdernumber": records}))
+        clients.append(DimensionClientStub({"stk_holdernumber": records}))
         return clients[-1]
     monkeypatch.setattr("research_system.adapters.vendors.tushare_signal_adapter.create_tushare_client", client)
     adapter = TuShareCapitalFlowAdapter("test")

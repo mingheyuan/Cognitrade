@@ -17,14 +17,14 @@ from research_system.market_data.models import (
 )
 from tests.market_data.test_fund_holding_collection import (
     HOLDING_SYMBOLS,
-    _create_parent,
+    create_parent_job,
 )
 from tests.market_data.test_fund_holding_collection import (
     harness as harness,  # noqa: PLC0414 -- pytest fixture re-export
 )
 
 
-def _actual_portfolio_shape():
+def make_portfolio_shape():
     dimensions = list(DEFAULT_DIMENSION_REGISTRY.dimension_ids)
     always_missing = {
         "3_macro",
@@ -86,7 +86,7 @@ def _actual_portfolio_shape():
 
 
 def test_actual_item_gaps_not_native_critical_missing_define_acquisition_counts():
-    checkpoint, tasks, dimensions = _actual_portfolio_shape()
+    checkpoint, tasks, dimensions = make_portfolio_shape()
     untouched = deepcopy(checkpoint)
     gaps = fund_gap_dimensions(checkpoint)
     expected_gaps = {
@@ -244,9 +244,9 @@ def test_report_ready_parent_keeps_source_retry_capability_but_frozen_rejects_mu
     harness, frozen
 ):
     database, skill, _adapter, _equity, coordinator = harness
-    parent = _create_parent(coordinator, as_of_date=coordinator._local_today())
+    parent = create_parent_job(coordinator, as_of_date=coordinator._local_today())
     coordinator.run_job_now(parent["id"])
-    checkpoint, _tasks, _dimensions = _actual_portfolio_shape()
+    checkpoint, _tasks, _dimensions = make_portfolio_shape()
     with database.session() as session:
         row = session.get(MarketDataCollectionJob, parent["id"])
         persisted = deepcopy(row.checkpoint_json)

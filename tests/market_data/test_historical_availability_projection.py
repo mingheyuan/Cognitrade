@@ -12,7 +12,7 @@ from research_system.market_data.native_projection import (
 )
 from research_system.market_data.uzi_adapter import UziSnapshotAdapter
 from research_system.market_data.uzi_gate import evaluate_uzi_collection_gate, native_snapshot_usable
-from tests.market_data.test_uzi_gate import _native_rows
+from tests.market_data.test_uzi_gate import make_native_rows
 
 
 @pytest.fixture(autouse=True)
@@ -81,7 +81,7 @@ def test_unproven_or_unsafe_disclosure_cannot_become_native_notes(invalid):
 
 
 def test_native_gate_and_report_use_identical_notes_without_changing_features():
-    rows = _native_rows()
+    rows = make_native_rows()
     rows["19_contests"] = gap_snapshot()
     old = evaluate_uzi_collection_gate(rows, projection_version=V7_PROJECTION_VERSION)
     new = evaluate_uzi_collection_gate(rows)
@@ -100,7 +100,7 @@ def test_native_gate_and_report_use_identical_notes_without_changing_features():
 
 
 def test_all_notes_cannot_satisfy_native_financial_coverage_gate():
-    rows = _native_rows()
+    rows = make_native_rows()
     for dimension in rows:
         rows[dimension] = gap_snapshot()
         rows[dimension].dimension = dimension

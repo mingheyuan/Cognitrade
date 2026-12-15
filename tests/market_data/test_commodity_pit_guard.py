@@ -172,9 +172,9 @@ def test_frozen_reader_rejects_future_quote_without_modifying_manifest():
         slots_for_manifest,
         validate_bundle_only_input,
     )
-    from tests.test_market_data_report_inputs import _manifest
+    from tests.test_market_data_report_inputs import build_report_manifest
 
-    manifest = _manifest("688041.SH")
+    manifest = build_report_manifest("688041.SH")
     item = manifest["items"][0]
     bundle = item["bundle"]
     row = item["snapshots"][0]
@@ -221,7 +221,7 @@ def test_restored_legacy_workflow_cannot_skip_future_quote_guard():
         execute_uzi_native_full_analysis,
     )
     from research_system.market_data.report_inputs import ReportInputError
-    from tests.test_market_data_report_inputs import _ArtifactBackedCollectContext
+    from tests.test_market_data_report_inputs import ArtifactBackedCollectContext
 
     manifest = {
         "as_of_date": "2026-09-02",
@@ -238,7 +238,7 @@ def test_restored_legacy_workflow_cannot_skip_future_quote_guard():
             }
         ],
     }
-    context = _ArtifactBackedCollectContext({"report_data_manifest": manifest})
+    context = ArtifactBackedCollectContext({"report_data_manifest": manifest})
     context.llm_provider = Mock(side_effect=AssertionError("model must not run"))
     with pytest.raises(ReportInputError) as error:
         execute_uzi_native_full_analysis(context)

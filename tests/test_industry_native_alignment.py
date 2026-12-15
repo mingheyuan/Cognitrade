@@ -5,11 +5,11 @@ from research_system.adapters.vendors.tushare_dimension_router import (
     DimensionQueries,
     collect_industry,
 )
-from tests.test_tushare_dimension_router import _Client
+from tests.test_tushare_dimension_router import DimensionClientStub
 
 
 def test_historical_industry_recovers_former_member_and_keeps_valuation_basis():
-    client = _Client({
+    client = DimensionClientStub({
         "index_member_all": lambda p: [
             {"ts_code": "002371.SZ", "l3_code": "OLD.SI", "l3_name": "半导体设备",
              "in_date": "20200101", "out_date": "20261001", "is_new": "N"}
@@ -35,7 +35,7 @@ def test_historical_industry_recovers_former_member_and_keeps_valuation_basis():
 
 
 def test_membership_expiring_on_target_date_cannot_supply_current_valuation():
-    client = _Client({"index_member_all": [
+    client = DimensionClientStub({"index_member_all": [
         {"ts_code": "002371.SZ", "l3_code": "OLD.SI", "l3_name": "旧行业",
          "in_date": "20200101", "out_date": "20260924"}
     ]})

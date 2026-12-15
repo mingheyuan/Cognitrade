@@ -13,7 +13,7 @@ from domain_packs.finance_ashare.subagents.uzi_392_analysis import (
 from research_system.market_data.native_projection import project_native_result
 from research_system.market_data.uzi_adapter import UziSnapshotAdapter
 from research_system.market_data.uzi_gate import evaluate_uzi_collection_gate
-from tests.market_data.test_uzi_gate import _native_rows
+from tests.market_data.test_uzi_gate import make_native_rows
 
 
 @pytest.fixture(autouse=True)
@@ -80,14 +80,14 @@ def test_verified_empty_collection_gate_matches_original_native_empty_check(monk
     original = {"data": {}, "source": "recorded-history"}
     native = import_module("lib.self_review").check_empty_dims({"dims": {"16_lhb": original}})
     assert [(row.dim, row.severity) for row in native] == [("16_lhb", "critical")]
-    rows = _native_rows()
+    rows = make_native_rows()
     rows["16_lhb"] = _legacy_snapshot()
     gate = evaluate_uzi_collection_gate(rows, profile="medium")
     assert [(row["dimension"], row["severity"]) for row in gate["issues"]
             if row["check"] == "empty_dims"] == [("16_lhb", "critical")]
 
 
-def _source(data):
+def make_verified_empty_source(data):
     return {
         "snapshot_type": "lhb", "symbol": "688012.SH",
         "retrieved_at": "2026-09-03T02:00:00+00:00", "quality_status": "available",
@@ -106,7 +106,7 @@ def _source(data):
 
 @pytest.mark.parametrize("data", [{}, {"observation_status": "verified_empty", "lhb_count_30d": 0, "lhb_records": []}])
 def test_adapter_preserves_actual_empty_source_without_promoting_status_to_fact(data):
-    original = _source(data)
+    original = make_verified_empty_source(data)
     before = deepcopy(original)
     ingest = UziSnapshotAdapter().adapt(original, symbol="688012.SH", market="CN_EQUITY",
         exchange_timezone="Asia/Shanghai", as_of_date=date(2026, 9, 1))
@@ -122,7 +122,7 @@ def test_adapter_preserves_actual_empty_source_without_promoting_status_to_fact(
 
 
 def test_native_empty_input_hash_is_verified_and_cannot_bypass_pit():
-    ingest = UziSnapshotAdapter().adapt(_source({"observation_status": "verified_empty", "lhb_count_30d": 0}),
+    ingest = UziSnapshotAdapter().adapt(make_verified_empty_source({"observation_status": "verified_empty", "lhb_count_30d": 0}),
         symbol="688012.SH", market="CN_EQUITY", exchange_timezone="Asia/Shanghai", as_of_date=date(2026, 9, 1))
     snapshot = SimpleNamespace(dimension=ingest.dimension, status=ingest.status.value,
         source_version=ingest.source_version, payload_json=ingest.payload,
@@ -146,7 +146,7 @@ def test_zero_query_source_survives_database_and_bundle_without_changing_old_man
     from research_system.strategies.database import StrategyDatabase
     from tests.market_data.test_pit_core import AS_OF, _input
 
-    source = _source(data)
+    source = make_verified_empty_source(data)
     source["symbol"] = "600519.SH"
     source["historical_reconstruction"].update(requested_as_of_date=AS_OF.isoformat(),
         window_start="2026-07-20", window_end=AS_OF.isoformat())

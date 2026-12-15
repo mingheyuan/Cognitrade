@@ -26,7 +26,7 @@ from tests.market_data.test_company_profile_rebuild import (
 )
 from tests.market_data.test_fund_holding_collection import (
     HOLDING_SYMBOLS,
-    _create_parent,
+    create_parent_job,
 )
 from tests.market_data.test_pit_core import AS_OF, NOW, _input
 
@@ -85,7 +85,7 @@ def test_fund_list_detail_and_manual_retry_agree_on_unbound_successful_and_unatt
     equity = MarketDataCollectionCoordinator(state["database"])
     fund = FundHoldingCollectionCoordinator(state["database"], equity_collection=equity, clock=lambda: NOW)
     try:
-        parent = _create_parent(fund, as_of_date=AS_OF)
+        parent = create_parent_job(fund, as_of_date=AS_OF)
         with state["database"].session() as session:
             repo = MarketDataRepository(session)
             SnapshotIngestionService(repo).ingest(_input("10_valuation"))

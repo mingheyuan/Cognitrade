@@ -72,7 +72,7 @@ from tests.test_fund_holding_reports import (
 )
 
 
-def _manifest(*symbols: str) -> dict:
+def build_report_manifest(*symbols: str) -> dict:
     items = []
     for symbol in symbols:
         bundle_items = []
@@ -169,7 +169,7 @@ class _Gateway:
 
     def freeze_report_manifest(self, **kwargs):
         self.calls.append(dict(kwargs))
-        return _manifest(*kwargs["symbols"])
+        return build_report_manifest(*kwargs["symbols"])
 
 
 class _CollectContext:
@@ -198,7 +198,7 @@ class _CollectContext:
         return self._query
 
 
-class _ArtifactBackedCollectContext(_CollectContext):
+class ArtifactBackedCollectContext(_CollectContext):
     def __init__(self, slots: dict) -> None:
         super().__init__({})
         self.node.inputs = {
@@ -300,7 +300,7 @@ class ReportInputServiceTests(unittest.TestCase):
         self.assertEqual(frozen.slots["market_data_bundle"]["bundle_id"], "bundle-600519")
 
     def test_portfolio_projection_gives_each_child_only_its_bundle(self) -> None:
-        manifest = _manifest("600519", "000858")
+        manifest = build_report_manifest("600519", "000858")
         del manifest["items"][1]["bundle"]["expected_dimension_count"]
         manifest["dependencies"] = [{"snapshot_id": "parent", "snapshots": [{}], "source_refs": [{}]}]
         child = slots_for_manifest(manifest, symbols=["000858"])
@@ -326,7 +326,7 @@ class ReportInputServiceTests(unittest.TestCase):
         )
 
     def test_projected_counts_survive_normalization_without_embedded_snapshots(self) -> None:
-        manifest = _manifest("600519", "000858")
+        manifest = build_report_manifest("600519", "000858")
         manifest["items"][0]["expected_dimension_count"] = 3
         manifest["items"][1]["bundle"] = {}
         projected = slots_for_manifest(manifest)["report_data_manifest"]
@@ -334,7 +334,7 @@ class ReportInputServiceTests(unittest.TestCase):
         self.assertEqual([row["expected_dimension_count"] for row in items], [3, 2])
 
     def test_hash_mismatch_is_a_hard_failure(self) -> None:
-        manifest = _manifest("600519")
+        manifest = build_report_manifest("600519")
         slots = slots_for_manifest(manifest)
         slots["snapshots"][0]["content_hash"] = "f" * 64
         with self.assertRaises(ReportInputError) as captured:
@@ -347,7 +347,7 @@ class ReportInputServiceTests(unittest.TestCase):
         self.assertEqual(captured.exception.code, "bundle_snapshot_hash_mismatch")
 
     def test_collect_node_consumes_bundle_without_provider_fallback(self) -> None:
-        manifest = _manifest("600519")
+        manifest = build_report_manifest("600519")
         slots = slots_for_manifest(manifest)
         output = collect_snapshot(_CollectContext(slots))
         bundle = next(
@@ -362,9 +362,9 @@ class ReportInputServiceTests(unittest.TestCase):
         self.assertEqual(len(bundle.content["snapshots"]), 2)
 
     def test_collect_node_loads_large_bundle_inputs_from_user_request_artifact(self) -> None:
-        manifest = _manifest("600519")
+        manifest = build_report_manifest("600519")
         slots = slots_for_manifest(manifest)
-        context = _ArtifactBackedCollectContext(slots)
+        context = ArtifactBackedCollectContext(slots)
 
         output = collect_snapshot(context)
 
@@ -547,7 +547,7 @@ class DatabaseReportInputGatewayTests(unittest.TestCase):
         database = StrategyDatabase("sqlite:///:memory:")
         database.create_schema()
         try:
-            manifest = _manifest("600519")
+            manifest = build_report_manifest("600519")
             slots = slots_for_manifest(manifest)
             request = RequestEnvelope(
                 intent="stock_check",

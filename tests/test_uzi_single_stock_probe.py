@@ -143,9 +143,9 @@ def test_exact_materialized_export_keeps_raw_recording_and_old_input_unchanged(
         build_uzi_raw,
     )
     from research_system.market_data.quant_auxiliary import quant_input_hash
-    from tests.test_market_data_report_inputs import _manifest
+    from tests.test_market_data_report_inputs import build_report_manifest
 
-    manifest = _manifest("600519.SH")
+    manifest = build_report_manifest("600519.SH")
     item = manifest["items"][0]
     raw = build_uzi_raw(item["snapshots"], "600519.SH")
     binding = {

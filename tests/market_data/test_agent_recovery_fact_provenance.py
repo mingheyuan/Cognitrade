@@ -12,10 +12,10 @@ from research_system.market_data.repository import MarketDataRepository
 from research_system.market_data.research_archive import ArchiveCandidate
 from research_system.market_data.uzi_adapter import UziSnapshotAdapter
 from research_system.strategies.database import StrategyDatabase
-from tests.market_data.test_native_symbol_transport import _source
+from tests.market_data.test_native_symbol_transport import make_native_source
 from tests.market_data.test_pit_core import AS_OF, NOW
 from tests.market_data.test_research_archive import CUTOFF, collector, page
-from tests.market_data.test_research_enrichment import _job
+from tests.market_data.test_research_enrichment import create_research_job
 
 
 def test_manual_recovery_preserves_grounded_value_original_envelope_and_transport(tmp_path, monkeypatch):
@@ -26,7 +26,7 @@ def test_manual_recovery_preserves_grounded_value_original_envelope_and_transpor
     original_document = collector(tmp_path / "docs", body, observed=NOW).archive(
         ArchiveCandidate("https://www.pbc.gov.cn/release/123.html"), dimension="7_industry", symbol="600519.SH", cutoff_at=CUTOFF,
     )
-    _, source = _source({"full": "600519.SH", "fund_managers": [], "similar_stocks": None})
+    _, source = make_native_source({"full": "600519.SH", "fund_managers": [], "similar_stocks": None})
     source["snapshot_type"] = "industry"
     source["quality_status"] = "failed"
     source["facts"]["availability"] = "failed"
@@ -65,7 +65,7 @@ def test_manual_recovery_preserves_grounded_value_original_envelope_and_transpor
                 return value.astimezone(tz) if tz else value.replace(tzinfo=None)
 
         monkeypatch.setattr(agent_recovery, "datetime", Clock)
-        job_id = _job(database)
+        job_id = create_research_job(database)
         consumed = []
 
         def legacy_recovery(snapshots, **kwargs):

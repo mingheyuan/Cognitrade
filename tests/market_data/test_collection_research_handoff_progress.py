@@ -9,7 +9,7 @@ import pytest
 from research_system.market_data.collection import MarketDataCollectionCoordinator
 from research_system.market_data.models import MarketDataCollectionJob
 from research_system.strategies.database import StrategyDatabase
-from tests.market_data.test_collection_coordinator import _Collector
+from tests.market_data.test_collection_coordinator import SnapshotCollectorStub
 
 
 @pytest.mark.parametrize("symbols", [["600519.SH"], ["600519.SH", "000858.SZ"]])
@@ -17,7 +17,7 @@ def test_source_settlement_is_durable_before_entering_research(symbols, monkeypa
     monkeypatch.setattr("socket.socket.connect", lambda *a, **k: pytest.fail("unexpected network"))
     database = StrategyDatabase("sqlite://")
     database.create_schema()
-    coordinator = MarketDataCollectionCoordinator(database, collector=_Collector())
+    coordinator = MarketDataCollectionCoordinator(database, collector=SnapshotCollectorStub())
     today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
     job = coordinator.create_job(tenant_id="tenant", user_id="user", actor_id="actor",
         symbols=symbols, start_date=today, end_date=today, dimensions="all",

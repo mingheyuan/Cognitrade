@@ -199,7 +199,7 @@ def test_fact_revision_fences_same_transaction_before_loading_input(source, monk
 
 def test_lost_fence_locally_cancels_read_only_worker_and_later_scope(source, monkeypatch):
     database, _, proposal = source
-    job_id = _job(database)
+    job_id = create_research_job(database)
     with database.session() as session:
         job = session.get(MarketDataCollectionJob, job_id)
         job.end_date = date(2026, 8, 21)
@@ -250,7 +250,7 @@ def test_expired_or_cancelled_work_never_calls_model_or_recompute():
         assert result["status"] in {"cancelled", "deadline_exceeded"}
 
 
-def _job(database, *, cancelled=False, dimensions=("7_industry",)):
+def create_research_job(database, *, cancelled=False, dimensions=("7_industry",)):
     with database.session() as session:
         job = MarketDataCollectionJob(
             tenant_id="offline", user_id="offline", idempotency_key="enrichment-only",
@@ -279,7 +279,7 @@ def _three_group_job(source):
                 SnapshotIngestionService(repo).ingest(_input(
                     dimension, evidence=evidence, observed_at=LATER, ingested_at=LATER,
                 ))
-    return _job(database, dimensions=dimensions)
+    return create_research_job(database, dimensions=dimensions)
 
 
 def test_three_groups_start_before_first_returns_and_persist_on_owner_thread(source, monkeypatch):
@@ -415,7 +415,7 @@ def test_parallel_scopes_from_separate_jobs_share_existing_physical_limit(monkey
             try:
                 assert kwargs["deadline_at"] <= deadline
                 assert first_four_entered.wait(2), "shared limiter did not admit four requests"
-                response = _response(None, url)
+                response = make_research_response(None, url)
                 response["proposals"] = []
                 return response
             finally:
@@ -439,7 +439,7 @@ def test_parallel_scopes_from_separate_jobs_share_existing_physical_limit(monkey
     assert len(outputs) == 6 and all(output["status"] == "completed" for _, output in outputs)
 
 
-def _response(proposal, url):
+def make_research_response(proposal, url):
     return {
         "research": {"agent_reviewed": True, "group_label": "B · Industry-Events", "dimensions": [{
             "dimension_id": dimension,
@@ -463,7 +463,7 @@ def _response(proposal, url):
 def test_model_fixture_projects_wire_without_mutating_complete_persistence_proposal(source):
     proposal = source[2]
     before = deepcopy(proposal)
-    wire = _response(proposal, "https://offline.example/document")["proposals"][0]
+    wire = make_research_response(proposal, "https://offline.example/document")["proposals"][0]
     assert set(wire) == {"snapshot_id", "field", "new_value", "unit", "period_text", "finding", "citations"}
     assert all(set(row) == {"evidence_id", "quote"} for row in wire["citations"])
     assert proposal == before
@@ -476,7 +476,7 @@ def test_model_fixture_projects_wire_without_mutating_complete_persistence_propo
 
 def test_runner_revises_requested_scope_and_recomputes_full_input_with_common_deadline(source, monkeypatch):
     database, snapshot_id, proposal = source
-    job_id = _job(database)
+    job_id = create_research_job(database)
     with database.session() as session:
         repo = MarketDataRepository(session)
         basic = SnapshotIngestionService(repo).ingest(_input("0_basic"))
@@ -492,7 +492,7 @@ def test_runner_revises_requested_scope_and_recomputes_full_input_with_common_de
 
     def parse(provider, **kwargs):
         requests.append(kwargs)
-        return _response(proposal, url)
+        return make_research_response(proposal, url)
 
     monkeypatch.setattr(enrichment, "parse_uzi_structured", parse)
     monkeypatch.setattr(enrichment, "native_transport_facts", checked_transport)
@@ -519,7 +519,7 @@ def test_runner_revises_requested_scope_and_recomputes_full_input_with_common_de
 
 def test_worker_callback_owns_fenced_progress_writes(source):
     database, _, _ = source
-    job_id = _job(database)
+    job_id = create_research_job(database)
     progress = []
     result = enrichment.run_research_enrichment(
         database, job_id=job_id, registry=DEFAULT_DIMENSION_REGISTRY, provider=None,
@@ -546,7 +546,7 @@ def test_enrichment_prompt_keeps_observed_bound_separate_from_unknown_publicatio
             SnapshotIngestionService(MarketDataRepository(session)).ingest(_input(
                 "7_industry", evidence=[current], observed_at=CUTOFF, ingested_at=CUTOFF,
             ))
-        job_id = _job(database)
+        job_id = create_research_job(database)
         inputs = []
         monkeypatch.setattr(enrichment, "request_fact_proposals", lambda *args, **kwargs: inputs.append(kwargs["inputs"]) or {"status": "completed", "proposals": []})
         result = enrichment.run_research_enrichment(
@@ -565,7 +565,7 @@ def test_enrichment_prompt_keeps_observed_bound_separate_from_unknown_publicatio
 
 def test_job_cancellation_blocks_all_revision_and_model_calls(source, monkeypatch):
     database, _, _ = source
-    job_id = _job(database, cancelled=True)
+    job_id = create_research_job(database, cancelled=True)
     monkeypatch.setattr(enrichment, "request_fact_proposals", lambda *args, **kwargs: pytest.fail("cancelled job started model"))
     result = enrichment.run_research_enrichment(
         database, job_id=job_id, registry=DEFAULT_DIMENSION_REGISTRY,
@@ -577,8 +577,8 @@ def test_job_cancellation_blocks_all_revision_and_model_calls(source, monkeypatc
 def test_raw_root_and_bonus_presence_transports_are_preserved():
     from domain_packs.finance_ashare.subagents.uzi_392_native_methods import build_uzi_raw
     from research_system.market_data.uzi_adapter import UziSnapshotAdapter
-    from tests.market_data.test_native_symbol_transport import _source
-    _, source = _source({"fund_managers": None, "similar_stocks": []})
+    from tests.market_data.test_native_symbol_transport import make_native_source
+    _, source = make_native_source({"fund_managers": None, "similar_stocks": []})
     value = UziSnapshotAdapter().adapt(source, symbol="600519.SH", market="CN_EQUITY", exchange_timezone="Asia/Shanghai", as_of_date=date(2026, 8, 20))
     snapshot = SimpleNamespace(id="native", symbol="600519.SH", dimension="0_basic", content_hash="a" * 64,
                                payload_json=value.payload, status="available", query_manifest_json=value.query_manifest, validation_json={})

@@ -75,7 +75,7 @@ def test_degraded_freeze_ack_tracks_quality_and_disclosed_gaps() -> None:
     )
 
 
-class _FundSkill:
+class FundSkillStub:
     def __init__(self) -> None:
         self.calls: list[dict] = []
 
@@ -172,7 +172,7 @@ class _MutableClock:
         return self.current
 
 
-class _AdvanceClockFundSkill(_FundSkill):
+class _AdvanceClockFundSkill(FundSkillStub):
     def __init__(self, clock: _MutableClock, completed_at: datetime) -> None:
         super().__init__()
         self.clock = clock
@@ -183,7 +183,7 @@ class _AdvanceClockFundSkill(_FundSkill):
         return super().run(**kwargs)
 
 
-class _BlockingFundSkill(_FundSkill):
+class _BlockingFundSkill(FundSkillStub):
     def __init__(self) -> None:
         super().__init__()
         self.started = Event()
@@ -196,7 +196,7 @@ class _BlockingFundSkill(_FundSkill):
         return super().run(**kwargs)
 
 
-class _CancellationAwareFundSkill(_FundSkill):
+class _CancellationAwareFundSkill(FundSkillStub):
     def __init__(self) -> None:
         super().__init__()
         self.started = Event()
@@ -210,7 +210,7 @@ class _CancellationAwareFundSkill(_FundSkill):
         return super().run(**kwargs)
 
 
-class _FundAdapter:
+class FundAdapterStub:
     def __init__(self, *, holding_symbols: list[str] | None = None) -> None:
         self.calls: list[dict] = []
         self.holding_symbols = list(holding_symbols or HOLDING_SYMBOLS)
@@ -345,7 +345,7 @@ class _FundAdapter:
         )
 
 
-class _TrackingEquityCollection:
+class TrackingEquityCollection:
     """Persist real child jobs while replacing their provider executor in tests."""
 
     registry = DEFAULT_DIMENSION_REGISTRY
@@ -488,7 +488,7 @@ class _TrackingEquityCollection:
         self.delegate.close()
 
 
-class _CrashBeforeProviderEquityCollection(_TrackingEquityCollection):
+class _CrashBeforeProviderEquityCollection(TrackingEquityCollection):
     """Persist a claimed child and emulate abrupt process death before I/O."""
 
     def run_job_now(self, job_id: str) -> None:
@@ -514,7 +514,7 @@ class _CrashBeforeProviderEquityCollection(_TrackingEquityCollection):
         raise KeyboardInterrupt("simulated process death before provider call")
 
 
-class _DelegateAgentResumeEquityCollection(_TrackingEquityCollection):
+class _DelegateAgentResumeEquityCollection(TrackingEquityCollection):
     """Exercise the production child-resume helper with deterministic recovery."""
 
     resume_agent_recovery_jobs = None
@@ -529,7 +529,7 @@ class _DelegateAgentResumeEquityCollection(_TrackingEquityCollection):
         self.start_agent_recovery(job_id)
 
 
-class _BlockingEquityCollection(_TrackingEquityCollection):
+class _BlockingEquityCollection(TrackingEquityCollection):
     """Hold one active provider wave until parent cancellation reaches it."""
 
     def __init__(self, database: StrategyDatabase) -> None:
@@ -570,7 +570,7 @@ class _BlockingEquityCollection(_TrackingEquityCollection):
         return result
 
 
-class _CompletingBlockingEquityCollection(_TrackingEquityCollection):
+class _CompletingBlockingEquityCollection(TrackingEquityCollection):
     """Keep a real child lease live, then complete the one provider wave."""
 
     def __init__(self, database: StrategyDatabase) -> None:
@@ -603,7 +603,7 @@ class _CompletingBlockingEquityCollection(_TrackingEquityCollection):
         super().run_job_now(job_id)
 
 
-class _BlockingAgentEquityCollection(_TrackingEquityCollection):
+class _BlockingAgentEquityCollection(TrackingEquityCollection):
     """Pause a child recovery so a second parent owner can reclaim its lease."""
 
     def __init__(self, database: StrategyDatabase) -> None:
@@ -648,9 +648,9 @@ class _TestFundHoldingCoordinator(FundHoldingCollectionCoordinator):
 def harness():
     database = StrategyDatabase("sqlite://")
     database.create_schema()
-    skill = _FundSkill()
-    adapter = _FundAdapter()
-    equity = _TrackingEquityCollection(database)
+    skill = FundSkillStub()
+    adapter = FundAdapterStub()
+    equity = TrackingEquityCollection(database)
     coordinator = _TestFundHoldingCoordinator(
         database,
         equity_collection=equity,
@@ -666,7 +666,7 @@ def harness():
         database.close()
 
 
-def _create_parent(coordinator, *, as_of_date=None):
+def create_parent_job(coordinator, *, as_of_date=None):
     local_today = datetime.now(timezone.utc).astimezone().date()
     return coordinator.create_job(
         tenant_id="tenant",
@@ -690,7 +690,7 @@ def _wait_for_parent_recovery(coordinator, job_id: str) -> dict:
 
 def test_parent_completion_and_candidate_are_committed_together(harness, monkeypatch):
     _database, _skill, _adapter, _equity, coordinator = harness
-    parent = _create_parent(coordinator, as_of_date=coordinator._local_today())
+    parent = create_parent_job(coordinator, as_of_date=coordinator._local_today())
     original = coordinator._complete_parent
     observations = []
 
@@ -749,7 +749,7 @@ def _seed_real_equity_snapshots(
 def test_current_day_persists_fund_draft_and_expands_exact_top_ten(harness) -> None:
     database, skill, adapter, _equity, coordinator = harness
     today = coordinator._local_today()
-    parent = _create_parent(coordinator, as_of_date=today)
+    parent = create_parent_job(coordinator, as_of_date=today)
 
     assert parent["job_type"] == FUND_HOLDING_JOB_TYPE
     assert parent["asset_family"] == "fund"
@@ -908,21 +908,21 @@ def test_file_sqlite_concurrent_same_idempotency_key_returns_one_job(tmp_path) -
     first_database = StrategyDatabase(database_url)
     second_database = StrategyDatabase(database_url)
     first_database.create_schema()
-    first_equity = _TrackingEquityCollection(first_database)
-    second_equity = _TrackingEquityCollection(second_database)
+    first_equity = TrackingEquityCollection(first_database)
+    second_equity = TrackingEquityCollection(second_database)
     barrier = Barrier(2)
     first = _TestFundHoldingCoordinator(
         first_database,
         equity_collection=first_equity,
-        fund_snapshot_loader=_FundSkill(),
-        adapter=_FundAdapter(),
+        fund_snapshot_loader=FundSkillStub(),
+        adapter=FundAdapterStub(),
         registry=FUND_TOP_HOLDINGS_REGISTRY,
     )
     second = _TestFundHoldingCoordinator(
         second_database,
         equity_collection=second_equity,
-        fund_snapshot_loader=_FundSkill(),
-        adapter=_FundAdapter(),
+        fund_snapshot_loader=FundSkillStub(),
+        adapter=FundAdapterStub(),
         registry=FUND_TOP_HOLDINGS_REGISTRY,
     )
 
@@ -1029,7 +1029,7 @@ def test_file_sqlite_concurrent_same_idempotency_key_returns_one_job(tmp_path) -
 
 def test_fund_job_lock_refreshes_a_stale_identity_map(harness) -> None:
     database, _skill, _adapter, _equity, coordinator = harness
-    parent = _create_parent(coordinator, as_of_date=coordinator._local_today())
+    parent = create_parent_job(coordinator, as_of_date=coordinator._local_today())
     with database.session() as session:
         cached = session.get(MarketDataCollectionJob, parent["id"])
         assert cached.error_summary is None
@@ -1052,7 +1052,7 @@ def test_fund_agent_recovery_recomputes_parent_missing_slots_and_status(
 ) -> None:
     _database, _skill, _adapter, equity, coordinator = harness
     equity.blocked_symbols.add(HOLDING_SYMBOLS[0])
-    parent = _create_parent(coordinator, as_of_date=coordinator._local_today())
+    parent = create_parent_job(coordinator, as_of_date=coordinator._local_today())
     coordinator.run_job_now(parent["id"])
     partial = coordinator.get_job(parent["id"], tenant_id="tenant", user_id="user")
     assert partial["status"] == "partial"
@@ -1093,13 +1093,13 @@ def test_reclaimed_fund_agent_lease_fences_the_obsolete_worker() -> None:
     coordinator = _TestFundHoldingCoordinator(
         database,
         equity_collection=equity,
-        fund_snapshot_loader=_FundSkill(),
-        adapter=_FundAdapter(),
+        fund_snapshot_loader=FundSkillStub(),
+        adapter=FundAdapterStub(),
         registry=FUND_TOP_HOLDINGS_REGISTRY,
     )
     try:
         equity.blocked_symbols.add(HOLDING_SYMBOLS[0])
-        parent = _create_parent(coordinator, as_of_date=coordinator._local_today())
+        parent = create_parent_job(coordinator, as_of_date=coordinator._local_today())
         coordinator.run_job_now(parent["id"])
         coordinator.start_agent_recovery(
             parent["id"],
@@ -1152,12 +1152,12 @@ def test_reclaimed_fund_agent_lease_fences_the_obsolete_worker() -> None:
 def test_closed_old_coordinator_delayed_agent_future_cannot_cancel_new_owner() -> None:
     database = StrategyDatabase("sqlite://")
     database.create_schema()
-    equity = _TrackingEquityCollection(database)
+    equity = TrackingEquityCollection(database)
     coordinator = _TestFundHoldingCoordinator(
         database,
         equity_collection=equity,
-        fund_snapshot_loader=_FundSkill(),
-        adapter=_FundAdapter(),
+        fund_snapshot_loader=FundSkillStub(),
+        adapter=FundAdapterStub(),
         registry=FUND_TOP_HOLDINGS_REGISTRY,
         max_background_jobs=1,
     )
@@ -1169,7 +1169,7 @@ def test_closed_old_coordinator_delayed_agent_future_cannot_cancel_new_owner() -
         blocker_released.wait(timeout=5)
 
     try:
-        parent = _create_parent(coordinator, as_of_date=coordinator._local_today())
+        parent = create_parent_job(coordinator, as_of_date=coordinator._local_today())
         coordinator.run_job_now(parent["id"])
         coordinator._executor.submit(block_executor)
         assert blocker_started.wait(timeout=5)
@@ -1216,7 +1216,7 @@ def test_closed_old_coordinator_delayed_agent_future_cannot_cancel_new_owner() -
 
 def test_restart_resumes_persisted_fund_agent_recovery(harness) -> None:
     database, _skill, _adapter, _equity, coordinator = harness
-    parent = _create_parent(coordinator, as_of_date=coordinator._local_today())
+    parent = create_parent_job(coordinator, as_of_date=coordinator._local_today())
     coordinator.run_job_now(parent["id"])
     completed = coordinator.get_job(parent["id"], tenant_id="tenant", user_id="user")
     child_ids = completed["child_collection_job_ids"]
@@ -1253,7 +1253,7 @@ def test_restart_resumes_persisted_fund_agent_recovery(harness) -> None:
 
 def test_restart_does_not_requeue_unexpired_fund_agent_recovery(harness) -> None:
     database, _skill, _adapter, _equity, coordinator = harness
-    parent = _create_parent(coordinator, as_of_date=coordinator._local_today())
+    parent = create_parent_job(coordinator, as_of_date=coordinator._local_today())
     coordinator.run_job_now(parent["id"])
     with database.session() as session:
         row = session.get(MarketDataCollectionJob, parent["id"])
@@ -1284,7 +1284,7 @@ def test_restart_requeues_parented_running_child_agent_and_finishes_parent(
 ) -> None:
     database, _skill, _adapter, equity, coordinator = harness
     equity.blocked_symbols.add(HOLDING_SYMBOLS[0])
-    parent = _create_parent(coordinator, as_of_date=coordinator._local_today())
+    parent = create_parent_job(coordinator, as_of_date=coordinator._local_today())
     coordinator.run_job_now(parent["id"])
     partial = coordinator.get_job(parent["id"], tenant_id="tenant", user_id="user")
     child_id = partial["child_collection_job_ids"][0]
@@ -1325,13 +1325,13 @@ def test_restart_uses_production_child_resume_helper_before_parent_wait() -> Non
     coordinator = _TestFundHoldingCoordinator(
         database,
         equity_collection=equity,
-        fund_snapshot_loader=_FundSkill(),
-        adapter=_FundAdapter(),
+        fund_snapshot_loader=FundSkillStub(),
+        adapter=FundAdapterStub(),
         registry=FUND_TOP_HOLDINGS_REGISTRY,
     )
     try:
         equity.blocked_symbols.add(HOLDING_SYMBOLS[0])
-        parent = _create_parent(
+        parent = create_parent_job(
             coordinator,
             as_of_date=coordinator._local_today(),
         )
@@ -1376,7 +1376,7 @@ def test_restart_uses_production_child_resume_helper_before_parent_wait() -> Non
 
 def test_restart_does_not_rerun_child_already_persisted_as_successful(harness) -> None:
     database, _skill, _adapter, equity, coordinator = harness
-    parent = _create_parent(coordinator, as_of_date=coordinator._local_today())
+    parent = create_parent_job(coordinator, as_of_date=coordinator._local_today())
     coordinator.run_job_now(parent["id"])
     completed = coordinator.get_job(parent["id"], tenant_id="tenant", user_id="user")
     child_id = completed["child_collection_job_ids"][0]
@@ -1413,7 +1413,7 @@ def test_restart_does_not_rerun_child_already_persisted_as_successful(harness) -
 
 def test_restart_finishes_parent_and_child_agent_cancellation(harness) -> None:
     database, _skill, _adapter, equity, coordinator = harness
-    parent = _create_parent(coordinator, as_of_date=coordinator._local_today())
+    parent = create_parent_job(coordinator, as_of_date=coordinator._local_today())
     coordinator.run_job_now(parent["id"])
     completed = coordinator.get_job(parent["id"], tenant_id="tenant", user_id="user")
     child_id = completed["child_collection_job_ids"][0]
@@ -1442,7 +1442,7 @@ def test_restart_finishes_parent_and_child_agent_cancellation(harness) -> None:
 def test_agent_completion_rereads_durable_cross_process_cancellation(harness) -> None:
     database, _skill, _adapter, equity, coordinator = harness
     equity.blocked_symbols.add(HOLDING_SYMBOLS[0])
-    parent = _create_parent(coordinator, as_of_date=coordinator._local_today())
+    parent = create_parent_job(coordinator, as_of_date=coordinator._local_today())
     coordinator.run_job_now(parent["id"])
     partial = coordinator.get_job(parent["id"], tenant_id="tenant", user_id="user")
     child_ids = partial["child_collection_job_ids"]
@@ -1492,13 +1492,13 @@ def test_agent_completion_rereads_durable_cross_process_cancellation(harness) ->
 def test_fund_and_stock_may_share_six_digits_when_canonical_assets_differ() -> None:
     database = StrategyDatabase("sqlite://")
     database.create_schema()
-    equity = _TrackingEquityCollection(database)
+    equity = TrackingEquityCollection(database)
     stock_symbols = ["000001.SZ", *HOLDING_SYMBOLS[:9]]
     coordinator = _TestFundHoldingCoordinator(
         database,
         equity_collection=equity,
-        fund_snapshot_loader=_FundSkill(),
-        adapter=_FundAdapter(holding_symbols=stock_symbols),
+        fund_snapshot_loader=FundSkillStub(),
+        adapter=FundAdapterStub(holding_symbols=stock_symbols),
         registry=FUND_TOP_HOLDINGS_REGISTRY,
     )
     try:
@@ -1536,15 +1536,15 @@ def test_fund_and_stock_may_share_six_digits_when_canonical_assets_differ() -> N
 def test_price_only_basic_after_retry_requires_explicit_degraded_freeze() -> None:
     database = StrategyDatabase("sqlite://")
     database.create_schema()
-    equity = _TrackingEquityCollection(database)
+    equity = TrackingEquityCollection(database)
     symbol = HOLDING_SYMBOLS[0]
     now, as_of = _seed_real_equity_snapshots(database, HOLDING_SYMBOLS, price_only_symbol=symbol)
     coordinator = FundHoldingCollectionCoordinator(
-        database, equity_collection=equity, fund_snapshot_loader=_FundSkill(),
-        adapter=_FundAdapter(), clock=lambda: now,
+        database, equity_collection=equity, fund_snapshot_loader=FundSkillStub(),
+        adapter=FundAdapterStub(), clock=lambda: now,
     )
     try:
-        job_id = _create_parent(coordinator, as_of_date=as_of)["id"]
+        job_id = create_parent_job(coordinator, as_of_date=as_of)["id"]
         with database.session() as session:
             coordinator._parent_task(session, job_id).max_attempts = 1
         coordinator.run_job_now(job_id)
@@ -1576,13 +1576,13 @@ def test_complete_real_snapshots_publish_only_after_explicit_parent_confirmation
 ):
     database = StrategyDatabase("sqlite://")
     database.create_schema()
-    equity = _TrackingEquityCollection(database)
+    equity = TrackingEquityCollection(database)
     now, as_of = _seed_real_equity_snapshots(database, HOLDING_SYMBOLS)
     coordinator = FundHoldingCollectionCoordinator(
         database,
         equity_collection=equity,
-        fund_snapshot_loader=_FundSkill(),
-        adapter=_FundAdapter(),
+        fund_snapshot_loader=FundSkillStub(),
+        adapter=FundAdapterStub(),
         registry=FUND_TOP_HOLDINGS_REGISTRY,
         clock=lambda: now,
     )
@@ -1590,7 +1590,7 @@ def test_complete_real_snapshots_publish_only_after_explicit_parent_confirmation
         with database.session() as session:
             assert session.query(MarketDataBundle).count() == 0
 
-        parent = _create_parent(coordinator, as_of_date=as_of)
+        parent = create_parent_job(coordinator, as_of_date=as_of)
         coordinator.run_job_now(parent["id"])
         completed = coordinator.get_job(
             parent["id"], tenant_id="tenant", user_id="user"
@@ -1683,7 +1683,7 @@ def test_invalidated_identical_stock_bundle_blocks_explicit_parent_confirmation(
 ):
     database = StrategyDatabase("sqlite://")
     database.create_schema()
-    equity = _TrackingEquityCollection(database)
+    equity = TrackingEquityCollection(database)
     now, as_of = _seed_real_equity_snapshots(database, HOLDING_SYMBOLS)
     blocked_symbol = HOLDING_SYMBOLS[-1]
     with database.session() as session:
@@ -1703,13 +1703,13 @@ def test_invalidated_identical_stock_bundle_blocks_explicit_parent_confirmation(
     coordinator = FundHoldingCollectionCoordinator(
         database,
         equity_collection=equity,
-        fund_snapshot_loader=_FundSkill(),
-        adapter=_FundAdapter(),
+        fund_snapshot_loader=FundSkillStub(),
+        adapter=FundAdapterStub(),
         registry=FUND_TOP_HOLDINGS_REGISTRY,
         clock=lambda: now,
     )
     try:
-        parent = _create_parent(coordinator, as_of_date=as_of)
+        parent = create_parent_job(coordinator, as_of_date=as_of)
         coordinator.run_job_now(parent["id"])
         partial = coordinator.get_job(parent["id"], tenant_id="tenant", user_id="user")
 
@@ -1749,7 +1749,7 @@ def test_stale_confirmation_persists_refreshed_candidate_for_next_attempt(
     harness,
 ) -> None:
     database, _skill, _adapter, _equity, coordinator = harness
-    parent = _create_parent(coordinator, as_of_date=coordinator._local_today())
+    parent = create_parent_job(coordinator, as_of_date=coordinator._local_today())
     coordinator.run_job_now(parent["id"])
     old_candidate = {"proposal_hash": "old", "degraded": False}
     new_candidate = {"proposal_hash": "new", "degraded": False}
@@ -1789,7 +1789,7 @@ def test_retry_reuses_parent_and_collects_only_the_remaining_child_gap(harness) 
     database, skill, _adapter, equity, coordinator = harness
     today = coordinator._local_today()
     equity.blocked_symbols.add(HOLDING_SYMBOLS[-1])
-    parent = _create_parent(coordinator, as_of_date=today)
+    parent = create_parent_job(coordinator, as_of_date=today)
     coordinator.run_job_now(parent["id"])
     partial = coordinator.get_job(parent["id"], tenant_id="tenant", user_id="user")
 
@@ -1829,7 +1829,7 @@ def test_retry_reuses_parent_and_collects_only_the_remaining_child_gap(harness) 
 
 def test_report_ready_parent_retries_only_candidate_data_gaps(harness) -> None:
     database, skill, _adapter, _equity, coordinator = harness
-    parent = _create_parent(coordinator, as_of_date=coordinator._local_today())
+    parent = create_parent_job(coordinator, as_of_date=coordinator._local_today())
     coordinator.run_job_now(parent["id"])
     completed = coordinator.get_job(parent["id"], tenant_id="tenant", user_id="user")
     assert completed["status"] == "succeeded"
@@ -1921,7 +1921,7 @@ def test_retry_of_the_same_full_gap_uses_a_new_persisted_generation(harness) -> 
     database, _skill, _adapter, equity, coordinator = harness
     today = coordinator._local_today()
     equity.blocked_symbols.update(HOLDING_SYMBOLS)
-    parent = _create_parent(coordinator, as_of_date=today)
+    parent = create_parent_job(coordinator, as_of_date=today)
     coordinator.run_job_now(parent["id"])
     partial = coordinator.get_job(parent["id"], tenant_id="tenant", user_id="user")
 
@@ -1958,7 +1958,7 @@ def test_scoped_retry_collects_only_selected_holding_dimensions(harness) -> None
     database, _skill, _adapter, equity, coordinator = harness
     today = coordinator._local_today()
     equity.blocked_symbols.update(HOLDING_SYMBOLS)
-    parent = _create_parent(coordinator, as_of_date=today)
+    parent = create_parent_job(coordinator, as_of_date=today)
     coordinator.run_job_now(parent["id"])
     partial = coordinator.get_job(parent["id"], tenant_id="tenant", user_id="user")
 
@@ -1998,7 +1998,7 @@ def test_scoped_retry_rejects_a_non_holding_symbol(harness) -> None:
     _database, _skill, _adapter, equity, coordinator = harness
     today = coordinator._local_today()
     equity.blocked_symbols.update(HOLDING_SYMBOLS)
-    parent = _create_parent(coordinator, as_of_date=today)
+    parent = create_parent_job(coordinator, as_of_date=today)
     coordinator.run_job_now(parent["id"])
 
     with pytest.raises(CollectionJobError) as captured:
@@ -2017,7 +2017,7 @@ def test_scoped_retry_rejects_a_non_holding_symbol(harness) -> None:
 def test_historical_day_without_stored_pit_never_calls_live_skill(harness) -> None:
     database, skill, _adapter, _equity, coordinator = harness
     historical = coordinator._local_today() - timedelta(days=30)
-    parent = _create_parent(coordinator, as_of_date=historical)
+    parent = create_parent_job(coordinator, as_of_date=historical)
 
     coordinator.run_job_now(parent["id"])
     failed = coordinator.get_job(parent["id"], tenant_id="tenant", user_id="user")
@@ -2052,7 +2052,7 @@ def test_historical_day_without_stored_pit_never_calls_live_skill(harness) -> No
 def test_historical_day_reconstructs_grade_b_parent_and_expands_children() -> None:
     database = StrategyDatabase("sqlite://")
     database.create_schema()
-    equity = _TrackingEquityCollection(database)
+    equity = TrackingEquityCollection(database)
     skill = _HistoricalFundSkill()
     coordinator = _TestFundHoldingCoordinator(
         database,
@@ -2063,7 +2063,7 @@ def test_historical_day_reconstructs_grade_b_parent_and_expands_children() -> No
     )
     try:
         historical = coordinator._local_today() - timedelta(days=45)
-        parent = _create_parent(coordinator, as_of_date=historical)
+        parent = create_parent_job(coordinator, as_of_date=historical)
 
         coordinator.run_job_now(parent["id"])
         completed = coordinator.get_job(
@@ -2092,7 +2092,7 @@ def test_historical_day_reconstructs_grade_b_parent_and_expands_children() -> No
 def test_historical_provider_failure_remains_retryable() -> None:
     database = StrategyDatabase("sqlite://")
     database.create_schema()
-    equity = _TrackingEquityCollection(database)
+    equity = TrackingEquityCollection(database)
     coordinator = _TestFundHoldingCoordinator(
         database,
         equity_collection=equity,
@@ -2102,7 +2102,7 @@ def test_historical_provider_failure_remains_retryable() -> None:
     )
     try:
         historical = coordinator._local_today() - timedelta(days=45)
-        parent = _create_parent(coordinator, as_of_date=historical)
+        parent = create_parent_job(coordinator, as_of_date=historical)
 
         coordinator.run_job_now(parent["id"])
         failed = coordinator.get_job(parent["id"], tenant_id="tenant", user_id="user")
@@ -2130,13 +2130,13 @@ def test_live_fund_collection_crossing_shanghai_midnight_is_stored_next_day() ->
     clock = _MutableClock(before_midnight)
     database = StrategyDatabase("sqlite://")
     database.create_schema()
-    equity = _TrackingEquityCollection(database)
+    equity = TrackingEquityCollection(database)
     skill = _AdvanceClockFundSkill(clock, after_midnight)
     coordinator = _TestFundHoldingCoordinator(
         database,
         equity_collection=equity,
         fund_snapshot_loader=skill,
-        adapter=_FundAdapter(),
+        adapter=FundAdapterStub(),
         registry=FUND_TOP_HOLDINGS_REGISTRY,
         clock=clock,
     )
@@ -2144,7 +2144,7 @@ def test_live_fund_collection_crossing_shanghai_midnight_is_stored_next_day() ->
         # Use the market timezone explicitly; the host timezone is not part of
         # the PIT contract.
         previous_day = coordinator._local_today()
-        parent = _create_parent(coordinator, as_of_date=previous_day)
+        parent = create_parent_job(coordinator, as_of_date=previous_day)
 
         coordinator.run_job_now(parent["id"])
         failed = coordinator.get_job(parent["id"], tenant_id="tenant", user_id="user")
@@ -2203,7 +2203,7 @@ def test_historical_day_reuses_an_existing_fund_pit_snapshot_without_live(
     for symbol in HOLDING_SYMBOLS:
         equity.available[symbol].update(DEFAULT_DIMENSION_REGISTRY.dimension_ids)
 
-    parent = _create_parent(coordinator, as_of_date=historical)
+    parent = create_parent_job(coordinator, as_of_date=historical)
     coordinator.run_job_now(parent["id"])
     completed = coordinator.get_job(parent["id"], tenant_id="tenant", user_id="user")
 
@@ -2216,7 +2216,7 @@ def test_historical_day_reuses_an_existing_fund_pit_snapshot_without_live(
 def test_historical_force_all_refreshes_instead_of_reusing_existing_snapshot() -> None:
     database = StrategyDatabase("sqlite://")
     database.create_schema()
-    equity = _TrackingEquityCollection(database)
+    equity = TrackingEquityCollection(database)
     skill = _HistoricalFundSkill()
     adapter = FundTopHoldingsSnapshotAdapter()
     coordinator = _TestFundHoldingCoordinator(
@@ -2290,7 +2290,7 @@ def test_historical_force_all_refreshes_instead_of_reusing_existing_snapshot() -
 def test_invalid_checkpoint_and_resolver_snapshot_are_recollected() -> None:
     database = StrategyDatabase("sqlite://")
     database.create_schema()
-    equity = _TrackingEquityCollection(database)
+    equity = TrackingEquityCollection(database)
     skill = _HistoricalFundSkill()
     adapter = FundTopHoldingsSnapshotAdapter()
     coordinator = _TestFundHoldingCoordinator(
@@ -2336,7 +2336,7 @@ def test_invalid_checkpoint_and_resolver_snapshot_are_recollected() -> None:
         )
         for symbol in HOLDING_SYMBOLS:
             equity.available[symbol].update(DEFAULT_DIMENSION_REGISTRY.dimension_ids)
-        parent = _create_parent(coordinator, as_of_date=historical)
+        parent = create_parent_job(coordinator, as_of_date=historical)
         coordinator.run_job_now(parent["id"])
         completed = coordinator.get_job(
             parent["id"], tenant_id="tenant", user_id="user"
@@ -2525,7 +2525,7 @@ def test_subscription_compatible_shape_rejects_multi_symbol_or_date_range(
 
 def test_restart_finalizes_persisted_cancel_requested_parent(harness) -> None:
     database, _skill, _adapter, _equity, coordinator = harness
-    parent = _create_parent(coordinator, as_of_date=coordinator._local_today())
+    parent = create_parent_job(coordinator, as_of_date=coordinator._local_today())
     with database.session() as session:
         row = session.get(MarketDataCollectionJob, parent["id"])
         task = session.get(MarketDataCollectionTask, parent["tasks"][0]["id"])
@@ -2546,7 +2546,7 @@ def test_restart_finalizes_persisted_cancel_requested_parent(harness) -> None:
 
 def test_restart_only_requeues_parent_after_lease_expiry(harness) -> None:
     database, _skill, _adapter, _equity, coordinator = harness
-    parent = _create_parent(coordinator, as_of_date=coordinator._local_today())
+    parent = create_parent_job(coordinator, as_of_date=coordinator._local_today())
     with database.session() as session:
         row = session.get(MarketDataCollectionJob, parent["id"])
         task = session.get(MarketDataCollectionTask, parent["tasks"][0]["id"])
@@ -2585,13 +2585,13 @@ def test_running_fund_parent_renews_its_durable_lease(monkeypatch) -> None:
     coordinator = _TestFundHoldingCoordinator(
         database,
         equity_collection=equity,
-        fund_snapshot_loader=_FundSkill(),
-        adapter=_FundAdapter(),
+        fund_snapshot_loader=FundSkillStub(),
+        adapter=FundAdapterStub(),
         registry=FUND_TOP_HOLDINGS_REGISTRY,
     )
     # Create outside the thread so the durable job id remains available for
     # lease inspection and cancellation.
-    parent = _create_parent(coordinator, as_of_date=coordinator._local_today())
+    parent = create_parent_job(coordinator, as_of_date=coordinator._local_today())
     worker = Thread(target=coordinator.run_job_now, args=(parent["id"],), daemon=True)
     try:
         worker.start()
@@ -2668,11 +2668,11 @@ def test_reclaimed_fund_parent_lease_fences_obsolete_worker() -> None:
     coordinator = _TestFundHoldingCoordinator(
         database,
         equity_collection=equity,
-        fund_snapshot_loader=_FundSkill(),
-        adapter=_FundAdapter(),
+        fund_snapshot_loader=FundSkillStub(),
+        adapter=FundAdapterStub(),
         registry=FUND_TOP_HOLDINGS_REGISTRY,
     )
-    parent = _create_parent(coordinator, as_of_date=coordinator._local_today())
+    parent = create_parent_job(coordinator, as_of_date=coordinator._local_today())
     worker = Thread(target=coordinator.run_job_now, args=(parent["id"],), daemon=True)
     try:
         worker.start()
@@ -2708,8 +2708,8 @@ def test_restart_reclaims_checkpointed_child_once_without_duplicate_provider_wav
 ):
     database = StrategyDatabase("sqlite://")
     database.create_schema()
-    skill = _FundSkill()
-    adapter = _FundAdapter()
+    skill = FundSkillStub()
+    adapter = FundAdapterStub()
     crashed_equity = _CrashBeforeProviderEquityCollection(database)
     crashed_parent = _TestFundHoldingCoordinator(
         database,
@@ -2721,7 +2721,7 @@ def test_restart_reclaims_checkpointed_child_once_without_duplicate_provider_wav
     restarted_equity = None
     restarted_parent = None
     try:
-        parent = _create_parent(
+        parent = create_parent_job(
             crashed_parent,
             as_of_date=crashed_parent._local_today(),
         )
@@ -2760,7 +2760,7 @@ def test_restart_reclaims_checkpointed_child_once_without_duplicate_provider_wav
 
         # A new process starts both coordinators in the production order.  The
         # generic equity pass must not submit the parent-owned child.
-        restarted_equity = _TrackingEquityCollection(database)
+        restarted_equity = TrackingEquityCollection(database)
         restarted_parent = _TestFundHoldingCoordinator(
             database,
             equity_collection=restarted_equity,
@@ -2809,12 +2809,12 @@ def test_runtime_parent_cancel_stops_active_child_and_cannot_finish_succeeded() 
     coordinator = _TestFundHoldingCoordinator(
         database,
         equity_collection=equity,
-        fund_snapshot_loader=_FundSkill(),
-        adapter=_FundAdapter(),
+        fund_snapshot_loader=FundSkillStub(),
+        adapter=FundAdapterStub(),
         registry=FUND_TOP_HOLDINGS_REGISTRY,
     )
     try:
-        parent = _create_parent(
+        parent = create_parent_job(
             coordinator,
             as_of_date=coordinator._local_today(),
         )
@@ -2885,18 +2885,18 @@ def test_cross_process_parent_cancel_is_observed_without_local_event() -> None:
     worker_coordinator = _TestFundHoldingCoordinator(
         database,
         equity_collection=equity,
-        fund_snapshot_loader=_FundSkill(),
-        adapter=_FundAdapter(),
+        fund_snapshot_loader=FundSkillStub(),
+        adapter=FundAdapterStub(),
         registry=FUND_TOP_HOLDINGS_REGISTRY,
     )
     cancelling_coordinator = _TestFundHoldingCoordinator(
         database,
         equity_collection=equity,
-        fund_snapshot_loader=_FundSkill(),
-        adapter=_FundAdapter(),
+        fund_snapshot_loader=FundSkillStub(),
+        adapter=FundAdapterStub(),
         registry=FUND_TOP_HOLDINGS_REGISTRY,
     )
-    parent = _create_parent(
+    parent = create_parent_job(
         worker_coordinator,
         as_of_date=worker_coordinator._local_today(),
     )
@@ -2937,22 +2937,22 @@ def test_cross_process_cancel_after_provider_return_prevents_fund_snapshot() -> 
     database = StrategyDatabase("sqlite://")
     database.create_schema()
     skill = _BlockingFundSkill()
-    equity = _TrackingEquityCollection(database)
+    equity = TrackingEquityCollection(database)
     worker_coordinator = _TestFundHoldingCoordinator(
         database,
         equity_collection=equity,
         fund_snapshot_loader=skill,
-        adapter=_FundAdapter(),
+        adapter=FundAdapterStub(),
         registry=FUND_TOP_HOLDINGS_REGISTRY,
     )
     cancelling_coordinator = _TestFundHoldingCoordinator(
         database,
         equity_collection=equity,
         fund_snapshot_loader=skill,
-        adapter=_FundAdapter(),
+        adapter=FundAdapterStub(),
         registry=FUND_TOP_HOLDINGS_REGISTRY,
     )
-    parent = _create_parent(
+    parent = create_parent_job(
         worker_coordinator, as_of_date=worker_coordinator._local_today()
     )
     worker = Thread(
@@ -2998,22 +2998,22 @@ def test_cross_process_cancel_wakes_cancellable_fund_provider_without_release() 
     database = StrategyDatabase("sqlite://")
     database.create_schema()
     skill = _CancellationAwareFundSkill()
-    equity = _TrackingEquityCollection(database)
+    equity = TrackingEquityCollection(database)
     worker_coordinator = _TestFundHoldingCoordinator(
         database,
         equity_collection=equity,
         fund_snapshot_loader=skill,
-        adapter=_FundAdapter(),
+        adapter=FundAdapterStub(),
         registry=FUND_TOP_HOLDINGS_REGISTRY,
     )
     cancelling_coordinator = _TestFundHoldingCoordinator(
         database,
         equity_collection=equity,
         fund_snapshot_loader=skill,
-        adapter=_FundAdapter(),
+        adapter=FundAdapterStub(),
         registry=FUND_TOP_HOLDINGS_REGISTRY,
     )
-    parent = _create_parent(
+    parent = create_parent_job(
         worker_coordinator, as_of_date=worker_coordinator._local_today()
     )
     worker = Thread(
@@ -3055,15 +3055,15 @@ def test_reclaimed_parent_after_provider_return_cannot_append_snapshot() -> None
     database = StrategyDatabase("sqlite://")
     database.create_schema()
     skill = _BlockingFundSkill()
-    equity = _TrackingEquityCollection(database)
+    equity = TrackingEquityCollection(database)
     coordinator = _TestFundHoldingCoordinator(
         database,
         equity_collection=equity,
         fund_snapshot_loader=skill,
-        adapter=_FundAdapter(),
+        adapter=FundAdapterStub(),
         registry=FUND_TOP_HOLDINGS_REGISTRY,
     )
-    parent = _create_parent(coordinator, as_of_date=coordinator._local_today())
+    parent = create_parent_job(coordinator, as_of_date=coordinator._local_today())
     worker = Thread(target=coordinator.run_job_now, args=(parent["id"],), daemon=True)
     try:
         worker.start()
@@ -3107,18 +3107,18 @@ def test_restart_waits_for_unexpired_child_without_duplicate_provider_wave() -> 
     first = _TestFundHoldingCoordinator(
         database,
         equity_collection=equity,
-        fund_snapshot_loader=_FundSkill(),
-        adapter=_FundAdapter(),
+        fund_snapshot_loader=FundSkillStub(),
+        adapter=FundAdapterStub(),
         registry=FUND_TOP_HOLDINGS_REGISTRY,
     )
     second = _TestFundHoldingCoordinator(
         database,
         equity_collection=equity,
-        fund_snapshot_loader=_FundSkill(),
-        adapter=_FundAdapter(),
+        fund_snapshot_loader=FundSkillStub(),
+        adapter=FundAdapterStub(),
         registry=FUND_TOP_HOLDINGS_REGISTRY,
     )
-    parent = _create_parent(first, as_of_date=first._local_today())
+    parent = create_parent_job(first, as_of_date=first._local_today())
     first_worker = Thread(target=first.run_job_now, args=(parent["id"],), daemon=True)
     resume_result: list[list[str]] = []
     resume_worker = Thread(

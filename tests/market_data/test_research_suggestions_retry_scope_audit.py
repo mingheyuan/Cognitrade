@@ -14,7 +14,7 @@ from research_system.market_data.dimension_contracts import DEFAULT_DIMENSION_RE
 from research_system.market_data.models import MarketDataCollectionJob, MarketDataCollectionTask
 from tests.market_data.test_company_profile_workflow import Provider
 from tests.market_data.test_company_profile_workflow import company as company  # noqa: PLC0414
-from tests.market_data.test_research_enrichment import _job
+from tests.market_data.test_research_enrichment import create_research_job
 from tests.market_data.test_pit_core import AS_OF
 from tests.market_data.test_research_stage_wiring import stage as stage  # noqa: PLC0414
 
@@ -30,7 +30,7 @@ def no_network(monkeypatch):
 def test_narrow_retry_cannot_implicitly_authorize_original_jobs_basic_profile(
     company, monkeypatch, record_property,
 ):
-    job_id = _job(company.database, dimensions=("0_basic", "7_industry"))
+    job_id = create_research_job(company.database, dimensions=("0_basic", "7_industry"))
     with company.database.session() as session:
         job = session.get(MarketDataCollectionJob, job_id)
         job.origin, job.status = "manual", "partial"
@@ -101,7 +101,7 @@ def test_narrow_retry_cannot_implicitly_authorize_original_jobs_basic_profile(
     (42, "input_invalid"),
 ])
 def test_enrichment_empty_or_malformed_authority_cannot_start_research(company, task_ids, status):
-    job_id = _job(company.database, dimensions=("0_basic", "7_industry"))
+    job_id = create_research_job(company.database, dimensions=("0_basic", "7_industry"))
     provider = SimpleNamespace(parse=lambda **kw: pytest.fail("unapproved scope reached model"))
     result = research_enrichment.run_research_enrichment(company.database, job_id=job_id,
         registry=DEFAULT_DIMENSION_REGISTRY, provider=provider, deadline_at=monotonic() + 30,
@@ -114,7 +114,7 @@ def test_enrichment_empty_or_malformed_authority_cannot_start_research(company, 
 
 
 def test_foreign_job_task_does_not_grant_same_stock_basic_authority(company):
-    job_id = _job(company.database, dimensions=("7_industry",))
+    job_id = create_research_job(company.database, dimensions=("7_industry",))
     with company.database.session() as session:
         foreign_job = MarketDataCollectionJob(tenant_id="offline", user_id="offline", idempotency_key="other-job",
             requested_by="offline", start_date=AS_OF, end_date=AS_OF, origin="manual")
@@ -135,7 +135,7 @@ def test_foreign_job_task_does_not_grant_same_stock_basic_authority(company):
 
 @pytest.mark.parametrize("explicit_ids", [False, True])
 def test_explicit_basic_and_legacy_whole_job_call_still_allow_profile_revision(company, explicit_ids):
-    job_id = _job(company.database, dimensions=("0_basic", "7_industry"))
+    job_id = create_research_job(company.database, dimensions=("0_basic", "7_industry"))
     with company.database.session() as session:
         basic_id = session.scalar(select(MarketDataCollectionTask.id).where(
             MarketDataCollectionTask.job_id == job_id, MarketDataCollectionTask.dimension == "0_basic"))

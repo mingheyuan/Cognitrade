@@ -19,7 +19,7 @@ class _Frame:
         return self.rows
 
 
-class _Client:
+class DimensionClientStub:
     def __init__(self, responses):
         self.responses = responses
         self.calls = []
@@ -46,8 +46,8 @@ class TuShareDimensionRouterTests(unittest.TestCase):
                                                   as_of_date=date(2026, 9, 24), **kwargs)
 
     def test_partial_proxy_then_official_fill_preserves_values_and_sources(self):
-        proxy = _Client({})
-        official = _Client({})
+        proxy = DimensionClientStub({})
+        official = DimensionClientStub({})
         proxy.payload = {"price": 0, "enabled": False, "nested": {"proxy": 1}, "rows": [{"primary": 1}]}
         official.payload = {"price": 99, "enabled": True, "nested": {"proxy": 2, "official": 3}, "rows": [{"secondary": 2}]}
         with patch.object(router, "create_tushare_client", side_effect=[proxy, official]) as factory, patch.object(
@@ -65,7 +65,7 @@ class TuShareDimensionRouterTests(unittest.TestCase):
         self.assertNotIn("private", repr(result))
 
     def test_failure_falls_back_without_credential_or_error_leak(self):
-        client = _Client({"daily_basic": [{"trade_date": "20260924", "close": 10}]})
+        client = DimensionClientStub({"daily_basic": [{"trade_date": "20260924", "close": 10}]})
         with patch.object(router, "create_tushare_client", side_effect=[PermissionError("proxy-private"), client]):
             result = self.collect("0_basic")
         self.assertEqual(result["_source"]["source_id"], "tushare")
@@ -78,11 +78,11 @@ class TuShareDimensionRouterTests(unittest.TestCase):
         from research_system.runtime import event_store as otel
         from domain_packs.finance_ashare.native_sources import merge_native_missing
 
-        proxy = _Client({"fut_daily": [
+        proxy = DimensionClientStub({"fut_daily": [
             {"ts_code": "CU.SHF", "trade_date": "20260923", "close": 100},
             {"ts_code": "CU.SHF", "trade_date": "20260924", "close": 110},
         ]})
-        official = _Client({"fut_daily": [
+        official = DimensionClientStub({"fut_daily": [
             {"ts_code": "CU.SHF", "trade_date": "20260923", "close": 100},
             {"ts_code": "CU.SHF", "trade_date": "20260924", "close": 199},
         ]})
@@ -137,9 +137,9 @@ class TuShareDimensionRouterTests(unittest.TestCase):
         from research_system.market_data.uzi_adapter import UziSnapshotAdapter
         from research_system.runtime import event_store as otel
 
-        proxy = _Client({"npr": [{"pubtime": "2026-09-20", "title": "PMI需求材料",
+        proxy = DimensionClientStub({"npr": [{"pubtime": "2026-09-20", "title": "PMI需求材料",
             "url": "https://www.stats.gov.cn/test", "content_html": "PMI需求回暖、稳定、利好。"}]})
-        official = _Client({"npr": [{"pubtime": "2026-09-20", "title": "社融材料",
+        official = DimensionClientStub({"npr": [{"pubtime": "2026-09-20", "title": "社融材料",
             "url": "https://www.pbc.gov.cn/test", "content_html": "社融需求下行、衰退、利空。"}]})
         dependencies = {"0_basic": {"data": {"industry": "半导体"},
             "_pit_context": {"safe": True, "requested_as_of_date": "2026-09-24"}}}
@@ -167,7 +167,7 @@ class TuShareDimensionRouterTests(unittest.TestCase):
         self.assertEqual(fields["raw.growth_momentum"]["provider"], "tushare_proxy_macro")
 
     def test_fund_native_alias_filters_future_announcements_and_keeps_scope_honest(self):
-        client = _Client({"fund_portfolio": [
+        client = DimensionClientStub({"fund_portfolio": [
             {"symbol": "002371.SZ", "ts_code": "000001.OF", "end_date": "20260630", "ann_date": "20260831", "mkv": 100},
             {"symbol": "002371.SZ", "ts_code": "000002.OF", "end_date": "20260630", "ann_date": "20261001", "mkv": 200},
             {"symbol": "999999.SZ", "ts_code": "000003.OF", "end_date": "20260630", "ann_date": "20260831", "mkv": 300},
@@ -185,7 +185,7 @@ class TuShareDimensionRouterTests(unittest.TestCase):
     def test_research_deduplicates_forecast_rows_and_excludes_future_reports(self):
         common = {"report_date": "20260918", "org_name": "Example", "report_title": "Report", "author_name": "Author", "rating": "买入"}
         current = {**common, "quarter": "2026Q4", "eps": 10, "pe": 20}
-        client = _Client({"report_rc": [current, dict(current), {**common, "quarter": "2027Q4", "eps": 11, "pe": 30},
+        client = DimensionClientStub({"report_rc": [current, dict(current), {**common, "quarter": "2027Q4", "eps": 11, "pe": 30},
                                           {**current, "report_date": "20261001", "eps": 999}]})
         data = router._research(router.DimensionQueries(client, date(2026, 9, 24)), "002371.SZ")
         self.assertEqual(data["report_count"], 1)
@@ -194,7 +194,7 @@ class TuShareDimensionRouterTests(unittest.TestCase):
         self.assertEqual(data["target_price_avg"], 200)
 
     def test_historical_governance_uses_announced_events_not_current_pledge_totals(self):
-        client = _Client({
+        client = DimensionClientStub({
             "stk_holdertrade": [{"ann_date": "20260530", "change_vol": 100}],
             "pledge_detail": [{"ann_date": "20261001", "pledge_amount": 100}],
         })
@@ -205,25 +205,25 @@ class TuShareDimensionRouterTests(unittest.TestCase):
         self.assertNotIn("pledge_stat", [api for api, _ in client.calls])
 
     def test_incomplete_pagination_is_not_reported_as_complete(self):
-        client = _Client({"report_rc": [{"report_date": "20260918"}] * 1000})
+        client = DimensionClientStub({"report_rc": [{"report_date": "20260918"}] * 1000})
         with self.assertRaisesRegex(ValueError, "pagination repeated"):
             router.DimensionQueries(client, date(2026, 9, 24)).rows("report_rc", paginate=True)
 
     def test_capital_flow_converts_main_moneyflow_amount_from_wan_to_yuan(self):
-        client = _Client({"moneyflow_dc": [{"trade_date": "20260924", "net_amount": 12.5}]})
+        client = DimensionClientStub({"moneyflow_dc": [{"trade_date": "20260924", "net_amount": 12.5}]})
         data = router.collect_capital_flow(router.DimensionQueries(client, date(2026, 9, 24)), "002371.SZ")
         self.assertEqual(data["main_fund_flow_20d"][0]["主力净流入"], 125000)
         self.assertEqual(data["money_flow"][0]["amount_unit"], "CNY")
 
     def test_capital_flow_fallback_derives_large_orders_not_total_net_flow(self):
-        client = _Client({"moneyflow": [{"trade_date": "20260924", "net_mf_amount": 999,
+        client = DimensionClientStub({"moneyflow": [{"trade_date": "20260924", "net_mf_amount": 999,
             "buy_lg_amount": 10, "buy_elg_amount": 20, "sell_lg_amount": 5, "sell_elg_amount": 6}]})
         data = router.collect_capital_flow(router.DimensionQueries(client, date(2026, 9, 24)), "002371.SZ")
         self.assertEqual(data["main_fund_flow_20d"][0]["主力净流入"], 190000)
         self.assertNotEqual(data["main_fund_flow_20d"][0]["主力净流入"], 999 * 10000)
 
     def test_basic_eps_uses_only_disclosed_reporting_periods(self):
-        client = _Client({"daily_basic": [{"trade_date": "20260924", "close": 10}],
+        client = DimensionClientStub({"daily_basic": [{"trade_date": "20260924", "close": 10}],
             "fina_indicator": [{"end_date": "20260630", "ann_date": "20260826", "eps": 4.6},
                                {"end_date": "20260930", "ann_date": "20261031", "eps": 9}]})
         data = router._basic(router.DimensionQueries(client, date(2026, 9, 24)), "002371.SZ", True)
@@ -232,7 +232,7 @@ class TuShareDimensionRouterTests(unittest.TestCase):
     def test_historical_basic_retains_profile_fields_through_native_projection(self):
         from domain_packs.finance_ashare.tools import snapshot_collector
 
-        client = _Client({
+        client = DimensionClientStub({
             "stock_basic": [{"ts_code": "002371.SZ", "name": "CURRENT NAME",
                 "fullname": "Company Full Name", "act_name": "Controller",
                 "industry": "CURRENT INDUSTRY", "list_date": "20100316"}],

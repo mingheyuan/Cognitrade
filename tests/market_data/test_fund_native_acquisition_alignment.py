@@ -27,14 +27,14 @@ from research_system.market_data.repository import MarketDataRepository
 from research_system.market_data.resolver import SnapshotResolver
 from research_system.strategies.database import StrategyDatabase
 from tests.market_data.test_fund_acquisition_gap_projection import (
-    _actual_portfolio_shape,
+    make_portfolio_shape,
 )
 from tests.market_data.test_fund_holding_collection import (
     HOLDING_SYMBOLS,
-    _create_parent,
-    _FundAdapter,
-    _FundSkill,
-    _TrackingEquityCollection,
+    create_parent_job,
+    FundAdapterStub,
+    FundSkillStub,
+    TrackingEquityCollection,
 )
 from tests.market_data.test_fund_holding_collection import (
     harness as harness,  # noqa: PLC0414
@@ -47,13 +47,13 @@ DERIVATION_DIMENSIONS = ["4_peers", "14_moat", "18_trap"]
 def test_first_wave_creates_thirty_slots_and_preserves_the_qualified_snapshots():
     database = StrategyDatabase("sqlite://")
     database.create_schema()
-    equity = _TrackingEquityCollection(database)
-    skill = _FundSkill()
+    equity = TrackingEquityCollection(database)
+    skill = FundSkillStub()
     fund = FundHoldingCollectionCoordinator(
         database,
         equity_collection=equity,
         fund_snapshot_loader=skill,
-        adapter=_FundAdapter(),
+        adapter=FundAdapterStub(),
         clock=lambda: NOW,
     )
     try:
@@ -97,7 +97,7 @@ def test_first_wave_creates_thirty_slots_and_preserves_the_qualified_snapshots()
                 row.id: row.content_hash
                 for row in session.scalars(select(MarketDataSnapshot))
             }
-        parent = _create_parent(fund, as_of_date=AS_OF)
+        parent = create_parent_job(fund, as_of_date=AS_OF)
         fund.run_job_now(parent["id"])
         result = fund.get_job(parent["id"], tenant_id="tenant", user_id="user")
         assert len(skill.calls) == 1
@@ -240,7 +240,7 @@ def test_governance_partial_reuse_requires_controller_policy_in_both_entrypoints
 
 
 def test_omitted_child_is_requestable_once_not_a_provider_failure():
-    checkpoint, tasks, dimensions = _actual_portfolio_shape()
+    checkpoint, tasks, dimensions = make_portfolio_shape()
     tasks = [task for task in tasks if task["dimension"] not in DERIVATION_DIMENSIONS]
     unchanged = deepcopy(checkpoint)
     scope = fund_retryable_scope(checkpoint=checkpoint, child_tasks=tasks)
@@ -302,7 +302,7 @@ def test_legacy_missing_child_scoped_retry_reuses_holdings_and_forces_only_scope
     harness,
 ):
     database, skill, _adapter, _equity, coordinator = harness
-    parent = _create_parent(coordinator, as_of_date=coordinator._local_today())
+    parent = create_parent_job(coordinator, as_of_date=coordinator._local_today())
     coordinator.run_job_now(parent["id"])
     symbol = HOLDING_SYMBOLS[0]
     with database.session() as session:

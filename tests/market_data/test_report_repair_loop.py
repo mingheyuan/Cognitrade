@@ -122,12 +122,14 @@ def test_repair_plan_separates_history_gap_and_missing_source_bytes():
 
 def test_new_retained_empty_envelope_is_reused_without_provider_call():
     from research_system.market_data.uzi_adapter import UziSnapshotAdapter
-    from tests.market_data.test_native_verified_empty_projection import _source
+    from tests.market_data.test_native_verified_empty_projection import (
+        make_verified_empty_source,
+    )
 
     coordinator = object.__new__(MarketDataCollectionCoordinator)
     coordinator.price_evidence_collector = None
     for data in ({}, {"lhb_count_30d": 0, "lhb_records": []}):
-        value = UziSnapshotAdapter().adapt(_source(data), symbol="688012.SH", market="CN_EQUITY",
+        value = UziSnapshotAdapter().adapt(make_verified_empty_source(data), symbol="688012.SH", market="CN_EQUITY",
             exchange_timezone="Asia/Shanghai", as_of_date=date(2026, 9, 1))
         snapshot = SimpleNamespace(status=value.status.value, payload_json=value.payload,
                                    query_manifest_json=value.query_manifest)

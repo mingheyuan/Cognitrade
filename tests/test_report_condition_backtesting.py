@@ -38,7 +38,7 @@ from research_system.strategies.signals import SignalEngineService
 SYMBOL = "688012.SH"
 
 
-def _node(verdict="可以蹲（偏弱）", **changes):
+def make_report_node(verdict="可以蹲（偏弱）", **changes):
     values = {
         "id": "node",
         "subject_code": SYMBOL,
@@ -86,7 +86,7 @@ def _node(verdict="可以蹲（偏弱）", **changes):
     return SimpleNamespace(**values)
 
 
-def _report():
+def make_condition_report():
     return SimpleNamespace(
         id="report", revision=1, as_of_date=date(2026, 8, 3), data_gaps_json=[]
     )
@@ -94,7 +94,7 @@ def _report():
 
 def _signal(verdict="可以蹲（偏弱）"):
     calculation = report_condition_calculation(
-        _node(verdict), _report(), StrategyDocumentV2()
+        make_report_node(verdict), make_condition_report(), StrategyDocumentV2()
     )
     return {
         **calculation,
@@ -158,14 +158,14 @@ def test_v1_canonical_hash_unchanged_and_v2_explicit():
 
 def test_verdict_and_native_values_frozen_without_rounding_reclassification():
     negative = report_condition_calculation(
-        _node("观望偏多"), _report(), StrategyDocumentV2()
+        make_report_node("观望偏多"), make_condition_report(), StrategyDocumentV2()
     )
     assert not negative["execution_plan"][
         "entry_permitted"
     ]  # displayed score rounds to 65.0
     for verdict in ("值得重仓", "可以蹲一蹲", "可以蹲（偏弱） · 2 派看多 / 3 派看空"):
-        node = _node(verdict)
-        result = report_condition_calculation(node, _report(), StrategyDocumentV2())
+        node = make_report_node(verdict)
+        result = report_condition_calculation(node, make_condition_report(), StrategyDocumentV2())
         assert result["execution_plan"][
             "entry_permitted"
         ]  # confidence 0.1 is not another gate
@@ -174,11 +174,11 @@ def test_verdict_and_native_values_frozen_without_rounding_reclassification():
 
 
 def test_unknown_range_or_missing_lineage_is_not_an_executable_plan():
-    node = _node(content_hash=None)
+    node = make_report_node(content_hash=None)
     node.source_json["synthesis"]["dashboard"]["battle_plan"]["entry"] = (
         "¥9.00-9.20 分批"
     )
-    result = report_condition_calculation(node, _report(), StrategyDocumentV2())
+    result = report_condition_calculation(node, make_condition_report(), StrategyDocumentV2())
     assert not result["execution_plan"]["entry_permitted"]
     assert "battle_plan_prices_not_executable" in result["reasons"]
     assert "report_artifact_lineage_missing" in result["reasons"]
@@ -199,9 +199,9 @@ def test_unknown_range_or_missing_lineage_is_not_an_executable_plan():
     ],
 )
 def test_price_basis_requires_the_fixed_raw_basic_anchor(changes, expected):
-    node = _node()
+    node = make_report_node()
     node.source_json["reference_price_evidence"].update(changes)
-    plan = report_condition_calculation(node, _report(), StrategyDocumentV2())[
+    plan = report_condition_calculation(node, make_condition_report(), StrategyDocumentV2())[
         "execution_plan"
     ]
     assert not plan["entry_permitted"]
@@ -218,16 +218,16 @@ def test_price_basis_requires_the_fixed_raw_basic_anchor(changes, expected):
 
 
 def test_missing_price_proof_is_not_defaulted_raw_and_qfq_technical_data_is_not_the_anchor():
-    node = _node()
+    node = make_report_node()
     node.source_json.pop("reference_price_evidence")
-    plan = report_condition_calculation(node, _report(), StrategyDocumentV2())[
+    plan = report_condition_calculation(node, make_condition_report(), StrategyDocumentV2())[
         "execution_plan"
     ]
     assert not plan["executable"]
     assert not plan["price_basis_verified"]
-    node = _node()
+    node = make_report_node()
     node.source_json["technical"] = {"adjustment": "qfq", "close": 7.0}
-    plan = report_condition_calculation(node, _report(), StrategyDocumentV2())[
+    plan = report_condition_calculation(node, make_condition_report(), StrategyDocumentV2())[
         "execution_plan"
     ]
     assert plan["entry_permitted"]
@@ -247,7 +247,7 @@ def test_stored_pre_proof_v2_plan_cannot_trade_by_claiming_raw():
 
 
 def test_missing_native_report_stays_blocked_without_inventing_price_collection():
-    node = _node(status="failed", artifact_id=None, content_hash=None)
+    node = make_report_node(status="failed", artifact_id=None, content_hash=None)
     node.source_json.pop("synthesis")
     node.source_json.update(
         report_allowed=False,
@@ -256,7 +256,7 @@ def test_missing_native_report_stays_blocked_without_inventing_price_collection(
             "reason": "missing_native_report",
         },
     )
-    plan = report_condition_calculation(node, _report(), StrategyDocumentV2())[
+    plan = report_condition_calculation(node, make_condition_report(), StrategyDocumentV2())[
         "execution_plan"
     ]
     assert not plan["executable"] and not plan["entry_permitted"]
@@ -265,7 +265,7 @@ def test_missing_native_report_stays_blocked_without_inventing_price_collection(
 
 
 def test_real_native_results_and_context_link_use_canonical_artifact_lineage():
-    node = _node(artifact_id="holding-context-link")
+    node = make_report_node(artifact_id="holding-context-link")
     synthesis = node.source_json.pop("synthesis")
     node.source_json.update(
         results=[{"symbol": SYMBOL, "synthesis": synthesis, "report_allowed": True}],
@@ -273,7 +273,7 @@ def test_real_native_results_and_context_link_use_canonical_artifact_lineage():
         canonical_content_hash=node.content_hash,
         context_link_artifact_id=node.artifact_id,
     )
-    plan = report_condition_calculation(node, _report(), StrategyDocumentV2())[
+    plan = report_condition_calculation(node, make_condition_report(), StrategyDocumentV2())[
         "execution_plan"
     ]
     assert plan["entry_permitted"]
@@ -284,14 +284,14 @@ def test_real_native_results_and_context_link_use_canonical_artifact_lineage():
     node.source_json["canonical_content_hash"] = "b" * 64
     assert (
         "report_artifact_lineage_mismatch"
-        in report_condition_calculation(node, _report(), StrategyDocumentV2())[
+        in report_condition_calculation(node, make_condition_report(), StrategyDocumentV2())[
             "reasons"
         ]
     )
     node.source_json.pop("canonical_artifact_id")
     assert (
         "report_artifact_lineage_missing"
-        in report_condition_calculation(node, _report(), StrategyDocumentV2())[
+        in report_condition_calculation(node, make_condition_report(), StrategyDocumentV2())[
             "reasons"
         ]
     )
@@ -572,7 +572,7 @@ def test_preflight_distinguishes_ten_blocked_plans_from_legal_watch_cash_replay(
         session.flush()
         report_id = report.id
         for rank, symbol in enumerate(symbols, 1):
-            source = _node(
+            source = make_report_node(
                 "观望偏多" if scenario == "watch" else "可以蹲一蹲"
             ).source_json
             source["synthesis"]["ticker"] = symbol
@@ -752,7 +752,7 @@ def test_service_freezes_market_manifest_and_runs_without_fund_gate_or_failed_st
         session.flush()
         report_id = report.id
         for symbol, state in ((SYMBOL, "completed"), ("688200.SH", "failed")):
-            source = _node().source_json
+            source = make_report_node().source_json
             source["synthesis"]["ticker"] = symbol
             session.add(
                 DailyReportNode(
@@ -932,7 +932,7 @@ def native_backtest(tmp_path: Path):
             session.add(report)
             session.flush()
             report_id = report.id
-            source = _node().source_json
+            source = make_report_node().source_json
             source["reference_price_evidence"]["as_of_date"] = day.isoformat()
             source["reference_price_evidence"]["trade_date"] = day.isoformat()
             source["synthesis"]["ticker"] = SYMBOL
@@ -1061,7 +1061,7 @@ def test_factor_entry_policy_hash_compat_validation_and_next_open_execution():
             )
         )
     )
-    node = _node(verdict="观望偏多")
+    node = make_report_node(verdict="观望偏多")
     node.source_json["panel"] = {
         "panel_consensus": 58.0,
         "signal_distribution": {"bullish": 20, "neutral": 20, "bearish": 5, "skip": 6},
@@ -1285,14 +1285,14 @@ def test_open_cash_allocation_order_sells_then_pending_buys_then_next_open_marke
             )
         )
     )
-    fac_node = _node(verdict="观望偏多")
+    fac_node = make_report_node(verdict="观望偏多")
     fac_node.source_json["panel"] = {
         "panel_consensus": 58.0,
         "signal_distribution": {"bullish": 20, "neutral": 20, "bearish": 5, "skip": 6},
     }
     fac_node.source_json["synthesis"]["overall_score"] = 65.0
     sig_factor = {
-        **report_condition_calculation(fac_node, _report(), factor_doc),
+        **report_condition_calculation(fac_node, make_condition_report(), factor_doc),
         "id": "sig-fac",
         "as_of_date": "2026-08-04",
         "effective_from": "2026-08-05",
@@ -1386,7 +1386,7 @@ def test_dual_site_slimming_preserves_repair_plans_on_failed_and_completed_nodes
     }
 
     completed_with_repairs = {
-        **_node().source_json,
+        **make_report_node().source_json,
         "source_commit": "abc123",
         "profile": "medium",
         "report_allowed": True,
@@ -1410,7 +1410,7 @@ def test_dual_site_slimming_preserves_repair_plans_on_failed_and_completed_nodes
                     "short_consensus": 40.0,
                     "extra_noise": "m" * 1000,
                 },
-                "synthesis": {**_node().source_json["synthesis"], "huge_prose": "y" * 2000},
+                "synthesis": {**make_report_node().source_json["synthesis"], "huge_prose": "y" * 2000},
                 "qualitative_execution": {
                     "pending_evidence": [{"dimension": "15_events", "url": "https://example.com/b.pdf"}],
                     "input_gaps": ["8_materials:frozen_citations_unavailable"],

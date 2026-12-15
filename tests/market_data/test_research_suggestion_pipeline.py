@@ -14,7 +14,11 @@ from research_system.market_data.ingestion import SnapshotIngestionService
 from research_system.market_data.repository import MarketDataRepository
 from tests.market_data.test_pit_core import _input, _payload
 from tests.market_data.test_research_archive import LATER
-from tests.market_data.test_research_enrichment import _job, _response, source
+from tests.market_data.test_research_enrichment import (
+    create_research_job,
+    make_research_response,
+    source,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -40,7 +44,7 @@ def run(database, response):
     provider = Provider(response)
     native = []
     result = enrichment.run_research_enrichment(
-        database, job_id=_job(database), registry=DEFAULT_DIMENSION_REGISTRY,
+        database, job_id=create_research_job(database), registry=DEFAULT_DIMENSION_REGISTRY,
         provider=provider, deadline_at=monotonic() + 30,
         native_recompute=lambda raw, **kw: native.append(deepcopy(raw)) or {"raw": raw},
     )
@@ -53,7 +57,7 @@ def response_for(source):
     database, snapshot_id, proposal = source
     with database.session() as session:
         url = MarketDataRepository(session).list_snapshot_evidence(snapshot_id)[0].source_url
-    return _response(proposal, url)
+    return make_research_response(proposal, url)
 
 
 def test_compiler_rejection_keeps_job_partial_but_preserves_valid_sibling(source):

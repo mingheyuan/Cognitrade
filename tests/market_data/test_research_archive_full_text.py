@@ -12,7 +12,7 @@ from research_system.market_data.research_archive import ArchiveCandidate, Archi
 from tests.market_data.test_research_archive import CUTOFF, LATER, collector
 
 
-def _archive(tmp_path, monkeypatch, *, pages=166, body_chars=1000):
+def archive_research_fixture(tmp_path, monkeypatch, *, pages=166, body_chars=1000):
     bodies = [f"600519 年度报告 营业成本 原材料采购 第{i + 1}页 " + "正文" * body_chars for i in range(pages)]
     bodies[-1] += " FINAL_PAGE_HEDGING_NOTE"
     monkeypatch.setattr(
@@ -36,7 +36,7 @@ def _legacy_key(evidence):
 
 
 def test_archive_reads_all_pages_and_preserves_full_text_outside_inline_budget(tmp_path, monkeypatch):
-    evidence, full, source = _archive(tmp_path, monkeypatch)
+    evidence, full, source = archive_research_fixture(tmp_path, monkeypatch)
     binding = evidence.metadata["text_extraction"]
     assert binding["page_count"] == binding["pages_processed"] == 166
     assert binding["complete"] is True
@@ -53,7 +53,7 @@ def test_archive_reads_all_pages_and_preserves_full_text_outside_inline_budget(t
 
 
 def test_new_text_identity_changes_evidence_key_but_old_key_and_path_portability_do_not(tmp_path, monkeypatch):
-    new, _, _ = _archive(tmp_path, monkeypatch)
+    new, _, _ = archive_research_fixture(tmp_path, monkeypatch)
     old = new.model_copy(deep=True)
     old.metadata.pop("text_extraction", None)
     old.metadata["archive_version"] = "research-archive-v2"
@@ -76,7 +76,7 @@ def _publish(tmp_path, monkeypatch, *, damage=None):
     from research_system.strategies.database import StrategyDatabase
     from tests.market_data.test_pit_core import _input
 
-    new, full, _ = _archive(tmp_path, monkeypatch)
+    new, full, _ = archive_research_fixture(tmp_path, monkeypatch)
     old = new.model_copy(deep=True)
     old.metadata.pop("text_extraction", None)
     old.metadata["archive_version"] = "research-archive-v2"

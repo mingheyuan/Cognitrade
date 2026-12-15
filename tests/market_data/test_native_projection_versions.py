@@ -15,7 +15,7 @@ from research_system.market_data.native_projection import (
 )
 from research_system.market_data.uzi_gate import evaluate_uzi_collection_gate
 from research_system.strategies.runtime_pins import deployed_workflow_pins
-from tests.market_data.test_uzi_gate import _native_rows
+from tests.market_data.test_uzi_gate import make_native_rows
 
 
 def _snapshot(*, outcome="unavailable", data=None):
@@ -137,7 +137,7 @@ def test_historical_gap_only_snapshot_remains_empty_and_never_invents_contest_su
     )
     assert result["_market_data_gap"]["is_research_fact"] is False
     assert "error" not in result
-    rows = _native_rows()
+    rows = make_native_rows()
     rows["19_contests"] = snapshot
     gate = evaluate_uzi_collection_gate(rows, profile="medium")
     assert gate["gate_passed"] is False
@@ -169,7 +169,7 @@ def test_v3_cannot_reintroduce_current_observations_into_historical_input(pit_me
 
 
 def test_collection_gate_uses_the_requested_projection_version_consistently():
-    rows = _native_rows()
+    rows = make_native_rows()
     rows["19_contests"] = _snapshot()
     old = evaluate_uzi_collection_gate(rows, projection_version=V2_PROJECTION_VERSION)
     current = evaluate_uzi_collection_gate(rows, projection_version=PROJECTION_VERSION)

@@ -312,11 +312,11 @@ def test_actual_adapter_bundle_and_quant_projection_use_identical_fixed_input(
     from research_system.market_data.contracts import cutoff_at_for_date
     from research_system.market_data.evidence_bindings import freeze_evidence_bindings
     from research_system.market_data.uzi_adapter import UziSnapshotAdapter
-    from tests.market_data.test_native_symbol_transport import _source
+    from tests.market_data.test_native_symbol_transport import make_native_source
     from tests.market_data.test_pit_core import AS_OF, _ingest_complete_set
     from tests.market_data.test_pit_core import NOW as PIT_NOW
 
-    _, source = _source({"fund_managers": managers, "similar_stocks": []})
+    _, source = make_native_source({"fund_managers": managers, "similar_stocks": []})
     value = UziSnapshotAdapter().adapt(
         source,
         symbol="600519.SH",
@@ -366,10 +366,10 @@ def test_quant_preserves_legacy_bonus_before_later_explicit_root_spill():
     from research_system.market_data.contracts import cutoff_at_for_date
     from research_system.market_data.native_projection import project_native_result
     from research_system.market_data.uzi_adapter import UziSnapshotAdapter
-    from tests.market_data.test_native_symbol_transport import _source
+    from tests.market_data.test_native_symbol_transport import make_native_source
     from tests.market_data.test_pit_core import AS_OF
 
-    _, source = _source({"fund_managers": [{"fund_code": "later"}]})
+    _, source = make_native_source({"fund_managers": [{"fund_code": "later"}]})
     value = UziSnapshotAdapter().adapt(
         source,
         symbol="600519.SH",

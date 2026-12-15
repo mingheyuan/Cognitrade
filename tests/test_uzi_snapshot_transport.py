@@ -15,8 +15,8 @@ from research_system.market_data.report_inputs import (
     slots_for_manifest,
 )
 from tests.test_market_data_report_inputs import (
-    _ArtifactBackedCollectContext,
-    _manifest,
+    ArtifactBackedCollectContext,
+    build_report_manifest,
 )
 
 
@@ -34,12 +34,12 @@ def research_ref(index=1, **extra):
 
 
 def test_frozen_references_survive_collect_artifact_and_actual_agent_input():
-    manifest = _manifest("600519.SH")
+    manifest = build_report_manifest("600519.SH")
     for index, snapshot in enumerate(manifest["items"][0]["snapshots"]):
         snapshot["source_refs"] = [research_ref(1), research_ref(2)]
         snapshot["query_manifest"] = {"pit_mode": "historical_reconstruction"}
     original = deepcopy(manifest)
-    context = _ArtifactBackedCollectContext(slots_for_manifest(manifest))
+    context = ArtifactBackedCollectContext(slots_for_manifest(manifest))
     context.node.inputs["intent"] = "uzi_panel_only"  # This fixture has the two required inputs.
     context.call_tool = Mock(side_effect=AssertionError("report cannot fetch data"))
     output = runtime.collect_snapshot(context)
@@ -113,9 +113,9 @@ def test_missing_dimension_detection_does_not_merge_other_markets(left, right):
 
 
 def test_pinned_old_runtime_is_rejected_before_transport_or_provider_calls():
-    manifest = _manifest("600519")
+    manifest = build_report_manifest("600519")
     manifest["workflow_pins"] = {"workflow_commit": "old", "model_id": "model", "prompt_hash": "0" * 64}
-    context = _ArtifactBackedCollectContext(slots_for_manifest(manifest))
+    context = ArtifactBackedCollectContext(slots_for_manifest(manifest))
     context.call_tool = Mock(side_effect=AssertionError("cannot collect"))
     with pytest.raises(ReportInputError, match="执行版本"):
         runtime.collect_snapshot(context)
@@ -123,7 +123,7 @@ def test_pinned_old_runtime_is_rejected_before_transport_or_provider_calls():
 
 
 def test_restored_snapshots_cannot_bypass_version_guard_before_model_calls():
-    context = _ArtifactBackedCollectContext({"report_data_manifest": {
+    context = ArtifactBackedCollectContext({"report_data_manifest": {
         "workflow_pins": {"workflow_commit": "old", "model_id": "model", "prompt_hash": "0" * 64},
     }})
     with patch.object(runtime, "execute_native_analysis") as analyze:

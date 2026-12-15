@@ -22,7 +22,10 @@ from tests.market_data.research_suggestion_fixtures import (
     profile_suggestion,
 )
 from tests.market_data.test_company_profile_revision import proposal_for, seed
-from tests.market_data.test_research_enrichment import _job, _response
+from tests.market_data.test_research_enrichment import (
+    create_research_job,
+    make_research_response,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -58,7 +61,7 @@ class Provider:
 
     def parse(self, **kwargs):
         self.calls.append(deepcopy(kwargs))
-        response = _response(None, self.company.url)
+        response = make_research_response(None, self.company.url)
         response["proposals"] = []
         if self.propose or "company_profile_assessments" in kwargs["schema"].model_fields:
             suggestions = [profile_suggestion(self.company.proposal)] if self.propose else []
@@ -69,7 +72,7 @@ class Provider:
 
 def run(company, provider, dimensions):
     return enrichment.run_research_enrichment(
-        company.database, job_id=_job(company.database, dimensions=dimensions),
+        company.database, job_id=create_research_job(company.database, dimensions=dimensions),
         registry=DEFAULT_DIMENSION_REGISTRY, provider=provider, deadline_at=monotonic() + 30,
         native_recompute=lambda *_args, **_kwargs: pytest.fail("must not score mixed old/new company dependencies"),
     )
@@ -239,7 +242,7 @@ def test_business_only_revision_recomputes_without_recollecting_unaffected_dimen
         return {"offline_native_result": True}
 
     result = enrichment.run_research_enrichment(
-        company.database, job_id=_job(company.database, dimensions=("0_basic",)),
+        company.database, job_id=create_research_job(company.database, dimensions=("0_basic",)),
         registry=DEFAULT_DIMENSION_REGISTRY, provider=Provider(company),
         deadline_at=monotonic() + 30, native_recompute=recompute,
     )

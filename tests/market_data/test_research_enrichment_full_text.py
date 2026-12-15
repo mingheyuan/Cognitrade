@@ -17,7 +17,10 @@ from research_system.market_data.research_archive_text import archive_text
 from tests.market_data.research_suggestion_fixtures import fact_suggestion
 from tests.market_data.test_pit_core import _input
 from tests.market_data.test_research_archive import LATER
-from tests.market_data.test_research_enrichment import _job, _response
+from tests.market_data.test_research_enrichment import (
+    create_research_job,
+    make_research_response,
+)
 from tests.market_data.test_research_enrichment import (
     no_network as no_network,  # noqa: PLC0414 - exported pytest fixture
 )
@@ -93,7 +96,7 @@ class Provider:
         self.calls.append(deepcopy(kwargs))
         if self.after_parse:
             self.after_parse()
-        response = _response(self.state.proposal, self.state.url)
+        response = make_research_response(self.state.proposal, self.state.url)
         if not self.proposals:
             response["proposals"] = []
         return response
@@ -101,7 +104,7 @@ class Provider:
 
 def run(state, provider):
     return enrichment.run_research_enrichment(
-        state.database, job_id=_job(state.database), registry=DEFAULT_DIMENSION_REGISTRY,
+        state.database, job_id=create_research_job(state.database), registry=DEFAULT_DIMENSION_REGISTRY,
         provider=provider, deadline_at=monotonic() + 30,
         native_recompute=lambda raw, **kwargs: {"raw_after_derivation": raw},
     )
@@ -210,7 +213,7 @@ def test_invalid_full_text_does_not_prevent_an_independent_research_group(source
             "3_macro", evidence=enrichment._evidence_inputs(repo, state.original_id),
             observed_at=LATER, ingested_at=LATER,
         ))
-    job_id = _job(state.database, dimensions=("7_industry", "3_macro"))
+    job_id = create_research_job(state.database, dimensions=("7_industry", "3_macro"))
     class MacroProvider(Provider):
         def parse(self, **kwargs):
             response = super().parse(**kwargs)

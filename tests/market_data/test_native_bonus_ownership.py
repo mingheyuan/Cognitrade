@@ -83,11 +83,11 @@ def test_quant_and_report_use_the_same_owner_with_legacy_version_preserved(versi
     from research_system.market_data.native_projection import project_native_result
     from research_system.market_data.quant_auxiliary import raw_quant_inputs
     from research_system.market_data.uzi_adapter import UziSnapshotAdapter
-    from tests.market_data.test_native_symbol_transport import _source
+    from tests.market_data.test_native_symbol_transport import make_native_source
     from tests.market_data.test_pit_core import AS_OF
 
     old, fresh = [{"fund_code": "old"}], [{"fund_code": "fresh"}]
-    _, source = _source({"fund_managers": old})
+    _, source = make_native_source({"fund_managers": old})
     value = UziSnapshotAdapter().adapt(source, symbol="600519.SH", market="CN_EQUITY",
         exchange_timezone="Asia/Shanghai", as_of_date=AS_OF)
     common = {"as_of_date": AS_OF, "exchange_timezone": "Asia/Shanghai", "status": "available"}

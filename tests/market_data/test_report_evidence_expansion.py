@@ -19,7 +19,7 @@ from research_system.market_data.research_requests import ResearchDocumentReques
 from research_system.strategies.database import StrategyDatabase
 from tests.market_data.test_pit_core import AS_OF, _input, seed_strict_bundle
 from tests.market_data.test_research_archive import CUTOFF, LATER, collector, page
-from tests.market_data.test_scoped_research_recovery import _client, _service
+from tests.market_data.test_scoped_research_recovery import build_recovery_client, build_recovery_service
 from tests.test_uzi_qualitative_group_diagnostics import evidence_bundle, group_payload
 
 URL = "https://www.pbc.gov.cn/release/new.html"
@@ -111,7 +111,7 @@ def test_explicit_new_url_is_not_skipped_by_existing_archive_and_creates_new_sna
             "end_date": AS_OF.isoformat(), "dimensions": ["3_macro"], "mode": "missing_or_stale",
             "include_research_archive": True, "research_document_requests": [{"dimension": "3_macro", "url": URL}]}
         coordinator._submit = Mock()
-        with _client(_service(coordinator)) as client:
+        with build_recovery_client(build_recovery_service(coordinator)) as client:
             response = client.post("/api/v2/finance/market-data/collection-jobs", json=request)
         assert response.status_code == 202, response.text
         job = response.json()

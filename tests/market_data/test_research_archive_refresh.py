@@ -19,7 +19,7 @@ from research_system.market_data.resolver import SnapshotResolver
 from research_system.strategies.database import StrategyDatabase
 from tests.market_data.test_pit_core import _evidence, _input
 from tests.market_data.test_research_archive import CUTOFF, LATER
-from tests.market_data.test_research_archive_full_text import _archive
+from tests.market_data.test_research_archive_full_text import archive_research_fixture
 
 
 @pytest.fixture
@@ -32,7 +32,7 @@ def stage(tmp_path, monkeypatch):
     monkeypatch.setattr("socket.socket.connect", forbidden)
     monkeypatch.setattr("socket.create_connection", forbidden)
     monkeypatch.setattr("requests.Session.request", forbidden)
-    new, full, source = _archive(tmp_path / "original", monkeypatch)
+    new, full, source = archive_research_fixture(tmp_path / "original", monkeypatch)
     old = new.model_copy(deep=True)
     old.metadata.pop("text_extraction")
     old.metadata["archive_version"] = "research-archive-v2"

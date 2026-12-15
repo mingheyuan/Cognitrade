@@ -14,7 +14,7 @@ from research_system.market_data.research_prompt_views import (
 )
 from domain_packs.finance_ashare.subagents.uzi_input_views import compact_evidence_view
 from tests.market_data.research_prompt_fixtures import restore_background
-from tests.market_data.test_research_enrichment import _response
+from tests.market_data.test_research_enrichment import make_research_response
 
 
 @pytest.fixture(autouse=True)
@@ -53,7 +53,7 @@ def capture(monkeypatch, inputs):
     calls = []
     def parse(provider, **kwargs):
         calls.append(deepcopy(kwargs))
-        response = _response(None, inputs["8_materials"]["documents"][0]["url"])
+        response = make_research_response(None, inputs["8_materials"]["documents"][0]["url"])
         response["research"]["group_label"] = "C · Cost-Transmission"
         for row, key in zip(response["research"]["dimensions"], ("8_materials", "9_futures"), strict=True):
             row["dimension_id"] = key
