@@ -11,10 +11,9 @@ from datetime import date, datetime, timezone
 from typing import Any
 
 from pydantic import ValidationError
-from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 
-from research_system.common.timeutil import as_aware_utc, to_iso
+from research_system.common.timeutil import to_iso
 from research_system.market_data import service_collection, service_inputs
 from research_system.market_data.bundles import (
     BundleIntegrityError,
@@ -52,8 +51,6 @@ from research_system.market_data.instruments import (
 )
 from research_system.market_data.models import (
     MarketDataCollectionJob,
-    MarketDataConflict,
-    MarketDataSnapshot,
 )
 from research_system.market_data.providers import MarketDataProviderCatalog
 from research_system.market_data.recovery import MarketDataRecoveryScheduler
@@ -62,6 +59,7 @@ from research_system.market_data.report_inputs import (
     ReportInputError,
 )
 from research_system.market_data.repository import MarketDataRepository
+from research_system.market_data.service_conflicts import ConflictDecision
 from research_system.market_data.service_inputs import (
     MarketDataServiceError,
     parse_asset_type,
@@ -475,151 +473,10 @@ class MarketDataCenterService(MarketDataQueries):
         actor_id: str,
         request: Mapping[str, Any],
     ) -> dict[str, Any]:
-        resolution = str(request.get("resolution") or "")
-        selected = request.get("selected_snapshot_id")
-        if resolution == "select_candidate" and not selected:
-            raise MarketDataServiceError(
-                "conflict_selection_missing", "选择候选快照时必须提供 selected_snapshot_id"
-            )
-        if resolution == "manual_override":
-            raise MarketDataServiceError(
-                "conflict_manual_snapshot_required",
-                "人工覆盖必须先录入带 B 级证据的新快照，再选择该快照解决冲突",
-                status_code=422,
-            )
-        payload = {
-            "action": resolution,
-            "selected_snapshot_id": selected,
-            "manual_value": request.get("manual_value"),
-            "reason": str(request.get("reason") or ""),
-        }
+        decision = ConflictDecision.from_request(request)
         try:
             with self.database.session() as session:
-                repository = MarketDataRepository(session)
-                current = session.get(MarketDataConflict, conflict_id)
-                if current is None:
-                    raise KeyError(conflict_id)
-                locked_scope = _lock_conflict_scope(session, current)
-                current = next(
-                    (item for item in locked_scope if item.id == conflict_id),
-                    None,
-                )
-                if current is None:
-                    raise KeyError(conflict_id)
-                if resolution == "select_candidate":
-                    candidate_ids = _conflict_candidate_ids(current)
-                    if str(selected) not in candidate_ids:
-                        raise MarketDataServiceError(
-                            "conflict_candidate_invalid",
-                            "selected_snapshot_id 不属于该冲突的候选集合",
-                            status_code=422,
-                        )
-                    previous_winner = str(
-                        (current.resolution_json or {}).get("selected_snapshot_id") or ""
-                    )
-                    if current.status != "open":
-                        if previous_winner and previous_winner != str(selected):
-                            raise MarketDataServiceError(
-                                "conflict_winner_immutable",
-                                "该事实冲突已完成整快照决议，不能反向选择另一候选",
-                                status_code=409,
-                            )
-                        return self._conflict_payload(current)
-
-                    candidates = _conflict_candidate_snapshots(
-                        session, current, candidate_ids
-                    )
-                    selected_snapshot = candidates[str(selected)]
-                    if selected_snapshot.revoked_at is not None:
-                        raise MarketDataServiceError(
-                            "conflict_candidate_revoked",
-                            "不能选择已经撤销的候选快照",
-                            status_code=409,
-                        )
-                    # A whole-snapshot decision is one atomic fact decision in
-                    # v1. Resolve every open field conflict generated for the
-                    # same candidate set so a later request cannot select the
-                    # already-revoked loser on another field.
-                    related = _related_open_conflicts(
-                        locked_scope, current, candidate_ids
-                    )
-                    related_ids = [item.id for item in related]
-                    payload["resolved_conflict_ids"] = related_ids
-                    resolved_rows = repository.resolve_conflicts_atomically(
-                        related_ids,
-                        resolution=payload,
-                        resolved_by=actor_id,
-                    )
-                    for candidate_id in sorted(candidate_ids - {str(selected)}):
-                        repository.revoke_snapshot(
-                            candidate_id,
-                            reason=f"字段冲突 {conflict_id} 已选择另一候选：{request.get('reason')}",
-                            revoked_by=actor_id,
-                            superseded_by_id=str(selected),
-                        )
-                    resolved_current = next(
-                        (item for item in resolved_rows if item.id == current.id),
-                        None,
-                    )
-                    return self._conflict_payload(resolved_current or current)
-                elif resolution == "mark_invalid":
-                    if current.status != "open":
-                        return self._conflict_payload(current)
-                    invalid_snapshot_id = str(current.snapshot_id or "")
-                    candidate_ids = _conflict_candidate_ids(current)
-                    if not invalid_snapshot_id or invalid_snapshot_id not in candidate_ids:
-                        raise MarketDataServiceError(
-                            "conflict_candidate_invalid",
-                            "待淘汰快照不属于该冲突的候选集合",
-                            status_code=422,
-                        )
-                    candidates = _conflict_candidate_snapshots(
-                        session, current, candidate_ids
-                    )
-                    winner_ids = candidate_ids - {invalid_snapshot_id}
-                    if len(winner_ids) != 1:
-                        raise MarketDataServiceError(
-                            "conflict_mark_invalid_ambiguous",
-                            "整快照 mark_invalid 必须恰好保留一个候选赢家",
-                            status_code=409,
-                        )
-                    winner_id = next(iter(winner_ids))
-                    if candidates[winner_id].revoked_at is not None:
-                        raise MarketDataServiceError(
-                            "conflict_candidate_revoked",
-                            "冲突对手快照已经撤销，不能作为 mark_invalid 后的赢家",
-                            status_code=409,
-                        )
-                    related = _related_open_conflicts(
-                        locked_scope, current, candidate_ids
-                    )
-                    related_ids = [item.id for item in related]
-                    payload.update(
-                        {
-                            "selected_snapshot_id": winner_id,
-                            "invalid_snapshot_id": invalid_snapshot_id,
-                            "resolved_conflict_ids": related_ids,
-                        }
-                    )
-                    resolved_rows = repository.resolve_conflicts_atomically(
-                        related_ids,
-                        resolution=payload,
-                        resolved_by=actor_id,
-                    )
-                    repository.revoke_snapshot(
-                        invalid_snapshot_id,
-                        reason=f"字段冲突 {conflict_id} 被标记无效：{request.get('reason')}",
-                        revoked_by=actor_id,
-                        superseded_by_id=winner_id,
-                    )
-                    resolved_current = next(
-                        (item for item in resolved_rows if item.id == current.id),
-                        None,
-                    )
-                    return self._conflict_payload(resolved_current or current)
-                row = repository.resolve_conflict(
-                    conflict_id, resolution=payload, resolved_by=actor_id
-                )
+                row = decision.apply(MarketDataRepository(session), conflict_id, actor_id)
                 return self._conflict_payload(row)
         except KeyError as exc:
             raise MarketDataServiceError(
@@ -1023,100 +880,6 @@ class MarketDataCenterService(MarketDataQueries):
         payload["configured"] = configured
         payload["missing_requirements"] = missing
         return payload
-
-
-def _conflict_candidate_ids(row: MarketDataConflict) -> set[str]:
-    return {
-        str(item.get("candidate_id") or "")
-        for item in (row.candidate_values_json or [])
-        if isinstance(item, Mapping) and str(item.get("candidate_id") or "")
-    }
-
-
-def _conflict_candidate_snapshots(
-    session,
-    conflict: MarketDataConflict,
-    candidate_ids: set[str],
-) -> dict[str, MarketDataSnapshot]:
-    rows = list(
-        session.scalars(
-            select(MarketDataSnapshot)
-            .where(MarketDataSnapshot.id.in_(sorted(candidate_ids)))
-            .order_by(MarketDataSnapshot.id)
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
-    )
-    candidates = {row.id: row for row in rows}
-    if not candidate_ids or any(row is None for row in candidates.values()):
-        raise MarketDataServiceError(
-            "conflict_candidate_invalid",
-            "冲突候选快照不存在或已损坏",
-            status_code=422,
-        )
-    first = next(iter(candidates.values()))
-    fact_scope = (
-        conflict.symbol,
-        conflict.market,
-        conflict.dimension,
-        conflict.as_of_date,
-        first.contract_version,
-        first.source_priority,
-        as_aware_utc(first.effective_at),
-    )
-    for candidate in candidates.values():
-        candidate_scope = (
-            candidate.symbol,
-            candidate.market,
-            candidate.dimension,
-            candidate.as_of_date,
-            candidate.contract_version,
-            candidate.source_priority,
-            as_aware_utc(candidate.effective_at),
-        )
-        if candidate_scope != fact_scope:
-            raise ValueError("conflict candidates do not describe the same effective fact")
-    return candidates
-
-
-def _lock_conflict_scope(
-    session,
-    current: MarketDataConflict,
-) -> list[MarketDataConflict]:
-    # Lock the entire logical fact scope in a stable order before re-reading
-    # status/winner. Requests entering through different field-conflict IDs
-    # therefore serialize on PostgreSQL instead of revoking opposite winners.
-    return list(
-        session.scalars(
-            select(MarketDataConflict)
-            .where(
-                MarketDataConflict.symbol == current.symbol,
-                MarketDataConflict.market == current.market,
-                MarketDataConflict.dimension == current.dimension,
-                MarketDataConflict.as_of_date == current.as_of_date,
-            )
-            .order_by(MarketDataConflict.id)
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
-    )
-
-
-def _related_open_conflicts(
-    locked_scope: list[MarketDataConflict],
-    current: MarketDataConflict,
-    candidate_ids: set[str],
-) -> list[MarketDataConflict]:
-    return [
-        item
-        for item in locked_scope
-        if item.status == "open"
-        and item.symbol == current.symbol
-        and item.market == current.market
-        and item.dimension == current.dimension
-        and item.as_of_date == current.as_of_date
-        and _conflict_candidate_ids(item) == candidate_ids
-    ]
 
 
 def _field_sources(raw: Any, evidence: list[dict[str, Any]]) -> dict[str, Any]:
