@@ -41,7 +41,7 @@ def offline(tmp_path, monkeypatch):
         industry = ((dependencies or {}).get("0_basic", {}).get("data") or {}).get("industry", "旧身份")
         return _row(symbol, snapshot_type, industry)
 
-    monkeypatch.setattr(collector, "_run_snapshot_skill", run)
+    monkeypatch.setattr(collector, "run_snapshot_skill", run)
     monkeypatch.setattr(collector, "initialize_akshare_js_runtime", lambda: None)
     monkeypatch.setattr(collector, "_UZI_MINI_RACER_TIMEOUT_ACTIVE", SimpleNamespace(is_set=lambda: False))
     import requests
@@ -99,7 +99,7 @@ def test_each_fixed_dimension_and_symbol_receives_its_own_copy(offline, monkeypa
         data["nested"].append(snapshot_type)
         return _row(symbol, snapshot_type, data["industry"])
 
-    monkeypatch.setattr(collector, "_run_snapshot_skill", mutating)
+    monkeypatch.setattr(collector, "run_snapshot_skill", mutating)
     rows = collector.collect_snapshots(**kwargs, fixed_basic_by_symbol=fixed, max_workers=2)
     assert len(rows) == 4 and len(seen) == 4
     assert all(industry == fixed[symbol]["data"]["industry"] and nested == []
@@ -111,7 +111,7 @@ def test_each_fixed_dimension_and_symbol_receives_its_own_copy(offline, monkeypa
 def test_actual_skill_dispatch_passes_new_industry_and_dependency_to_runtime(offline, monkeypatch):
     kwargs, _ = offline
     # Use the real _run_snapshot_skill from its saved pre-fixture definition.
-    monkeypatch.setattr(collector, "_run_snapshot_skill", _ORIGINAL_SKILL_RUN)
+    monkeypatch.setattr(collector, "run_snapshot_skill", _ORIGINAL_SKILL_RUN)
     calls = []
 
     def native(runtime, fetcher_id, **options):
@@ -128,7 +128,7 @@ def test_actual_skill_dispatch_passes_new_industry_and_dependency_to_runtime(off
 
 def test_collector_to_real_native_peers_never_reloads_target_basic(offline, monkeypatch):
     kwargs, _ = offline
-    monkeypatch.setattr(collector, "_run_snapshot_skill", _ORIGINAL_SKILL_RUN)
+    monkeypatch.setattr(collector, "run_snapshot_skill", _ORIGINAL_SKILL_RUN)
     Uzi392FetcherRuntime(workspace_root=kwargs["provider_registry"].settings.workspace_root)
     peers = importlib.import_module("fetch_peers")
     industry = importlib.import_module("fetch_industry")
@@ -155,7 +155,7 @@ def test_collector_to_real_native_peers_never_reloads_target_basic(offline, monk
     assert peer["facts"]["_uzi_raw_result"]["data"]["self"] == make_fixed_snapshot()["688041.SH"]["data"]
 
 
-_ORIGINAL_SKILL_RUN = collector._run_snapshot_skill
+_ORIGINAL_SKILL_RUN = collector.run_snapshot_skill
 
 
 @pytest.mark.parametrize("override,reason", [
@@ -246,7 +246,7 @@ def test_same_wave_executed_materials_without_detail_keeps_native_futures_fallba
 def test_fixed_8_matches_actual_native_9_none_empty_and_detail_semantics(offline, monkeypatch, detail):
     kwargs, _ = offline
     kwargs["snapshot_types"] = ["futures"]
-    monkeypatch.setattr(collector, "_run_snapshot_skill", _ORIGINAL_SKILL_RUN)
+    monkeypatch.setattr(collector, "run_snapshot_skill", _ORIGINAL_SKILL_RUN)
     Uzi392FetcherRuntime(workspace_root=kwargs["provider_registry"].settings.workspace_root)
     native = importlib.import_module("fetch_futures")
     monkeypatch.setattr(native, "_pull_price", lambda code: {"latest": 10, "trend_60d_pct": 2, "history_60d": [9, 10]})

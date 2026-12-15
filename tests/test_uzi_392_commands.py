@@ -10,7 +10,7 @@ from unittest.mock import patch
 from jsonschema import Draft202012Validator
 import yaml
 
-from domain_packs.finance_ashare.subagents.runtime import _requested_snapshot_types
+from domain_packs.finance_ashare.subagents.runtime import requested_snapshot_types
 from domain_packs.finance_ashare.subagents.task_intake import resolve_request
 from domain_packs.finance_ashare.subagents.uzi_392_native_commands import (
     execute_panel_only,
@@ -119,7 +119,7 @@ class Uzi392CommandTests(unittest.TestCase):
             {"intent": "uzi_dcf", "user_query": "/dcf 600000", "constraints": {"symbol": "600000"}}
         )
         self.assertEqual(intake["status"], "accepted")
-        self.assertEqual(_requested_snapshot_types(inputs={"intent": "uzi_dcf"}, sector=None), ["market", "fundamental"])
+        self.assertEqual(requested_snapshot_types(inputs={"intent": "uzi_dcf"}, sector=None), ["market", "fundamental"])
 
     def test_panel_only_uses_the_exact_upstream_scoring_and_panel_functions(self) -> None:
         rows = _command_snapshots()

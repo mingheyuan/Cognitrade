@@ -61,7 +61,7 @@ class FinanceProviderExecutionTests(unittest.TestCase):
             with self.subTest(fields=fields), patch(
                 "socket.socket.connect", side_effect=AssertionError("bundle summary must remain offline")
             ):
-                result = snapshot_collector._bundle_result(
+                result = snapshot_collector.build_bundle_result(
                     snapshots=[{
                         "snapshot_type": "notice", "symbol": "600001",
                         "quality_status": "degraded", "facts": {}, **fields,
@@ -218,7 +218,7 @@ class FinanceProviderExecutionTests(unittest.TestCase):
 
         try:
             with (
-                patch.object(snapshot_collector, "_run_snapshot_skill", side_effect=blocked_snapshot),
+                patch.object(snapshot_collector, "run_snapshot_skill", side_effect=blocked_snapshot),
                 patch.object(snapshot_collector, "_UZI_FETCHER_WAVE_TIMEOUT_SECONDS", 0.01),
             ):
                 rows = snapshot_collector.collect_snapshots(
@@ -519,7 +519,7 @@ class FinanceProviderExecutionTests(unittest.TestCase):
         try:
             with (
                 patch.object(snapshot_collector, "initialize_akshare_js_runtime"),
-                patch.object(snapshot_collector, "_run_snapshot_skill", side_effect=blocked_snapshot),
+                patch.object(snapshot_collector, "run_snapshot_skill", side_effect=blocked_snapshot),
                 patch.object(snapshot_collector, "_fetcher_timeout_snapshot", side_effect=timeout_snapshot) as timeout,
                 patch.object(
                     snapshot_collector,
@@ -577,7 +577,7 @@ class FinanceProviderExecutionTests(unittest.TestCase):
                 return_value=_Guard(),
             ) as guard,
         ):
-            result = snapshot_collector._run_snapshot_skill(
+            result = snapshot_collector.run_snapshot_skill(
                 "历史采集",
                 "600519.SH",
                 "market",

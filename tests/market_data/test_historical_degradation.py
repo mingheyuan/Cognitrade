@@ -7,7 +7,7 @@ from pathlib import Path
 
 from jsonschema import Draft202012Validator
 
-from domain_packs.finance_ashare.subagents.runtime import _snapshot_artifact_content
+from domain_packs.finance_ashare.subagents.runtime import snapshot_artifact_content
 from research_system.market_data.bundles import BundleMaterializer, BundlePublisher
 from research_system.market_data.dimension_contracts import DEFAULT_DIMENSION_REGISTRY
 from research_system.market_data.historical import reconstruct_historical_snapshot
@@ -71,7 +71,7 @@ class HistoricalDegradationTests(unittest.TestCase):
                     for row in materialized.snapshots
                 )
             )
-            projected = _snapshot_artifact_content(materialized.snapshots[0])
+            projected = snapshot_artifact_content(materialized.snapshots[0])
             schema = json.loads(
                 (
                     Path(__file__).resolve().parents[2]

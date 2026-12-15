@@ -21,8 +21,8 @@ from domain_packs.finance_ashare.subagents.uzi_panel_rules import (
     evaluate_investor,
 )
 from domain_packs.finance_ashare.tools.snapshot_collector import (
-    _bundle_result,
-    _recovery_summary,
+    build_bundle_result,
+    parse_recovery_summary,
 )
 from domain_packs.finance_ashare.tools.uzi_data_recovery import (
     assess_integrity,
@@ -133,7 +133,7 @@ class UziRuleSourceParityTests(unittest.TestCase):
                 ValueError,
                 "lite, medium or deep",
             ):
-                _bundle_result(
+                build_bundle_result(
                     snapshots=[],
                     symbols=[],
                     requested=[],
@@ -332,7 +332,7 @@ class UziFallbackParityTests(unittest.TestCase):
     def test_recovery_summary_preserves_both_stage_payloads(self) -> None:
         qualitative = {"enabled": True, "attempts": [{"source_id": "ddgs"}]}
         playwright = {"enabled": False, "disabled_reason": "policy"}
-        summary = _recovery_summary([], qualitative=qualitative, playwright=playwright)
+        summary = parse_recovery_summary([], qualitative=qualitative, playwright=playwright)
         self.assertEqual(summary["qualitative_stage"], qualitative)
         self.assertEqual(summary["playwright_stage"], playwright)
 

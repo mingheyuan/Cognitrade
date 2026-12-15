@@ -158,13 +158,8 @@ private research_system/market_data/research_enrichment.py -> domain_packs.finan
 private research_system/market_data/research_enrichment.py -> domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive._group_user_prompt
 private research_system/market_data/research_enrichment.py -> domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive._validate_group
 private research_system/market_data/research_prompt_views.py -> domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive._COMPANY_CONTEXT_TYPES
-private scripts/verify_frozen_uzi_transport.py -> domain_packs.finance_ashare.subagents.runtime._ensure_requested_snapshot_records
-private scripts/verify_frozen_uzi_transport.py -> domain_packs.finance_ashare.subagents.runtime._normalize_snapshot_record
-private scripts/verify_frozen_uzi_transport.py -> domain_packs.finance_ashare.subagents.runtime._snapshot_artifact_content
 private scripts/verify_frozen_uzi_transport.py -> domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive._dimension_context
-private tests/market_data/test_historical_degradation.py -> domain_packs.finance_ashare.subagents.runtime._snapshot_artifact_content
 private tests/market_data/test_native_verified_empty_projection.py -> domain_packs.finance_ashare.subagents.uzi_392_analysis._initialize_native_imports
-private tests/market_data/test_pit_context_adapter.py -> domain_packs.finance_ashare.tools.snapshot_collector._run_snapshot_skill
 private tests/market_data/test_research_archive.py -> domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive._dimension_context
 private tests/market_data/test_research_archive_full_text.py -> domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive._check_qualitative_prompt_budget
 private tests/market_data/test_research_archive_full_text.py -> domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive._fixed_report_inputs
@@ -184,13 +179,10 @@ private tests/test_uzi_392_analysis.py -> domain_packs.finance_ashare.subagents.
 private tests/test_uzi_392_analysis.py -> domain_packs.finance_ashare.subagents.uzi_392_analysis._snapshot_rows_for_symbol
 private tests/test_uzi_392_analysis.py -> domain_packs.finance_ashare.subagents.uzi_392_analysis._uzi_native_environment
 private tests/test_uzi_392_analysis.py -> domain_packs.finance_ashare.subagents.uzi_392_analysis._workflow_dimension_keys
-private tests/test_uzi_392_commands.py -> domain_packs.finance_ashare.subagents.runtime._requested_snapshot_types
 private tests/test_uzi_citation_repair_loop.py -> domain_packs.finance_ashare.subagents.uzi_392_analysis._agent_repairable
 private tests/test_uzi_evidence_path_identity.py -> domain_packs.finance_ashare.subagents.uzi_392_analysis._leaf_paths
 private tests/test_uzi_evidence_path_identity.py -> domain_packs.finance_ashare.subagents.uzi_392_analysis._normalize_evidence_paths
 private tests/test_uzi_evidence_path_identity.py -> domain_packs.finance_ashare.subagents.uzi_392_analysis._path_number
-private tests/test_uzi_finance_pack.py -> domain_packs.finance_ashare.subagents.runtime._collection_research_profile
-private tests/test_uzi_finance_pack.py -> domain_packs.finance_ashare.subagents.runtime._requested_snapshot_types
 private tests/test_uzi_model_failure_classification.py -> domain_packs.finance_ashare.subagents.uzi_392_analysis._agent_failure_kind
 private tests/test_uzi_model_failure_classification.py -> domain_packs.finance_ashare.subagents.uzi_392_analysis._agent_repairable
 private tests/test_uzi_model_failure_classification.py -> domain_packs.finance_ashare.subagents.uzi_392_analysis._raise_exhausted_stage
@@ -198,7 +190,6 @@ private tests/test_uzi_model_failure_classification.py -> domain_packs.finance_a
 private tests/test_uzi_model_failure_classification.py -> domain_packs.finance_ashare.subagents.uzi_392_analysis._uzi_native_environment
 private tests/test_uzi_native_qualitative_protocol.py -> domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive._GROUPS
 private tests/test_uzi_native_qualitative_protocol.py -> domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive._group_user_prompt
-private tests/test_uzi_native_review_layers.py -> domain_packs.finance_ashare.subagents.runtime._uzi_review_layers
 private tests/test_uzi_native_review_layers.py -> domain_packs.finance_ashare.subagents.uzi_392_analysis._failed_symbol_analysis
 private tests/test_uzi_native_review_layers.py -> domain_packs.finance_ashare.subagents.uzi_392_analysis._initialize_native_imports
 private tests/test_uzi_pipeline_failure_envelope.py -> domain_packs.finance_ashare.subagents.uzi_392_analysis._failed_symbol_analysis
@@ -213,7 +204,4 @@ private tests/test_uzi_prompt_evidence_projection.py -> domain_packs.finance_ash
 private tests/test_uzi_qualitative_deep_dive.py -> domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive._compact_frozen_reader_hints
 private tests/test_uzi_qualitative_deep_dive.py -> domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive._dimension_context
 private tests/test_uzi_qualitative_deep_dive.py -> domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive._validate_group
-private tests/test_uzi_quick_scan.py -> domain_packs.finance_ashare.subagents.runtime._requested_snapshot_types
-private tests/test_uzi_rule_and_fallback_parity.py -> domain_packs.finance_ashare.tools.snapshot_collector._bundle_result
-private tests/test_uzi_rule_and_fallback_parity.py -> domain_packs.finance_ashare.tools.snapshot_collector._recovery_summary
 private tests/test_uzi_snapshot_transport.py -> domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive._dimension_context

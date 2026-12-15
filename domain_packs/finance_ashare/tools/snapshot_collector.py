@@ -104,11 +104,9 @@ from domain_packs.finance_ashare.tools.snapshots.recovery import (
     RecoveryStages,
     append_recovery_failure,
     disable_historical_recovery,
+    parse_recovery_summary,
     reject_historical_recovery,
     select_recovery_inputs,
-)
-from domain_packs.finance_ashare.tools.snapshots.recovery import (
-    parse_recovery_summary as _recovery_summary,
 )
 from domain_packs.finance_ashare.tools.snapshots.recovery.capital_flow import (
     recover_capital_flow_snapshot,
@@ -624,7 +622,7 @@ def _collect_snapshots_with_uzi_root_router(
     def collect_host(symbol: str, kind: str) -> dict[str, object]:
         return _collect_cached_snapshot(
             snapshot_type=kind, target=symbol, cache_root=cache_root, profile=research_profile,
-            load=lambda: _run_snapshot_skill(query, symbol, kind, providers, None, research_profile),
+            load=lambda: run_snapshot_skill(query, symbol, kind, providers, None, research_profile),
         )
 
     route = RootRoute(
@@ -665,7 +663,7 @@ class _ScopedFetcher:
 
     def collect_basic(self, symbol: str) -> dict[str, object]:
         if self.as_of_date is None:
-            return _run_snapshot_skill(self.query, symbol, "market", self.providers, None, self.profile)
+            return run_snapshot_skill(self.query, symbol, "market", self.providers, None, self.profile)
         return _run_snapshot_skill_with_deadline(
             query=self.query, symbol=symbol, snapshot_type="market", provider_registry=self.providers,
             dependencies=None, research_profile=self.profile, timeout_seconds=_uzi_per_fetcher_timeout_seconds("market"),
@@ -709,7 +707,7 @@ class _ScopedFetcher:
             )
             result["dependency_execution"] = {"status": "not_run", "reason_code": "fixed_materials_dependency_missing"}
             return result
-        return _run_snapshot_skill(
+        return run_snapshot_skill(
             self.query, target, "futures", self.providers, dependencies or None, self.profile,
             *((self.as_of_date, self.cutoff_at) if self.as_of_date is not None else ()),
         )
@@ -728,7 +726,7 @@ class _ScopedFetcher:
         fetcher_id = _UZI_FETCHER_BY_SNAPSHOT_TYPE.get(task.kind)
         if self.as_of_date is None and fetcher_id not in _UZI_INDIVIDUAL_DEADLINE_FETCHERS:
             return submit_budget_context(
-                executor, _run_snapshot_skill, self.query, target, task.kind, self.providers, dependencies, self.profile,
+                executor, run_snapshot_skill, self.query, target, task.kind, self.providers, dependencies, self.profile,
             )
         # The LHB and governance source chains need their entire PDF allowance.
         if bonus:
@@ -881,7 +879,7 @@ def _run_snapshot_skill_with_deadline(
         if remaining <= 0:
             raise FutureTimeoutError("collection deadline reached before source start")
         with uzi_request_timeout_scope(total_timeout_seconds=remaining):
-            return _run_snapshot_skill(
+            return run_snapshot_skill(
                 query, symbol, snapshot_type, provider_registry, dependencies,
                 research_profile, *context_args,
             )
@@ -918,7 +916,7 @@ def _run_snapshot_skill_with_deadline(
         executor.shutdown(wait=False, cancel_futures=True)
 
 
-def _run_snapshot_skill(
+def run_snapshot_skill(
     query: str,
     symbol: str,
     snapshot_type: str,
@@ -1337,7 +1335,7 @@ def collect_snapshot_bundle(
             snapshots.extend(collect_snapshots(
                 **scope, symbols=targets, snapshot_types=_SCREEN_ENRICHMENT_TYPES, uzi_root_route=False,
             ))
-    return _bundle_result(
+    return build_bundle_result(
         snapshots=snapshots, symbols=universe.symbols, requested=requested, universe_rows=universe.rows,
         universe_source=universe.source, enrichment_targets=targets, query=query, intent=intent,
         research_profile=research_profile, settings=providers.settings, cancellation=cancellation,
@@ -1402,7 +1400,7 @@ def _recover_bundle(
     return RecoveryStages(qualitative, playwright, strict, evidence)
 
 
-def _bundle_result(
+def build_bundle_result(
     *,
     snapshots: list[dict[str, Any]],
     symbols: list[str],
@@ -1441,7 +1439,7 @@ def _bundle_result(
             "degrade_reasons": quality.reasons,
             "parallelism": parallelism,
             "uzi_integrity": {**after, "before_recovery": before, "after_recovery": after},
-            "uzi_recovery": _recovery_summary(
+            "uzi_recovery": parse_recovery_summary(
                 normalized,
                 qualitative=stages.qualitative,
                 playwright=stages.playwright,
@@ -1452,4 +1450,10 @@ def _bundle_result(
     }
 
 
-__all__ = ["collect_snapshot_bundle", "collect_snapshots"]
+__all__ = [
+    "build_bundle_result",
+    "collect_snapshot_bundle",
+    "collect_snapshots",
+    "parse_recovery_summary",
+    "run_snapshot_skill",
+]

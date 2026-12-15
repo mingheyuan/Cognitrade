@@ -794,7 +794,7 @@ class UziRootCollectionRouterTests(unittest.TestCase):
                 return_value=stage,
             ) as agent_evidence,
         ):
-            result = snapshot_collector._bundle_result(
+            result = snapshot_collector.build_bundle_result(
                 snapshots=[healthy, failed],
                 symbols=["600519", "000858"],
                 requested=["capital_flow"],
@@ -1465,7 +1465,7 @@ class UziRootCollectionRouterTests(unittest.TestCase):
             }
             for snapshot_type in ("macro", "policy")
         ]
-        completed = subagent_runtime._ensure_requested_snapshot_records(
+        completed = subagent_runtime.ensure_requested_snapshot_records(
             rows,
             requested_types=["macro", "policy"],
             symbols=["600519"],
@@ -1480,7 +1480,7 @@ class UziRootCollectionRouterTests(unittest.TestCase):
         self.assertTrue(all(row["scope"] == "symbol" for row in normalized))
         self.assertTrue(
             all(
-                subagent_runtime._snapshot_artifact_content(row)["scope"] == "symbol"
+                subagent_runtime.snapshot_artifact_content(row)["scope"] == "symbol"
                 for row in completed
             )
         )
@@ -1529,7 +1529,7 @@ class UziRootCollectionRouterTests(unittest.TestCase):
                 "status": "available",
             }
         )
-        artifact_row = subagent_runtime._snapshot_artifact_content(row)
+        artifact_row = subagent_runtime.snapshot_artifact_content(row)
         rebuilt = build_uzi_raw([artifact_row], "600519")
 
         recovery = rebuilt["dimensions"]["1_financials"]["recovery"]

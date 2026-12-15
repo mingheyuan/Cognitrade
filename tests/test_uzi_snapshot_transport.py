@@ -72,7 +72,7 @@ def test_archived_documents_reach_qualitative_prompt(snapshot_type, dimension):
         "source_refs": [research_ref(1), research_ref(2)],
     }
     original = deepcopy(snapshot)
-    content = runtime._snapshot_artifact_content(snapshot)
+    content = runtime.snapshot_artifact_content(snapshot)
     actual = _dimension_context([content], dimension)
     assert actual["allowed_urls"] == [ref["url"] for ref in original["source_refs"]]
     assert [ref["finding"] for ref in actual["evidence_records"]] == [ref["content"] for ref in original["source_refs"]]
@@ -95,7 +95,7 @@ def test_reference_deduplication_keeps_distinct_evidence_uses_and_uri_only_refs(
 
 def test_symbol_aliases_do_not_add_fake_missing_dimensions():
     rows = [{"symbol": "688041.SH", "snapshot_type": f"dimension-{i}", "facts": {"i": i}} for i in range(22)]
-    result = runtime._ensure_requested_snapshot_records(
+    result = runtime.ensure_requested_snapshot_records(
         rows, requested_types=[row["snapshot_type"] for row in rows],
         symbols=["688041", "688041.SH"], sector=None, intent="stock_check",
     )
@@ -104,7 +104,7 @@ def test_symbol_aliases_do_not_add_fake_missing_dimensions():
 
 @pytest.mark.parametrize("left,right", [("BRK.A", "BRK.B"), ("00700.HK", "00700.US"), ("000001", "00001.HK")])
 def test_missing_dimension_detection_does_not_merge_other_markets(left, right):
-    result = runtime._ensure_requested_snapshot_records(
+    result = runtime.ensure_requested_snapshot_records(
         [{"symbol": left, "snapshot_type": "market", "facts": {"price": 1}}],
         requested_types=["market"], symbols=[right], sector=None, intent="stock_check",
     )

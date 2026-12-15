@@ -65,12 +65,12 @@ def bridge_offline(tmp_path, monkeypatch):
 def test_bound_historical_basic_reaches_scoped_consumers_without_market(bridge_offline, monkeypatch):
     kwargs, calls = bridge_offline
     observed = []
-    original = collector._run_snapshot_skill
+    original = collector.run_snapshot_skill
     def invoke(*args, **options):
         # Serial and concurrent dispatcher both pass date/cutoff positionally.
         observed.append((args[6:] if len(args) > 6 else (), deepcopy(options)))
         return original(*args, **options)
-    monkeypatch.setattr(collector, "_run_snapshot_skill", invoke)
+    monkeypatch.setattr(collector, "run_snapshot_skill", invoke)
     fixed = {symbol: bound(raw, symbol) for symbol, raw in make_fixed_snapshot().items()}
     before = deepcopy(fixed)
     rows = collector.collect_snapshots(**kwargs, fixed_basic_by_symbol=fixed,
@@ -105,14 +105,14 @@ def test_historical_industry_metrics_consume_bound_identity_without_reclassifica
 
 def test_materials_to_futures_retains_actual_history_proof(bridge_offline, monkeypatch):
     kwargs, calls = bridge_offline
-    base = collector._run_snapshot_skill
+    base = collector.run_snapshot_skill
     def source(*args, **kw):
         row = base(*args, **kw)
         row["historical_reconstruction"] = {"safe": True, "requested_as_of_date": DAY.isoformat(),
             "cutoff_at": CUTOFF.isoformat(), "window_end": DAY.isoformat(),
             "proof_basis": "date_filtered_provider_series"}
         return row
-    monkeypatch.setattr(collector, "_run_snapshot_skill", source)
+    monkeypatch.setattr(collector, "run_snapshot_skill", source)
     fixed = {symbol: bound(raw, symbol) for symbol, raw in make_fixed_snapshot().items()}
     rows = collector.collect_snapshots(**{**kwargs, "snapshot_types": ["materials", "futures"]},
         fixed_basic_by_symbol=fixed, as_of_date=DAY, cutoff_at=CUTOFF)

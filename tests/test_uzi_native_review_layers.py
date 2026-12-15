@@ -126,9 +126,9 @@ def test_delivery_keeps_native_success_separate_from_host_failure():
 
 
 def test_legacy_review_is_not_invented_as_native_pass():
-    from domain_packs.finance_ashare.subagents.runtime import _uzi_review_layers
+    from domain_packs.finance_ashare.subagents.runtime import uzi_review_layers
 
-    layers = _uzi_review_layers({"self_review": {"critical_count": 0, "passed": True}})
+    layers = uzi_review_layers({"self_review": {"critical_count": 0, "passed": True}})
     assert layers["native_python_review"] == {"status": "not_recorded"}
     assert layers["execution_status"] == {"status": "not_recorded"}
 

@@ -6,7 +6,7 @@ import unittest
 
 import jsonschema
 
-from domain_packs.finance_ashare.subagents.runtime import _requested_snapshot_types
+from domain_packs.finance_ashare.subagents.runtime import requested_snapshot_types
 from domain_packs.finance_ashare.subagents.task_intake import resolve_request
 from domain_packs.finance_ashare.subagents.uzi_methodology import (
     UZI_QUICK_SCAN_DIMENSIONS,
@@ -148,7 +148,7 @@ class UziQuickScanTests(unittest.TestCase):
         self.assertNotIn("research_profile", intake["constraints"])
 
         self.assertEqual(
-            _requested_snapshot_types(
+            requested_snapshot_types(
                 inputs={
                     "intent": "quick_scan",
                     "research_profile": "deep",

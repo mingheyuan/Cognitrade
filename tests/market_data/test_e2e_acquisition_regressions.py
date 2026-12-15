@@ -260,7 +260,7 @@ def test_timeout_wrapper_binds_request_day_and_keeps_original_failure(monkeypatc
     def fail(*args, **kwargs):
         raise collector_module.FutureTimeoutError()
 
-    monkeypatch.setattr(collector_module, "_run_snapshot_skill", fail)
+    monkeypatch.setattr(collector_module, "run_snapshot_skill", fail)
     snapshot = collector_module._run_snapshot_skill_with_deadline(
         query="historical request",
         symbol="002371.SZ",
@@ -294,7 +294,7 @@ def test_policy_historical_route_passes_pit_dependency_and_does_not_fetch_live(
         }
 
     monkeypatch.setattr(AkSharePolicyAdapter, "get_policy_snapshot", collect)
-    snapshot = collector_module._run_snapshot_skill(
+    snapshot = collector_module.run_snapshot_skill(
         "历史 Point-in-Time 自动重建，截至 2026-09-02",
         "002371.SZ",
         "policy",

@@ -10,9 +10,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from domain_packs.finance_ashare.subagents.runtime import (
-    _ensure_requested_snapshot_records,
-    _normalize_snapshot_record,
-    _snapshot_artifact_content,
+    ensure_requested_snapshot_records,
+    normalize_snapshot_record,
+    snapshot_artifact_content,
 )
 from domain_packs.finance_ashare.subagents.uzi_392_native_methods import build_uzi_raw
 from domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive import _dimension_context
@@ -39,14 +39,14 @@ def audit(manifest: dict, *, expected_hash: str) -> dict:
             # Audit may inspect an unsafe immutable historical artifact. It
             # must neither erase the finding nor execute it as a new report.
             safety = {"status": "blocked", "code": exc.code, "message": str(exc)}
-        rows = [_normalize_snapshot_record(row) for row in slots["snapshots"]]
+        rows = [normalize_snapshot_record(row) for row in slots["snapshots"]]
         requested_symbol = symbol.split(".")[0] if symbol.endswith((".SH", ".SZ", ".BJ")) else symbol
-        complete = _ensure_requested_snapshot_records(
+        complete = ensure_requested_snapshot_records(
             rows, requested_types=[row["snapshot_type"] for row in rows],
             symbols=[requested_symbol], sector=None, intent="stock_check",
         )
         assert len(complete) == len(rows), "false missing placeholders created"
-        actual = [_snapshot_artifact_content(row) for row in complete]
+        actual = [snapshot_artifact_content(row) for row in complete]
         for original, transported in zip(rows, actual, strict=True):
             for ref in original.get("source_refs") or []:
                 assert ref in transported["source_refs"], "fixed reference was lost or altered"

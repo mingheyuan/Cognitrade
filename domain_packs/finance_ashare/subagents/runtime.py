@@ -406,8 +406,8 @@ def collect_snapshot(context):
             ),
             symbols=symbols,
         )
-    requested_types = _requested_snapshot_types(inputs=inputs, sector=sector)
-    collection_profile = _collection_research_profile(inputs)
+    requested_types = requested_snapshot_types(inputs=inputs, sector=sector)
+    collection_profile = collection_research_profile(inputs)
     governed_tool_path = callable(getattr(context, "call_tool", None))
     review_target_run_id = str(inputs.get("review_target_run_id") or "").strip() or None
     target_artifacts = _review_target_artifacts(context, review_target_run_id) if intent == "review_thesis" else []
@@ -482,12 +482,12 @@ def collect_snapshot(context):
         ]
         collection = dict(collected.get("collection") or collection)
     snapshots = [
-        _normalize_snapshot_record(snapshot)
+        normalize_snapshot_record(snapshot)
         for snapshot in snapshots
         if isinstance(snapshot, dict)
     ]
     if governed_tool_path:
-        snapshots = _ensure_requested_snapshot_records(
+        snapshots = ensure_requested_snapshot_records(
             snapshots,
             requested_types=requested_types,
             symbols=symbols,
@@ -553,14 +553,14 @@ def collect_snapshot(context):
     snapshot_drafts = [
         ArtifactDraft(
             artifact_type="snapshot",
-            content=_snapshot_artifact_content(snapshot),
+            content=snapshot_artifact_content(snapshot),
             source_refs=_snapshot_artifact_source_refs(snapshot) or source_refs,
             parent_artifact_ids=[query.artifact_id],
             confidence=0.45 if _snapshot_quality(snapshot) in {"degraded", "data_gap"} else 0.8,
             risk_flags=list(_snapshot_quality_reasons(snapshot)),
             metadata={
                 "snapshot_type": str(snapshot.get("snapshot_type") or ""),
-                "scope": str(_snapshot_artifact_content(snapshot).get("scope") or "symbol"),
+                "scope": str(snapshot_artifact_content(snapshot).get("scope") or "symbol"),
                 "quality_status": _snapshot_quality(snapshot),
             },
         )
@@ -594,7 +594,7 @@ def _snapshot_quality(snapshot: dict[str, Any]) -> str:
     return quality
 
 
-def _normalize_snapshot_record(snapshot: dict[str, Any]) -> dict[str, Any]:
+def normalize_snapshot_record(snapshot: dict[str, Any]) -> dict[str, Any]:
     normalized = dict(snapshot)
     quality = _snapshot_quality(normalized)
     normalized["quality_status"] = quality
@@ -634,7 +634,7 @@ def _snapshot_quality_reasons(snapshot: dict[str, Any]) -> list[str]:
     return reasons
 
 
-def _ensure_requested_snapshot_records(
+def ensure_requested_snapshot_records(
     snapshots: list[dict[str, Any]],
     *,
     requested_types: list[str],
@@ -707,7 +707,7 @@ def _snapshot_key(snapshot: dict[str, Any]) -> str:
     return f"{scope}:{target}:{snapshot_type}"
 
 
-def _snapshot_artifact_content(snapshot: dict[str, Any]) -> dict[str, Any]:
+def snapshot_artifact_content(snapshot: dict[str, Any]) -> dict[str, Any]:
     facts = dict(snapshot.get("facts")) if isinstance(snapshot.get("facts"), dict) else {}
     # Sector providers historically returned ``theme`` beside ``facts``.  The
     # independent Snapshot artifact is the analyzer's canonical input, so keep
@@ -1088,7 +1088,7 @@ def execute_uzi_native_full_analysis(context):
     )
 
 
-def _uzi_review_layers(result: dict[str, Any]) -> dict[str, Any]:
+def uzi_review_layers(result: dict[str, Any]) -> dict[str, Any]:
     """Expose check ownership without reinterpreting legacy combined counts.
 
     Keep large roleplay execution payloads in the source analysis artifact. A
@@ -1155,7 +1155,7 @@ def compose_uzi_native_delivery(context):
                     "verdict": (row.get("synthesis") or {}).get("verdict_label"),
                     "critical_count": (row.get("self_review") or {}).get("critical_count"),
                     "warning_count": (row.get("self_review") or {}).get("warning_count"),
-                    "review_layers": _uzi_review_layers(row),
+                    "review_layers": uzi_review_layers(row),
                 }
                 for row in results
             ],
@@ -1212,7 +1212,7 @@ def compose_stock_comparison_delivery(context):
             "critical_count": int((row.get("self_review") or {}).get("critical_count") or 0),
             "warning_count": int((row.get("self_review") or {}).get("warning_count") or 0),
             "report_allowed": row.get("report_allowed") is True,
-            "review_layers": _uzi_review_layers(row),
+            "review_layers": uzi_review_layers(row),
         }
         for row in results
     ]
@@ -1412,7 +1412,7 @@ def compose_uzi_portfolio_delivery(context):
                     "overall_score": (row.get("synthesis") or {}).get("overall_score"),
                     "verdict": (row.get("synthesis") or {}).get("verdict_label"),
                     "report_allowed": row.get("report_allowed") is True,
-                    "review_layers": _uzi_review_layers(row),
+                    "review_layers": uzi_review_layers(row),
                 }
                 for row in portfolio_results
             ],
@@ -1495,7 +1495,7 @@ def _uzi_aggregate_failed_result(
         "critical_count": int(review.get("critical_count") or 0),
         "warning_count": int(review.get("warning_count") or 0),
         "reason": first_issue or str(result.get("computation_error") or "analysis_unavailable"),
-        "review_layers": _uzi_review_layers(result),
+        "review_layers": uzi_review_layers(result),
     }
     if holding is not None:
         failed["weight"] = holding.get("weight")
@@ -1966,14 +1966,14 @@ _UZI_COMMAND_COLLECTION_PROFILES = {
 }
 
 
-def _collection_research_profile(inputs: dict) -> str | None:
+def collection_research_profile(inputs: dict) -> str | None:
     explicit = str(inputs.get("research_profile") or "").strip().lower()
     if explicit:
         return explicit
     return _UZI_COMMAND_COLLECTION_PROFILES.get(str(inputs.get("intent") or "").strip())
 
 
-def _requested_snapshot_types(*, inputs: dict, sector: str | None) -> list[str]:
+def requested_snapshot_types(*, inputs: dict, sector: str | None) -> list[str]:
     intent = str(inputs.get("intent") or "").strip()
     if intent in {
         "stock_check",

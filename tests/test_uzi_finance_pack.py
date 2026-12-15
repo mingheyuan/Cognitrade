@@ -15,9 +15,9 @@ import yaml
 from fastapi.testclient import TestClient
 
 from domain_packs.finance_ashare.subagents.runtime import (
-    _collection_research_profile,
-    _requested_snapshot_types,
     collect_snapshot,
+    collection_research_profile,
+    requested_snapshot_types,
 )
 from domain_packs.finance_ashare.subagents.uzi_methodology import (
     build_features,
@@ -45,7 +45,7 @@ class UziFinancePackTests(unittest.TestCase):
     def test_standalone_command_profiles_and_collection_scopes_match_uzi(self) -> None:
         self.assertEqual(
             {
-                intent: _collection_research_profile({"intent": intent})
+                intent: collection_research_profile({"intent": intent})
                 for intent in ("quick_scan", "uzi_panel_only", "uzi_initiate", "uzi_ic_memo")
             },
             {
@@ -58,11 +58,11 @@ class UziFinancePackTests(unittest.TestCase):
         for intent in ("uzi_initiate", "uzi_ic_memo", "uzi_earnings_preview"):
             with self.subTest(intent=intent):
                 self.assertEqual(
-                    len(_requested_snapshot_types(inputs={"intent": intent}, sector=None)),
+                    len(requested_snapshot_types(inputs={"intent": intent}, sector=None)),
                     22,
                 )
         segmental = set(
-            _requested_snapshot_types(inputs={"intent": "uzi_segmental_model"}, sector=None)
+            requested_snapshot_types(inputs={"intent": "uzi_segmental_model"}, sector=None)
         )
         self.assertTrue({"research", "moat", "policy"}.issubset(segmental))
         expected_scopes = {
@@ -104,7 +104,7 @@ class UziFinancePackTests(unittest.TestCase):
         for intent, expected in expected_scopes.items():
             with self.subTest(intent=intent):
                 self.assertEqual(
-                    set(_requested_snapshot_types(inputs={"intent": intent}, sector=None)),
+                    set(requested_snapshot_types(inputs={"intent": intent}, sector=None)),
                     expected,
                 )
 
@@ -122,7 +122,7 @@ class UziFinancePackTests(unittest.TestCase):
                     "method_assumptions": {"quantitative_screen": {"style": style}},
                 }
                 self.assertEqual(
-                    set(_requested_snapshot_types(inputs=inputs, sector=None)),
+                    set(requested_snapshot_types(inputs=inputs, sector=None)),
                     expected,
                 )
 
@@ -387,7 +387,7 @@ class UziFinancePackTests(unittest.TestCase):
                 "degrade_reason": "peer_group_missing",
             },
         ]
-        result = snapshot_collector._bundle_result(
+        result = snapshot_collector.build_bundle_result(
             snapshots=rows,
             symbols=["300750"],
             requested=["market", "peers"],
@@ -420,7 +420,7 @@ class UziFinancePackTests(unittest.TestCase):
                 "source": {"provider_id": "test_provider"},
             }
 
-        with patch.object(snapshot_collector, "_run_snapshot_skill", side_effect=fake_run):
+        with patch.object(snapshot_collector, "run_snapshot_skill", side_effect=fake_run):
             rows = collect_snapshots(
                 query="分析 300750",
                 symbols=["300750"],

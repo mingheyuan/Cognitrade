@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-from domain_packs.finance_ashare.tools.snapshot_collector import _run_snapshot_skill
+from domain_packs.finance_ashare.tools.snapshot_collector import run_snapshot_skill
 from research_system.adapters.vendors.akshare_pit_context_adapter import (
     AkSharePitContextAdapter,
 )
@@ -299,10 +299,10 @@ def test_historical_chain_and_industry_enter_real_pit_path() -> None:
         patch("research_system.adapters.vendors.tushare_dimension_router.collect_preferred_dimension", return_value=None),
         patch("research_system.adapters.vendors.uzi_industry_evidence.collect_materials", return_value=({}, [], [])),
     ):
-        industry = _run_snapshot_skill(
+        industry = run_snapshot_skill(
             "样本公司", "688012.SH", "industry", None, {}, None, target, cutoff
         )
-        chain = _run_snapshot_skill(
+        chain = run_snapshot_skill(
             "样本公司", "688012.SH", "chain", None, {}, None, target, cutoff
         )
 

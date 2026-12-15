@@ -45,7 +45,7 @@ def test_each_explicit_scoped_stock_has_native_profile_allowance(native, monkeyp
             first_finished.set()
         return {"snapshot_type": kind, "symbol": symbol, "facts": {"_uzi_raw_result": {"data": {"recorded": True}}}}
 
-    monkeypatch.setattr(collector, "_run_snapshot_skill", source)
+    monkeypatch.setattr(collector, "run_snapshot_skill", source)
     rows = collector.collect_snapshots(query="explicit scoped collection", symbols=["688041.SH", "688012.SH"],
         snapshot_types=["macro"], research_profile=profile, max_workers=2,
         provider_registry=SimpleNamespace(settings=native.settings))
@@ -108,7 +108,7 @@ def test_nested_deadline_worker_keeps_scope_and_cannot_spend_after_timeout(nativ
         finally:
             exited.set()
 
-    monkeypatch.setattr(collector, "_run_snapshot_skill", source)
+    monkeypatch.setattr(collector, "run_snapshot_skill", source)
     budget = ThreadStockSearchBudget(2)
     try:
         with budget.transport():
