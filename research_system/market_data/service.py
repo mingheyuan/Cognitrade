@@ -7,10 +7,9 @@ through an explicit collection job or an explicitly enabled subscription tick.
 """
 
 from collections.abc import Mapping
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from typing import Any
 
-from pydantic import ValidationError
 from sqlalchemy.exc import OperationalError
 
 from research_system.common.timeutil import to_iso
@@ -27,7 +26,6 @@ from research_system.market_data.collection import (
     CollectionJobError,
     MarketDataCollectionCoordinator,
 )
-from research_system.market_data.contracts import EvidenceInput, SnapshotIngestInput
 from research_system.market_data.dimension_contracts import (
     DEFAULT_DIMENSION_REGISTRY,
     DimensionRegistry,
@@ -352,76 +350,15 @@ class MarketDataCenterService(MarketDataQueries):
         request: Mapping[str, Any],
     ) -> dict[str, Any]:
         del tenant_id, user_id
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         symbol = parse_market_symbol(request.get("symbol"))
         market, exchange_timezone = parse_market_scope(symbol, str(request.get("market") or ""))
         registry = self._registry_for_market(market)
-        cutoff = parse_market_timestamp(request.get("cutoff_at"), "cutoff_at")
-        published_at = parse_market_timestamp(request.get("published_at"), "published_at")
-        if published_at > cutoff:
-            raise MarketDataServiceError(
-                "manual_snapshot_future_leak",
-                "证据发布时间晚于所选 cutoff，不能写入该历史时点",
-                status_code=409,
-            )
-        raw_evidence = list(request.get("evidence") or [])
-        evidence: list[dict[str, Any]] = []
-        for item in raw_evidence:
-            if not isinstance(item, Mapping):
-                raise MarketDataServiceError("manual_evidence_invalid", "人工证据格式无效")
-            row = dict(item)
-            row.update({"grade": "B", "is_manual": True})
-            row.setdefault("immutable_proof", False)
-            row.setdefault("published_at", published_at)
-            row.setdefault("observed_at", now)
-            evidence_published_at = parse_market_timestamp(
-                row.get("published_at"), "evidence.published_at"
-            )
-            if evidence_published_at > cutoff:
-                raise MarketDataServiceError(
-                    "manual_snapshot_future_leak",
-                    "存在首次公开时间晚于所选 cutoff 的人工证据，不能写入该历史时点",
-                    status_code=409,
-                )
-            row["published_at"] = evidence_published_at
-            metadata = dict(row.get("metadata") or {})
-            metadata.update(
-                {"manual_reason": str(request.get("reason") or ""), "entered_by": actor_id}
-            )
-            row["metadata"] = metadata
-            evidence.append(row)
-        field_sources = _field_sources(request.get("field_sources"), evidence)
+        manual = service_inputs.ManualSnapshotInput.from_request(request, actor_id, now)
         try:
-            ingest = SnapshotIngestInput(
-                symbol=symbol,
-                market=market,
-                exchange_timezone=exchange_timezone,
-                dimension=str(request.get("dimension_id") or ""),
+            ingest = manual.parse_ingest(
+                symbol=symbol, market=market, exchange_timezone=exchange_timezone,
                 contract_version=registry.contract_version,
-                as_of_date=parse_market_date(request.get("as_of_date")),
-                status=str(request.get("status") or ""),
-                payload=dict(request.get("payload") or {}),
-                effective_at=(
-                    parse_market_timestamp(request.get("effective_at"), "effective_at")
-                    if request.get("effective_at")
-                    else published_at
-                ),
-                published_at=published_at,
-                observed_at=now,
-                ingested_at=now,
-                source_version="manual-v1",
-                source_priority=50,
-                origin="manual",
-                query_manifest=dict(request.get("query_manifest") or {}),
-                validation={
-                    "manual_reason": str(request.get("reason") or ""),
-                    "entered_by": actor_id,
-                    "requested_cutoff_at": cutoff.isoformat(),
-                    "empty_reason": request.get("empty_reason"),
-                },
-                field_sources=field_sources,
-                evidence=[EvidenceInput.model_validate(row) for row in evidence],
-                observation_metadata={"entered_by": actor_id, "manual": True},
             )
             with self.database.session() as session:
                 row = SnapshotIngestionService(
@@ -434,7 +371,7 @@ class MarketDataCenterService(MarketDataQueries):
                         or "manual snapshot failed strict validation"
                     )
                 return self._snapshot_payload(session, row, detailed=True)
-        except (ValidationError, SnapshotIngestionError, ValueError, KeyError) as exc:
+        except (ValueError, KeyError) as exc:
             raise MarketDataServiceError(
                 "manual_snapshot_validation_failed",
                 f"人工快照未通过严格契约校验：{exc}",
@@ -880,14 +817,6 @@ class MarketDataCenterService(MarketDataQueries):
         payload["configured"] = configured
         payload["missing_requirements"] = missing
         return payload
-
-
-def _field_sources(raw: Any, evidence: list[dict[str, Any]]) -> dict[str, Any]:
-    if isinstance(raw, Mapping) and raw:
-        return dict(raw)
-    if evidence:
-        return {"$": [item.get("provider") for item in evidence if item.get("provider")]}
-    return {}
 
 
 __all__ = ["MarketDataCenterService", "MarketDataServiceError"]
