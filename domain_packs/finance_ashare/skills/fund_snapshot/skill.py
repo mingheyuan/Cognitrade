@@ -27,7 +27,7 @@ from bs4 import BeautifulSoup
 from pypdf import PdfReader
 from pypdf.errors import PyPdfError
 
-from domain_packs.finance_ashare.tools.fund_master import FundSecurityMaster
+from domain_packs.finance_ashare.fund_master import FundSecurityMaster
 from research_system.adapters.akshare import queries
 from research_system.adapters.vendors.akshare_utils import (
     call_with_retry,

@@ -50,7 +50,6 @@ max-statements = 60
 "domain_packs/finance_ashare/subagents/uzi_panel_rules.py" = ["C901", "I001", "UP035"]
 "domain_packs/finance_ashare/subagents/uzi_portfolio_contract.py" = ["I001"]
 "domain_packs/finance_ashare/subagents/uzi_qualitative_deep_dive.py" = ["C901", "I001", "PLR0912", "PLR0915", "TRY300"]
-"domain_packs/finance_ashare/tools/fund_master.py" = ["I001"]
 "domain_packs/finance_ashare/tools/security_master.py" = ["FURB167", "I001"]
 "domain_packs/finance_ashare/tools/snapshot_collector.py" = ["B009"]
 "domain_packs/finance_ashare/tools/uzi_data_recovery.py" = ["C901", "PLR0912", "TRY300"]
