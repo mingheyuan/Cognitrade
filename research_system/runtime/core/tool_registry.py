@@ -852,7 +852,7 @@ class CoreToolRegistry:
             "tool_name": tool_name,
             "run_id": context.run_id,
             "thread_id": context.thread_id,
-            "worker_id": str(getattr(context, "worker_id", None) or context.run_id),
+            "worker_id": str(context.worker_id or context.run_id),
         }
         try:
             record = store.acquire(
@@ -1204,7 +1204,7 @@ def invoke_skill(arguments: dict[str, object], context: CoreToolContext) -> dict
 def _resolve_workspace_path(raw_path: str, context: CoreToolContext) -> Path:
     candidate = Path(raw_path or ".")
     if not candidate.is_absolute():
-        base = Path(getattr(context.settings, "workspace_root", context.run_root))
+        base = Path(context.settings.workspace_root if context.settings is not None else context.run_root)
         candidate = base / candidate
     resolved = candidate.resolve()
     allowed_roots = [Path(context.run_root).resolve()]
