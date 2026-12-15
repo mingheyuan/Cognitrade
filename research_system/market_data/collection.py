@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import logging
-import os
 from collections.abc import Iterable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import UTC, date, datetime, timedelta, timezone
@@ -37,6 +36,10 @@ from research_system.market_data.bundles import (
     BundlePublisher,
     CompanyProfileDependencyError,
     IncompleteBundleError,
+)
+from research_system.market_data.collection_archive import (
+    CollectionArchive,
+    archive_failure_code,
 )
 from research_system.market_data.collection_jobs import (
     EQUITY_COLLECTION_JOB_TYPES,
@@ -259,6 +262,7 @@ class MarketDataCollectionCoordinator:
         self.collector = collector
         self.registry = registry
         self.settings = settings
+        self.archive = CollectionArchive(self)
         self.archive_collector = archive_collector
         self.research_provider = research_provider
         self.quant_auxiliary_source = quant_auxiliary_source
@@ -891,33 +895,6 @@ class MarketDataCollectionCoordinator:
             if signals is None or not signals.lost.is_set():
                 self._fail_job(job_id, exc, worker_id=worker_id)
 
-    def _research_archive_budget_seconds(self, symbol_count: int) -> float:
-        """Scale the archive/derivation stage budget linearly with job symbol count."""
-        settings = self.settings
-        try:
-            per_symbol = float(
-                getattr(
-                    settings,
-                    "research_archive_per_symbol_seconds",
-                    os.environ.get("UZI_RESEARCH_ARCHIVE_PER_SYMBOL_SECONDS", "360"),
-                )
-            )
-        except (TypeError, ValueError):
-            per_symbol = 360.0
-        try:
-            max_seconds = float(
-                getattr(
-                    settings,
-                    "research_archive_max_seconds",
-                    os.environ.get("UZI_RESEARCH_ARCHIVE_MAX_SECONDS", "3600"),
-                )
-            )
-        except (TypeError, ValueError):
-            max_seconds = 3600.0
-        count = max(1, int(symbol_count or 1))
-        bounded_max = max(600.0, max_seconds)
-        return min(max(600.0, count * max(60.0, per_symbol)), bounded_max)
-
     def _checkpoint_source_settlement(self, job_id: str, *, worker_id: str) -> bool:
         with self.database.session() as session:
             if not self.leases.fence_collection_worker(
@@ -966,7 +943,7 @@ class MarketDataCollectionCoordinator:
         deadline = (
             deadline_at
             if deadline_at is not None
-            else monotonic() + self._research_archive_budget_seconds(symbol_count)
+            else monotonic() + self.archive.budget_seconds(symbol_count)
         )
         results: dict[str, dict[str, Any]] = {}
         stage_started_at: dict[str, str | None] = {}
@@ -1028,7 +1005,7 @@ class MarketDataCollectionCoordinator:
                     persist(result, status=str(result.get("status") or "partial"), stage_name="native_postfetch")
                 except Exception as exc:  # noqa: BLE001 - preserve structured collection and disclose source failures
                     record_runtime_failure("market.postfetch", exc)
-                    persist({"reason_code": getattr(exc, "code", type(exc).__name__),
+                    persist({"reason_code": archive_failure_code(exc),
                              "message": str(exc)}, status="failed", stage_name="native_postfetch")
         with self.database.session() as session:
             if not owns_worker(session):
@@ -1048,7 +1025,7 @@ class MarketDataCollectionCoordinator:
                 persist(result, status="cancelled" if cancellation.is_set() else "partial" if result["failed"] else "succeeded")
             except Exception as exc:  # noqa: BLE001 - retain structured data and disclose archive failure
                 record_runtime_failure("market.archive", exc)
-                persist({"reason_code": getattr(exc, "code", type(exc).__name__), "message": str(exc)}, status="failed")
+                persist({"reason_code": archive_failure_code(exc), "message": str(exc)}, status="failed")
 
         from research_system.market_data.company_profile_rebuild import (
             has_company_profile_rebuild,
@@ -1092,7 +1069,7 @@ class MarketDataCollectionCoordinator:
                 persist(result, status=str(result.get("status") or "partial"), stage_name=stage_name)
             except Exception as exc:  # noqa: BLE001 - one evidence stage cannot erase other successful stages
                 record_runtime_failure("market.research_stage", exc)
-                persist({"reason_code": getattr(exc, "code", type(exc).__name__),
+                persist({"reason_code": archive_failure_code(exc),
                          "message": str(exc)}, status="failed", stage_name=stage_name)
 
         run_stage("research_enrichment", lambda progress: run_research_enrichment(

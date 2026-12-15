@@ -185,9 +185,9 @@ def test_recovery_cancel_or_lost_lease_cannot_start_research(stage, monkeypatch,
 
 def test_research_archive_budget_scales_with_symbols_and_downgrades_deadline_exceeded(stage):
     coordinator, job, *_rest = stage
-    assert coordinator._research_archive_budget_seconds(1) == 600.0
-    assert coordinator._research_archive_budget_seconds(9) == 3240.0
-    assert coordinator._research_archive_budget_seconds(20) == 3600.0
+    assert coordinator.archive.budget_seconds(1) == 600.0
+    assert coordinator.archive.budget_seconds(9) == 3240.0
+    assert coordinator.archive.budget_seconds(20) == 3600.0
 
     from research_system.market_data.models import MarketDataCollectionJob, MarketDataCollectionTask
     with coordinator.database.session() as session:

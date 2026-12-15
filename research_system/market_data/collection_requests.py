@@ -343,7 +343,7 @@ class CollectionWork:
             # Historical derivation and all later archive stages share the same deadline.
             if self.deadline is None:
                 count = len({spec["symbol"] for spec in self.claim.tasks})
-                self.deadline = monotonic() + self.coordinator._research_archive_budget_seconds(count)
+                self.deadline = monotonic() + self.coordinator.archive.budget_seconds(count)
             wave = DerivationWave(self.coordinator, as_of, self.deadline, self.cancellation, self.snapshots)
             wave.prepare_all(active, self.coordinator.store.job_concurrency(self.job_id))
         return [
