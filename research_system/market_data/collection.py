@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo
 from pydantic import JsonValue, ValidationError
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
+from sqlalchemy.orm import Session
 
 from research_system.contracts.collection_jobs import (
     ArchiveProgress,
@@ -35,6 +36,17 @@ from research_system.market_data.bundles import (
     BundlePublisher,
     CompanyProfileDependencyError,
     IncompleteBundleError,
+)
+from research_system.market_data.collection_jobs import (
+    EQUITY_COLLECTION_JOB_TYPES,
+    CollectionJobError,
+    CollectionLaunch,
+    claim_subscription,
+    insert_collection_job,
+    validate_collection_parent,
+    validate_idempotent_job,
+    market_scope,
+    parse_collection_launch,
 )
 from research_system.market_data.collection_queries import (
     MAX_COLLECTION_CONCURRENCY,
@@ -103,17 +115,6 @@ COLLECTION_LEASE_HEARTBEAT_SECONDS = 10.0
 UZI_BASIC_DEPENDENT_SNAPSHOT_TYPES = frozenset(
     {"macro", "industry", "futures", "policy"}
 )
-EQUITY_COLLECTION_JOB_TYPES = frozenset({"current_refresh", "historical_backfill"})
-
-
-class CollectionJobError(RuntimeError):
-    def __init__(self, code: str, message: str, *, status_code: int = 400,
-                 details: dict[str, Any] | None = None) -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
-        self.status_code = status_code
-        self.details = dict(details or {})
 
 
 class _CancellationView:
@@ -1196,243 +1197,93 @@ class MarketDataCollectionCoordinator:
         include_research_archive: bool | None = None,
         research_document_requests: list[dict[str, str]] | None = None,
     ) -> dict[str, Any]:
-        normalized_symbols = self._symbols(symbols)
-        normalized_dimensions = self._dimensions(dimensions)
-        if not normalized_symbols:
-            raise CollectionJobError(
-                "collection_symbols_missing", "采集任务至少需要一个标的"
-            )
-        if end_date < start_date:
-            raise CollectionJobError(
-                "collection_date_range_invalid", "结束日期不能早于开始日期"
-            )
-        future_symbols = [
-            symbol
-            for symbol in normalized_symbols
-            if end_date > self._local_today(market_scope(symbol)[1])
-        ]
-        if future_symbols:
-            raise CollectionJobError(
-                "collection_future_date",
-                "采集任务不能请求标的交易所尚未发生的未来日期："
-                + ", ".join(future_symbols),
-            )
-        if (end_date - start_date).days > 3650:
-            raise CollectionJobError(
-                "collection_range_too_large", "单个历史回补任务最多十年"
-            )
-        if mode not in {"missing_or_stale", "force_all"}:
-            raise CollectionJobError("collection_mode_invalid", "不支持的采集模式")
-        normalized_origin = str(origin or "manual").strip().lower()
-        if normalized_origin not in {"manual", "subscription"}:
-            raise CollectionJobError(
-                "collection_origin_invalid", "不支持的采集任务来源"
-            )
-        if (
-            normalized_origin == "subscription"
-            and not str(subscription_id or "").strip()
-        ):
-            raise CollectionJobError(
-                "collection_subscription_missing",
-                "订阅采集任务必须绑定 subscription_id",
-            )
-        if normalized_origin == "manual" and subscription_id is not None:
-            raise CollectionJobError(
-                "collection_subscription_invalid",
-                "人工采集任务不能绑定 subscription_id",
-            )
-        if normalized_origin == "manual" and subscription_claim_until is not None:
-            raise CollectionJobError(
-                "collection_subscription_claim_invalid",
-                "人工采集任务不能绑定订阅认领窗口",
-            )
-        normalized_claim_until = None
-        if subscription_claim_until is not None:
-            if subscription_claim_until.tzinfo is None:
-                raise CollectionJobError(
-                    "collection_subscription_claim_invalid",
-                    "订阅认领时间必须包含时区",
-                )
-            normalized_claim_until = subscription_claim_until.astimezone(timezone.utc)
-        concurrency = int(max_concurrency)
-        if not MIN_COLLECTION_CONCURRENCY <= concurrency <= MAX_COLLECTION_CONCURRENCY:
-            raise CollectionJobError(
-                "collection_concurrency_invalid",
-                "采集并发必须在 1 到 5 之间",
-                status_code=422,
-            )
-        request = CollectionJobRequest(
-            symbols=normalized_symbols,
-            start_date=start_date.isoformat(),
-            end_date=end_date.isoformat(),
-            dimensions=normalized_dimensions,
+        launch = parse_collection_launch(
+            registry=self.registry,
+            local_today=self._local_today,
+            archive_enabled=self.research_archive_enabled,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            actor_id=actor_id,
+            symbols=symbols,
+            start_date=start_date,
+            end_date=end_date,
+            dimensions=dimensions,
             mode=mode,
-            max_concurrency=concurrency,
-            publish_when_complete=bool(publish_when_complete),
-            origin=normalized_origin,
-            subscription_id=str(subscription_id or "").strip() or None,
-            parent_job_id=str(parent_job_id or "").strip() or None,
+            max_concurrency=max_concurrency,
+            publish_when_complete=publish_when_complete,
+            idempotency_key=idempotency_key,
+            origin=origin,
+            subscription_id=subscription_id,
+            subscription_claim_until=subscription_claim_until,
+            parent_job_id=parent_job_id,
+            include_research_archive=include_research_archive,
+            research_document_requests=research_document_requests,
         )
-        if research_document_requests:
-            from research_system.market_data.research_requests import ResearchDocumentRequest
-            try:
-                if (len(research_document_requests) > 12 or len(normalized_symbols) != 1
-                        or start_date != end_date or normalized_origin != "manual"
-                        or include_research_archive is not True or not self.research_archive_enabled):
-                    raise ValueError("explicit single-stock/day archive scope required")
-                leads = [ResearchDocumentRequest.model_validate(row) for row in research_document_requests]
-                if any(row.dimension not in normalized_dimensions for row in leads):
-                    raise ValueError("source dimension outside collection scope")
-            except (ValueError, TypeError):
-                raise CollectionJobError("research_document_scope_invalid",
-                    "定向补证需要单股单日、明确启用原文归档，且 URL 和维度必须属于支持范围", status_code=422) from None
-            request.research_document_requests = [
-                {"dimension": dimension, "url": url}
-                for dimension, url in dict.fromkeys((row.dimension, row.url) for row in leads)
-            ]
-        if self.research_archive_enabled and (
-            include_research_archive is True or (
-                include_research_archive is None and normalized_origin == "manual"
-                and set(normalized_dimensions) == set(self.registry.dimension_ids)
-            )
-        ):
-            request.include_research_archive = True
-        expected_job_type = (
-            "current_refresh"
-            if start_date == end_date
-            and all(
-                end_date == self._local_today(market_scope(symbol)[1])
-                for symbol in normalized_symbols
-            )
-            else "historical_backfill"
-        )
-        resolved_key = str(idempotency_key or generate_ulid())
-        created = False
-        normalized_parent_job_id = str(parent_job_id or "").strip() or None
-        with self.database.session() as session:
-            existing = self._find_idempotent_job(
-                session,
-                tenant_id=tenant_id,
-                user_id=user_id,
-                idempotency_key=resolved_key,
-            )
-            if existing is not None:
-                self._validate_idempotent_job(existing, request=request)
-                job_id = existing.id
-            elif normalized_parent_job_id is not None:
-                parent = session.get(MarketDataCollectionJob, normalized_parent_job_id)
-                if (
-                    parent is None
-                    or parent.tenant_id != tenant_id
-                    or parent.user_id != user_id
-                ):
-                    raise CollectionJobError(
-                        "collection_parent_job_not_found",
-                        "未找到同一主体下的父采集任务",
-                        status_code=404,
-                    )
-        if existing is None:
-            try:
-                with self.database.session() as session:
-                    if (
-                        normalized_origin == "subscription"
-                        and normalized_claim_until is not None
-                    ):
-                        launch = session.execute(
-                            update(MarketDataSubscription)
-                            .where(
-                                MarketDataSubscription.id == str(subscription_id),
-                                MarketDataSubscription.tenant_id == tenant_id,
-                                MarketDataSubscription.user_id == user_id,
-                                MarketDataSubscription.enabled.is_(True),
-                                MarketDataSubscription.next_run_at
-                                == normalized_claim_until,
-                                MarketDataSubscription.last_status == "authorized",
-                            )
-                            .values(
-                                last_status="launching",
-                                updated_at=datetime.now(timezone.utc),
-                            )
-                        )
-                        if launch.rowcount != 1:
-                            raise CollectionJobError(
-                                "collection_subscription_claim_lost",
-                                "订阅在任务创建前已关闭、改期或被其他调度器接管",
-                                status_code=409,
-                            )
-                    job = MarketDataCollectionJob(
-                        tenant_id=tenant_id,
-                        user_id=user_id,
-                        idempotency_key=resolved_key,
-                        origin=normalized_origin,
-                        subscription_id=str(subscription_id or "").strip() or None,
-                        parent_job_id=normalized_parent_job_id,
-                        job_type=expected_job_type,
-                        mode=mode,
-                        status=CollectionStatus.QUEUED.value,
-                        symbols_json=normalized_symbols,
-                        dimensions_json=normalized_dimensions,
-                        start_date=start_date,
-                        end_date=end_date,
-                        max_concurrency=concurrency,
-                        publish_when_complete=bool(publish_when_complete),
-                        request_json=request.to_db(),
-                        progress_json=CollectionJobProgress(
-                            completed=0, total=len(normalized_symbols) * len(normalized_dimensions),
-                        ).to_db(),
-                        checkpoint_json={},
-                        requested_by=actor_id,
-                    )
-                    session.add(job)
-                    session.flush()
-                    for symbol in normalized_symbols:
-                        market, exchange_timezone = market_scope(symbol)
-                        for dimension in normalized_dimensions:
-                            session.add(
-                                MarketDataCollectionTask(
-                                    job_id=job.id,
-                                    symbol=symbol,
-                                    market=market,
-                                    exchange_timezone=exchange_timezone,
-                                    dimension=dimension,
-                                    start_date=start_date,
-                                    end_date=end_date,
-                                    status=CollectionStatus.QUEUED.value,
-                                )
-                            )
-                    job_id = job.id
-                    created = True
-            except IntegrityError:
-                job_id = self._idempotent_replay_job_id(
-                    tenant_id=tenant_id,
-                    user_id=user_id,
-                    idempotency_key=resolved_key,
-                    request=request,
-                )
-                if job_id is None:
-                    raise
-                created = False
-            except CollectionJobError as exc:
-                if (
-                    exc.code != "collection_subscription_claim_lost"
-                    or (
-                        job_id := self._idempotent_replay_job_id(
-                            tenant_id=tenant_id,
-                            user_id=user_id,
-                            idempotency_key=resolved_key,
-                            request=request,
-                        )
-                    )
-                    is None
-                ):
-                    raise
-                created = False
+        job_id, created = self._create_or_replay(launch)
         # An idempotency replay is observational: the original durable job owns
         # its worker lifecycle.  Re-submitting it here could rerun a terminal job
         # or race the worker already holding its lease.
         if submit and created:
             self.submit(job_id)
         return self.get_job(job_id, tenant_id=tenant_id, user_id=user_id)
+
+    @staticmethod
+    def _find_idempotent_job(
+        session: Session,
+        *,
+        tenant_id: str,
+        user_id: str,
+        idempotency_key: str,
+    ) -> MarketDataCollectionJob | None:
+        return session.scalar(
+            select(MarketDataCollectionJob).where(
+                MarketDataCollectionJob.tenant_id == tenant_id,
+                MarketDataCollectionJob.user_id == user_id,
+                MarketDataCollectionJob.idempotency_key == idempotency_key,
+            )
+        )
+
+    def _existing_job_id(self, session: Session, launch: CollectionLaunch) -> str | None:
+        job = self._find_idempotent_job(
+            session,
+            tenant_id=launch.tenant_id,
+            user_id=launch.user_id,
+            idempotency_key=launch.idempotency_key,
+        )
+        if job is None:
+            return None
+        validate_idempotent_job(job, request=launch.request)
+        return job.id
+
+    def _idempotent_replay_job_id(self, launch: CollectionLaunch) -> str | None:
+        with self.database.session() as session:
+            return self._existing_job_id(session, launch)
+
+    def _create_or_replay(self, launch: CollectionLaunch) -> tuple[str, bool]:
+        with self.database.session() as session:
+            existing = self._existing_job_id(session, launch)
+            if existing is not None:
+                return existing, False
+            validate_collection_parent(session, launch)
+
+        try:
+            with self.database.session() as session:
+                claim_subscription(session, launch)
+                job_id = insert_collection_job(session, launch)
+        except IntegrityError:
+            winner = self._idempotent_replay_job_id(launch)
+            if winner is None:
+                raise
+            return winner, False
+        except CollectionJobError as exc:
+            if exc.code != "collection_subscription_claim_lost":
+                raise
+            winner = self._idempotent_replay_job_id(launch)
+            if winner is None:
+                raise
+            return winner, False
+        else:
+            return job_id, True
 
     def submit(self, job_id: str) -> None:
         with self._lock:
@@ -3907,97 +3758,6 @@ class MarketDataCollectionCoordinator:
     @staticmethod
     def _local_today(exchange_timezone: str) -> date:
         return datetime.now(timezone.utc).astimezone(ZoneInfo(exchange_timezone)).date()
-
-    @staticmethod
-    def _find_idempotent_job(
-        session,
-        *,
-        tenant_id: str,
-        user_id: str,
-        idempotency_key: str,
-    ) -> MarketDataCollectionJob | None:
-        return session.scalar(
-            select(MarketDataCollectionJob).where(
-                MarketDataCollectionJob.tenant_id == tenant_id,
-                MarketDataCollectionJob.user_id == user_id,
-                MarketDataCollectionJob.idempotency_key == idempotency_key,
-            )
-        )
-
-    def _validate_idempotent_job(
-        self,
-        job: MarketDataCollectionJob,
-        *,
-        request: CollectionJobRequest,
-    ) -> None:
-        if job.job_type not in EQUITY_COLLECTION_JOB_TYPES:
-            raise CollectionJobError(
-                "collection_idempotency_conflict",
-                "idempotency_key 已被其他类型采集任务使用",
-                status_code=409,
-            )
-        stored = CollectionJobRequest.from_db(job.request_json)
-        if canonical_hash(stored.equity_identity()) != canonical_hash(request.equity_identity()):
-            raise CollectionJobError(
-                "collection_idempotency_conflict",
-                "idempotency_key 已绑定其他股票采集请求",
-                status_code=409,
-            )
-
-    def _idempotent_replay_job_id(
-        self,
-        *,
-        tenant_id: str,
-        user_id: str,
-        idempotency_key: str,
-        request: CollectionJobRequest,
-    ) -> str | None:
-        with self.database.session() as session:
-            job = self._find_idempotent_job(
-                session,
-                tenant_id=tenant_id,
-                user_id=user_id,
-                idempotency_key=idempotency_key,
-            )
-            if job is None:
-                return None
-            self._validate_idempotent_job(job, request=request)
-            return job.id
-
-    def _dimensions(self, values: Iterable[str] | str) -> list[str]:
-        if isinstance(values, str):
-            if values.strip().lower() == "all":
-                return list(self.registry.dimension_ids)
-            values = [values]
-        normalized = list(dict.fromkeys(str(item or "").strip() for item in values))
-        unknown = [
-            item for item in normalized if item not in self.registry.dimension_ids
-        ]
-        if unknown:
-            raise CollectionJobError(
-                "collection_dimensions_invalid",
-                f"未知采集维度：{', '.join(unknown)}",
-            )
-        return normalized
-
-    @staticmethod
-    def _symbols(values: Iterable[str]) -> list[str]:
-        return list(
-            dict.fromkeys(
-                str(item or "").strip().upper()
-                for item in values
-                if str(item or "").strip()
-            )
-        )
-
-
-def market_scope(symbol: str) -> tuple[str, str]:
-    upper = str(symbol or "").strip().upper()
-    if upper.endswith(".HK") or upper.startswith("HK"):
-        return "HK_EQUITY", "Asia/Hong_Kong"
-    if upper.endswith((".US", ".NYSE", ".NASDAQ")):
-        return "US_EQUITY", "America/New_York"
-    return "CN_EQUITY", "Asia/Shanghai"
 
 
 def symbol_key(symbol: str) -> str:
