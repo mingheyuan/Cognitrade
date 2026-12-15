@@ -6,10 +6,11 @@ import hashlib
 import json
 import logging
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from collections.abc import Set as AbstractSet
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import Any, Protocol, TypedDict
 
 from research_system.runtime.storage.jsonl import read_json, write_json
 
@@ -173,3 +174,95 @@ class SnapshotCache:
                 "snapshot": safe_snapshot,
             },
         )
+
+
+class SnapshotLoader(Protocol):
+    def __call__(
+        self,
+        *,
+        cache_root: Path | None,
+        snapshot_type: str,
+        target: str,
+        profile: str | None,
+        allow_expired: bool,
+    ) -> dict[str, object] | None: ...
+
+
+class SnapshotWriter(Protocol):
+    def __call__(
+        self,
+        *,
+        cache_root: Path | None,
+        snapshot_type: str,
+        target: str,
+        profile: str | None,
+        snapshot: dict[str, object],
+    ) -> None: ...
+
+
+@dataclass
+class SnapshotResults:
+    total: int
+    cache_root: Path | None
+    profile: str | None
+    fixed_symbols: AbstractSet[str]
+    bind_failure: Callable[[dict[str, object]], dict[str, object]]
+    progress: Callable[[dict[str, object]], None] | None
+    native: Callable[[str], bool]
+    resume: Callable[[str], bool]
+    load: SnapshotLoader
+    save: SnapshotWriter
+    rows: dict[int, dict[str, object]] = field(default_factory=dict, init=False)
+
+    def emit_progress(self, phase: str, kind: str) -> None:
+        if self.progress is not None:
+            self.progress(
+                {
+                    "phase": phase,
+                    "snapshot_type": kind,
+                    "completed": len(self.rows),
+                    "total": self.total,
+                }
+            )
+
+    def _can_cache(self, symbol: str, kind: str) -> bool:
+        # Fixed revisions never read or populate the unbound provider cache.
+        # UZI resumes numbered dimensions, excluding basic and both bonus tasks.
+        return symbol not in self.fixed_symbols and (
+            not self.native(kind) or self.resume(kind)
+        )
+
+    def reuse(self, position: int, symbol: str, kind: str) -> bool:
+        if not self._can_cache(symbol, kind):
+            return False
+        cached = self.load(
+            cache_root=self.cache_root,
+            snapshot_type=kind,
+            target=symbol,
+            profile=self.profile,
+            allow_expired=self.resume(kind),
+        )
+        if cached is None:
+            return False
+        self.rows[position] = cached
+        self.emit_progress("cache_hit", kind)
+        return True
+
+    def store(
+        self, position: int, symbol: str, kind: str, result: dict[str, object]
+    ) -> None:
+        row = self.bind_failure(result)
+        # Entity ownership stays with the requested symbol even when the
+        # provider uses the canonical ticker from the basic snapshot.
+        if self.native(kind) and row.get("symbol") != symbol:
+            row = {**row, "symbol": symbol}
+        self.rows[position] = row
+        if self._can_cache(symbol, kind):
+            self.save(
+                cache_root=self.cache_root,
+                snapshot_type=kind,
+                target=symbol,
+                profile=self.profile,
+                snapshot=row,
+            )
+        self.emit_progress("completed", kind)

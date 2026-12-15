@@ -9,6 +9,7 @@ from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import date, datetime
+from functools import partial
 from pathlib import Path
 from threading import Event, Lock
 from time import monotonic, sleep
@@ -53,7 +54,7 @@ from domain_packs.finance_ashare.tools.security_master import AShareSecurityMast
 from domain_packs.finance_ashare.tools.snapshots import (
     UZI_FETCHER_BY_SNAPSHOT_TYPE as _UZI_FETCHER_BY_SNAPSHOT_TYPE,
 )
-from domain_packs.finance_ashare.tools.snapshots.cache import SnapshotCache
+from domain_packs.finance_ashare.tools.snapshots.cache import SnapshotCache, SnapshotResults
 from domain_packs.finance_ashare.tools.snapshots.fetch import (
     bind_recovery_evidence,
     build_fetch_options,
@@ -589,12 +590,12 @@ def _collect_snapshots(
     symbols: Iterable[str],
     snapshot_types: Iterable[str],
     sector: str | None = None,
-    cancellation=None,
+    cancellation: Cancellation | None = None,
     cache_root: Path | None = None,
     research_profile: str | None = None,
     max_workers: int | None = None,
     provider_registry: VendorProviderRegistry | None = None,
-    progress_callback=None,
+    progress_callback: ProgressCallback | None = None,
     as_of_date: date | None = None,
     cutoff_at: datetime | None = None,
     fixed_basic_by_symbol: Mapping[str, dict[str, Any]] | None = None,
@@ -651,98 +652,32 @@ def _collect_snapshots(
         snapshots.append(policy_snapshot)
 
     tasks = [
-        (index, symbol, snapshot_type)
-        for index, (symbol, snapshot_type) in enumerate(
-            (
-                pair
-                for symbol in resolved_symbols
-                for pair in ((symbol, item) for item in requested)
-            )
+        SnapshotTask(index, symbol, kind)
+        for index, (symbol, kind) in enumerate(
+            (symbol, kind) for symbol in resolved_symbols for kind in requested
         )
-        if snapshot_type in _SYMBOL_SKILLS
-        and not (snapshot_type == "policy" and sector)
+        if kind in _SYMBOL_SKILLS and not (kind == "policy" and sector)
     ]
-    if not tasks:
-        snapshots.extend(
-            _missing_scope_snapshot(query=query, snapshot_type=snapshot_type)
-            for snapshot_type in requested
-            if snapshot_type == "sector" and not sector
-        )
-        return snapshots
-    results: dict[int, dict[str, Any]] = {}
-    pending_tasks: list[tuple[int, str, str]] = []
-    total_tasks = len(tasks)
-
-    def emit_progress(
-        *, phase: str, snapshot_type: str, completed: int | None = None
-    ) -> None:
-        if not callable(progress_callback):
-            return
-        progress_callback(
-            {
-                "phase": phase,
-                "snapshot_type": snapshot_type,
-                "completed": len(results) if completed is None else completed,
-                "total": total_tasks,
-            }
-        )
-
-    for index, symbol, snapshot_type in tasks:
-        # Match UZI raw_data resume: basic and both top-level bonus collectors
-        # always run, while valid numbered dimensions are reused.
-        cached = (
-            None
-            if symbol in (fixed_basic_by_symbol or {})
-            or (_uses_uzi_fetcher(snapshot_type) and not _uses_uzi_resume_cache(snapshot_type))
-            else _load_snapshot_cache(
-                cache_root=cache_root,
-                snapshot_type=snapshot_type,
-                target=symbol,
-                profile=research_profile,
-                allow_expired=_uses_uzi_resume_cache(snapshot_type),
-            )
-        )
-        if cached is None:
-            pending_tasks.append((index, symbol, snapshot_type))
-        else:
-            results[index] = cached
-            emit_progress(phase="cache_hit", snapshot_type=snapshot_type)
+    batch = SnapshotResults(
+        total=len(tasks), cache_root=cache_root, profile=research_profile,
+        fixed_symbols=fixed_basic_by_symbol.keys() if fixed_basic_by_symbol is not None else frozenset(),
+        bind_failure=partial(_bind_historical_failure, as_of_date=as_of_date, cutoff_at=cutoff_at),
+        progress=progress_callback,
+        native=_uses_uzi_fetcher, resume=_uses_uzi_resume_cache, load=_load_snapshot_cache, save=_save_snapshot_cache,
+    )
+    results = batch.rows
+    pending_tasks = [task for task in tasks if not batch.reuse(*task)]
     if pending_tasks:
         wave_timeout_seconds = _uzi_fetcher_wave_timeout_seconds(research_profile)
         initialize_akshare_js_runtime()
 
-        def store_result(
-            index: int,
-            symbol: str,
-            snapshot_type: str,
-            result: dict[str, Any],
-        ) -> None:
-            result = _bind_historical_failure(result, as_of_date=as_of_date, cutoff_at=cutoff_at)
-            if _uses_uzi_fetcher(snapshot_type) and result.get("symbol") != symbol:
-                # Provider invocation follows UZI's canonical ticker returned
-                # by basic, while ArtifactBoard entity ownership remains the
-                # caller's requested symbol across every dimension.
-                result = {**result, "symbol": symbol}
-            results[index] = result
-            if symbol not in (fixed_basic_by_symbol or {}) and (
-                not _uses_uzi_fetcher(snapshot_type) or _uses_uzi_resume_cache(snapshot_type)
-            ):
-                _save_snapshot_cache(
-                    cache_root=cache_root,
-                    snapshot_type=snapshot_type,
-                    target=symbol,
-                    profile=research_profile,
-                    snapshot=result,
-                )
-            emit_progress(phase="completed", snapshot_type=snapshot_type)
-
         # UZI runs dimension 0 first because the dependent macro/industry/
         # futures/policy dimensions consume the resolved real industry.
-        basic_tasks = [task for task in pending_tasks if task[2] == "market"]
+        basic_tasks = [task for task in pending_tasks if task.kind == "market"]
         for index, symbol, snapshot_type in basic_tasks:
             if _cancelled(cancellation):
                 break
-            emit_progress(phase="collecting", snapshot_type=snapshot_type)
+            batch.emit_progress("collecting", snapshot_type)
             if as_of_date is not None:
                 result = _run_snapshot_skill_with_deadline(
                     query=query,
@@ -764,8 +699,8 @@ def _collect_snapshots(
                     None,
                     research_profile,
                 )
-            store_result(index, symbol, snapshot_type, result)
-        pending_tasks = [task for task in pending_tasks if task[2] != "market"]
+            batch.store(index, symbol, snapshot_type, result)
+        pending_tasks = [task for task in pending_tasks if task.kind != "market"]
         inputs = SnapshotDependencies.from_snapshots(
             market={
                 symbol: results[index]
@@ -789,10 +724,10 @@ def _collect_snapshots(
             if snapshot_type == "materials" and index in results
         }
         bonus_tasks = [
-            task for task in pending_tasks if task[2] in _UZI_BONUS_SNAPSHOT_TYPES
+            task for task in pending_tasks if task.kind in _UZI_BONUS_SNAPSHOT_TYPES
         ]
         wave2_tasks = [
-            task for task in pending_tasks if task[2] not in _UZI_BONUS_SNAPSHOT_TYPES
+            task for task in pending_tasks if task.kind not in _UZI_BONUS_SNAPSHOT_TYPES
         ]
 
         # UZI's industry/valuation/capital-flow fetchers share one native
@@ -801,12 +736,12 @@ def _collect_snapshots(
         serial_tasks = [
             task
             for task in wave2_tasks
-            if _UZI_FETCHER_BY_SNAPSHOT_TYPE.get(task[2]) in _UZI_MINI_RACER_FETCHERS
+            if _UZI_FETCHER_BY_SNAPSHOT_TYPE.get(task.kind) in _UZI_MINI_RACER_FETCHERS
         ]
         for index, symbol, snapshot_type in serial_tasks:
             dependencies = inputs.for_symbol(symbol)
             invocation_symbol = inputs.invocation_symbol(symbol)
-            emit_progress(phase="collecting", snapshot_type=snapshot_type)
+            batch.emit_progress("collecting", snapshot_type)
             if snapshot_type == "capital_flow" and as_of_date is None:
                 # A scoped retry is allowed to differ from UZI's full Agent
                 # workflow.  The native fetcher scans several all-market
@@ -846,7 +781,7 @@ def _collect_snapshots(
                     as_of_date=as_of_date,
                     cutoff_at=cutoff_at,
                 )
-            store_result(index, symbol, snapshot_type, result)
+            batch.store(index, symbol, snapshot_type, result)
         wave2_tasks = [task for task in wave2_tasks if task not in serial_tasks]
 
         # UZI's numbered fetchers all belong to one six-worker wave.  Futures
@@ -862,8 +797,8 @@ def _collect_snapshots(
             )
             futures: dict[Any, SnapshotTask] = {}
             material_futures: dict[str, Future[dict[str, object]]] = {}
-            futures_tasks = [task for task in wave2_tasks if task[2] == "futures"]
-            other_wave2_tasks = [task for task in wave2_tasks if task[2] != "futures"]
+            futures_tasks = [task for task in wave2_tasks if task.kind == "futures"]
+            other_wave2_tasks = [task for task in wave2_tasks if task.kind != "futures"]
 
             for index, symbol, snapshot_type in other_wave2_tasks:
                 dependencies = inputs.for_symbol(symbol)
@@ -942,13 +877,10 @@ def _collect_snapshots(
                 )
                 futures[future] = SnapshotTask(index, symbol, snapshot_type)
 
-            emit_progress(
-                phase="collecting",
-                snapshot_type=wave2_tasks[0][2],
-            )
+            batch.emit_progress("collecting", wave2_tasks[0].kind)
             wave = FetchWave(
                 query=query, timeout_seconds=wave_timeout_seconds, fetcher_timeout=_uzi_per_fetcher_timeout_seconds,
-                on_timeout=timeout_result, store=store_result,
+                on_timeout=timeout_result, store=batch.store,
                 operation="snapshots.fetch", cancellation=cancellation,
             )
             try:
@@ -998,10 +930,10 @@ def _collect_snapshots(
                         research_profile,
                     )
                 futures[future] = SnapshotTask(index, symbol, snapshot_type)
-            emit_progress(phase="collecting", snapshot_type=bonus_tasks[0][2])
+            batch.emit_progress("collecting", bonus_tasks[0].kind)
             wave = FetchWave(
                 query=query, timeout_seconds=_UZI_BONUS_WAVE_TIMEOUT_SECONDS, fetcher_timeout=lambda _kind: _UZI_BONUS_FETCHER_TIMEOUT_SECONDS,
-                on_timeout=timeout_result, store=store_result,
+                on_timeout=timeout_result, store=batch.store,
                 operation="snapshots.skill", cancellation=None,
             )
             try:
