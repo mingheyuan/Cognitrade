@@ -4,16 +4,169 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from datetime import date
-from typing import Any, Literal
+from datetime import date, datetime
+from typing import Any, Literal, Protocol
 
 from research_system.adapters.vendors.provider_execution import failure_facts
 from research_system.adapters.vendors.provider_registry import VendorProviderRegistry
 from research_system.runtime.event_store import record_runtime_failure
+from research_system.runtime.platform.settings import Settings
 from research_system.schemas.snapshots import SnapshotSource, VerifiedSnapshot
 
 TextDimension = Literal["events", "sentiment", "policy"]
 SourceReader = Callable[[], Mapping[str, Any]]
+
+
+class PreferredDimension(Protocol):
+    def __call__(
+        self,
+        dimension: str,
+        ticker: str,
+        fallback: Callable[[], dict[str, object]],
+        *,
+        as_of_date: date | None,
+        settings: Settings | None,
+        dependencies: Mapping[str, object],
+    ) -> Mapping[str, Any]: ...
+
+
+_DIMENSIONS: dict[TextDimension, str] = {
+    "events": "15_events",
+    "sentiment": "17_sentiment",
+    "policy": "13_policy",
+}
+
+
+@dataclass(frozen=True)
+class TextRequest:
+    kind: TextDimension
+    skill: str
+    query: str
+    symbol: str | None
+    as_of_date: date | None
+    cutoff_at: datetime | None
+
+    def collect(
+        self,
+        registry: VendorProviderRegistry | None,
+        dependencies: Mapping[str, Mapping[str, Any]] | None,
+        read_native: Callable[[Mapping[str, Any] | None], dict[str, object]],
+    ) -> dict[str, object]:
+        from domain_packs.finance_ashare.vendor.uzi_3_9_2.source_priority import (
+            run_preferred_dimension,
+        )
+
+        basic = None
+        if self.as_of_date is not None and (self.symbol or self.kind == "policy"):
+            basic = self._parse_historical_basic(dependencies, self.as_of_date)
+        if not self.symbol:
+            return read_native(basic)
+        preferred: Mapping[str, object]
+        if self.as_of_date is None and dependencies:
+            preferred = dependencies
+        elif basic is not None:
+            preferred = {"0_basic": basic}
+        else:
+            preferred = {}
+        if self.cutoff_at is not None:
+            preferred = {**preferred, "_tushare_cutoff_at": self.cutoff_at.isoformat()}
+
+        original: dict[str, object] = {}
+
+        def read_observation() -> dict[str, object]:
+            original.update(read_native(basic))
+            return _native_observation(original)
+
+        select: PreferredDimension = run_preferred_dimension
+        result = select(
+            _DIMENSIONS[self.kind],
+            self.symbol,
+            read_observation,
+            as_of_date=self.as_of_date,
+            settings=registry.settings if registry else None,
+            dependencies=preferred,
+        )
+        return self._parse_priority_result(result, original)
+
+    def _parse_historical_basic(
+        self,
+        dependencies: Mapping[str, Mapping[str, Any]] | None,
+        day: date,
+    ) -> Mapping[str, Any] | None:
+        from research_system.market_data.fixed_pit_inputs import (
+            fixed_historical_profile,
+        )
+
+        fixed = fixed_historical_profile(
+            dependencies,
+            symbol=self.symbol,
+            day=day,
+            cutoff=self.cutoff_at,
+        )
+        if fixed is not None:
+            return fixed
+        basic = dependencies.get("0_basic") if dependencies else None
+        proof = basic.get("_pit_context") if basic else None
+        # Ordinary dependencies carry a date proof, not an identity-bound receipt.
+        if (
+            proof
+            and proof.get("safe") is True
+            and proof.get("requested_as_of_date") == day.isoformat()
+        ):
+            return basic
+        return None
+
+    def _parse_priority_result(
+        self,
+        result: Mapping[str, Any],
+        original: dict[str, object],
+    ) -> dict[str, object]:
+        meta = result.get("_source") or {}
+        trace = list(result.get("_source_trace") or [])
+        if meta.get("source_id") not in {"tushare_proxy", "tushare"}:
+            return {**original, "source_trace": trace}
+        source = SnapshotSource(
+            skill=self.skill,
+            vendor=meta.get("vendor") or meta["source_id"],
+            provider_id=meta["provider_id"],
+            source_id=meta["source_id"],
+            chain_position=0,
+            dim=self.kind,
+        )
+        partial = (result.get("_pipeline") or {}).get("quality") == "partial"
+        return VerifiedSnapshot(
+            snapshot_type=self.kind,
+            symbol=self.symbol,
+            query=self.query,
+            snapshot_date=(self.as_of_date or date.today()).isoformat(),
+            facts={
+                **dict(result.get("data") or {}),
+                "availability": "available",
+                "_uzi_raw_result": result,
+            },
+            source=source,
+            primary_source=source,
+            source_trace=trace,
+            field_sources=dict(result.get("field_sources") or {}),
+            degraded=partial,
+            degrade_reason="partial_source_coverage" if partial else None,
+        ).model_dump(mode="json")
+
+
+def _native_observation(snapshot: Mapping[str, Any]) -> dict[str, object]:
+    source = snapshot["primary_source"]
+    return {
+        "data": {
+            key: value
+            for key, value in snapshot["facts"].items()
+            if not key.startswith("_")
+            and key not in {"availability", "data_gap", "degrade_reason"}
+        },
+        "source": source["provider_id"],
+        "_source": source,
+        "_source_trace": list(snapshot["source_trace"]),
+        "field_sources": dict(snapshot["field_sources"]),
+    }
 
 
 @dataclass
