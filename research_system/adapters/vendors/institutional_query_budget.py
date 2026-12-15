@@ -1,10 +1,14 @@
 """Bounded, source-local fund history queries and their diagnostic states."""
+import logging
 from contextlib import contextmanager
 from time import monotonic
+
+from research_system.adapters.tushare.queries import QUERY_ERRORS
 
 from .provider_execution import safe_provider_error_type
 from .uzi_request_timeout import remaining_request_budget
 
+_LOGGER = logging.getLogger(__name__)
 POLICY = "fund_history_reserved_budget_v1"
 INSTITUTIONAL_BUDGETS = {"tushare_proxy": 45.0, "tushare": 30.0}
 CAPITAL_FLOW_CHAIN_BUDGET_SECONDS = 170.0
@@ -48,8 +52,10 @@ def read_fund_period(q, ticker, period):
         info.update(status="query_success" if rows else "query_success_empty", raw_count=len(rows))
     except QueryBudgetExceeded as exc:
         info.update(status="budget_exhausted", error_type=safe_provider_error_type(exc))
-    except Exception as exc:
-        info.update(status="interface_failed", error_type=safe_provider_error_type(exc))
+    except QUERY_ERRORS as exc:
+        category = safe_provider_error_type(exc)
+        _LOGGER.warning("tushare.fund_period failed type=%s", category)
+        info.update(status="interface_failed", error_type=category)
     calls = attempts[before:]
     if calls:
         call = calls[-1]

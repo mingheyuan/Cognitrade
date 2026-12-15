@@ -10,6 +10,9 @@ import math
 from collections import Counter
 from datetime import date, timedelta
 
+from research_system.adapters.tushare.queries import query_rows, record_query_failure
+from research_system.contracts.providers import ProviderError
+
 POLICY = "holder-quarter-history-v1"
 LOOKBACK_DAYS = 1096
 GROUP = frozenset({"holder_count_history", "shareholder_counts", "holder_count_quarterly",
@@ -88,9 +91,10 @@ def collect_holder_history(q, ticker):
     try:
         # Input end_date bounds announcement dates; output end_date is the
         # observation date. Check both locally, including revised disclosures.
-        source = q.rows("stk_holdernumber", ts_code=ticker, start_date=start.strftime("%Y%m%d"),
+        source = query_rows(q, "stk_holdernumber", ts_code=ticker, start_date=start.strftime("%Y%m%d"),
                         end_date=q.target.strftime("%Y%m%d"), paginate=True)
-    except Exception:
+    except ProviderError as exc:
+        record_query_failure(exc)
         coverage["status"] = "request_failed"
         return {"holder_count_coverage": coverage}
     excluded = Counter()

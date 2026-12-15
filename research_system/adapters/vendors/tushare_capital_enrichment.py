@@ -3,16 +3,24 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 
+from research_system.adapters.tushare.queries import (
+    Rows,
+    RowSource,
+    query_rows,
+    record_query_failure,
+)
 from research_system.common.numbers import to_float
 from research_system.common.timeutil import parse_calendar_key, parse_date_prefix_iso
+from research_system.contracts.providers import ProviderError
 
 
-def _read(q, api, **params):
+def _read(q: RowSource, api: str, **params: object) -> tuple[Rows, bool]:
     try:
-        return q.rows(api, **params), True
-    except Exception:
-        # _Queries keeps the sanitized failure. Empty data is not proof of zero.
+        rows = query_rows(q, api, **params)
+    except ProviderError as exc:
+        record_query_failure(exc)
         return [], False
+    return rows, True
 
 
 def _announced(row, cutoff):

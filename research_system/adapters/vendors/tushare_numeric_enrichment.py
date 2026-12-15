@@ -7,14 +7,21 @@ Current company metadata never enters a historical snapshot.
 from __future__ import annotations
 
 import ast
+import math
 from copy import deepcopy
 from datetime import date, timedelta
 from functools import lru_cache
-import math
 from pathlib import Path
 
+from research_system.adapters.tushare.queries import (
+    Rows,
+    RowSource,
+    query_rows,
+    record_query_failure,
+)
 from research_system.common.numbers import to_float
 from research_system.common.timeutil import parse_calendar_iso, parse_calendar_key
+from research_system.contracts.providers import ProviderError
 
 
 def _present(value):
@@ -27,14 +34,14 @@ def _present(value):
     return not isinstance(value, float) or math.isfinite(value)
 
 
-def _rows(q, api, **params):
-    # q.rows owns sanitization, per-request limits and the shared 22 s budget.
+def _rows(q: RowSource, api: str, **params: object) -> Rows:
     # An optional enrichment failure must never discard an acquired payload.
     try:
-        rows = q.rows(api, optional=True, **params)
-        return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
-    except Exception:
+        records = query_rows(q, api, optional=True, **params)
+    except ProviderError as exc:
+        record_query_failure(exc)
         return []
+    return records
 
 
 def _put(data, field, value, *, api, inputs, method=None):

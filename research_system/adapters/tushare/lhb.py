@@ -7,9 +7,8 @@ import time
 from pathlib import Path
 from typing import Protocol
 
-from research_system.adapters.tushare.client import TushareClientError
 from research_system.adapters.tushare.pledge import MarketRows, fetch_market_rows
-from research_system.contracts.providers import ProviderError
+from research_system.adapters.tushare.queries import QUERY_ERRORS
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -23,16 +22,7 @@ def fetch_lhb_rows(q: LhbQuery, api: str, *, retries: int = 0, **params: str) ->
     for attempt in range(retries + 1):
         try:
             rows = q.rows(api, **params)
-        except (
-            OSError,
-            TushareClientError,
-            ProviderError,
-            ValueError,
-            TypeError,
-            LookupError,
-            OverflowError,
-            ImportError,
-        ) as exc:
+        except QUERY_ERRORS as exc:
             _LOGGER.warning("lhb.query failed type=%s", type(exc).__name__)
             if attempt < retries:
                 time.sleep(0.4 * (attempt + 1))

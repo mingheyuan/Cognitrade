@@ -10,7 +10,9 @@ from collections import Counter
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
+from research_system.adapters.tushare.queries import query_rows, record_query_failure
 from research_system.common.numbers import to_nonnegative_float
+from research_system.contracts.providers import ProviderError
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 POLICY = "capital-margin-akshare-v4"
@@ -93,17 +95,19 @@ def collect_margin(q, ticker):
     start = q.target - timedelta(days=60)
     cutoff = margin_cutoff(q)
     try:
-        raw = q.rows("margin_detail", ts_code=ticker, start_date=start.strftime("%Y%m%d"),
+        raw = query_rows(q, "margin_detail", ts_code=ticker, start_date=start.strftime("%Y%m%d"),
                      end_date=q.target.strftime("%Y%m%d"))
-    except Exception:
+    except ProviderError as exc:
+        record_query_failure(exc)
         return {"margin_coverage": {**coverage_base(cutoff), "status": "request_failed"}}
     records = []
     if raw:
         try:
-            records = q.rows("trade_cal", exchange="SZSE" if ticker.endswith(".SZ") else "BSE" if ticker.endswith(".BJ") else "SSE",
+            records = query_rows(q, "trade_cal", exchange="SZSE" if ticker.endswith(".SZ") else "BSE" if ticker.endswith(".BJ") else "SSE",
                              start_date=start.strftime("%Y%m%d"), end_date=q.target.strftime("%Y%m%d"))
-        except Exception:
-            pass
+        except ProviderError as exc:
+            # Calendar coverage is optional. Keep the dated rows without claiming a complete calendar.
+            record_query_failure(exc)
     return project_margin(raw, ticker, q.target, cutoff, records)
 
 

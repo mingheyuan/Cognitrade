@@ -7,19 +7,22 @@ Current fund names are lookup metadata, not historical classification proof.
 from __future__ import annotations
 
 import ast
+import math
+import os
 from copy import deepcopy
 from datetime import date, datetime, time, timedelta, timezone
 from functools import lru_cache
-import math
-import os
 from pathlib import Path
 from time import monotonic
 from types import SimpleNamespace
 
 import pandas as pd
 
+from research_system.adapters.tushare.queries import query_rows, record_query_failure
+from research_system.adapters.vendors.provider_execution import SourceFailure
 from research_system.common.numbers import to_float
 from research_system.common.symbols import normalize_code
+from research_system.contracts.providers import ProviderError
 
 _CHINA = timezone(timedelta(hours=8))
 _STATS = ("return_5y", "annualized_5y", "max_drawdown", "sharpe", "nav_history")
@@ -82,10 +85,12 @@ def _rows(q, api, **params):
         _error(q, api, "SourceBudgetExhausted")
         return []
     try:
-        return q.rows(api, optional=True, **params)
-    except Exception as exc:
-        _error(q, api, type(exc).__name__)
+        records = query_rows(q, api, optional=True, **params)
+    except ProviderError as exc:
+        record_query_failure(exc)
+        _error(q, api, exc.error_type if isinstance(exc, SourceFailure) else type(exc).__name__)
         return []
+    return records
 
 
 def _provenance(origin, method, *fields):
