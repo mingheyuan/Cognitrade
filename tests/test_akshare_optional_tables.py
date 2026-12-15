@@ -7,9 +7,8 @@ from unittest.mock import Mock, call, patch
 import pandas as pd
 import pytest
 
-from research_system.adapters.akshare import queries
+from research_system.adapters.akshare import queries, sentiment
 from research_system.adapters.vendors import akshare_fundamental_adapter as fundamentals
-from research_system.adapters.vendors import akshare_sentiment_adapter as sentiment
 from research_system.adapters.vendors.provider_execution import SourceFailure
 from research_system.contracts.providers import ProviderError
 

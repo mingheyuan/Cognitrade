@@ -9,10 +9,10 @@ from domain_packs.finance_ashare.skills.text_snapshot import (
     NativeTextSnapshot,
     TextRequest,
 )
-from research_system.adapters.vendors.akshare_catalyst_adapter import (
+from research_system.adapters.akshare.catalyst import (
     describe_disclosure_error,
 )
-from research_system.adapters.vendors.akshare_policy_adapter import AkSharePolicyAdapter
+from research_system.adapters.akshare.policy import AkSharePolicyAdapter
 from research_system.adapters.vendors.provider_registry import VendorProviderRegistry
 from research_system.adapters.vendors.uzi_news_adapter import UziNewsAdapter
 from research_system.adapters.vendors.uzi_web_search_adapter import UziWebSearchAdapter

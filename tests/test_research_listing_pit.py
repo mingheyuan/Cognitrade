@@ -4,12 +4,12 @@ from unittest.mock import Mock
 import pandas as pd
 import pytest
 
-from research_system.adapters.vendors.akshare_catalyst_adapter import AkShareCatalystAdapter
+from research_system.adapters.akshare.catalyst import AkShareCatalystAdapter
 
 
 def test_current_research_strips_exchange_before_akshare(monkeypatch):
     fetch = Mock(return_value=pd.DataFrame())
-    monkeypatch.setattr("research_system.adapters.vendors.akshare_catalyst_adapter.ak.stock_research_report_em", fetch)
+    monkeypatch.setattr("research_system.adapters.akshare.catalyst.ak.stock_research_report_em", fetch)
     assert AkShareCatalystAdapter().get_symbol_research_reports(symbol="688012.SH") == []
     fetch.assert_called_once_with(symbol="688012")
 
@@ -21,7 +21,7 @@ def test_historical_request_is_bounded_and_retains_document_not_current_forecast
         "publishDate": "2026-08-25 00:00:00.000", "predictThisYearEps": 999,
     }]}
     get = Mock(return_value=response)
-    monkeypatch.setattr("research_system.adapters.vendors.akshare_catalyst_adapter.requests.get", get)
+    monkeypatch.setattr("research_system.adapters.akshare.catalyst.requests.get", get)
     rows = AkShareCatalystAdapter().get_symbol_research_reports(symbol="688012.SH", as_of_date=date(2026, 9, 2))
     params = get.call_args.kwargs["params"]
     assert params["code"] == "688012"
@@ -41,7 +41,7 @@ def test_source_skill_keeps_real_historical_reports_after_date_filter(monkeypatc
         "stockCode": "688012", "title": "真实日期字段", "infoCode": "AP20260825001",
         "publishDate": "2026-08-25 00:00:00.000",
     }]}
-    monkeypatch.setattr("research_system.adapters.vendors.akshare_catalyst_adapter.requests.get", Mock(return_value=response))
+    monkeypatch.setattr("research_system.adapters.akshare.catalyst.requests.get", Mock(return_value=response))
     facts = ResearchSnapshotSkill()._collect(query="中微公司", symbol="688012.SH", as_of_date=date(2026, 9, 2))
     assert len(facts["reports"]) == 1
     assert facts["reports"][0]["source_document_id"] == "AP20260825001"
@@ -55,7 +55,7 @@ def test_source_skill_keeps_real_historical_reports_after_date_filter(monkeypatc
 def test_bad_or_out_of_scope_listing_is_not_a_verified_zero(monkeypatch, payload):
     response = Mock()
     response.json.return_value = payload
-    monkeypatch.setattr("research_system.adapters.vendors.akshare_catalyst_adapter.requests.get", Mock(return_value=response))
+    monkeypatch.setattr("research_system.adapters.akshare.catalyst.requests.get", Mock(return_value=response))
     with pytest.raises(ValueError, match="research_listing_"):
         AkShareCatalystAdapter().get_symbol_research_reports(symbol="688012.SH", as_of_date=date(2026, 9, 2))
 
@@ -63,7 +63,7 @@ def test_bad_or_out_of_scope_listing_is_not_a_verified_zero(monkeypatch, payload
 def test_explicit_zero_response_is_empty(monkeypatch):
     response = Mock()
     response.json.return_value = {"data": [], "hits": 0}
-    monkeypatch.setattr("research_system.adapters.vendors.akshare_catalyst_adapter.requests.get", Mock(return_value=response))
+    monkeypatch.setattr("research_system.adapters.akshare.catalyst.requests.get", Mock(return_value=response))
     assert AkShareCatalystAdapter().get_symbol_research_reports(symbol="688012.SH", as_of_date=date(2026, 9, 2)) == []
 
 

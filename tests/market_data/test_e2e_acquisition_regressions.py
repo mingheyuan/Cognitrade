@@ -7,7 +7,7 @@ from sqlalchemy import select
 
 from domain_packs.finance_ashare.skills.policy_snapshot.skill import PolicySnapshotSkill
 from domain_packs.finance_ashare.tools import snapshot_collector as collector_module
-from research_system.adapters.vendors.akshare_policy_adapter import AkSharePolicyAdapter
+from research_system.adapters.akshare.policy import AkSharePolicyAdapter
 from research_system.market_data.collection import MarketDataCollectionCoordinator
 from research_system.market_data.contracts import cutoff_at_for_date
 from research_system.market_data.historical import reconstruct_historical_snapshot
@@ -227,14 +227,14 @@ def test_policy_query_window_and_empty_outcome_are_truthful():
 
 
 def test_policy_diagnostics_distinguish_transport_failure_from_empty(monkeypatch):
-    from research_system.adapters.vendors.akshare_catalyst_adapter import (
+    from research_system.adapters.akshare.catalyst import (
         AkShareCatalystAdapter,
     )
 
     catalyst = AkShareCatalystAdapter()
     monkeypatch.setattr(catalyst, "_disclosure_keywords", lambda theme: ["半导体"])
     monkeypatch.setattr(
-        "research_system.adapters.vendors.akshare_catalyst_adapter.call_with_retry",
+        "research_system.adapters.akshare.catalyst.call_with_retry",
         lambda *args, **kwargs: (_ for _ in ()).throw(
             ConnectionError("https://source.test?token=SECRET unavailable")
         ),
@@ -339,13 +339,13 @@ def test_policy_historical_route_passes_pit_dependency_and_does_not_fetch_live(
 def test_historical_policy_disclosure_query_is_stock_bounded(monkeypatch):
     import pandas as pd
 
-    from research_system.adapters.vendors.akshare_catalyst_adapter import (
+    from research_system.adapters.akshare.catalyst import (
         AkShareCatalystAdapter,
     )
 
     calls = []
     monkeypatch.setattr(
-        "research_system.adapters.vendors.akshare_catalyst_adapter.ak.stock_zh_a_disclosure_report_cninfo",
+        "research_system.adapters.akshare.catalyst.ak.stock_zh_a_disclosure_report_cninfo",
         lambda **kwargs: calls.append(kwargs) or pd.DataFrame(),
     )
     diagnostics = []

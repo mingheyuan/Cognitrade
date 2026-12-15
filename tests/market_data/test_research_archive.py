@@ -367,10 +367,10 @@ def test_research_archive_creates_new_snapshot_and_keeps_original_payload(tmp_pa
 def test_policy_historical_cutoff_reaches_cninfo_and_keeps_dated_regulatory_rows(
     monkeypatch,
 ):
-    from research_system.adapters.vendors.akshare_catalyst_adapter import (
+    from research_system.adapters.akshare.catalyst import (
         AkShareCatalystAdapter,
     )
-    from research_system.adapters.vendors.akshare_policy_adapter import (
+    from research_system.adapters.akshare.policy import (
         AkSharePolicyAdapter,
     )
 
@@ -378,7 +378,7 @@ def test_policy_historical_cutoff_reaches_cninfo_and_keeps_dated_regulatory_rows
     catalyst = AkShareCatalystAdapter()
     monkeypatch.setattr(catalyst, "_disclosure_keywords", lambda theme: ["半导体"])
     monkeypatch.setattr(
-        "research_system.adapters.vendors.akshare_catalyst_adapter.ak.stock_zh_a_disclosure_report_cninfo",
+        "research_system.adapters.akshare.catalyst.ak.stock_zh_a_disclosure_report_cninfo",
         lambda **kwargs: calls.append(kwargs) or SimpleNamespace(empty=True),
     )
     catalyst.get_regulatory_signals(

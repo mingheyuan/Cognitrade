@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import date
 from typing import Any
 
-from research_system.adapters.vendors.akshare_catalyst_adapter import AkShareCatalystAdapter
+from research_system.adapters.akshare.catalyst import AkShareCatalystAdapter
 from research_system.adapters.vendors.fallback_merge import merge_provider_facts
 from research_system.adapters.vendors.provider_registry import VendorProviderRegistry
 from research_system.adapters.vendors.provider_execution import classify_provider_exception, failure_facts

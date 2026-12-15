@@ -12,7 +12,7 @@ from domain_packs.finance_ashare.skills.fundamental_snapshot.skill import (
 from domain_packs.finance_ashare.skills.market_snapshot.skill import MarketSnapshotSkill
 from research_system.adapters.akshare.queries import call_with_retry, table_error_type, table_failure
 from research_system.adapters.vendors import akshare_utils
-from research_system.adapters.vendors.akshare_catalyst_adapter import (
+from research_system.adapters.akshare.catalyst import (
     AkShareCatalystAdapter,
     describe_disclosure_error,
 )

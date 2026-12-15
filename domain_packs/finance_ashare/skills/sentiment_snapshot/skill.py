@@ -8,7 +8,7 @@ from domain_packs.finance_ashare.skills.text_snapshot import (
     NativeTextSnapshot,
     TextRequest,
 )
-from research_system.adapters.vendors.akshare_sentiment_adapter import (
+from research_system.adapters.akshare.sentiment import (
     AkShareSentimentAdapter,
 )
 from research_system.adapters.vendors.market_router import MarketRouter
