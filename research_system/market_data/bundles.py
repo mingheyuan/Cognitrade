@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from typing import Any, Protocol, TypedDict
 
 from research_system.common.timeutil import as_aware_utc
@@ -66,6 +66,11 @@ class BundlePublicationError(RuntimeError):
     pass
 
 
+def _parse_issue_records(coverage: CoverageResult) -> list[Mapping[str, Any]]:
+    records = list(coverage.uzi_integrity.get("issues") or [])
+    return [issue for issue in records if isinstance(issue, dict)]
+
+
 class IncompleteBundleError(BundlePublicationError):
     def __init__(self, coverage: CoverageResult) -> None:
         self.coverage = coverage
@@ -77,8 +82,8 @@ class IncompleteBundleError(BundlePublicationError):
             for item in coverage.dimensions
             if item.snapshot_id is not None and not item.eligible
         ]
-        for issue in list(coverage.uzi_integrity.get("issues") or []):
-            if not isinstance(issue, dict) or issue.get("severity") != "critical":
+        for issue in _parse_issue_records(coverage):
+            if issue.get("severity") != "critical":
                 continue
             dimension = str(issue.get("dimension") or "").strip()
             if dimension and dimension != "overall" and dimension not in self.blocked_dimensions:
@@ -198,6 +203,28 @@ def native_transport_facts(
     return result
 
 
+class _ManifestItem(TypedDict):
+    dimension: str
+    ordinal: int
+    snapshot_id: str | None
+    content_hash: str | None
+    status: str | None
+    evidence_grade: str | None
+
+
+@dataclass(frozen=True)
+class _PublicationPlan:
+    symbol: str
+    market: str
+    as_of_date: date
+    exchange_timezone: str
+    cutoff_at: datetime
+    publication_time: datetime
+    coverage: CoverageResult
+    items: list[_ManifestItem]
+    manifest_hash: str
+
+
 def _manifest_payload(
     *,
     symbol: str,
@@ -205,8 +232,8 @@ def _manifest_payload(
     as_of_date: date,
     cutoff_at: datetime,
     contract_version: str,
-    items: list[dict[str, Any]],
-) -> dict[str, Any]:
+    items: Sequence[Mapping[str, Any]],
+) -> dict[str, object]:
     return {
         "symbol": symbol,
         "market": market,
@@ -229,6 +256,18 @@ def _manifest_payload(
 
 def bundle_manifest_hash(**kwargs: Any) -> str:
     return canonical_hash(_manifest_payload(**kwargs))
+
+
+def _parse_integrity_issues(coverage: CoverageResult) -> list[dict[str, str]]:
+    return [
+        {
+            "severity": str(issue.get("severity") or "warning"),
+            "check": str(issue.get("check") or ""),
+            "dimension": str(issue.get("dimension") or "overall"),
+            "message": str(issue.get("message") or "")[:500],
+        }
+        for issue in _parse_issue_records(coverage)
+    ]
 
 
 class BundlePublisher:
@@ -276,21 +315,34 @@ class BundlePublisher:
             now=now,
             allow_degraded=allow_degraded,
         )
-        symbol = plan["symbol"]
-        market = plan["market"]
-        cutoff = plan["cutoff_at"]
-        publication_time = plan["publication_time"]
-        coverage = plan["coverage"]
-        rows = plan["items"]
-        manifest_hash = plan["manifest_hash"]
+        self._lock_candidates(plan)
+        if (
+            expected_manifest_hash is not None
+            and plan.manifest_hash != expected_manifest_hash
+        ):
+            raise BundleIntegrityError(
+                "publication candidate changed before confirmation; refresh the proposal"
+            )
+
+        existing = self.repository.find_bundle_by_hash(plan.manifest_hash)
+        if existing is not None:
+            if existing.invalidated_at is not None:
+                raise BundleIntegrityError(
+                    "the identical manifest was previously invalidated; acquire corrected snapshots"
+                )
+            return existing
+
+        return self._persist_publication(plan, published_by)
+
+    def _lock_candidates(self, plan: _PublicationPlan) -> None:
         locked_snapshots = {
             snapshot.id: snapshot
             for snapshot in self.repository.lock_snapshots_for_update(
-                row["snapshot_id"] for row in rows if row.get("snapshot_id")
+                row["snapshot_id"] for row in plan.items if row["snapshot_id"]
             )
         }
-        for row in rows:
-            snapshot_id = row.get("snapshot_id")
+        for row in plan.items:
+            snapshot_id = row["snapshot_id"]
             if snapshot_id is None:
                 continue
             snapshot = locked_snapshots.get(snapshot_id)
@@ -303,9 +355,9 @@ class BundlePublisher:
                     f"publication candidate Snapshot was revoked: {snapshot_id}"
                 )
             if (
-                snapshot.symbol != symbol
-                or snapshot.market != market
-                or snapshot.as_of_date != as_of_date
+                snapshot.symbol != plan.symbol
+                or snapshot.market != plan.market
+                or snapshot.as_of_date != plan.as_of_date
                 or snapshot.contract_version != self.registry.contract_version
                 or snapshot.dimension != row["dimension"]
                 or snapshot.content_hash != row["content_hash"]
@@ -314,38 +366,30 @@ class BundlePublisher:
                 raise BundleIntegrityError(
                     f"publication candidate Snapshot changed before persistence: {snapshot_id}"
                 )
-        if expected_manifest_hash is not None and manifest_hash != expected_manifest_hash:
-            raise BundleIntegrityError(
-                "publication candidate changed before confirmation; refresh the proposal"
-            )
 
-        existing = self.repository.find_bundle_by_hash(manifest_hash)
-        if existing is not None:
-            if existing.invalidated_at is not None:
-                raise BundleIntegrityError(
-                    "the identical manifest was previously invalidated; acquire corrected snapshots"
-                )
-            return existing
-
+    def _persist_publication(
+        self, plan: _PublicationPlan, published_by: str
+    ) -> MarketDataBundle:
+        coverage = plan.coverage
         previous = self.repository.latest_bundle(
-            symbol=symbol,
-            market=market,
-            as_of_date=as_of_date,
+            symbol=plan.symbol,
+            market=plan.market,
+            as_of_date=plan.as_of_date,
             contract_version=self.registry.contract_version,
         )
         bundle = self.repository.add_bundle(
             MarketDataBundle(
-                symbol=symbol,
-                market=market,
-                exchange_timezone=exchange_timezone,
-                as_of_date=as_of_date,
-                cutoff_at=cutoff,
+                symbol=plan.symbol,
+                market=plan.market,
+                exchange_timezone=plan.exchange_timezone,
+                as_of_date=plan.as_of_date,
+                cutoff_at=plan.cutoff_at,
                 contract_version=self.registry.contract_version,
                 status=BundleStatus.PUBLISHED.value,
                 revision=self.repository.next_bundle_revision(
-                    symbol=symbol,
-                    market=market,
-                    as_of_date=as_of_date,
+                    symbol=plan.symbol,
+                    market=plan.market,
+                    as_of_date=plan.as_of_date,
                     contract_version=self.registry.contract_version,
                 ),
                 expected_dimension_count=coverage.expected_dimension_count,
@@ -353,13 +397,13 @@ class BundlePublisher:
                 available_count=coverage.available_count,
                 verified_empty_count=coverage.verified_empty_count,
                 coverage_json=coverage.model_dump(mode="json"),
-                manifest_hash=manifest_hash,
+                manifest_hash=plan.manifest_hash,
                 supersedes_bundle_id=previous.id if previous else None,
                 published_by=published_by,
-                published_at=publication_time,
+                published_at=plan.publication_time,
             )
         )
-        for row in rows:
+        for row in plan.items:
             self.repository.add_bundle_item(
                 MarketDataBundleItem(
                     bundle_id=bundle.id,
@@ -387,15 +431,15 @@ class BundlePublisher:
         """Return the exact immutable manifest that ``publish`` would create."""
 
         plan = self._publication_plan(
-            symbol=symbol,
-            market=market,
+            symbol=symbol.strip().upper(),
+            market=market.strip().upper(),
             as_of_date=as_of_date,
             cutoff_at=cutoff_at,
             exchange_timezone=exchange_timezone,
             now=now,
             allow_degraded=allow_degraded,
         )
-        coverage = plan["coverage"]
+        coverage = plan.coverage
         degraded_dimensions = [
             {
                 "dimension": item.dimension,
@@ -405,38 +449,23 @@ class BundlePublisher:
             for item in coverage.dimensions
             if item.snapshot_id is None or not item.eligible
         ]
-        uzi_issues = [
-            {
-                "severity": str(issue.get("severity") or "warning"),
-                "check": str(issue.get("check") or ""),
-                "dimension": str(issue.get("dimension") or "overall"),
-                "message": str(issue.get("message") or "")[:500],
-            }
-            for issue in list(coverage.uzi_integrity.get("issues") or [])
-            if isinstance(issue, dict)
-        ]
+        uzi_issues = _parse_integrity_issues(coverage)
         missing_dimensions = sorted(
             {
-                *(
-                    str(item["dimension"])
-                    for item in degraded_dimensions
-                    if item.get("dimension")
-                ),
-                *(
-                    str(issue["dimension"])
-                    for issue in uzi_issues
-                    if issue.get("dimension")
-                ),
+                str(item["dimension"])
+                for item in degraded_dimensions
+                if item["dimension"]
             }
+            | {issue["dimension"] for issue in uzi_issues if issue["dimension"]}
         )
         return {
-            "symbol": plan["symbol"],
-            "market": plan["market"],
+            "symbol": plan.symbol,
+            "market": plan.market,
             "exchange_timezone": coverage.exchange_timezone,
             "as_of_date": as_of_date.isoformat(),
-            "cutoff_at": plan["cutoff_at"].isoformat(),
+            "cutoff_at": plan.cutoff_at.isoformat(),
             "contract_version": self.registry.contract_version,
-            "manifest_hash": plan["manifest_hash"],
+            "manifest_hash": plan.manifest_hash,
             "expected_dimension_count": coverage.expected_dimension_count,
             "ready_dimension_count": coverage.ready_dimension_count,
             "resolved_dimension_count": coverage.resolved_dimension_count,
@@ -451,10 +480,8 @@ class BundlePublisher:
             "uzi_critical_count": int(
                 coverage.uzi_integrity.get("critical_count") or 0
             ),
-            "uzi_warning_count": int(
-                coverage.uzi_integrity.get("warning_count") or 0
-            ),
-            "items": [dict(item) for item in plan["items"]],
+            "uzi_warning_count": int(coverage.uzi_integrity.get("warning_count") or 0),
+            "items": [dict(item) for item in plan.items],
         }
 
     def _publication_plan(
@@ -467,17 +494,13 @@ class BundlePublisher:
         exchange_timezone: str,
         now: datetime | None,
         allow_degraded: bool,
-    ) -> dict[str, Any]:
-        symbol = symbol.strip().upper()
-        market = market.strip().upper()
+    ) -> _PublicationPlan:
         cutoff = (
             require_aware_utc(cutoff_at, field_name="cutoff_at")
             if cutoff_at is not None
             else cutoff_at_for_date(as_of_date, exchange_timezone)
         )
-        publication_time = require_aware_utc(
-            now or datetime.now(timezone.utc), field_name="now"
-        )
+        publication_time = require_aware_utc(now or datetime.now(UTC), field_name="now")
         coverage = self.resolver.coverage(
             symbol,
             market,
@@ -486,6 +509,51 @@ class BundlePublisher:
             exchange_timezone=exchange_timezone,
             now=publication_time,
         )
+        self._verify_selected_snapshots(coverage, cutoff)
+        uses_uzi_gate = is_supported_uzi_contract_version(
+            self.registry.contract_version
+        )
+        if not coverage.report_ready and not (
+            coverage.report_generatable and (uses_uzi_gate or allow_degraded)
+        ):
+            raise IncompleteBundleError(coverage)
+
+        rows: list[_ManifestItem] = [
+            {
+                "dimension": item.dimension,
+                "ordinal": item.ordinal,
+                "snapshot_id": item.snapshot_id,
+                "content_hash": item.content_hash,
+                "status": item.status.value if item.status else None,
+                "evidence_grade": item.evidence_grade.value
+                if item.evidence_grade
+                else None,
+            }
+            for item in coverage.dimensions
+        ]
+        manifest_hash = bundle_manifest_hash(
+            symbol=symbol,
+            market=market,
+            as_of_date=as_of_date,
+            cutoff_at=cutoff,
+            contract_version=self.registry.contract_version,
+            items=rows,
+        )
+        return _PublicationPlan(
+            symbol=symbol,
+            market=market,
+            as_of_date=as_of_date,
+            exchange_timezone=exchange_timezone,
+            cutoff_at=cutoff,
+            publication_time=publication_time,
+            coverage=coverage,
+            items=rows,
+            manifest_hash=manifest_hash,
+        )
+
+    def _verify_selected_snapshots(
+        self, coverage: CoverageResult, cutoff: datetime
+    ) -> None:
         pit_errors: list[str] = []
         selected_snapshots = []
         for item in coverage.dimensions:
@@ -507,44 +575,6 @@ class BundlePublisher:
                 + "; ".join(dict.fromkeys(pit_errors))
             )
         require_company_profile_dependencies(selected_snapshots)
-        uses_uzi_gate = is_supported_uzi_contract_version(
-            self.registry.contract_version
-        )
-        if not coverage.report_ready and not (
-            coverage.report_generatable and (uses_uzi_gate or allow_degraded)
-        ):
-            raise IncompleteBundleError(coverage)
-
-        rows = [
-            {
-                "dimension": item.dimension,
-                "ordinal": item.ordinal,
-                "snapshot_id": item.snapshot_id,
-                "content_hash": item.content_hash,
-                "status": item.status.value if item.status else None,
-                "evidence_grade": item.evidence_grade.value
-                if item.evidence_grade
-                else None,
-            }
-            for item in coverage.dimensions
-        ]
-        manifest_hash = bundle_manifest_hash(
-            symbol=symbol,
-            market=market,
-            as_of_date=as_of_date,
-            cutoff_at=cutoff,
-            contract_version=self.registry.contract_version,
-            items=rows,
-        )
-        return {
-            "symbol": symbol,
-            "market": market,
-            "cutoff_at": cutoff,
-            "publication_time": publication_time,
-            "coverage": coverage,
-            "items": rows,
-            "manifest_hash": manifest_hash,
-        }
 
 
 @dataclass(frozen=True)
