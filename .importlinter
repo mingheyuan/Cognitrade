@@ -1,0 +1,31 @@
+[importlinter]
+root_package = research_system
+include_external_packages = True
+contract_types =
+    project-imports: scripts.import_contracts.ProjectImports
+
+[importlinter:contract:common]
+name = Common utilities must not depend on business packages
+type = forbidden
+source_modules = research_system.common
+forbidden_modules =
+    research_system.*
+    domain_packs
+    scripts
+    tests
+
+[importlinter:contract:contracts]
+name = Contracts may only depend on common, Pydantic and the standard library
+type = project-imports
+
+[importlinter:contract:packs]
+name = Domain packs register their capabilities with the framework
+type = project-imports
+
+[importlinter:contract:api]
+name = API services use other packages through their public exports
+type = project-imports
+
+[importlinter:contract:private]
+name = Project modules and tests share public names only
+type = project-imports

@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   python-lint:
-    name: Code health and Ruff
+    name: Code health, imports and Ruff
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -24,10 +24,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: python -m pip install ruff==0.17.7
+      - run: python -m pip install ruff==0.17.7 import-linter==2.17
       - run: ruff check .
+      - run: lint-imports --no-cache
       - run: python scripts/code_health.py --check
-      - name: Prevent higher limits and new Ruff exemptions or violations
+      - name: Prevent higher limits and new import or Ruff exemptions or violations
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
@@ -37,6 +38,7 @@ jobs:
           import re
           import subprocess
           import tomllib
+          from collections import Counter
           from pathlib import Path
 
           def git(*args: str) -> str:
@@ -49,6 +51,13 @@ jobs:
           base = os.environ["BASE"]
           if base in ("", "0" * 40):
               base = "origin/main"
+          imports = "import_linter_baseline.txt"
+          if git("ls-tree", base, "--", imports):
+              allowed = Counter(git("show", f"{base}:{imports}").splitlines())
+              added = Counter(Path(imports).read_text().splitlines()) - allowed
+              if added:
+                  raise SystemExit(f"New import allowances: {sorted(added.elements())}")
+
           if git("ls-tree", base, "--", "code_health_baseline.json"):
               from scripts.code_health import check
 

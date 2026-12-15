@@ -2,3 +2,4 @@
 # Production providers must never import it or use API credentials.
 openai>=2.45,<3
 pytest>=8,<10
+import-linter==2.17
