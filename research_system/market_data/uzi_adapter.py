@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-import re
 from collections.abc import Iterable, Mapping
 from copy import deepcopy
-from datetime import date, datetime, timedelta, timezone, tzinfo
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from zoneinfo import ZoneInfo
 
+from research_system.common.numbers import first_yi_float
 from research_system.market_data.contracts import (
     EvidenceGrade,
     EvidenceInput,
@@ -19,18 +19,17 @@ from research_system.market_data.dimension_contracts import (
     DEFAULT_DIMENSION_REGISTRY,
     DimensionRegistry,
 )
-from research_system.market_data.historical import capability_for_dimension, historical_provider_revision
-from research_system.market_data.native_projection import EMPTY_INPUT_VERSION
-from research_system.market_data.native_field_contracts import native_empty_value, native_field_quality
-
-from research_system.common.numbers import first_yi_float
-
-_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
-_UTC_OFFSET_RE = re.compile(
-    r"^(?:(?:UTC|GMT)\s*)?(?P<sign>[+-])(?P<hours>\d{1,2})(?::?(?P<minutes>\d{2}))?$",
-    re.IGNORECASE,
+from research_system.market_data.historical import (
+    capability_for_dimension,
+    historical_provider_revision,
 )
-_SOURCE_TIMEZONE_FIELDS = ("source_timezone", "timezone", "time_zone", "tz")
+from research_system.market_data.native_field_contracts import (
+    native_empty_value,
+    native_field_quality,
+)
+from research_system.market_data.native_projection import EMPTY_INPUT_VERSION
+from research_system.market_data.uzi_snapshot_evidence import SnapshotEvidence
+
 _NATIVE_UNAVAILABLE_STATUSES = frozenset(
     {
         "assumption_only",
@@ -56,19 +55,6 @@ def _native_envelope_error(snapshot: Mapping[str, Any]) -> bool:
         if pipeline.get("error") and not pipeline.get("quality"):
             return True
     return bool(isinstance(envelope, Mapping) and (envelope.get("error") or envelope.get("_timeout")))
-
-
-_QUALITATIVE_DIMENSIONS = frozenset(
-    {
-        "3_macro",
-        "7_industry",
-        "13_policy",
-        "14_moat",
-        "17_sentiment",
-        "18_trap",
-        "19_contests",
-    }
-)
 
 
 class UziSnapshotAdapter:
@@ -112,7 +98,9 @@ class UziSnapshotAdapter:
             else {}
         )
         if dimension == "11_governance":
-            from research_system.adapters.vendors.controller_pledge import sanitize_governance_pledge
+            from research_system.adapters.vendors.controller_pledge import (
+                sanitize_governance_pledge,
+            )
 
             # Old archive envelopes may contain company-wide statistics while
             # recovery facts hold a verified controller observation. Sanitize
@@ -205,14 +193,13 @@ class UziSnapshotAdapter:
             semantic_errors.append(
                 "native UZI fetcher has no historical as_of contract; current observation cannot reconstruct this date"
             )
-        evidence, evidence_errors = self._evidence(
-            snapshot=dict(snapshot),
-            dimension=dimension,
-            raw=raw,
-            observed_at=observed_at,
-            pit_safe=pit_safe,
-            exchange_timezone=exchange_timezone,
-            reconstruction=reconstruction if reconstruction_safe else None,
+        proof = SnapshotEvidence.from_provider(
+            snapshot.get("source"), dimension=dimension, observed_at=observed_at,
+            exchange_timezone=exchange_timezone, pit_safe=pit_safe,
+        )
+        cutoff_at = cutoff_at_for_date(as_of_date, exchange_timezone)
+        evidence, evidence_errors = proof.project(
+            raw, cutoff_at=cutoff_at, reconstruction=reconstruction if reconstruction_safe else None,
         )
         semantic_errors.extend(evidence_errors)
         if not raw:
@@ -221,15 +208,7 @@ class UziSnapshotAdapter:
         status = (
             SnapshotStatus.AVAILABLE if native_available else SnapshotStatus.DATA_GAP
         )
-        source = (
-            snapshot.get("source")
-            if isinstance(snapshot.get("source"), Mapping)
-            else {}
-        )
-        provider_id = str(
-            source.get("provider_id") or source.get("source_id") or f"uzi:{dimension}"
-        )
-        cutoff_at = cutoff_at_for_date(as_of_date, exchange_timezone)
+        provider_id = proof.provider_id
         published_at = cutoff_at if reconstruction_safe else observed_at
         pit_mode = (
             "historical_reconstruction" if reconstruction_safe else "live_observation"
@@ -527,7 +506,7 @@ class UziSnapshotAdapter:
             observed_at=observed_at,
             ingested_at=datetime.now(timezone.utc),
             source_version="uzi-3.9.4-b3665e8",
-            source_priority=int(source.get("chain_position") or 0) + 10,
+            source_priority=int(proof.source.get("chain_position") or 0) + 10,
             origin="provider",
             query_manifest=query_manifest,
             validation={
@@ -1220,134 +1199,6 @@ class UziSnapshotAdapter:
             semantic_errors.append("one or more trap signals lack evidence")
         return payload, list(dict.fromkeys(semantic_errors))
 
-    def _evidence(
-        self,
-        *,
-        snapshot: dict[str, Any],
-        dimension: str,
-        raw: dict[str, Any],
-        observed_at: datetime,
-        pit_safe: bool,
-        exchange_timezone: str,
-        reconstruction: dict[str, Any] | None = None,
-    ) -> tuple[list[EvidenceInput], list[str]]:
-        source = (
-            snapshot.get("source")
-            if isinstance(snapshot.get("source"), Mapping)
-            else {}
-        )
-        provider = str(
-            source.get("provider_id") or source.get("source_id") or f"uzi:{dimension}"
-        )
-        source_timezone = self._declared_timezone(source) or exchange_timezone
-        url_rows = list(self._url_records(raw))
-        evidence: list[EvidenceInput] = []
-        semantic_errors: list[str] = []
-        if reconstruction is not None:
-            reconstructed_publication = cutoff_at_for_date(
-                date.fromisoformat(str(reconstruction["requested_as_of_date"])),
-                exchange_timezone,
-            )
-            evidence.append(
-                EvidenceInput(
-                    provider=provider,
-                    source_kind="historical_structured",
-                    content_hash=canonical_hash(
-                        {
-                            "provider": provider,
-                            "raw": raw,
-                            "reconstruction": reconstruction,
-                        }
-                    ),
-                    published_at=reconstructed_publication,
-                    observed_at=observed_at,
-                    grade=EvidenceGrade.B,
-                    immutable_proof=True,
-                    metadata={
-                        "dimension": dimension,
-                        "reconstruction": reconstruction,
-                    },
-                )
-            )
-        elif pit_safe and dimension not in _QUALITATIVE_DIMENSIONS:
-            evidence.append(
-                EvidenceInput(
-                    provider=provider,
-                    source_kind="structured",
-                    content_hash=canonical_hash({"provider": provider, "raw": raw}),
-                    published_at=observed_at,
-                    observed_at=observed_at,
-                    grade=EvidenceGrade.A,
-                    immutable_proof=True,
-                    metadata={"dimension": dimension, "native_source": dict(source)},
-                )
-            )
-        for index, row in enumerate(url_rows[:20]):
-            if reconstruction is not None:
-                # The date-bounded provider response above proves structured
-                # facts, not the historical version of every URL it mentions.
-                # Preserve these links in raw for audit/discovery only. Actual
-                # document evidence must pass ResearchArchiveCollector and is
-                # persisted separately with the original bytes and version proof.
-                continue
-            published, timestamp_present, time_basis, time_error = self._published_time(
-                row,
-                fallback=observed_at,
-                source_timezone=self._declared_timezone(row) or source_timezone,
-            )
-            if time_error:
-                semantic_errors.append(f"evidence row {index} {time_error}")
-                continue
-            if published > observed_at:
-                semantic_errors.append(
-                    "evidence row "
-                    f"{index} published_at {published.isoformat()} is after "
-                    f"observed_at {observed_at.isoformat()}"
-                )
-                continue
-            # A live URL is not immutable historical proof by itself.  Current
-            # official disclosures observed before cutoff qualify as A; generic
-            # web/search rows remain C and therefore cannot unlock a Bundle.
-            official = self._looks_official(row)
-            grade = (
-                EvidenceGrade.A
-                if pit_safe and official and timestamp_present
-                else EvidenceGrade.C
-            )
-            evidence.append(
-                EvidenceInput(
-                    provider=str(row.get("provider") or row.get("source") or provider),
-                    source_url=str(row.get("url") or row.get("pdf") or row.get("link")),
-                    source_kind="official_disclosure" if official else "web",
-                    title=str(row.get("title") or row.get("name") or "")[:512] or None,
-                    content_hash=canonical_hash({"row": row, "index": index}),
-                    published_at=published,
-                    observed_at=observed_at,
-                    grade=grade,
-                    immutable_proof=False,
-                    metadata={"dimension": dimension, "published_at_basis": time_basis},
-                )
-            )
-        if not evidence:
-            evidence.append(
-                EvidenceInput(
-                    provider=provider,
-                    source_kind="search"
-                    if dimension in _QUALITATIVE_DIMENSIONS
-                    else "structured",
-                    content_hash=canonical_hash({"provider": provider, "raw": raw}),
-                    published_at=observed_at,
-                    observed_at=observed_at,
-                    grade=EvidenceGrade.C,
-                    immutable_proof=False,
-                    metadata={
-                        "dimension": dimension,
-                        "reason": "PIT evidence is not independently verifiable",
-                    },
-                )
-            )
-        return evidence, semantic_errors
-
     @staticmethod
     def _historical_macro_benchmark_only(*, snapshot, raw, field_coverage) -> bool:
         """Only a proven-success benchmark path is a local derivation gap."""
@@ -1671,7 +1522,9 @@ class UziSnapshotAdapter:
             not in {"not_queried", "not_configured", "not_supported", "skipped"}
         ]
         if dimension == "16_lhb":
-            from research_system.market_data.native_field_contracts import native_allowed_empty_fields
+            from research_system.market_data.native_field_contracts import (
+                native_allowed_empty_fields,
+            )
 
             if native_allowed_empty_fields(dimension, payload).get("lhb_records"):
                 # The provider chain is a fallback chain, not a list of sources
@@ -1842,90 +1695,6 @@ class UziSnapshotAdapter:
         if field not in raw or not isinstance(raw[field], list) or not isinstance(proof, Mapping):
             return None
         return {**deepcopy(dict(proof)), "query_scope": "field", "field": field}
-
-    @classmethod
-    def _url_records(cls, value: Any) -> Iterable[dict[str, Any]]:
-        if isinstance(value, Mapping):
-            if any(value.get(key) for key in ("url", "pdf", "link")):
-                yield dict(value)
-            for child in value.values():
-                yield from cls._url_records(child)
-        elif isinstance(value, list):
-            for child in value:
-                yield from cls._url_records(child)
-
-    @classmethod
-    def _published_time(
-        cls,
-        row: Mapping[str, Any],
-        *,
-        fallback: datetime,
-        source_timezone: str,
-    ) -> tuple[datetime, bool, str, str | None]:
-        invalid_fields: list[str] = []
-        for key in ("published_at", "publish_time", "date", "公告日期", "报告日期"):
-            value = row.get(key)
-            if value is None:
-                continue
-            text = str(value).strip()
-            if not _DATE_RE.match(text):
-                invalid_fields.append(key)
-                continue
-            try:
-                parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
-            except ValueError:
-                invalid_fields.append(key)
-                continue
-            if parsed.tzinfo is None:
-                local_timezone, timezone_error = cls._parse_timezone(source_timezone)
-                if timezone_error:
-                    return fallback, False, "observed_at_fallback", timezone_error
-                parsed = parsed.replace(tzinfo=local_timezone)
-                basis = f"source_local:{source_timezone}"
-            else:
-                basis = "timestamp_offset"
-            return parsed.astimezone(timezone.utc), True, basis, None
-        if invalid_fields:
-            fields = ", ".join(dict.fromkeys(invalid_fields))
-            return (
-                fallback,
-                False,
-                "observed_at_fallback",
-                f"has unparseable publication time field(s): {fields}",
-            )
-        return fallback, False, "observed_at_fallback", None
-
-    @staticmethod
-    def _declared_timezone(value: Mapping[str, Any]) -> str | None:
-        for key in _SOURCE_TIMEZONE_FIELDS:
-            timezone_value = value.get(key)
-            if timezone_value is not None and str(timezone_value).strip():
-                return str(timezone_value).strip()
-        return None
-
-    @staticmethod
-    def _parse_timezone(value: str) -> tuple[tzinfo, str | None]:
-        name = str(value or "").strip()
-        try:
-            return ZoneInfo(name), None
-        except (ValueError, ZoneInfoNotFoundError):
-            match = _UTC_OFFSET_RE.match(name)
-            if match is None:
-                return timezone.utc, f"has invalid source timezone: {name or '<empty>'}"
-            hours = int(match.group("hours"))
-            minutes = int(match.group("minutes") or 0)
-            if hours > 23 or minutes > 59:
-                return timezone.utc, f"has invalid source timezone: {name}"
-            direction = 1 if match.group("sign") == "+" else -1
-            return timezone(direction * timedelta(hours=hours, minutes=minutes)), None
-
-    @staticmethod
-    def _looks_official(row: Mapping[str, Any]) -> bool:
-        url = str(row.get("url") or row.get("pdf") or row.get("link") or "").lower()
-        return any(
-            token in url
-            for token in ("cninfo.com.cn", "sse.com.cn", "szse.cn", "gov.cn")
-        )
 
     @classmethod
     def _items(cls, *values: Any) -> list[Any]:
