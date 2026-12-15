@@ -18,8 +18,8 @@ coverage.xml
 .venv/
 venv/
 node_modules/
-frontend/dist/
-frontend/.vite/
+archive/frontend/dist/
+archive/frontend/.vite/
 frontend-v2/dist/
 frontend-v2/.vite/
 frontend-v2/*.tsbuildinfo

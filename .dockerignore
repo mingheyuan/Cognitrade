@@ -7,9 +7,7 @@ venv
 **/__pycache__
 **/*.py[cod]
 **/.DS_Store
-frontend/node_modules
-frontend/dist
-frontend/.vite
+archive/frontend
 frontend-v2/node_modules
 frontend-v2/dist
 frontend-v2/.vite

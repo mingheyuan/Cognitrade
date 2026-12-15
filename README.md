@@ -313,13 +313,14 @@ COGNITRADE_API_HOST=127.0.0.1 \
 前端：
 
 ```bash
-cd frontend
+cd frontend-v2
 npm install
 npm run dev
 ```
 
-Vite 开发环境默认连接 `http://127.0.0.1:8000/api/v1`。也可以在 Web 顶栏配置
-API 地址和 Bearer Token；Token 只保存在当前标签页的 `sessionStorage`。
+开发服务器在 `http://127.0.0.1:5174`，默认把 `/api` 和 `/openapi.json` 请求转发到
+`http://127.0.0.1:8080`。可在顶栏的「风控与连接治理」中填写后端根地址（不带
+`/api/v1` 或 `/api/v2`）和 Bearer Token。Token 只保存在当前标签页的 `sessionStorage`。
 
 ## 必要配置
 
@@ -531,8 +532,21 @@ COGNITRADE_DEBIAN_SECURITY_MIRROR=https://mirrors.tuna.tsinghua.edu.cn/debian-se
 
 仓库包含 `.github/workflows/pages.yml`。在 GitHub Pages 选择 GitHub Actions 作为来源，并
 设置仓库变量 `COGNITRADE_API_BASE_URL=https://api.example.com/api/v1`；推送 `main` 后会构建
-前端、自动采用仓库子路径，并复制 `index.html` 为 `404.html`，因此直接访问
-`/<repo>/strategies` 也能恢复 SPA 路由。
+`frontend-v2`，自动采用仓库子路径，并复制 `index.html` 为 `404.html`。本地保存的
+API 根地址优先于构建配置，清空后使用构建配置。各请求自行选择 v1 或 v2。
+
+旧版的 9 个入口现在对应下列工作区。刷新、前进和后退都可以恢复工作区。
+
+| 仓库子路径后的地址 | 新版工作区 | 切换工作区时写入的地址 |
+|---|---|---|
+| `/`、`/overview`、`/screening` | 指挥舱 | `/` |
+| `/market-data` | PIT 数据基建 | `/market-data` |
+| `/uzi-methods`、`/funds`、`/runs` | UZI 投研台 | `/uzi-methods` |
+| `/strategies` | Alpha 策略实验室 | `/strategies` |
+| `/paper-trading` | 仿真交易台 | `/paper-trading` |
+
+总览、筛选、基金和运行记录不再各有独立页面。旧界面的源码保存在
+[`archive/frontend/`](archive/frontend/)，供核对历史行为。
 
 GitHub Pages 只托管静态前端，后端仍需单独部署为 HTTPS 服务。后端
 `COGNITRADE_API_CORS_ORIGINS` 必须包含实际 Pages Origin，例如
@@ -563,7 +577,8 @@ research_system/
 domain_packs/
   finance_ashare/
   legal_contract/
-frontend/                 # React + TypeScript + Vite
+frontend-v2/              # React + TypeScript + Vite
+archive/frontend/         # 旧版源码，保留备查
 scripts/                  # 部署、迁移和校验
 migrations/               # Alembic 生产 schema 迁移
 workspace/                # 运行数据（生产由命名卷持久化）
@@ -581,8 +596,7 @@ workspace/                # 运行数据（生产由命名卷持久化）
 .venv/bin/python -m pytest -q tests
 .venv/bin/python -m compileall -q research_system domain_packs scripts
 
-cd frontend
-npm run lint
+cd frontend-v2
 npm test
 npm run build:pages
 ```
