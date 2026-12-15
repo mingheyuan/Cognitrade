@@ -16,11 +16,22 @@ from threading import Event, RLock, Thread
 from typing import Any, Iterable, Literal
 from zoneinfo import ZoneInfo
 
+from pydantic import ValidationError
 from sqlalchemy import func, select
+from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 
 from domain_packs.finance_ashare.holding_reports import freeze_fund_holdings
 from research_system.common import hashing
+from research_system.contracts.report_jobs import (
+    BatchWindow,
+    ManifestReference,
+    ReportDayOutcome,
+    ReportJobError,
+    ReportStageFields,
+    ReportJobProgress,
+    ReportJobRequest,
+)
 from research_system.market_data.report_inputs import bundle_hashes_for_symbols
 from research_system.runtime.core.artifact_board import ArtifactBoard
 from research_system.runtime.core.id_utils import generate_ulid
@@ -79,15 +90,15 @@ class _JobControlRequested(RuntimeError):
         self.status = status
 
 
-def _job_error(exc: Exception, as_of_date: str | None) -> dict[str, Any]:
-    return {
-        "as_of_date": as_of_date,
-        "type": type(exc).__name__,
-        "message": str(exc),
-        "failure_reason_code": (
+def _job_error(exc: Exception, as_of_date: str | None) -> ReportJobError:
+    return ReportJobError(
+        as_of_date=as_of_date,
+        type=type(exc).__name__,
+        message=str(exc),
+        failure_reason_code=(
             "timeout" if isinstance(exc, TimeoutError) else getattr(exc, "code", None) or type(exc).__name__
         ),
-    }
+    )
 
 
 def _holding_failures(item: dict[str, Any]) -> Iterable[dict[str, Any]]:
@@ -699,40 +710,41 @@ class ReportOrchestrationService:
             )
             if existing is not None:
                 return self._job_payload(session, existing)
-            request = {
-                "assignment_id": assignment.id,
-                "strategy_version_id": version.id,
-                "strategy_content_hash": version.content_hash,
-                "fund_code": assignment.fund_code,
-                "fund_name": assignment.fund_name,
-                "start_date": start_date.isoformat(),
-                "end_date": end_date.isoformat(),
-                "dates": [value.isoformat() for value in dates],
-                "source_run_id": source_run_id,
-                "fund_bundle_id": fund_bundle_id,
-                "effective_date_policy": effective_date_policy,
-                "manual": manual,
-                "top_n": document.report_inputs.top_n,
-                "research_profile": document.report_inputs.research_profile,
-                "pin_set_hash": self._pin_hash(document),
-            }
+            request = ReportJobRequest(
+                assignment_id=assignment.id,
+                strategy_version_id=version.id,
+                strategy_content_hash=version.content_hash,
+                fund_code=assignment.fund_code,
+                fund_name=assignment.fund_name,
+                start_date=start_date.isoformat(),
+                end_date=end_date.isoformat(),
+                dates=[value.isoformat() for value in dates],
+                source_run_id=source_run_id,
+                fund_bundle_id=fund_bundle_id,
+                effective_date_policy=effective_date_policy,
+                manual=manual,
+                top_n=document.report_inputs.top_n,
+                research_profile=document.report_inputs.research_profile,
+                pin_set_hash=self._pin_hash(document),
+            )
+            progress = ReportJobProgress(
+                total=len(dates),
+                completed=0,
+                failed=0,
+                current_date=None,
+                report_set_ids=[],
+                batches={},
+                report_outcomes={},
+                errors=[],
+            )
             job = OrchestrationJob(
                 tenant_id=scope.tenant_id,
                 user_id=scope.user_id,
                 job_type="daily_report" if len(dates) == 1 else "historical_backfill",
                 status=JobStatus.QUEUED.value,
                 idempotency_key=idempotency_key,
-                request_json=request,
-                progress_json={
-                    "total": len(dates),
-                    "completed": 0,
-                    "failed": 0,
-                    "current_date": None,
-                    "report_set_ids": [],
-                    "batches": {},
-                    "report_outcomes": {},
-                    "errors": [],
-                },
+                request_json=request.to_db(),
+                progress_json=progress.to_db(),
             )
             session.add(job)
             session.flush()
@@ -744,7 +756,7 @@ class ReportOrchestrationService:
             )
             session.add(attempt)
             session.flush()
-            payload = self._job_payload(session, job)
+            payload = self._serialize_job(session, job, request, progress)
         self._submit(job.id, attempt.id)
         return payload
 
@@ -790,8 +802,10 @@ class ReportOrchestrationService:
             job.status = JobStatus.QUEUED.value
             job.error_summary = None
             job.completed_at = None
-            attempt = self._new_attempt(session, job, selected_nodes=[])
-            payload = self._job_payload(session, job)
+            request = ReportJobRequest.from_db(job.request_json)
+            progress = ReportJobProgress.from_db(job.progress_json)
+            attempt = self._new_attempt(session, job, progress, selected_nodes=[])
+            payload = self._serialize_job(session, job, request, progress)
         self._submit(job.id, attempt.id)
         return payload
 
@@ -815,7 +829,10 @@ class ReportOrchestrationService:
         confirmed: bool = False,
         refresh_inputs: bool = False,
     ) -> dict[str, Any]:
-        selected = list(dict.fromkeys(str(value).strip() for value in (symbols or []) if str(value).strip()))
+        selected = (
+            list(dict.fromkeys(value.strip() for value in symbols if value.strip()))
+            if symbols is not None else []
+        )
         if full_rerun and not confirmed:
             raise StrategyDomainError(
                 "full_rerun_confirmation_required",
@@ -828,42 +845,44 @@ class ReportOrchestrationService:
             job = self._require_job(session, scope, job_id)
             if job.status in {JobStatus.QUEUED.value, JobStatus.RUNNING.value}:
                 raise StrategyConflict("job_still_running", "任务仍在执行，不能同时重试")
-            progress = dict(job.progress_json or {})
+            progress = ReportJobProgress.from_db(job.progress_json)
             if not full_rerun and not selected:
-                selected = list(progress.get("failed_symbols") or [])
+                selected = progress.failed_symbols
             if not full_rerun and not selected:
                 raise StrategyConflict("no_failed_nodes", "没有可重试的失败节点")
-            request = dict(job.request_json or {})
+            request = ReportJobRequest.from_db(job.request_json)
             # Resolve before queueing and persist only immutable references.
             # Resuming this attempt cannot select a newer Bundle again.
-            input_revisions = {}
+            input_revisions: dict[str, ManifestReference] = {}
             if refresh_inputs:
                 revise = getattr(self.holding_report_service, "revise_report_inputs", None)
                 if not callable(revise):
                     raise StrategyConflict("report_input_revision_unsupported", "当前报告服务不支持输入修订")
                 from research_system.market_data.report_inputs import ReportInputError
-                for day in request.get("dates") or []:
-                    batch_id = dict(progress.get("batches") or {}).get(day)
+                for day in request.dates:
+                    batch_id = progress.batches.get(day)
                     if not batch_id:
                         raise StrategyConflict("report_manifest_missing", f"{day} 没有可修订的原报告输入")
                     try:
-                        input_revisions[day] = revise(batch_id, symbols=selected, **self._runtime_scope(scope))
+                        input_revisions[day] = ManifestReference.model_validate(
+                            revise(batch_id, symbols=selected, **self._runtime_scope(scope))
+                        )
                     except ReportInputError as exc:
                         raise StrategyConflict(exc.code, str(exc)) from exc
-            request["retry"] = True
-            request["retry_symbols"] = selected
-            request["full_rerun"] = full_rerun
-            request["refresh_inputs"] = refresh_inputs
-            request["input_revisions"] = input_revisions
-            request["retry_requested_at"] = datetime.now(UTC).isoformat()
-            job.request_json = request
+            request.retry = True
+            request.retry_symbols = selected
+            request.full_rerun = full_rerun
+            request.refresh_inputs = refresh_inputs
+            request.input_revisions = input_revisions
+            request.retry_requested_at = datetime.now(UTC).isoformat()
+            job.request_json = request.to_db()
             job.pause_requested = False
             job.cancel_requested = False
             job.status = JobStatus.QUEUED.value
             job.error_summary = None
             job.completed_at = None
-            attempt = self._new_attempt(session, job, selected_nodes=selected)
-            payload = self._job_payload(session, job)
+            attempt = self._new_attempt(session, job, progress, selected_nodes=selected)
+            payload = self._serialize_job(session, job, request, progress)
         self._submit(job.id, attempt.id)
         return payload
 
@@ -873,7 +892,7 @@ class ReportOrchestrationService:
 
         with self.database.session() as session:
             job = self._require_job(session, scope, job_id)
-            ids = list((job.progress_json or {}).get("report_set_ids") or [])
+            ids = ReportJobProgress.from_db(job.progress_json).report_set_ids
             reports = list(session.scalars(select(DailyReportSet).where(
                 DailyReportSet.id.in_(ids), DailyReportSet.tenant_id == scope.tenant_id,
                 DailyReportSet.user_id == scope.user_id,
@@ -1005,46 +1024,40 @@ class ReportOrchestrationService:
             if claimed is None:
                 return
             request, progress = claimed
-            dates = [date.fromisoformat(value) for value in request.get("dates") or []]
+            dates = [date.fromisoformat(value) for value in request.dates]
             failed = 0
-            report_ids = list(progress.get("report_set_ids") or [])
-            batches = dict(progress.get("batches") or {})
-            report_outcomes = dict(progress.get("report_outcomes") or {})
+            report_ids = progress.report_set_ids
+            batches = progress.batches
+            report_outcomes = progress.report_outcomes
             attempted_dates = {value.isoformat() for value in dates}
             # A prior day with a persisted final outcome already has its signal.
             settled_dates = {
-                day for day in attempted_dates
-                if not request.get("retry") and report_outcomes.get(day, {}).get("status") == "final"
+                day for day, outcome in progress.report_outcomes.items()
+                if day in attempted_dates and not request.retry and outcome.status == "final"
             }
             completed = len(settled_dates)
             # Errors belong to a date attempt, not to the lifetime of the job.
             # A successful retry/resume must not keep an old timeout visible or
             # use it as the new attempt's error_summary.
             errors = [
-                dict(row)
-                for row in list(progress.get("errors") or [])
-                if isinstance(row, dict)
-                and row.get("as_of_date") and row["as_of_date"] not in attempted_dates
+                row for row in progress.errors
+                if row.as_of_date and row.as_of_date not in attempted_dates
             ]
             failed_symbols: set[str] = set()
-            retry_symbols = set(request.get("retry_symbols", []))
-            if request.get("retry") and not request.get("full_rerun"):
-                failed_symbols.update(progress.get("failed_symbols", []))
+            retry_symbols = set(request.retry_symbols) if request.retry_symbols is not None else set()
+            if request.retry and not request.full_rerun:
+                failed_symbols.update(progress.failed_symbols)
             with self.database.session() as session:
                 job = session.get(OrchestrationJob, job_id)
                 if job is None:
                     return
-                current_progress = dict(job.progress_json or {})
-                current_progress.update(
-                    {
-                        "total": len(dates),
-                        "completed": completed,
-                        "failed": 0,
-                        "errors": errors,
-                        "failed_symbols": sorted(failed_symbols),
-                    }
-                )
-                job.progress_json = current_progress
+                current_progress = ReportJobProgress.from_db(job.progress_json)
+                current_progress.total = len(dates)
+                current_progress.completed = completed
+                current_progress.failed = 0
+                current_progress.errors = errors
+                current_progress.failed_symbols = sorted(failed_symbols)
+                job.progress_json = current_progress.to_db()
             for as_of in dates:
                 if as_of.isoformat() in settled_dates:
                     continue
@@ -1055,9 +1068,9 @@ class ReportOrchestrationService:
                     job = session.get(OrchestrationJob, job_id)
                     if job is None:
                         return
-                    current_progress = dict(job.progress_json or {})
-                    current_progress["current_date"] = as_of.isoformat()
-                    job.progress_json = current_progress
+                    current_progress = ReportJobProgress.from_db(job.progress_json)
+                    current_progress.current_date = as_of.isoformat()
+                    job.progress_json = current_progress.to_db()
                 try:
                     result = self._process_date(
                         job_id=job_id,
@@ -1068,16 +1081,16 @@ class ReportOrchestrationService:
                     report_id = str(result["report_set_id"])
                     if report_id not in report_ids:
                         report_ids.append(report_id)
-                    if result.get("batch_id"):
+                    if result["batch_id"]:
                         batches[as_of.isoformat()] = str(result["batch_id"])
-                    report_outcomes[as_of.isoformat()] = {
-                        "report_set_id": report_id,
-                        "status": str(result.get("report_status") or "unknown"),
-                        "coverage": float(result.get("report_coverage") or 0.0),
-                    }
-                    if request.get("retry"):
+                    report_outcomes[as_of.isoformat()] = ReportDayOutcome(
+                        report_set_id=report_id,
+                        status=result["report_status"],
+                        coverage=float(result["report_coverage"]),
+                    )
+                    if request.retry:
                         failed_symbols.difference_update(retry_symbols)
-                    failed_symbols.update(result.get("failed_symbols") or [])
+                    failed_symbols.update(result["failed_symbols"])
                     completed += 1
                 except _JobControlRequested:
                     raise
@@ -1088,33 +1101,22 @@ class ReportOrchestrationService:
                 with self.database.session() as session:
                     job = session.get(OrchestrationJob, job_id)
                     if job is not None:
-                        current = dict(job.progress_json or {})
-                        batches.update(current.get("batches", {}))
-                        report_ids = list(dict.fromkeys([*list(current.get("report_set_ids") or []), *report_ids]))
-                        job.progress_json = {
-                            **current,
-                            "total": len(dates),
-                            "completed": completed,
-                            "failed": failed,
-                            "current_date": as_of.isoformat(),
-                            "report_set_ids": report_ids,
-                            "batches": batches,
-                            "report_outcomes": report_outcomes,
-                            "complete_report_days": sum(
-                                1 for row in report_outcomes.values()
-                                if str((row or {}).get("status") or "") == "final"
-                            ),
-                            "partial_report_days": sum(
-                                1 for row in report_outcomes.values()
-                                if str((row or {}).get("status") or "") == "final_partial"
-                            ),
-                            "blocked_report_days": sum(
-                                1 for row in report_outcomes.values()
-                                if str((row or {}).get("status") or "") == "blocked"
-                            ),
-                            "errors": errors,
-                            "failed_symbols": sorted(failed_symbols),
-                        }
+                        current = ReportJobProgress.from_db(job.progress_json)
+                        batches.update(current.batches)
+                        report_ids = list(dict.fromkeys([*current.report_set_ids, *report_ids]))
+                        current.total = len(dates)
+                        current.completed = completed
+                        current.failed = failed
+                        current.current_date = as_of.isoformat()
+                        current.report_set_ids = report_ids
+                        current.batches = batches
+                        current.report_outcomes = report_outcomes
+                        current.complete_report_days = sum(row.status == "final" for row in report_outcomes.values())
+                        current.partial_report_days = sum(row.status == "final_partial" for row in report_outcomes.values())
+                        current.blocked_report_days = sum(row.status == "blocked" for row in report_outcomes.values())
+                        current.errors = errors
+                        current.failed_symbols = sorted(failed_symbols)
+                        job.progress_json = current.to_db()
             with self.database.session() as session:
                 job = session.get(OrchestrationJob, job_id)
                 attempt = session.get(JobAttempt, attempt_id)
@@ -1127,7 +1129,7 @@ class ReportOrchestrationService:
                 else:
                     job.status = JobStatus.FAILED.value
                 job.completed_at = datetime.now(UTC)
-                job.error_summary = errors[-1]["message"] if errors else None
+                job.error_summary = errors[-1].message if errors else None
                 attempt.status = job.status
                 attempt.error_summary = job.error_summary
                 attempt.artifact_refs_json = [
@@ -1147,11 +1149,14 @@ class ReportOrchestrationService:
                 if job is not None:
                     job.status = JobStatus.FAILED.value
                     job.error_summary = str(exc)
-                    progress = dict(job.progress_json)
-                    progress["errors"] = [
-                        *progress.get("errors", []), _job_error(exc, progress.get("current_date"))
-                    ]
-                    job.progress_json = progress
+                    try:
+                        progress = ReportJobProgress.from_db(job.progress_json)
+                    except ValidationError as invalid:
+                        # Keep the malformed document intact while releasing the failed worker's lease.
+                        record_runtime_failure("reports.invalid_progress", invalid)
+                    else:
+                        progress.errors = [*progress.errors, _job_error(exc, progress.current_date)]
+                        job.progress_json = progress.to_db()
                     job.completed_at = datetime.now(UTC)
                     job.lease_owner = None
                     job.lease_until = None
@@ -1167,7 +1172,7 @@ class ReportOrchestrationService:
         self,
         job_id: str,
         attempt_id: str,
-    ) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    ) -> tuple[ReportJobRequest, ReportJobProgress] | None:
         now = datetime.now(UTC)
         with self.database.session() as session:
             query = select(OrchestrationJob).where(OrchestrationJob.id == job_id)
@@ -1191,7 +1196,7 @@ class ReportOrchestrationService:
             job.lease_owner = self._worker_id
             job.lease_until = now + timedelta(seconds=60)
             attempt.status = JobStatus.RUNNING.value
-            return dict(job.request_json or {}), dict(job.progress_json or {})
+            return ReportJobRequest.from_db(job.request_json), ReportJobProgress.from_db(job.progress_json)
 
     def _heartbeat(self, job_id: str) -> str:
         with self.database.write_session() as session:
@@ -1229,14 +1234,14 @@ class ReportOrchestrationService:
         self,
         *,
         job_id: str,
-        request: dict[str, Any],
+        request: ReportJobRequest,
         as_of: date,
         previous_batch_id: str | None,
     ) -> dict[str, Any]:
         scope = self._job_scope(job_id)
-        assignment_id = str(request["assignment_id"])
-        effective_date_policy = str(request.get("effective_date_policy") or "live_cutoff")
-        strategy_version_id = str(request.get("strategy_version_id") or "").strip() or None
+        assignment_id = request.assignment_id
+        effective_date_policy = request.effective_date_policy
+        strategy_version_id = (request.strategy_version_id.strip() or None) if request.strategy_version_id is not None else None
         has_bundle_boundary = bool(
             getattr(self.holding_report_service, "_has_fund_report_lineage", lambda: False)()
         )
@@ -1276,7 +1281,7 @@ class ReportOrchestrationService:
                 .limit(1)
             )
             if (
-                existing is not None and not request.get("retry")
+                existing is not None and not request.retry
                 and not has_bundle_boundary and not previous_batch_id
             ):
                 self._recompute_signal(
@@ -1296,18 +1301,17 @@ class ReportOrchestrationService:
             building_source_run_id = building.source_run_id if building is not None else None
             if has_bundle_boundary and building is not None:
                 job = session.get(OrchestrationJob, job_id)
-                own_reports = list((job.progress_json or {}).get("report_set_ids") or []) if job else []
-                if building.id not in own_reports:
+                if job is None or building.id not in ReportJobProgress.from_db(job.progress_json).report_set_ids:
                     building_report_set_id = None
                     building_source_run_id = None
 
-        source_run_id = str(request.get("source_run_id") or "").strip() or None
+        source_run_id = (request.source_run_id.strip() or None) if request.source_run_id is not None else None
         if building_source_run_id:
             source_run_id = building_source_run_id
-        pinned_fund_bundle_id = str(request.get("fund_bundle_id") or "").strip() or None
-        if not request.get("full_rerun"):
+        pinned_fund_bundle_id = (request.fund_bundle_id.strip() or None) if request.fund_bundle_id is not None else None
+        if not request.full_rerun:
             pinned_fund_bundle_id = (
-                (request.get("fund_bundle_ids") or {}).get(as_of.isoformat())
+                request.fund_bundle_ids.get(as_of.isoformat())
                 or pinned_fund_bundle_id
             )
         bundle_input = None
@@ -1321,12 +1325,11 @@ class ReportOrchestrationService:
             pinned_fund_bundle_id = bundle_input["frozen"]["fund_bundle_id"]
             with self.database.session() as session:
                 job = session.get(OrchestrationJob, job_id)
-                stored_request = dict(job.request_json or {})
-                pinned = dict(stored_request.get("fund_bundle_ids") or {})
-                pinned[as_of.isoformat()] = pinned_fund_bundle_id
-                stored_request["fund_bundle_ids"] = pinned
-                job.request_json = stored_request
-                request["fund_bundle_ids"] = pinned
+                stored_request = ReportJobRequest.from_db(job.request_json)
+                pinned = {**stored_request.fund_bundle_ids, as_of.isoformat(): pinned_fund_bundle_id}
+                stored_request.fund_bundle_ids = pinned
+                job.request_json = stored_request.to_db()
+                request.fund_bundle_ids = pinned
         if source_run_id is None and bundle_input is None:
             source_run_id = self._find_latest_fund_run(scope, assignment.fund_code, as_of)
         if source_run_id is None and bundle_input is None:
@@ -1426,16 +1429,16 @@ class ReportOrchestrationService:
 
         self._record_inflight_batch(job_id, as_of, report_set_id, None)
 
-        selected_symbols = request.get("retry_symbols")
-        if request.get("full_rerun"):
+        selected_symbols = request.retry_symbols
+        if request.full_rerun:
             previous_batch_id = None
             selected_symbols = None
         supported_holding_symbols = [row["symbol"] for row in frozen["holdings"] if row["supported"]]
         report_manifest = None
-        revision = dict(request.get("input_revisions") or {}).get(as_of.isoformat())
-        if revision:
+        revision = request.input_revisions.get(as_of.isoformat())
+        if revision is not None:
             report_manifest = self.holding_report_service.load_revised_report_inputs(
-                revision, fund_code=assignment.fund_code,
+                revision.model_dump(exclude_unset=True), fund_code=assignment.fund_code,
                 symbols=supported_holding_symbols,
                 **self._runtime_scope(scope),
             )
@@ -1487,7 +1490,8 @@ class ReportOrchestrationService:
             supported_holding_symbols,
         )
         timeout_seconds = self._batch_timeout_seconds(
-            request, profile=document.report_inputs.research_profile,
+            {"dates": request.dates, "research_profile": request.research_profile},
+            profile=document.report_inputs.research_profile,
         )
 
         def canonical_plan(symbols: list[str] | None):
@@ -1541,7 +1545,7 @@ class ReportOrchestrationService:
                 profile=document.report_inputs.research_profile,
                 source_artifact_id=str(snapshot.get("artifact_id") or "") or None,
                 confirm_stale=True,
-                force=bool(request.get("retry") or selected_symbols),
+                force=bool(request.retry or selected_symbols),
                 top_n=document.report_inputs.top_n,
                 as_of_date=as_of,
                 pin_set_hash=uzi_pin_hash,
@@ -1592,15 +1596,11 @@ class ReportOrchestrationService:
             job = session.get(OrchestrationJob, job_id)
             if job is None:
                 return
-            progress = dict(job.progress_json or {})
-            progress["report_set_ids"] = list(dict.fromkeys([
-                *list(progress.get("report_set_ids") or []), report_set_id,
-            ]))
+            progress = ReportJobProgress.from_db(job.progress_json)
+            progress.report_set_ids = list(dict.fromkeys([*progress.report_set_ids, report_set_id]))
             if batch_id:
-                progress["batches"] = {
-                    **dict(progress.get("batches") or {}), as_of.isoformat(): batch_id,
-                }
-            job.progress_json = progress
+                progress.batches = {**progress.batches, as_of.isoformat(): batch_id}
+            job.progress_json = progress.to_db()
 
     def _report_progress_snapshot(self, report_set_id: str) -> dict[str, Any]:
         with self.database.session() as session:
@@ -2510,66 +2510,58 @@ class ReportOrchestrationService:
             job = session.get(OrchestrationJob, job_id)
             if job is None:
                 return
-            progress = dict(job.progress_json or {})
-            progress.update({"current_stage": stage, "current_action": action,
-                             "holding_completed": completed, "holding_total": len(holdings)})
-            if measured:
-                progress["persistence_seconds"] = round(sum(
-                    float(metrics.get("persistence_seconds") or 0) for metrics in measured
-                ), 6)
-            else:
-                progress.pop("persistence_seconds", None)
-            progress["render_status"] = "not_executed_in_job"
+            progress = ReportJobProgress.from_db(job.progress_json)
+            progress.current_stage = stage
+            progress.current_action = action
+            progress.holding_completed = completed
+            progress.holding_total = len(holdings)
+            persistence_seconds = round(sum(
+                float(metrics.get("persistence_seconds") or 0) for metrics in measured
+            ), 6) if measured else None
+            progress.render_status = "not_executed_in_job"
             reused = sum(bool(row.get("canonical_reused")) for row in holdings)
-            progress["cache_hit_count"] = reused
+            progress.cache_hit_count = reused
             if reused:
-                progress["cache_reason"] = next((str(row.get("cache_reason")) for row in holdings
-                                                 if row.get("canonical_reused") and row.get("cache_reason")),
-                                                "canonical_key_match")
-            for key in ("request_phase", "request_timing", "progress_scope", "workflow_phase",
-                        "workflow_completed_stages", "workflow_total_stages"):
-                if key in stage_progress:
-                    progress[key] = stage_progress[key]
-                else:
-                    progress.pop(key, None)
-            if cancel_error:
-                progress["cancellation_error"] = cancel_error
-            else:
-                progress.pop("cancellation_error", None)
+                progress.cache_reason = next((str(row["cache_reason"]) for row in holdings
+                                              if row.get("canonical_reused") and row.get("cache_reason")),
+                                             "canonical_key_match")
             if observation_error:
-                progress["observation_error"] = observation_error
+                progress.observation_error = observation_error
             if self._batch_terminal(state):
                 # Recovery can observe the same terminal batch again before
                 # submitting a replacement. Keep each failed attempt once.
-                history = list(progress.get("retry_history", []))
+                history = progress.retry_history
                 for item in holdings:
                     for failure in _holding_failures(item):
                         entry = {
-                            "as_of_date": progress["current_date"], "batch_id": state["batch_id"],
+                            "as_of_date": progress.current_date, "batch_id": state["batch_id"],
                             "symbol": item["symbol"], **failure,
                         }
                         if entry not in history:
                             history.append(entry)
-                progress["retry_history"] = history
-            job.progress_json = progress
+                progress.retry_history = history
+            job.progress_json = progress.store_batch_observation(
+                ReportStageFields.model_validate(stage_progress),
+                persistence_seconds=persistence_seconds,
+                cancellation_error=cancel_error,
+            )
             if job.lease_owner == self._worker_id:
                 job.lease_until = datetime.now(UTC) + timedelta(seconds=60)
 
     def _batch_timeout_seconds(
         self,
-        request: dict[str, Any],
+        request: BatchWindow,
         *,
         profile: str | None = None,
     ) -> int:
-        normalized_profile = str(
-            profile or request.get("research_profile") or ""
-        ).strip().lower()
-        profile_timeout = self._PROFILE_BATCH_TIMEOUT_SECONDS.get(
-            normalized_profile,
-            self._DAILY_REPORT_BATCH_TIMEOUT_SECONDS,
+        selected_profile = profile or request.get("research_profile")
+        profile_timeout = (
+            self._PROFILE_BATCH_TIMEOUT_SECONDS.get(
+                selected_profile.strip().lower(), self._DAILY_REPORT_BATCH_TIMEOUT_SECONDS
+            )
+            if selected_profile else self._DAILY_REPORT_BATCH_TIMEOUT_SECONDS
         )
-        dates = list(request.get("dates") or [])
-        if len(dates) > 1:
+        if len(request["dates"]) > 1:
             return max(
                 self.historical_backfill_batch_timeout_seconds,
                 profile_timeout,
@@ -2789,24 +2781,25 @@ class ReportOrchestrationService:
 
     def _new_attempt(
         self,
-        session,
+        session: Session,
         job: OrchestrationJob,
+        progress: ReportJobProgress,
         *,
         selected_nodes: list[str],
     ) -> JobAttempt:
         attempts = self.repository.list_attempts(session, job.id)
-        progress = dict(job.progress_json)
-        history = list(progress.get("retry_history", []))
+        history = progress.retry_history
         if attempts:
             previous = attempts[-1]
             if previous.error_summary == "worker_lease_expired":
                 history.append({"attempt_id": previous.id, "failure_reason_code": "worker_lease_expired"})
-            for error in progress.get("errors", []):
+            for error in progress.errors:
                 history.append({
-                    "attempt_id": previous.id, "as_of_date": error["as_of_date"],
-                    "failure_reason_code": error.get("failure_reason_code") or error["type"],
+                    "attempt_id": previous.id, "as_of_date": error.as_of_date,
+                    "failure_reason_code": error.failure_reason_code or error.type,
                 })
-        job.progress_json = {**progress, "retry_history": history}
+        progress.retry_history = history
+        job.progress_json = progress.to_db()
         attempt = JobAttempt(
             job_id=job.id,
             parent_attempt_id=attempts[-1].id if attempts else None,
@@ -2818,13 +2811,23 @@ class ReportOrchestrationService:
         session.flush()
         return attempt
 
-    def _job_payload(self, session, row: OrchestrationJob) -> dict[str, Any]:
+    def _job_payload(self, session: Session, row: OrchestrationJob) -> dict[str, object]:
+        return self._serialize_job(
+            session, row,
+            ReportJobRequest.from_db(row.request_json),
+            ReportJobProgress.from_db(row.progress_json),
+        )
+
+    def _serialize_job(
+        self, session: Session, row: OrchestrationJob,
+        request: ReportJobRequest, progress: ReportJobProgress,
+    ) -> dict[str, object]:
         return {
             "id": row.id,
             "job_type": row.job_type,
             "status": row.status,
-            "request": row.request_json,
-            "progress": row.progress_json,
+            "request": request.public_payload(),
+            "progress": progress.public_payload(),
             "pause_requested": row.pause_requested,
             "cancel_requested": row.cancel_requested,
             "error_summary": row.error_summary,
@@ -2919,7 +2922,9 @@ class ReportOrchestrationService:
                 attempt = (
                     attempts[-1]
                     if attempts and attempts[-1].status == JobStatus.QUEUED.value
-                    else self._new_attempt(session, job, selected_nodes=[])
+                    else self._new_attempt(
+                        session, job, ReportJobProgress.from_db(job.progress_json), selected_nodes=[]
+                    )
                 )
                 job.status = JobStatus.QUEUED.value
                 job.lease_owner = None
