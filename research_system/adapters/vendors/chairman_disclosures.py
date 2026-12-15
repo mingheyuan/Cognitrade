@@ -7,14 +7,23 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
-from pathlib import Path
+import logging
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta
 from io import BytesIO
+from itertools import count
+from pathlib import Path
 from zoneinfo import ZoneInfo
+
+from research_system.adapters.vendors.disclosure_cache import (
+    disclosure_cache_directory,
+    publish_disclosure,
+)
+
+_LOGGER = logging.getLogger(__name__)
+_FAILURES = count(1)
 
 POLICY = "chairman-tushare-cninfo-native-v2"
 PROVIDER = "cninfo_chairman_disclosures"
@@ -31,7 +40,9 @@ def _compact(text):
 def _day(groups):
     try:
         return date(*map(int, groups)).isoformat()
-    except (ValueError, TypeError):
+    except (ValueError, TypeError) as exc:
+        # Unparseable calendar text is not evidence of an appointment date.
+        _LOGGER.debug("cninfo.chairman invalid appointment date type=%s", type(exc).__name__)
         return None
 
 
@@ -44,29 +55,24 @@ def _timeout(deadline):
 
 def _load_cninfo_stock_list(session, headers, deadline, *, use_disk_cache: bool):
     cache_path = None
-    if use_disk_cache and not os.environ.get("PYTEST_CURRENT_TEST"):
+    cache_dir = disclosure_cache_directory("cninfo_disclosures") if use_disk_cache else None
+    if cache_dir is not None:
         try:
-            from research_system.runtime.platform.settings import Settings
-            cache_dir = Path(Settings.from_env().workspace_root) / "cache" / "cninfo_disclosures"
-            cache_dir.mkdir(parents=True, exist_ok=True)
             cache_path = cache_dir / "szse_stock_list.json"
             if cache_path.is_file() and (time.time() - cache_path.stat().st_mtime) < 24 * 3600:
                 data = json.loads(cache_path.read_text(encoding="utf-8"))
                 if isinstance(data, list) and data:
                     return data
-        except Exception:
+        except (OSError, ValueError, TypeError, RecursionError) as exc:
+            # Leave an unreadable index untouched on this request.
+            _LOGGER.warning("cninfo.stock_list cache read failed type=%s", type(exc).__name__)
             cache_path = None
     response = session.get("https://www.cninfo.com.cn/new/data/szse_stock.json",
                            headers=headers, timeout=_timeout(deadline), allow_redirects=False)
     response.raise_for_status()
     stock_list = response.json()["stockList"]
     if cache_path is not None and isinstance(stock_list, list) and stock_list:
-        try:
-            tmp = cache_path.with_suffix(f".{os.getpid()}.tmp")
-            tmp.write_text(json.dumps(stock_list, ensure_ascii=False), encoding="utf-8")
-            os.replace(tmp, cache_path)
-        except Exception:
-            pass
+        publish_disclosure(cache_path, stock_list)
     return stock_list
 
 
@@ -127,15 +133,10 @@ def get_catalog(ticker, target, *, deadline, session=None):
 
 
 def _disclosure_disk_cache_path(url: str) -> Path | None:
-    if os.environ.get("PYTEST_CURRENT_TEST"):
+    cache_dir = disclosure_cache_directory("cninfo_disclosures")
+    if cache_dir is None:
         return None
-    try:
-        from research_system.runtime.platform.settings import Settings
-        cache_dir = Path(Settings.from_env().workspace_root) / "cache" / "cninfo_disclosures"
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        return cache_dir / f"{hashlib.sha256(url.encode('utf-8')).hexdigest()[:24]}.json"
-    except Exception:
-        return None
+    return cache_dir / f"{hashlib.sha256(url.encode('utf-8')).hexdigest()[:24]}.json"
 
 
 def read_document(row, *, deadline):
@@ -152,8 +153,9 @@ def read_document(row, *, deadline):
                     and isinstance(cached.get("pages"), list) and cached["pages"]
                     and row["issuer"] in _compact("".join(cached["pages"][:4]))):
                 return {**row, "pages": cached["pages"], "sha256": cached.get("sha256", "")}
-        except Exception:
-            pass
+        except (OSError, ValueError, TypeError, RecursionError) as exc:
+            # Unreadable pages cannot prove issuer identity.
+            _LOGGER.warning("cninfo.chairman cache read failed type=%s", type(exc).__name__)
     content = None
     last_exc: Exception | None = None
     for attempt in range(2):
@@ -192,12 +194,7 @@ def read_document(row, *, deadline):
         raise ValueError("chairman document issuer mismatch")
     digest = hashlib.sha256(content).hexdigest()
     if cache_path is not None:
-        try:
-            tmp = cache_path.with_suffix(f".{os.getpid()}.tmp")
-            tmp.write_text(json.dumps({"url": row["url"], "sha256": digest, "pages": pages}, ensure_ascii=False), encoding="utf-8")
-            os.replace(tmp, cache_path)
-        except Exception:
-            pass
+        publish_disclosure(cache_path, {"url": row["url"], "sha256": digest, "pages": pages})
     return {**row, "pages": pages, "sha256": digest}
 
 
@@ -332,8 +329,9 @@ def complete_cninfo(data, field_sources, *, ticker, target, trace):
         if worker_deadline is not None:
             worker_rem = max(0.0, worker_deadline - time.monotonic() - 5.0)
             budget = min(budget, worker_rem)
-    except Exception:
-        pass
+    except (ImportError, LookupError, TypeError, ValueError, OverflowError) as exc:
+        # A native worker may be absent; keep the outer request budget.
+        _LOGGER.warning("cninfo.chairman worker deadline unavailable type=%s", type(exc).__name__)
     deadline = time.monotonic() + budget
     attempt["budget_seconds"] = round(budget, 3)
     documents = []
@@ -359,7 +357,8 @@ def complete_cninfo(data, field_sources, *, ticker, target, trace):
                       "elapsed_seconds": round(time.monotonic() - deadline + budget, 3),
                       "catalog_count": catalog["count"], "documents_read": len(documents),
                       "reason": acquired["chairman_coverage"].get("reason")})
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - isolate one issuer's concurrent PDF requests and third-party decoding
+        _LOGGER.error("cninfo.chairman failed type=%s count=%d", type(exc).__name__, next(_FAILURES))
         trace.append({**attempt, "status": "provider_unavailable", "documents_read": len(documents),
                       "elapsed_seconds": round(time.monotonic() - deadline + budget, 3),
                       "error_type": type(exc).__name__})

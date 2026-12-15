@@ -7,15 +7,15 @@ cache keyed by report URL) and extracts:
 """
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
 import fcntl
 import hashlib
-from io import BytesIO
 import json
-import os
-from pathlib import Path
+import logging
 import re
 import threading
+from datetime import date, datetime, timedelta
+from io import BytesIO
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -26,22 +26,16 @@ from research_system.adapters.vendors.akshare_events_adapter import (
     _CNINFO_QUERY_URL,
     AkShareEventsAdapter,
 )
+from research_system.adapters.vendors.disclosure_cache import (
+    disclosure_cache_directory,
+    publish_disclosure,
+)
+from research_system.common.numbers import parse_python_float
 
+_LOGGER = logging.getLogger(__name__)
 _CHINA_TZ = ZoneInfo("Asia/Shanghai")
 _REPORT_CACHE_LOCK = threading.Lock()
 _REPORT_CACHE: dict[str, dict[str, Any]] = {}
-
-
-def _annual_report_disk_cache_dir() -> Path | None:
-    if os.environ.get("PYTEST_CURRENT_TEST"):
-        return None
-    try:
-        from research_system.runtime.platform.settings import Settings
-        root = Path(Settings.from_env().workspace_root) / "cache" / "cninfo_annual_reports"
-        root.mkdir(parents=True, exist_ok=True)
-        return root
-    except Exception:
-        return None
 
 
 _ANNUAL_REPORT_PARSER_VERSION = 2
@@ -54,26 +48,15 @@ def _read_disk_report(cache_path: Path) -> dict[str, Any] | None:
             if (isinstance(doc, dict) and doc.get("url") and "core_competitiveness" in doc
                     and int(doc.get("parser_version") or 1) >= _ANNUAL_REPORT_PARSER_VERSION):
                 return doc
-    except Exception:
-        pass
+    except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
+        # A corrupt entry cannot establish which parser version was used.
+        _LOGGER.warning("cninfo.annual cache read failed type=%s", type(exc).__name__)
     return None
-
-
-def _write_disk_report(cache_path: Path, payload: dict[str, Any]) -> None:
-    try:
-        tmp = cache_path.with_suffix(f".{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, cache_path)
-    except Exception:
-        pass
 
 
 def _clean_number(raw: str) -> float | None:
     text = str(raw or "").replace(",", "").replace(" ", "").strip()
-    try:
-        return float(text)
-    except ValueError:
-        return None
+    return parse_python_float(text)
 
 
 def _extract_core_competitiveness(pages: list[str]) -> dict[str, Any]:
@@ -330,7 +313,9 @@ def fetch_latest_annual_report(
             ts = item.get("announcementTime") or 0
             try:
                 published = datetime.fromtimestamp(float(ts) / 1000, _CHINA_TZ).date()
-            except (TypeError, ValueError, OSError):
+            except (TypeError, ValueError, OSError) as exc:
+                # Undated announcements cannot establish point-in-time visibility.
+                _LOGGER.warning("cninfo.annual invalid publication timestamp type=%s", type(exc).__name__)
                 continue
             if not (start <= published <= target):
                 continue
@@ -352,7 +337,7 @@ def fetch_latest_annual_report(
             if cached is not None:
                 return dict(cached)
 
-        cache_dir = _annual_report_disk_cache_dir()
+        cache_dir = disclosure_cache_directory("cninfo_annual_reports")
         url_hash = hashlib.sha256(url.encode("utf-8")).hexdigest()[:24]
         cache_path = (cache_dir / f"{url_hash}.json") if cache_dir else None
         lock_path = (cache_dir / f"{url_hash}.lock") if cache_dir else None
@@ -400,7 +385,7 @@ def fetch_latest_annual_report(
             parsed["page_count"] = len(reader.pages)
             parsed["parser_version"] = _ANNUAL_REPORT_PARSER_VERSION
             if cache_path is not None:
-                _write_disk_report(cache_path, parsed)
+                publish_disclosure(cache_path, parsed)
             with _REPORT_CACHE_LOCK:
                 _REPORT_CACHE[url] = dict(parsed)
             return parsed
@@ -408,11 +393,11 @@ def fetch_latest_annual_report(
             if lock_fh is not None:
                 try:
                     fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
-                except Exception:
-                    pass
+                except (OSError, ValueError) as exc:
+                    _LOGGER.warning("cninfo.annual unlock failed type=%s", type(exc).__name__)
                 try:
                     lock_fh.close()
-                except Exception:
-                    pass
+                except (OSError, ValueError) as exc:
+                    _LOGGER.warning("cninfo.annual close failed type=%s", type(exc).__name__)
     finally:
         session.close()
