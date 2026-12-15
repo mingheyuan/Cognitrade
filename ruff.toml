@@ -73,7 +73,6 @@ max-statements = 60
 "research_system/adapters/vendors/akshare_policy_adapter.py" = ["SIM105"]
 "research_system/adapters/vendors/akshare_sector_adapter.py" = ["RUF046"]
 "research_system/adapters/vendors/baostock_fundamental_adapter.py" = ["UP035"]
-"research_system/adapters/vendors/baostock_socket_safety.py" = ["RUF022", "SIM105"]
 "research_system/adapters/vendors/chairman_disclosures.py" = ["C408", "C901", "FURB167", "I001", "PLC2701", "PLR0912", "PLR0915"]
 "research_system/adapters/vendors/cninfo_annual_report.py" = ["C901", "FURB167", "PLR0912", "PLR0915", "SIM115"]
 "research_system/adapters/vendors/cninfo_notice_adapter.py" = ["C901", "RUF046", "TRY004"]

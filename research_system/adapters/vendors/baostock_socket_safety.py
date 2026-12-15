@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import logging
 import socket
 import zlib
+from collections.abc import Iterator
 from contextlib import contextmanager
 from importlib import import_module
 from threading import RLock
-from typing import Any
+from typing import Any, Protocol, cast
 
+_LOGGER = logging.getLogger(__name__)
 DEFAULT_BAOSTOCK_SOCKET_TIMEOUT_SECONDS = 15.0
 _MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 _MESSAGE_TERMINATOR = b"<![CDATA[]]>\n"
@@ -16,12 +19,16 @@ _SESSION_CLIENT: Any = None
 _SESSION_SOCKET: Any = None
 
 
+class _SessionContext(Protocol):
+    default_socket: socket.socket | None
+
+
 class BaoStockTransportError(ConnectionError):
     """BaoStock's socket protocol ended before a complete response arrived."""
 
 
 @contextmanager
-def baostock_session(*, client: Any = None, lock_timeout_seconds: float = 30.0):
+def baostock_session(*, client: Any = None, lock_timeout_seconds: float = 30.0) -> Iterator[Any]:
     """Reuse one authenticated SDK socket and serialize complete query groups.
 
     BaoStock has process-global connection state. Locking individual send/recv
@@ -36,9 +43,11 @@ def baostock_session(*, client: Any = None, lock_timeout_seconds: float = 30.0):
     if not _IO_LOCK.acquire(timeout=lock_timeout_seconds):
         raise TimeoutError("baostock session is busy")
     context = None
+    completed = False
     try:
         if not injected:
-            context = import_module("baostock.common.context")
+            context = cast(_SessionContext, import_module("baostock.common.context"))
+        # BaoStock creates default_socket lazily on the first login.
         current_socket = getattr(context, "default_socket", None) if context else None
         needs_login = _SESSION_CLIENT is not client or (
             not injected
@@ -53,23 +62,31 @@ def baostock_session(*, client: Any = None, lock_timeout_seconds: float = 30.0):
                 getattr(context, "default_socket", None) if context else None
             )
         yield client
-    except BaseException:
-        _SESSION_CLIENT = _SESSION_SOCKET = None
-        if context is not None:
-            current_socket = getattr(context, "default_socket", None)
-            if current_socket is not None:
-                _close_socket(current_socket)
-                context.default_socket = None
-        raise
+        completed = True
     finally:
-        _IO_LOCK.release()
+        try:
+            if not completed:
+                _discard_session(context)
+        finally:
+            _IO_LOCK.release()
+
+
+def _discard_session(context: _SessionContext | None) -> None:
+    global _SESSION_CLIENT, _SESSION_SOCKET
+    _SESSION_CLIENT = _SESSION_SOCKET = None
+    if context is not None:
+        current_socket = getattr(context, "default_socket", None)
+        if current_socket is not None:
+            _close_socket(current_socket)
+            context.default_socket = None
 
 
 def _close_socket(sock: Any) -> None:
     try:
         sock.close()
-    except (AttributeError, OSError):
-        pass
+    except (AttributeError, OSError) as exc:
+        # The SDK may already have closed the failed transport. Preserve the query error.
+        _LOGGER.warning("baostock.close failed type=%s", type(exc).__name__)
 
 
 def _receive_response(sock: Any) -> bytes:
@@ -119,10 +136,13 @@ def install_baostock_socket_safety(
     if timeout <= 0:
         raise ValueError("baostock socket timeout must be positive")
     try:
-        socketutil = import_module("baostock.util.socketutil")
-        context = import_module("baostock.common.context")
+        # The SDK module is patched in place, including attributes created only by this installer.
+        socketutil: Any = import_module("baostock.util.socketutil")
+        context = cast(_SessionContext, import_module("baostock.common.context"))
         constants = import_module("baostock.common.contants")
-    except ImportError:
+    except ImportError as exc:
+        # The optional SDK may be absent when another provider is selected.
+        _LOGGER.warning("baostock.sdk unavailable type=%s", type(exc).__name__)
         return False
 
     with _PATCH_LOCK:
@@ -135,7 +155,7 @@ def install_baostock_socket_safety(
         original_connect = socketutil.SocketUtil.connect
         original_send_msg = socketutil.send_msg
 
-        def safe_connect(_self, api_key: str = "0") -> None:
+        def safe_connect(_self: Any, api_key: str = "0") -> None:
             with _IO_LOCK:
                 previous = getattr(context, "default_socket", None)
                 if previous is not None:
@@ -191,6 +211,6 @@ def install_baostock_socket_safety(
 __all__ = [
     "DEFAULT_BAOSTOCK_SOCKET_TIMEOUT_SECONDS",
     "BaoStockTransportError",
-    "install_baostock_socket_safety",
     "baostock_session",
+    "install_baostock_socket_safety",
 ]
