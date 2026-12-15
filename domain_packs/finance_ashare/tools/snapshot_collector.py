@@ -87,6 +87,7 @@ from domain_packs.finance_ashare.tools.snapshots.recovery import (
     reject_historical_recovery,
     replace_failed_result,
 )
+from domain_packs.finance_ashare.tools.snapshots.recovery.capital_flow import recover_capital_flow_snapshot
 from domain_packs.finance_ashare.tools.snapshots.recovery.governance import recover_governance_snapshot
 from domain_packs.finance_ashare.tools.snapshots.recovery.lhb import recover_lhb_snapshot
 from domain_packs.finance_ashare.tools.snapshots.recovery.valuation import (
@@ -3191,183 +3192,12 @@ def _recover_capital_flow_snapshot(
             timeout_seconds=_uzi_per_fetcher_timeout_seconds("capital_flow"),
         )
     if recovery is None:
-        failed = append_recovery_failure(
-            snapshot,
-            "capital_flow_fallback",
-            error_type or "ProviderError",
+        return record_recovery_failure(
+            snapshot, "12_capital_flow", "capital_flow_fallback", as_of_date, error_type or "ProviderError",
         )
-        if as_of_date is not None:
-            return reject_historical_recovery(
-                failed,
-                dimension="12_capital_flow",
-                as_of_date=as_of_date,
-                rejection_reason=error_type or "ProviderError",
-            )
-        return failed
-    recovery_facts = (
-        recovery.get("facts") if isinstance(recovery.get("facts"), dict) else {}
+    return recover_capital_flow_snapshot(
+        snapshot=snapshot, symbol=symbol, recovery=recovery, as_of_date=as_of_date,
     )
-    recovery_source = dict(recovery.get("source") or {})
-    recovery_provider_id = str(
-        recovery_source.get("provider_id")
-        or recovery_source.get("source_id")
-        or "capital_flow_fallback"
-    )
-    if str(recovery_facts.get("availability") or "").lower() != "available":
-        if as_of_date is not None:
-            return reject_historical_recovery(
-                snapshot,
-                dimension="12_capital_flow",
-                as_of_date=as_of_date,
-                rejection_reason="recovery_unavailable",
-                recovery=recovery,
-                provider_id=recovery_provider_id,
-            )
-        failed = dict(snapshot)
-        failed["source_trace"] = [
-            *list(snapshot.get("source_trace") or []),
-            *list(recovery.get("source_trace") or []),
-        ]
-        return failed
-
-    recovered_fields = (
-        "symbol",
-        "normalized_symbol",
-        "latest_flow",
-        "recent_flows",
-        "main_fund_flow_20d",
-        "main_20d",
-        "main_5d",
-        "main_flow_coverage",
-        "main_flow_rank",
-        "main_flow_rank_status",
-        "money_flow",
-        "northbound",
-        "margin",
-        "margin_recent",
-        "margin_trend",
-        "margin_trend_details",
-        "margin_coverage",
-        "holder_count_history",
-        "holder_count_quarterly",
-        "holder_count_coverage",
-        "shareholder_counts",
-        "holders_trend",
-        "holders_trend_basis",
-        "institutional_history",
-        "institutional_fund_holdings",
-        "capital_flow_coverage",
-        "query_window",
-        "northbound_top10",
-        "northbound_custody_holdings",
-        "top10_float_holders",
-        "block_trades_recent",
-        "unlock_recent",
-        "unlock_announced_schedule",
-    )
-    if as_of_date is not None:
-        if str(recovery_facts.get("source_mode") or "") == "quote_snapshot_fallback":
-            return reject_historical_recovery(
-                snapshot,
-                dimension="12_capital_flow",
-                as_of_date=as_of_date,
-                rejection_reason="quote_snapshot_fallback_not_pit_safe",
-                recovery=recovery,
-                provider_id=recovery_provider_id,
-            )
-        future_violations = find_future_dated_paths(recovery_facts, as_of_date)
-        if future_violations:
-            return reject_historical_recovery(
-                snapshot,
-                dimension="12_capital_flow",
-                as_of_date=as_of_date,
-                rejection_reason=f"future_dated_field:{future_violations[0]}",
-                recovery=recovery,
-                provider_id=recovery_provider_id,
-            )
-        q_window = recovery_facts.get("query_window")
-        if not isinstance(q_window, Mapping):
-            return reject_historical_recovery(
-                snapshot,
-                dimension="12_capital_flow",
-                as_of_date=as_of_date,
-                rejection_reason="missing_historical_query_window",
-                recovery=recovery,
-                provider_id=recovery_provider_id,
-            )
-        q_end = parse_recovery_date(q_window.get("end"))
-        if q_end is None or q_end > as_of_date:
-            return reject_historical_recovery(
-                snapshot,
-                dimension="12_capital_flow",
-                as_of_date=as_of_date,
-                rejection_reason="query_window_end_invalid_or_future",
-                recovery=recovery,
-                provider_id=recovery_provider_id,
-            )
-    facts = dict(snapshot.get("facts") or {})
-    accepted_fields: list[str] = []
-    for field in recovered_fields:
-        if field in recovery_facts:
-            facts[field] = recovery_facts[field]
-            if not missing_dimension_value(recovery_facts[field]):
-                accepted_fields.append(field)
-    facts["availability"] = "available"
-
-    raw_result = facts.get("_uzi_raw_result")
-    raw_data = raw_result.get("data") if isinstance(raw_result, dict) else None
-    uzi_has_other_data = bool(raw_data) if isinstance(raw_data, dict) else False
-    if not uzi_has_other_data:
-        # The scoped route starts with a deliberate empty/skipped envelope.
-        # Keep it for audit, but validate and persist the successful recovery
-        # as the effective observation instead of inheriting its error flag.
-        facts["_uzi_recovery_original_result"] = raw_result
-        facts["_uzi_raw_result"] = {
-            "ticker": symbol,
-            "data": {key: recovery_facts[key] for key in recovered_fields if key in recovery_facts},
-            "source": recovery_provider_id, "_source": recovery_source, "fallback": True,
-        }
-
-    recovered = dict(snapshot)
-    recovered.update(
-        {
-            "facts": facts,
-            **({"source": recovery_source, "primary_source": recovery_source} if not uzi_has_other_data else {}),
-            "quality_status": "available" if uzi_has_other_data else "degraded",
-            "degraded": not uzi_has_other_data,
-            "degrade_reason": None
-            if uzi_has_other_data
-            else "uzi_capital_flow_observations_recovered",
-            "missing_fields": []
-            if uzi_has_other_data
-            else ["capital_flow.uzi_extended_fields"],
-            "fallback_applied": True,
-            "fallback_sources": [recovery_source] if recovery_source else [],
-            "field_sources": {
-                **dict(snapshot.get("field_sources") or {}),
-                **{
-                    field: (recovery.get("field_sources") or {}).get(field, recovery_provider_id)
-                    for field in recovered_fields if field in recovery_facts
-                },
-                **{path: source for path, source in (recovery.get("field_sources") or {}).items()
-                   if path.split(".")[0] in recovered_fields},
-            },
-            "source_trace": [
-                *list(snapshot.get("source_trace") or []),
-                *list(recovery.get("source_trace") or []),
-            ],
-        }
-    )
-    if as_of_date is not None:
-        receipt = build_recovery_receipt(
-            status="passed",
-            dimension="12_capital_flow",
-            as_of_date=as_of_date,
-            accepted_fields=accepted_fields,
-            provider_id=recovery_provider_id,
-        )
-        return attach_recovery_receipt(recovered, receipt)
-    return recovered
 
 
 def _peer_observation_count(data: dict[str, Any]) -> int:
