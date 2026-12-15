@@ -93,7 +93,7 @@ def _macro(q, historical, dependencies=None, code=None):
 
 
 def _similar_stocks(q, code, historical):
-    from .tushare_native_rules import native_similar_stocks
+    from ..tushare.native_rules import native_similar_stocks
 
     compact, iso, number, visible = _helpers()
     memberships = [r for r in _members(q, ts_code=code, historical=historical) if r.get("ts_code") == code]

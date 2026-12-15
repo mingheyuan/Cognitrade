@@ -45,7 +45,7 @@ def test_preferred_structured_inputs_survive_missing_archive(dimension):
     preferred = packet["preferred_source"]["result"]["data"]
     assert all(actual[key] == value for key, value in preferred.items())
     if dimension == "3_macro":
-        from research_system.adapters.vendors.tushare_native_rules import MACRO_FIELDS
+        from research_system.adapters.tushare.native_rules import MACRO_FIELDS
         assert all(actual[field] == "证据不足" for field in MACRO_FIELDS)
         assert result.payload["_uzi_raw_result"]["_pipeline"]["data_gaps"] == list(MACRO_FIELDS)
     else:

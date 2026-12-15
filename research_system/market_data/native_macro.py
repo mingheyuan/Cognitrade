@@ -29,7 +29,7 @@ from research_system.adapters.publication_dates import (
     PublicationProof,
     valid_source_url,
 )
-from research_system.adapters.vendors.tushare_native_rules import (
+from research_system.adapters.tushare.native_rules import (
     MACRO_GROWTH_QUERY,
     MACRO_GROWTH_TERMS,
     MACRO_GROWTH_VERSION,
@@ -120,7 +120,7 @@ def acquire_search_macro(
     """
     import requests
 
-    from research_system.adapters.vendors.tushare_native_rules import (
+    from research_system.adapters.tushare.native_rules import (
         native_macro_signals,
     )
     from research_system.runtime.domain_packs.finance import finance

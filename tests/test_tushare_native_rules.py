@@ -3,12 +3,21 @@ from datetime import date
 
 import pytest
 
-from research_system.adapters.vendors.tushare_context_adapter import collect_context_dimension
-from research_system.adapters.vendors.tushare_native_rules import (
-    MACRO_FIELDS, macro_evidence_status,
-    native_event_signals, native_macro_signals, native_policy_signals, trusted_snippet,
+from research_system.adapters.tushare.native_rules import (
+    MACRO_FIELDS,
+    macro_evidence_status,
+    native_event_signals,
+    native_macro_signals,
+    native_policy_signals,
+    trusted_snippet,
 )
-from research_system.adapters.vendors.tushare_text_adapter import collect_macro_evidence, collect_text_dimension
+from research_system.adapters.vendors.tushare_context_adapter import (
+    collect_context_dimension,
+)
+from research_system.adapters.vendors.tushare_text_adapter import (
+    collect_macro_evidence,
+    collect_text_dimension,
+)
 
 
 class Queries:
@@ -39,8 +48,8 @@ def test_macro_empty_material_overrides_native_neutral_without_mutating_source(r
 
 
 def test_macro_evidenced_neutral_is_present_and_numeric_series_does_not_fill_other_fields():
-    from research_system.market_data.native_field_contracts import native_field_quality
     from research_system.adapters.vendors.tushare_dimension_router import has_data
+    from research_system.market_data.native_field_contracts import native_field_quality
     original = {"data": {"rate_cycle": "中性（2026 货币政策）",
         "observations": [{"date": "2026-09-24", "metric": "Shibor", "value": 1.2}],
         "web_search_snippets": {"rate_cycle": [{"body": "货币政策情况。", "url": "https://www.pbc.gov.cn/test"}]}}}

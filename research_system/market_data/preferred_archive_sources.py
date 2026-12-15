@@ -89,7 +89,7 @@ def expected_native_result(packet):
     preferred = receipt.get("result") if receipt else None
     is_macro = packet.get("scope", {}).get("dimension") == "3_macro" or (receipt and receipt["dimension"] == "3_macro")
     if is_macro:
-        from research_system.adapters.vendors.tushare_native_rules import macro_evidence_status
+        from research_system.adapters.tushare.native_rules import macro_evidence_status
         preferred, native = macro_evidence_status(preferred), macro_evidence_status(native)
     result = native if not preferred else (merge_native_missing(preferred, native) if native else deepcopy(preferred))
     if is_macro:

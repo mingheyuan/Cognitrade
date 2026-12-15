@@ -253,7 +253,7 @@ def test_macro_pipeline_revalidates_optional_gap_after_growth_is_filled(runtime,
 
 
 def test_macro_empty_preferred_defaults_do_not_block_native_fallback(runtime, router, monkeypatch):
-    from research_system.adapters.vendors.tushare_native_rules import MACRO_FIELDS
+    from research_system.adapters.tushare.native_rules import MACRO_FIELDS
     preferred = {"data": {**dict.fromkeys(MACRO_FIELDS, "中性"), "web_search_snippets": {}},
                  "source": "tushare_proxy", "_pipeline": {"quality": "full"}}
     monkeypatch.setattr(router, "collect_preferred_dimension", lambda *_a, **_k: preferred)

@@ -167,7 +167,7 @@ def _policy(q, dependencies) -> dict:
             snippets[field] = selected[:20]
     # Keyword grouping locates documents, it does not assess legal validity,
     # applicability, policy direction or an investment effect.
-    from .tushare_native_rules import native_policy_signals
+    from ..tushare.native_rules import native_policy_signals
     signals = native_policy_signals(snippets, industry, q.target)
     result = {"snippets": snippets, "policy_documents": documents[:50], "industry": industry,
               "policy_evidence_basis": "published documents with literal industry match; native keyword heuristic is not a legal or investment conclusion",
@@ -198,7 +198,7 @@ def _events(q, code: str, dependencies) -> dict:
     timeline = sorted(unique.values(), key=lambda row: row["date"], reverse=True)
     data["event_timeline"] = [f"{row['date'][:10]} · {row['title']}" for row in timeline[:30]]
     data["event_evidence_scope"] = "180-day announcements and 7-day CLS news; observed records, not a complete event universe"
-    from .tushare_native_rules import native_event_signals
+    from ..tushare.native_rules import native_event_signals
     signals = native_event_signals(notices)
     data.update(signals)
     if notices:
@@ -227,8 +227,11 @@ def _events(q, code: str, dependencies) -> dict:
 
 def collect_macro_evidence(q, dependencies=None):
     """Use dated text for native macro heuristics, independently of rates."""
-    from .tushare_native_rules import (
-        MACRO_GROWTH_TERMS, macro_growth_provenance, macro_growth_snippets, native_macro_signals,
+    from ..tushare.native_rules import (
+        MACRO_GROWTH_TERMS,
+        macro_growth_provenance,
+        macro_growth_snippets,
+        native_macro_signals,
     )
 
     industry = extract_text_context(dependencies).get("industry", "")

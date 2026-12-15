@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 
-from research_system.adapters.vendors.tushare_native_rules import native_event_signals
+from research_system.adapters.tushare.native_rules import native_event_signals
 
 _CHINA_TZ = ZoneInfo("Asia/Shanghai")
 _CNINFO_STOCK_LIST_URL = "https://www.cninfo.com.cn/new/data/szse_stock.json"

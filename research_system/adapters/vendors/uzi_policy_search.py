@@ -22,7 +22,7 @@ from research_system.adapters.publication_dates import (
     PublicationProof,
     verify_search_publication,
 )
-from research_system.adapters.vendors.tushare_native_rules import (
+from research_system.adapters.tushare.native_rules import (
     compile_native_functions,
     trusted_snippet,
 )
