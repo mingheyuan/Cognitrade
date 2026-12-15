@@ -18,7 +18,7 @@ from research_system.market_data.native_projection import (
 )
 from research_system.market_data.report_inputs import DatabaseReportInputGateway
 from research_system.market_data.repository import MarketDataRepository
-from research_system.market_data.uzi_gate import _native_result
+from research_system.market_data.uzi_gate import project_gate_result
 from research_system.strategies.database import StrategyDatabase
 from tests.market_data.test_pit_core import _input
 
@@ -45,7 +45,7 @@ def test_provider_failure_projects_identically_and_legacy_keeps_original_envelop
     assert "error" not in legacy
     assert version_two["error"] == "upstream connection failed"
     assert "error" not in current
-    assert current == _native_result(snapshot)
+    assert current == project_gate_result(snapshot)
     assert current["_pipeline"]["error"] == "inner-only"
     assert snapshot.payload_json == original
     snapshot.payload_json["_uzi_raw_result"]["error"] = "native original error"

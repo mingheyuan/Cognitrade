@@ -9,7 +9,7 @@ from research_system.market_data.research_archive import (
     ArchiveCandidate,
     ResearchArchiveCollector,
     ResearchDocumentStore,
-    _fair_research_candidates,
+    fair_research_candidates,
 )
 from tests.market_data.test_research_archive import CUTOFF, Response
 
@@ -89,10 +89,10 @@ def test_single_source_preserves_order_and_existing_budget(tmp_path, monkeypatch
 def test_fair_candidate_selection_deduplicates_without_increasing_budget():
     primary = [ArchiveCandidate(f"https://pdf.dfcfw.com/{i}.pdf") for i in range(25)]
     fallback = [primary[0], ArchiveCandidate("https://data.eastmoney.com/research.html")]
-    selected = _fair_research_candidates([primary, fallback])
+    selected = fair_research_candidates([primary, fallback])
     assert len(selected) == len({row.url for row in selected}) == 12
     assert fallback[1] in selected
-    assert _fair_research_candidates([]) == []
+    assert fair_research_candidates([]) == []
 
 
 def test_attachment_candidates_share_the_twelve_attempt_cap(tmp_path, monkeypatch):

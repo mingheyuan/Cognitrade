@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from research_system.common.timeutil import as_aware_utc
 from research_system.market_data.bundles import (
     BundleIntegrityError,
     BundleMaterializer,
@@ -16,7 +17,7 @@ from research_system.market_data.bundles import (
 from research_system.market_data.contracts import canonical_hash
 from research_system.market_data.models import MarketDataBundle, MarketDataBundleItem
 from research_system.market_data.native_projection import project_native_result
-from research_system.market_data.resolver import SnapshotResolver, _database_utc
+from research_system.market_data.resolver import SnapshotResolver
 from tests.market_data.test_pit_core import AS_OF, NOW, _ingest_complete_set, _input
 from tests.market_data.test_pit_core import session as session  # noqa: PLC0414
 
@@ -270,7 +271,7 @@ def test_materializer_rejects_immutable_mixed_bundle_even_with_valid_hashes(sess
         symbol=previous.symbol,
         market=previous.market,
         as_of_date=AS_OF,
-        cutoff_at=_database_utc(previous.cutoff_at),
+        cutoff_at=as_aware_utc(previous.cutoff_at),
         contract_version=previous.contract_version,
         items=items,
     )

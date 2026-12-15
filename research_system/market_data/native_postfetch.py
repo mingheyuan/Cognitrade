@@ -4,11 +4,12 @@ Only the claimed current-day task slots can acquire new live observations.
 History continues through the existing historical archive path, not these live
 search/browser calls. This stage never re-fetches holdings or starts a model.
 """
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from time import monotonic
+from typing import Any
 
 from sqlalchemy import select
 
@@ -33,16 +34,38 @@ from research_system.market_data.models import (
     MarketDataSnapshot,
 )
 from research_system.market_data.research_archive import ResearchDocumentStore
+from research_system.strategies.database import StrategyDatabase
 
 
-def _collection_search_budgets(database, *, job_id, task_ids, scopes):
+def merge_search_budgets(receipts: list[dict[str, object]]) -> dict[str, object]:
+    if len({str(row.get("scope_id")) for row in receipts}) != 1:
+        return {"reason_code": "collection_search_budget_ambiguous"}
+    # Slots can point to different revisions of one counter. Retain the highest consumption.
+    try:
+        normalized = [normalize_search_budget(receipt) for receipt in receipts]
+        if len({row["scope"] for row in normalized}) != 1:
+            raise ValueError("inconsistent scope kind")
+        budget = {
+            **normalized[0],
+            "cap": min(int(row["cap"]) for row in normalized),
+            **{key: max(row[key] for row in normalized) for key in ("used", "skipped")},
+        }
+    except (KeyError, TypeError, ValueError):
+        # A malformed receipt is a distinct outcome from missing or ambiguous scope.
+        return {"reason_code": "collection_search_budget_invalid"}
+    return budget
+
+
+def collect_search_budgets(
+    database: StrategyDatabase, *, job_id: str, task_ids: Iterable[str], scopes: Iterable[Mapping[str, Any]],
+) -> dict[str, dict[str, object]]:
     """Use only this wave's current task results, never coverage's best rows.
 
     Skipped/reused snapshots and previous attempts did not consume this wave's
     search allowance. All dimensions of a root acquisition share one receipt;
     a post-fetch revision carries its later counter on the same current result.
     """
-    budgets = {}
+    budgets: dict[str, dict[str, object]] = {}
     with database.session() as session:
         tasks = list(session.scalars(select(MarketDataCollectionTask).where(
             MarketDataCollectionTask.job_id == job_id, MarketDataCollectionTask.id.in_(task_ids))))
@@ -76,20 +99,7 @@ def _collection_search_budgets(database, *, job_id, task_ids, scopes):
             if unknown:
                 budgets[scope["symbol"]] = {"reason_code": "collection_search_budget_unrecorded"}
             elif receipts:
-                if len({str(row.get("scope_id")) for row in receipts}) != 1:
-                    budgets[scope["symbol"]] = {"reason_code": "collection_search_budget_ambiguous"}
-                else:
-                    # Some slots may still point to the structured snapshot.
-                    # Never reset the wave to a smaller earlier consumption.
-                    try:
-                        receipts = [normalize_search_budget(row) for row in receipts]
-                        if len({row["scope"] for row in receipts}) != 1:
-                            raise ValueError("inconsistent scope kind")
-                        budgets[scope["symbol"]] = {**receipts[0],
-                            "cap": min(int(row["cap"]) for row in receipts),
-                            **{key: max(row[key] for row in receipts) for key in ("used", "skipped")}}
-                    except (KeyError, TypeError, ValueError):
-                        budgets[scope["symbol"]] = {"reason_code": "collection_search_budget_invalid"}
+                budgets[scope["symbol"]] = merge_search_budgets(receipts)
     return budgets
 
 
@@ -115,7 +125,7 @@ def run_collection_postfetch(database, *, job_id, registry, settings, task_ids,
     if monotonic() >= deadline_at:
         return {"status": "not_run", "reason_code": "research_deadline_exceeded"}
     snapshots = prepared["snapshots"]
-    search_budgets = _collection_search_budgets(database, job_id=job_id,
+    search_budgets = collect_search_budgets(database, job_id=job_id,
         task_ids=prepared["task_ids"].values(), scopes=prepared["scopes"])
     originals = {_snapshot_identity(row): canonical_hash(row) for row in snapshots}
     parent_cancellation = cancellation

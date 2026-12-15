@@ -70,7 +70,7 @@ def _request(operation, **parameters):
     return {"operation": operation, "parameters": parameters}
 
 
-def _native_module():
+def load_native_quant_module():
     from domain_packs.finance_ashare.vendor.uzi_3_9_2.runtime import (
         Uzi392FetcherRuntime,
     )
@@ -139,7 +139,7 @@ class NativeQuantSource:
                 return invoke
 
         with UZI_ENVIRONMENT_LOCK:
-            module = _native_module()
+            module = load_native_quant_module()
             holders = importlib.import_module("fetch_fund_holders")
             if module.ak is None or holders.ak is None:
                 return {
@@ -615,7 +615,7 @@ def replay_quant_auxiliary_recording(recording, *, raw, binding=None):
         return deepcopy(value["rows"])
 
     with UZI_ENVIRONMENT_LOCK:
-        module = _native_module()
+        module = load_native_quant_module()
         previous = module._fetch_all_holding_funds, module._fetch_top_holdings
         try:
             module._fetch_all_holding_funds = lambda ticker_code, max_funds=80: (

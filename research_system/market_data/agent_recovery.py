@@ -12,6 +12,7 @@ from sqlalchemy import select
 from domain_packs.finance_ashare.tools.uzi_data_recovery import (
     recover_uzi_draft_snapshots,
 )
+from research_system.common.timeutil import as_aware_utc
 from research_system.market_data.bundles import native_transport_facts
 from research_system.market_data.contracts import (
     EvidenceInput,
@@ -32,7 +33,7 @@ from research_system.market_data.models import (
 from research_system.market_data.native_projection import project_native_result
 from research_system.market_data.repository import MarketDataRepository
 from research_system.market_data.research_collection import recover_research_documents
-from research_system.market_data.resolver import SnapshotResolver, _database_utc
+from research_system.market_data.resolver import SnapshotResolver
 from research_system.market_data.uzi_adapter import UziSnapshotAdapter
 from research_system.runtime.event_store import record_runtime_failure
 from research_system.runtime.platform.settings import Settings
@@ -612,7 +613,7 @@ def _native_snapshot(
         "snapshot_type": snapshot_type,
         "symbol": symbol,
         "snapshot_date": as_of_date.isoformat(),
-        "retrieved_at": _database_utc(row.observed_at).isoformat(),
+        "retrieved_at": as_aware_utc(row.observed_at).isoformat(),
         "quality_status": query_manifest.get("native_quality_status")
         or ("available" if row.status == "available" else "data_gap"),
         "facts": facts,
@@ -809,7 +810,7 @@ def _preserve_recovery_input_provenance(repository, recovered, ingest):
             provider=row.provider, source_url=row.source_url, source_kind=row.source_kind,
             title=row.title, mime_type=row.mime_type, content_hash=row.content_hash,
             content_ref=row.content_ref, inline_content=row.inline_content,
-            published_at=_database_utc(row.published_at), observed_at=_database_utc(row.observed_at),
+            published_at=as_aware_utc(row.published_at), observed_at=as_aware_utc(row.observed_at),
             grade=row.grade, immutable_proof=row.immutable_proof, is_manual=row.is_manual,
             metadata=deepcopy(row.metadata_json or {}),
         )

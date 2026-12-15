@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from sqlalchemy import select
 from sqlalchemy.orm import load_only
 
+from research_system.common.timeutil import as_aware_utc
 from research_system.market_data.bundles import bundle_manifest_hash
 from research_system.market_data.contracts import is_supported_uzi_contract_version
 from research_system.market_data.models import (
@@ -21,8 +22,7 @@ from research_system.market_data.models import (
     MarketDataSnapshotSeriesPoint,
 )
 from research_system.market_data.resolver import (
-    _database_utc,
-    _snapshot_pit_visibility_errors,
+    snapshot_pit_visibility_errors,
 )
 
 
@@ -70,7 +70,7 @@ def validate_bundle_reference(
         symbol=bundle.symbol,
         market=bundle.market,
         as_of_date=bundle.as_of_date,
-        cutoff_at=_database_utc(bundle.cutoff_at),
+        cutoff_at=as_aware_utc(bundle.cutoff_at),
         contract_version=bundle.contract_version,
         items=[
             {
@@ -153,8 +153,8 @@ def validate_bundle_reference(
         evidence_rows = [
             row
             for row in evidence_rows
-            if _database_utc(row["relation_created_at"]) <= _database_utc(known_at)
-            and _database_utc(row["evidence_created_at"]) <= _database_utc(known_at)
+            if as_aware_utc(row["relation_created_at"]) <= as_aware_utc(known_at)
+            and as_aware_utc(row["evidence_created_at"]) <= as_aware_utc(known_at)
         ]
     if evidence_bindings is not None:
         by_relation = {row["relation_id"]: row for row in evidence_rows}
@@ -233,10 +233,10 @@ def validate_bundle_reference(
         ]
         if any(point.revoked_at is not None for point in series):
             fail("冻结 Snapshot 关联行情序列已撤销")
-        if _snapshot_pit_visibility_errors(
+        if snapshot_pit_visibility_errors(
             repository,
             snapshot,
-            _database_utc(bundle.cutoff_at),
+            as_aware_utc(bundle.cutoff_at),
             evidence=evidence,
             series_points=series,
         ):

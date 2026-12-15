@@ -289,7 +289,7 @@ def reconstruct_historical_snapshot(
             if not str(key).startswith("_") and key != "availability"
         }
 
-    projected = _project_dimension(
+    projected = project_historical_dimension(
         dimension,
         raw,
         as_of_date=as_of_date,
@@ -371,7 +371,7 @@ def historical_failure_snapshot(
     return prepared
 
 
-def _project_dimension(
+def project_historical_dimension(
     dimension: str,
     raw: dict[str, Any],
     *,

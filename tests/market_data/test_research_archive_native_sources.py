@@ -12,7 +12,7 @@ from research_system.market_data.research_archive import (
     ArchiveEvidenceError,
     ResearchArchiveCollector,
     ResearchDocumentStore,
-    _check_url,
+    check_research_url,
 )
 from tests.market_data.test_research_archive import Response
 
@@ -31,7 +31,7 @@ def native_domains():
 @pytest.mark.parametrize("dimension", ["3_macro", "13_policy", "7_industry", "15_events", "8_materials", "9_futures"])
 def test_archive_accepts_pinned_native_research_source_domains(dimension):
     for domain in native_domains()[dimension]:
-        _check_url(f"https://{domain}/research/123456.html", dimension)
+        check_research_url(f"https://{domain}/research/123456.html", dimension)
 
 
 @pytest.mark.parametrize("unusable_cninfo", [0, 12])
@@ -68,7 +68,7 @@ def test_event_discovery_archives_exchange_original_when_cninfo_has_no_document(
                                 "https://user:password@sse.com.cn/doc.html", "https://sse.com.cn:8443/doc.html"])
 def test_native_source_support_preserves_url_safety(url):
     with pytest.raises(ArchiveEvidenceError):
-        _check_url(url, "15_events")
+        check_research_url(url, "15_events")
 
 
 def test_exchange_date_url_does_not_prove_historical_visibility(tmp_path):

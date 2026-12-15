@@ -731,10 +731,10 @@ def test_native_source_captures_actual_parameters_and_swallowed_failures(monkeyp
 
     from research_system.market_data.quant_auxiliary import (
         NativeQuantSource,
-        _native_module,
+        load_native_quant_module,
     )
 
-    module = _native_module()
+    module = load_native_quant_module()
     holders = import_module("fetch_fund_holders")
 
     class Akshare:

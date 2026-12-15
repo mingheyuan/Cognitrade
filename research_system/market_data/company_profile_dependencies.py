@@ -116,7 +116,7 @@ def _id(value):
     return type(value) is str and bool(value.strip())
 
 
-def _native_result_hash(snapshot):
+def native_result_hash(snapshot):
     # Receipt v1 permanently binds v3, even if the default projection changes.
     view = SimpleNamespace(
         **{
@@ -147,7 +147,24 @@ def _dimensions(value):
     return value
 
 
-def _fingerprint_error(basic, marker):
+def profile_facts_match(
+    facts: list[object], marker: Mapping[str, Any], raw: Mapping[str, Any],
+) -> bool:
+    fields = []
+    for fact in facts:
+        if (
+            not isinstance(fact, dict)
+            or fact.get("field") not in _PROFILE_FIELDS
+            or fact.get("snapshot_id") != marker["input_snapshot_id"]
+            or fact.get("snapshot_hash") != marker["input_snapshot_hash"]
+            or fact.get("new_value") != raw.get(fact["field"])
+        ):
+            return False
+        fields.append(fact["field"])
+    return len(set(fields)) == len(fields)
+
+
+def profile_fingerprint_error(basic: Any, marker: Mapping[str, Any]) -> str | None:
     """Recompute the existing revision producer's fingerprint, without I/O."""
     if marker.get("version") != _PROFILE_VERSION:
         return "profile_version_unsupported"
@@ -173,18 +190,7 @@ def _fingerprint_error(basic, marker):
         or type(sources) is not list
     ):
         return "profile_fingerprint_inputs_invalid"
-    fields = []
-    for fact in facts:
-        if (
-            not isinstance(fact, dict)
-            or fact.get("field") not in _PROFILE_FIELDS
-            or fact.get("snapshot_id") != marker["input_snapshot_id"]
-            or fact.get("snapshot_hash") != marker["input_snapshot_hash"]
-            or fact.get("new_value") != raw.get(fact["field"])
-        ):
-            return "profile_fingerprint_facts_invalid"
-        fields.append(fact["field"])
-    if len(set(fields)) != len(fields):
+    if not profile_facts_match(facts, marker, raw):
         return "profile_fingerprint_facts_invalid"
     inputs = []
     for source in sources:
@@ -258,7 +264,7 @@ def check_company_profile_dependencies(selected_snapshots) -> dict[str, Any]:
     if len(basics) != 1 or not isinstance(marker, dict):
         error = "profile_marker_invalid"
     else:
-        error = _fingerprint_error(basic, marker)
+        error = profile_fingerprint_error(basic, marker)
     rebuild = marker.get("rebuild_required") if isinstance(marker, dict) else None
     direct = (
         _dimensions(rebuild.get("direct_dimensions"))
@@ -350,7 +356,7 @@ def check_company_profile_dependencies(selected_snapshots) -> dict[str, Any]:
                 reason = "dependency_receipt_mismatch"
             elif not is_plain_sha256(receipt.get("raw_result_hash")) or receipt[
                 "raw_result_hash"
-            ] != _native_result_hash(dependencies[0]):
+            ] != native_result_hash(dependencies[0]):
                 reason = "dependency_result_hash_mismatch"
             else:
                 if dimension != "9_futures":
@@ -363,7 +369,7 @@ def check_company_profile_dependencies(selected_snapshots) -> dict[str, Any]:
                 elif manifest.get("company_profile_materials_input") != {
                     "snapshot_id": _get(materials[0], "id"),
                     "snapshot_hash": _get(materials[0], "content_hash"),
-                    "raw_result_hash": _native_result_hash(materials[0]),
+                    "raw_result_hash": native_result_hash(materials[0]),
                 }:
                     reason = "dependency_materials_binding_mismatch"
                 else:

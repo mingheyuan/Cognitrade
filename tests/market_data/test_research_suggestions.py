@@ -209,7 +209,7 @@ def test_resolver_does_not_silently_change_units_or_ground_a_value():
 def test_title_quote_does_not_bypass_existing_profile_value_validator():
     from research_system.market_data.company_profile_revision import (
         CompanyProfileRefusal,
-        _validate_proposal,
+        validate_profile_proposal,
     )
 
     frozen = profile_scope()
@@ -217,7 +217,7 @@ def test_title_quote_does_not_bypass_existing_profile_value_validator():
         "source_snapshot_id": "source", "evidence_id": "proof", "quote": QUOTE,
     }])], scope=frozen)["proposals"][0]
     with pytest.raises(CompanyProfileRefusal, match="value_not_grounded"):
-        _validate_proposal(p, frozen)
+        validate_profile_proposal(p, frozen)
 
 
 def test_resolved_excerpt_still_rejected_by_actual_fact_persistence_when_value_unsupported(source):

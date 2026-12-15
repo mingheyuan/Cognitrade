@@ -10,7 +10,7 @@ import pytest
 from research_system.market_data import research_enrichment as enrichment
 from research_system.market_data.contracts import canonical_hash
 from research_system.market_data.research_prompt_views import (
-    _keyed_tables, _same_value_references, background_view, reference_matching_raw,
+    keyed_tables, same_value_references, background_view, reference_matching_raw,
 )
 from domain_packs.finance_ashare.subagents.uzi_input_views import compact_evidence_view
 from tests.market_data.research_prompt_fixtures import restore_background
@@ -129,7 +129,7 @@ def test_lossless_tables_keep_types_dates_empty_values_and_original_order(keyed)
              "value": value, "old_value": None, "empty": ""}
             for value in [False, 0, 0.0, True, 1, 1.0, None, "", "0", "-2.39亿"]]
     source = {"financial": {f"line/{i}~": row for i, row in enumerate(rows)} if keyed else rows}
-    converted = _keyed_tables(source)
+    converted = keyed_tables(source)
     assert converted != source
     assert canonical_hash(restore_background(converted)) == canonical_hash(source)
 
@@ -138,7 +138,7 @@ def test_exact_value_references_are_reversible_with_escaped_keys():
     record = {"series": ["历史数据" * 150, 0, False, None, "", 3.2]}
     source = {"a/~": deepcopy(record), "another": deepcopy(record),
               "different": {"series": ["历史数据" * 150, False, 0, None, "", 3.2]}}
-    converted = _same_value_references(source)
+    converted = same_value_references(source)
     assert converted["another"] == {"__uzi_same_value_reference__": "/a~1~0"}
     assert "__uzi_same_value_reference__" not in converted["different"]
     assert canonical_hash(restore_background(converted)) == canonical_hash(source)

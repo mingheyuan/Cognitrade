@@ -23,6 +23,7 @@ from research_system.market_data.dimension_contracts import (
     AuditRequirement,
     DimensionContract,
     DimensionRegistry,
+    FieldValueRequirement,
     SnapshotValidation,
 )
 from research_system.market_data.native_field_contracts import native_contract_data, native_field_quality
@@ -139,7 +140,7 @@ def observe_snapshot(snapshot, *, registry=DEFAULT_DIMENSION_REGISTRY, evidence=
         record_runtime_failure("snapshots.observe", exc)
 
 
-def _evidence_insert_if_absent(dialect_name: str, values: dict[str, Any]):
+def evidence_insert_if_absent(dialect_name: str, values: dict[str, Any]):
     """Let the unique key arbitrate concurrent writers without an UPDATE.
 
     In particular, do not recover SQLite's insert race with a first-statement
@@ -310,38 +311,20 @@ def _query_window_days(query_window: Any) -> int | None:
     return (end - start).days
 
 
-def _query_proof_errors(
-    query: Any,
-    *,
-    label: str,
-    expected_count: int | None = None,
-    require_zero: bool = False,
-    minimum_window_days: int = 0,
-    allow_not_applicable: bool = False,
-) -> list[str]:
-    if not isinstance(query, dict):
-        return [f"{label} requires a query proof object"]
-    if query.get("not_applicable") is True:
-        errors: list[str] = []
-        if not allow_not_applicable:
-            errors.append(f"{label} does not permit not_applicable")
-        if not str(query.get("reason") or "").strip():
-            errors.append(f"{label} not_applicable requires a reason")
-        if not str(query.get("market") or "").strip():
-            errors.append(f"{label} not_applicable requires a market")
-        if not query.get("contract_rule"):
-            errors.append(f"{label} not_applicable requires an explicit contract_rule")
-        return errors
+def parse_exemption_errors(query: Mapping[str, Any], label: str, allowed: bool) -> list[str]:
+    errors: list[str] = []
+    if not allowed:
+        errors.append(f"{label} does not permit not_applicable")
+    if not str(query.get("reason") or "").strip():
+        errors.append(f"{label} not_applicable requires a reason")
+    if not str(query.get("market") or "").strip():
+        errors.append(f"{label} not_applicable requires a market")
+    if not query.get("contract_rule"):
+        errors.append(f"{label} not_applicable requires an explicit contract_rule")
+    return errors
 
-    errors = []
-    query_window = query.get("query_window")
-    window_days = _query_window_days(query_window)
-    if window_days is None:
-        errors.append(f"{label} requires a valid bounded query_window with start/end")
-    elif window_days < minimum_window_days:
-        errors.append(
-            f"{label} query_window covers {window_days} days; requires at least {minimum_window_days}"
-        )
+def parse_source_errors(query: Mapping[str, Any], label: str, require_zero: bool) -> list[str]:
+    errors: list[str] = []
     required_sources = query.get("required_sources")
     source_results = query.get("sources")
     if not isinstance(required_sources, list) or not required_sources:
@@ -355,40 +338,69 @@ def _query_proof_errors(
     if not isinstance(source_results, list):
         errors.append(f"{label} requires per-source results")
         source_results = []
-    result_names = [
-        str(item.get("source") or item.get("provider") or "").strip()
-        for item in source_results
-        if isinstance(item, dict)
+    rows = [
+        (str(item.get("source") or item.get("provider") or "").strip(), item)
+        for item in source_results if isinstance(item, dict)
     ]
-    if len(result_names) != len(set(result_names)):
+    indexed = dict(rows)
+    if len(rows) != len(indexed):
         errors.append(f"{label} per-source results must have unique source IDs")
-    indexed = {
-        str(item.get("source") or item.get("provider") or "").strip(): item
-        for item in source_results
-        if isinstance(item, dict)
-    }
     for source in normalized_sources:
         result = indexed.get(source)
         if result is None:
             errors.append(f"required source {source!r} has no query result for {label}")
-            continue
-        if str(result.get("status") or "").lower() != "success":
-            errors.append(f"required source {source!r} did not succeed for {label}")
-        try:
-            result_count = int(result.get("result_count"))
-        except (TypeError, ValueError):
-            errors.append(
-                f"required source {source!r} has no numeric result_count for {label}"
-            )
         else:
-            if result_count < 0:
-                errors.append(
-                    f"required source {source!r} has a negative result_count for {label}"
-                )
-            if require_zero and result_count != 0:
-                errors.append(
-                    f"required source {source!r} returned {result_count} results for {label}"
-                )
+            errors.extend(parse_source_counts(result, source, label, require_zero))
+    return errors
+
+
+def parse_source_counts(
+    result: Mapping[str, Any], source: str, label: str, require_zero: bool,
+) -> list[str]:
+    errors: list[str] = []
+    if str(result.get("status") or "").lower() != "success":
+        errors.append(f"required source {source!r} did not succeed for {label}")
+    try:
+        result_count = int(result.get("result_count"))
+    except (TypeError, ValueError):
+        errors.append(
+            f"required source {source!r} has no numeric result_count for {label}"
+        )
+    else:
+        if result_count < 0:
+            errors.append(
+                f"required source {source!r} has a negative result_count for {label}"
+            )
+        if require_zero and result_count != 0:
+            errors.append(
+                f"required source {source!r} returned {result_count} results for {label}"
+            )
+    return errors
+
+
+def query_proof_errors(
+    query: Any,
+    *,
+    label: str,
+    expected_count: int | None = None,
+    require_zero: bool = False,
+    minimum_window_days: int = 0,
+    allow_not_applicable: bool = False,
+) -> list[str]:
+    if not isinstance(query, dict):
+        return [f"{label} requires a query proof object"]
+    if query.get("not_applicable") is True:
+        return parse_exemption_errors(query, label, allow_not_applicable)
+    errors = []
+    query_window = query.get("query_window")
+    window_days = _query_window_days(query_window)
+    if window_days is None:
+        errors.append(f"{label} requires a valid bounded query_window with start/end")
+    elif window_days < minimum_window_days:
+        errors.append(
+            f"{label} query_window covers {window_days} days; requires at least {minimum_window_days}"
+        )
+    errors.extend(parse_source_errors(query, label, require_zero))
     try:
         aggregate_count = int(query.get("result_count"))
     except (TypeError, ValueError):
@@ -492,7 +504,7 @@ def _number_constraint_error(value: Any, constraint: str, *, label: str) -> str 
     return None
 
 
-def _field_value_errors(
+def field_value_errors(
     payload: dict[str, Any], contract: DimensionContract
 ) -> list[str]:
     errors: list[str] = []
@@ -531,57 +543,64 @@ def _field_value_errors(
                     f"{label} must be one of types {', '.join(requirement.item_allowed_types)}"
                 )
                 continue
-            if not isinstance(row, dict):
-                continue
-            for key in requirement.item_required_keys:
-                if key not in row or not _is_present(row.get(key)):
-                    errors.append(f"{label} requires non-empty key {key}")
-            for key, allowed_types in requirement.item_field_types.items():
-                if key not in row:
-                    continue
-                item_value = row.get(key)
-                if not _matches_any_type(item_value, allowed_types):
-                    errors.append(
-                        f"{label}.{key} must be one of types {', '.join(allowed_types)}"
-                    )
-                    continue
-                item_number_error = _number_constraint_error(
-                    item_value,
-                    requirement.item_number_constraints.get(key, "any"),
-                    label=f"{label}.{key}",
-                )
-                if item_number_error:
-                    errors.append(item_number_error)
-            for alternative in requirement.item_required_any:
-                selected = next(
-                    (
-                        (key, row.get(key))
-                        for key in alternative.keys
-                        if key in row and _is_present(row.get(key))
-                    ),
-                    None,
-                )
-                if selected is None:
-                    errors.append(
-                        f"{label} requires one of keys {', '.join(alternative.keys)}"
-                    )
-                    continue
-                key, item_value = selected
-                if alternative.allowed_types and not _matches_any_type(
-                    item_value, alternative.allowed_types
-                ):
-                    errors.append(
-                        f"{label}.{key} must be one of types "
-                        f"{', '.join(alternative.allowed_types)}"
-                    )
-                    continue
-                alternative_number_error = _number_constraint_error(
-                    item_value,
-                    alternative.number_constraint,
-                    label=f"{label}.{key}",
-                )
-                if alternative_number_error:
-                    errors.append(alternative_number_error)
+            if isinstance(row, dict):
+                errors.extend(parse_row_errors(row, label, requirement))
+    return errors
+
+
+def parse_row_errors(
+    row: Mapping[str, Any], label: str, requirement: FieldValueRequirement,
+) -> list[str]:
+    errors: list[str] = []
+    for key in requirement.item_required_keys:
+        if key not in row or not _is_present(row.get(key)):
+            errors.append(f"{label} requires non-empty key {key}")
+    for key, allowed_types in requirement.item_field_types.items():
+        if key not in row:
+            continue
+        item_value = row.get(key)
+        if not _matches_any_type(item_value, allowed_types):
+            errors.append(
+                f"{label}.{key} must be one of types {', '.join(allowed_types)}"
+            )
+            continue
+        item_number_error = _number_constraint_error(
+            item_value,
+            requirement.item_number_constraints.get(key, "any"),
+            label=f"{label}.{key}",
+        )
+        if item_number_error:
+            errors.append(item_number_error)
+    for alternative in requirement.item_required_any:
+        selected = next(
+            (
+                (key, row.get(key))
+                for key in alternative.keys
+                if key in row and _is_present(row.get(key))
+            ),
+            None,
+        )
+        if selected is None:
+            errors.append(
+                f"{label} requires one of keys {', '.join(alternative.keys)}"
+            )
+            continue
+        key, item_value = selected
+        if alternative.allowed_types and not _matches_any_type(
+            item_value, alternative.allowed_types
+        ):
+            errors.append(
+                f"{label}.{key} must be one of types "
+                f"{', '.join(alternative.allowed_types)}"
+            )
+            continue
+        alternative_number_error = _number_constraint_error(
+            item_value,
+            alternative.number_constraint,
+            label=f"{label}.{key}",
+        )
+        if alternative_number_error:
+            errors.append(alternative_number_error)
     return errors
 
 
@@ -616,7 +635,7 @@ def _validate_verified_empty(
         "bounded_zero_or_market_not_applicable",
     }
     if is_not_applicable:
-        return _query_proof_errors(
+        return query_proof_errors(
             query_manifest,
             label="verified_empty",
             require_zero=True,
@@ -626,7 +645,7 @@ def _validate_verified_empty(
     allows_zero = policy in {"bounded_zero", "bounded_zero_or_market_not_applicable"}
     if not allows_zero:
         return ["this verified_empty policy only permits market not-applicable"]
-    return _query_proof_errors(
+    return query_proof_errors(
         query_manifest,
         label="verified_empty",
         require_zero=True,
@@ -652,7 +671,7 @@ def _field_query_errors(
         return [f"field {path} has no query-proof contract"]
     count = _collection_length(value)
     expected_count = count if requirement.result_count_matches_payload else None
-    return _query_proof_errors(
+    return query_proof_errors(
         _field_query(query_manifest, path),
         label=f"field {path}",
         expected_count=expected_count,
@@ -777,7 +796,7 @@ def validate_available_snapshot_payload(
             continue
         query_errors: list[str] = ["query-window alternative is disabled"]
         if requirement.allow_query_window_alternative:
-            query_errors = _query_proof_errors(
+            query_errors = query_proof_errors(
                 _field_query(query_manifest, requirement.path),
                 label=f"field {requirement.path} history",
                 expected_count=_collection_length(value),
@@ -801,7 +820,7 @@ def validate_available_snapshot_payload(
             errors.append(
                 f"coverage claim {requirement.key} must be one of {', '.join(sorted(allowed))}"
             )
-    errors.extend(_field_value_errors(payload, contract))
+    errors.extend(field_value_errors(payload, contract))
     return list(dict.fromkeys(errors))
 
 
@@ -1197,7 +1216,7 @@ class SnapshotIngestionService:
                 if (
                     not left_found
                     or not right_found
-                    or not _conflict_values_differ(
+                    or not conflict_values_differ(
                         dimension=snapshot.dimension,
                         field_path=field_path,
                         left=left,
@@ -1299,7 +1318,7 @@ class SnapshotIngestionService:
             "metadata_json": evidence.metadata,
         }
         session = self.repository.session
-        statement = _evidence_insert_if_absent(session.get_bind().dialect.name, values)
+        statement = evidence_insert_if_absent(session.get_bind().dialect.name, values)
         if statement is None:
             # Preserve the existing path for other dialects; the application
             # supports SQLite and PostgreSQL for atomic concurrent ingestion.
@@ -1413,7 +1432,7 @@ def _normalize_fund_lineage_for_conflict(value: Any) -> Any:
     return normalized
 
 
-def _conflict_values_differ(
+def conflict_values_differ(
     *,
     dimension: str,
     field_path: str,

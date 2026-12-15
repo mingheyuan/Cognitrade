@@ -12,18 +12,18 @@ from typing import Any, cast
 
 from sqlalchemy import select
 
+from research_system.common.timeutil import as_aware_utc
 from research_system.contracts import KlineSnapshot
 from research_system.market_data.contracts import cutoff_at_for_date
 from research_system.market_data.dimension_contracts import get_dimension_contract
 from research_system.market_data.ingestion import (
-    _query_proof_errors,
+    query_proof_errors,
     snapshot_content_hash,
 )
 from research_system.market_data.models import MarketDataSnapshot
 from research_system.market_data.repository import MarketDataRepository
 from research_system.market_data.resolver import (
-    _database_utc,
-    _snapshot_pit_visibility_errors,
+    snapshot_pit_visibility_errors,
 )
 from research_system.strategies.backtesting.instruments import (
     AssetType,
@@ -61,7 +61,7 @@ def _action_evidence_errors(
                 f"{field}: no field-specific query proof; legacy dimension-wide success is insufficient"
             )
         errors.extend(
-            _query_proof_errors(
+            query_proof_errors(
                 proof, label=field, expected_count=len(values), require_zero=not values
             )
         )
@@ -168,7 +168,7 @@ def read_frozen_market_rows(
                 )
                 continue
             series = repository.list_snapshot_series_points(snapshot.id)
-            visibility_errors = _snapshot_pit_visibility_errors(
+            visibility_errors = snapshot_pit_visibility_errors(
                 repository, snapshot, cutoff, series_points=series
             )
             if snapshot.evidence_grade not in {"A", "B"}:
@@ -194,8 +194,8 @@ def read_frozen_market_rows(
                 status=snapshot.status,
                 evidence_grade=snapshot.evidence_grade,
                 payload=payload,
-                effective_at=_database_utc(snapshot.effective_at),
-                published_at=_database_utc(snapshot.published_at),
+                effective_at=as_aware_utc(snapshot.effective_at),
+                published_at=as_aware_utc(snapshot.published_at),
                 source_version=snapshot.source_version,
                 source_priority=snapshot.source_priority,
                 query_manifest=query,
@@ -298,8 +298,8 @@ def read_frozen_market_rows(
                 "snapshot_id": snapshot.id,
                 "snapshot_content_hash": snapshot.content_hash,
                 "snapshot_as_of_date": snapshot.as_of_date.isoformat(),
-                "published_at": _database_utc(snapshot.published_at).isoformat(),
-                "observed_at": _database_utc(snapshot.observed_at).isoformat(),
+                "published_at": as_aware_utc(snapshot.published_at).isoformat(),
+                "observed_at": as_aware_utc(snapshot.observed_at).isoformat(),
                 "outcome_cutoff_at": cutoff.isoformat(),
                 "adjustment": "raw",
                 "currency": "CNY",

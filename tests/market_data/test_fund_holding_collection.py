@@ -26,7 +26,7 @@ from research_system.market_data.dimension_contracts import DEFAULT_DIMENSION_RE
 from research_system.market_data.fund_holding_collection import (
     FUND_HOLDING_JOB_TYPE,
     FundHoldingCollectionCoordinator,
-    _bundle_proposal_requires_degraded_ack,
+    bundle_proposal_requires_degraded_ack,
 )
 from research_system.market_data.fund_holdings_adapter import (
     FundTopHoldingsSnapshotAdapter,
@@ -56,17 +56,17 @@ HOLDING_SYMBOLS = [f"600{index:03d}.SH" for index in range(1, 11)]
 
 
 def test_degraded_freeze_ack_tracks_quality_and_disclosed_gaps() -> None:
-    assert not _bundle_proposal_requires_degraded_ack(
+    assert not bundle_proposal_requires_degraded_ack(
         {"degraded": False, "quality": "strict", "missing_dimensions": []}
     )
-    assert _bundle_proposal_requires_degraded_ack(
+    assert bundle_proposal_requires_degraded_ack(
         {
             "degraded": False,
             "quality": "degraded",
             "missing_dimensions": ["3_macro"],
         }
     )
-    assert _bundle_proposal_requires_degraded_ack(
+    assert bundle_proposal_requires_degraded_ack(
         {
             "degraded": False,
             "quality": "strict",

@@ -4,6 +4,7 @@ from copy import deepcopy
 from datetime import date, datetime, timezone
 from typing import Any
 
+from research_system.common.timeutil import as_aware_utc
 from research_system.market_data.company_profile_dependencies import (
     check_company_profile_dependencies,
 )
@@ -21,8 +22,8 @@ from research_system.market_data.contracts import (
 )
 from research_system.market_data.dimension_contracts import (
     DEFAULT_DIMENSION_REGISTRY,
-    registry_for_contract_version,
     DimensionRegistry,
+    registry_for_contract_version,
 )
 from research_system.market_data.evidence_bindings import load_bound_evidence
 from research_system.market_data.historical import is_safe_degradation_manifest
@@ -46,8 +47,7 @@ from research_system.market_data.native_projection import (
 from research_system.market_data.repository import MarketDataRepository
 from research_system.market_data.resolver import (
     SnapshotResolver,
-    _database_utc,
-    _snapshot_pit_visibility_errors,
+    snapshot_pit_visibility_errors,
 )
 from research_system.market_data.uzi_gate import native_payload, native_quality
 
@@ -94,7 +94,7 @@ class CompanyProfileDependencyError(BundleIntegrityError):
         super().__init__(f"company profile dependencies {state['status']}; {details}")
 
 
-def _require_company_profile_dependencies(selected_snapshots) -> None:
+def require_company_profile_dependencies(selected_snapshots) -> None:
     state = check_company_profile_dependencies(selected_snapshots)
     if not state["can_freeze"]:
         raise CompanyProfileDependencyError(state)
@@ -137,8 +137,8 @@ def native_transport_facts(snapshot, *, evidence, cutoff_at, projection_version=
             )
             and row.grade in {EvidenceGrade.A.value, EvidenceGrade.B.value}
             and not row.is_manual and row.immutable_proof
-            and _database_utc(row.observed_at) <= cutoff_at
-            and _database_utc(row.published_at) <= cutoff_at
+            and as_aware_utc(row.observed_at) <= cutoff_at
+            and as_aware_utc(row.published_at) <= cutoff_at
         ):
             proof = True
             break
@@ -449,7 +449,7 @@ class BundlePublisher:
             selected_snapshots.append(snapshot)
             pit_errors.extend(
                 f"{item.dimension}: {error}"
-                for error in _snapshot_pit_visibility_errors(
+                for error in snapshot_pit_visibility_errors(
                     self.repository,
                     snapshot,
                     cutoff,
@@ -460,7 +460,7 @@ class BundlePublisher:
                 "publication candidate crosses the PIT cutoff; "
                 + "; ".join(dict.fromkeys(pit_errors))
             )
-        _require_company_profile_dependencies(selected_snapshots)
+        require_company_profile_dependencies(selected_snapshots)
         uses_uzi_gate = is_supported_uzi_contract_version(
             self.registry.contract_version
         )
@@ -599,10 +599,10 @@ class BundleMaterializer:
                 )
             except ValueError as exc:
                 raise BundleIntegrityError(str(exc)) from exc
-            pit_errors = _snapshot_pit_visibility_errors(
+            pit_errors = snapshot_pit_visibility_errors(
                 self.repository,
                 snapshot,
-                _database_utc(bundle.cutoff_at),
+                as_aware_utc(bundle.cutoff_at),
                 evidence=evidence,
                 series_points=series,
             )
@@ -621,8 +621,8 @@ class BundleMaterializer:
                 status=snapshot.status,
                 evidence_grade=snapshot.evidence_grade,
                 payload=dict(snapshot.payload_json or {}),
-                effective_at=_database_utc(snapshot.effective_at),
-                published_at=_database_utc(snapshot.published_at),
+                effective_at=as_aware_utc(snapshot.effective_at),
+                published_at=as_aware_utc(snapshot.published_at),
                 source_version=snapshot.source_version,
                 source_priority=snapshot.source_priority,
                 query_manifest=dict(snapshot.query_manifest_json or {}),
@@ -741,7 +741,7 @@ class BundleMaterializer:
                     "url": proof.source_url,
                     "content_hash": proof.content_hash,
                     "grade": proof.grade,
-                    "published_at": _database_utc(proof.published_at).isoformat(),
+                    "published_at": as_aware_utc(proof.published_at).isoformat(),
                 }
                 if proof.source_kind == "research_document":
                     from research_system.market_data.research_archive import (
@@ -757,7 +757,7 @@ class BundleMaterializer:
                         "title": proof.title,
                         "content": proof.inline_content,
                         "content_ref": proof.content_ref,
-                        "observed_at": _database_utc(proof.observed_at).isoformat(),
+                        "observed_at": as_aware_utc(proof.observed_at).isoformat(),
                         "evidence_mode": (proof.metadata_json or {}).get("evidence_mode"),
                         "proof_basis": (proof.metadata_json or {}).get("proof_basis"),
                         "source_kind": "research_document",
@@ -802,7 +802,7 @@ class BundleMaterializer:
                     "_market_data_audit": audit_payload,
                 }
                 facts.update(native_transport_facts(
-                    snapshot, evidence=evidence, cutoff_at=_database_utc(bundle.cutoff_at),
+                    snapshot, evidence=evidence, cutoff_at=as_aware_utc(bundle.cutoff_at),
                     projection_version=projection_version,
                 ))
             else:
@@ -811,9 +811,9 @@ class BundleMaterializer:
                 facts["_series_points"] = [
                     {
                         "series_key": point.series_key,
-                        "point_at": _database_utc(point.point_at).isoformat(),
-                        "effective_at": _database_utc(point.effective_at).isoformat(),
-                        "published_at": _database_utc(point.published_at).isoformat(),
+                        "point_at": as_aware_utc(point.point_at).isoformat(),
+                        "effective_at": as_aware_utc(point.effective_at).isoformat(),
+                        "published_at": as_aware_utc(point.published_at).isoformat(),
                         "value": point.value_json,
                         "content_hash": point.content_hash,
                     }
@@ -836,9 +836,9 @@ class BundleMaterializer:
                     "evidence_grade": snapshot.evidence_grade,
                     "content_hash": snapshot.content_hash,
                     "contract_version": snapshot.contract_version,
-                    "effective_at": _database_utc(snapshot.effective_at).isoformat(),
-                    "published_at": _database_utc(snapshot.published_at).isoformat(),
-                    "observed_at": _database_utc(snapshot.observed_at).isoformat(),
+                    "effective_at": as_aware_utc(snapshot.effective_at).isoformat(),
+                    "published_at": as_aware_utc(snapshot.published_at).isoformat(),
+                    "observed_at": as_aware_utc(snapshot.observed_at).isoformat(),
                     "field_sources": snapshot.field_sources_json,
                     "query_manifest": snapshot.query_manifest_json,
                     "source_refs": refs,
@@ -866,13 +866,13 @@ class BundleMaterializer:
             symbol=bundle.symbol,
             market=bundle.market,
             as_of_date=bundle.as_of_date,
-            cutoff_at=_database_utc(bundle.cutoff_at),
+            cutoff_at=as_aware_utc(bundle.cutoff_at),
             contract_version=bundle.contract_version,
             items=manifest_rows,
         )
         if calculated_hash != bundle.manifest_hash:
             raise BundleIntegrityError("bundle manifest hash verification failed")
-        _require_company_profile_dependencies(resolved_snapshots)
+        require_company_profile_dependencies(resolved_snapshots)
         if uses_uzi_gate and projection_version in {
             V5_PROJECTION_VERSION,
             V6_PROJECTION_VERSION,
@@ -910,7 +910,7 @@ class BundleMaterializer:
             symbol=bundle.symbol,
             market=bundle.market,
             as_of_date=bundle.as_of_date,
-            cutoff_at=_database_utc(bundle.cutoff_at),
+            cutoff_at=as_aware_utc(bundle.cutoff_at),
             contract_version=bundle.contract_version,
             manifest_hash=bundle.manifest_hash,
             snapshots=snapshots,

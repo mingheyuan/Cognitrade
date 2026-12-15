@@ -78,8 +78,10 @@ def _search_publication(http, url, *, cutoff, lower, deadline_at, cancellation):
     """
     import json
     import re
+
     from bs4 import BeautifulSoup
-    from research_system.market_data.research_archive import _parse_time
+
+    from research_system.market_data.research_archive import parse_publication_time
 
     if not _url_ok(url):
         raise ValueError("invalid_source_url")
@@ -122,13 +124,13 @@ def _search_publication(http, url, *, cutoff, lower, deadline_at, cancellation):
             elif isinstance(value, list):
                 pending.extend(value)
     def stamp(keys):
-        return next((parsed for key in keys if (parsed := _parse_time(metadata.get(key)))), None)
+        return next((parsed for key in keys if (parsed := parse_publication_time(metadata.get(key)))), None)
     published = stamp(("article:published_time", "pubdate", "publishdate", "publication_date",
                        "firstpublishedtime", "datepublished", "publish_time", "date", "createdate"))
     if published is None:
         match = re.search(r"(?:发布时间|发布日期|发表时间|更新时间)\s*[:：]?\s*(\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?)",
                           soup.get_text(" ", strip=True))
-        published = _parse_time(match.group(1).replace("/", "-")) if match else None
+        published = parse_publication_time(match.group(1).replace("/", "-")) if match else None
     modified = stamp(("article:modified_time", "lastmodifiedtime", "last-modified", "modified_date", "datemodified"))
     if published is None:
         raise ValueError("source_publication_unknown")

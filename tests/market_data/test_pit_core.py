@@ -9,6 +9,7 @@ import pytest
 from sqlalchemy import create_engine, func, select, update
 from sqlalchemy.orm import Session
 
+from research_system.common.timeutil import as_aware_utc
 from research_system.market_data import (
     DIMENSION_IDS,
     EXPECTED_DIMENSION_COUNT,
@@ -41,7 +42,6 @@ from research_system.market_data.models import (
     ReportDataManifest,
     ReportDataManifestItem,
 )
-from research_system.market_data.resolver import _database_utc
 from research_system.strategies.database import StrategyDatabase
 from research_system.strategies.models import Base
 
@@ -946,7 +946,7 @@ def test_resolver_rejects_explicit_pit_violations_even_with_bounded_timestamps(
     row = SnapshotIngestionService(repository).ingest(
         _input("0_basic", query_manifest=pit_manifest)
     )
-    assert _database_utc(row.observed_at) < cutoff_at_for_date(AS_OF, "Asia/Shanghai")
+    assert as_aware_utc(row.observed_at) < cutoff_at_for_date(AS_OF, "Asia/Shanghai")
     basic = SnapshotResolver(repository).coverage(
         "600519.SH", "CN_EQUITY", AS_OF, now=NOW,
     ).dimensions[0]
@@ -1626,8 +1626,8 @@ def test_materializer_uses_uzi_native_payload_when_extended_shape_is_invalid(
         status=basic.status,
         evidence_grade=basic.evidence_grade,
         payload=bad_payload,
-        effective_at=_database_utc(basic.effective_at),
-        published_at=_database_utc(basic.published_at),
+        effective_at=as_aware_utc(basic.effective_at),
+        published_at=as_aware_utc(basic.published_at),
         source_version=basic.source_version,
         source_priority=basic.source_priority,
         query_manifest=dict(basic.query_manifest_json),
@@ -1663,7 +1663,7 @@ def test_materializer_uses_uzi_native_payload_when_extended_shape_is_invalid(
         symbol=bundle.symbol,
         market=bundle.market,
         as_of_date=bundle.as_of_date,
-        cutoff_at=_database_utc(bundle.cutoff_at),
+        cutoff_at=as_aware_utc(bundle.cutoff_at),
         contract_version=bundle.contract_version,
         items=manifest_rows,
     )

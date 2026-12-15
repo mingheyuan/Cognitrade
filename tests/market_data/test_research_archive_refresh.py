@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import update
 
+from research_system.common.timeutil import as_aware_utc
 from research_system.market_data.collection import MarketDataCollectionCoordinator
 from research_system.market_data.contracts import EvidenceGrade
 from research_system.market_data.dimension_contracts import DEFAULT_DIMENSION_REGISTRY
@@ -14,7 +15,7 @@ from research_system.market_data.ingestion import SnapshotIngestionService
 from research_system.market_data.models import MarketDataEvidence, MarketDataSnapshot
 from research_system.market_data.repository import MarketDataRepository
 from research_system.market_data.research_collection import recover_research_documents
-from research_system.market_data.resolver import SnapshotResolver, _database_utc
+from research_system.market_data.resolver import SnapshotResolver
 from research_system.strategies.database import StrategyDatabase
 from tests.market_data.test_pit_core import _evidence, _input
 from tests.market_data.test_research_archive import CUTOFF, LATER
@@ -112,7 +113,7 @@ def test_force_all_reextracts_local_original_into_new_revision_without_rewriting
         revised = repo.require_snapshot(result["persisted_snapshots"][0]["snapshot_id"])
         assert old.content_hash == stage.original_hash
         assert revised.id != old.id and revised.payload_json == old.payload_json
-        assert _database_utc(revised.observed_at) == CUTOFF
+        assert as_aware_utc(revised.observed_at) == CUTOFF
         assert revised.ingested_at > old.ingested_at
         assert (
             repo.get_evidence(stage.old_evidence_id).metadata_json == stage.old_metadata
@@ -126,8 +127,8 @@ def test_force_all_reextracts_local_original_into_new_revision_without_rewriting
         assert binding["page_count"] == binding["pages_processed"] == 166
         assert Path(binding["text_content_ref"]).read_text() == stage.full
         assert proof.content_hash == stage.old.content_hash
-        assert _database_utc(proof.published_at) == stage.old.published_at
-        assert _database_utc(proof.observed_at) == stage.old.observed_at
+        assert as_aware_utc(proof.published_at) == stage.old.published_at
+        assert as_aware_utc(proof.observed_at) == stage.old.observed_at
         assert proof.metadata_json["publication_time_basis"] == "observed_upper_bound"
         assert (
             proof.metadata_json["text_reextraction"]["source_evidence_id"]
@@ -316,7 +317,7 @@ def test_old_original_does_not_backdate_current_historical_raw_observation(stage
         repo = MarketDataRepository(session)
         revised = repo.require_snapshot(result["persisted_snapshots"][0]["snapshot_id"])
         assert revised.payload_json == repo.require_snapshot(raw_id).payload_json
-        assert _database_utc(revised.observed_at) == LATER > stage.old.observed_at
+        assert as_aware_utc(revised.observed_at) == LATER > stage.old.observed_at
         assert revised.evidence_grade == "B"
         proof = next(
             row
@@ -324,7 +325,7 @@ def test_old_original_does_not_backdate_current_historical_raw_observation(stage
             if row.source_kind == "research_document"
         )
         assert proof.grade == stage.old.grade.value == "A"
-        assert _database_utc(proof.observed_at) == stage.old.observed_at
+        assert as_aware_utc(proof.observed_at) == stage.old.observed_at
 
 
 def test_old_bundle_does_not_absorb_explicit_new_text_version(stage):

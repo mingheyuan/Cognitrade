@@ -79,9 +79,9 @@ def test_native_runtime_entry_uses_corrected_coherent_collection_not_legacy_fall
 
 
 def test_historical_projection_counts_dates_and_understands_native_listing_date():
-    from research_system.market_data.historical import _project_dimension
+    from research_system.market_data.historical import project_historical_dimension
     records = [row("机构专用", 1, 0, 上榜日=day) for day in ("20260825", "20260826", "20260924", "20260924")]
-    projected, *_ = _project_dimension("16_lhb", {"lhb_records": records},
+    projected, *_ = project_historical_dimension("16_lhb", {"lhb_records": records},
         as_of_date=date(2026, 9, 24), window_days=30)
     assert projected["lhb_count_30d"] == 2
     assert {record["上榜日"] for record in projected["lhb_records"]} == {"20260826", "20260924"}

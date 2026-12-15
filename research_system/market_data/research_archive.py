@@ -135,7 +135,7 @@ class ArchiveCandidate:
     attachment_proof_basis: str | None = None
 
 
-def _fair_research_candidates(groups: list[list[ArchiveCandidate]]) -> list[ArchiveCandidate]:
+def fair_research_candidates(groups: list[list[ArchiveCandidate]]) -> list[ArchiveCandidate]:
     """Share the existing research budget across discovered source queues.
 
     These are only candidates. Each still passes the normal URL, document,
@@ -402,7 +402,7 @@ class ResearchArchiveCollector:
                     "source": source,
                     "stage": "discovery",
                     "status": "failed",
-                    **_error_details(exc),
+                    **archive_error_details(exc),
                     "retryable": True,
                 }
                 attempts.append(attempt_record)
@@ -439,7 +439,7 @@ class ResearchArchiveCollector:
             # One directory must not consume every document slot before an
             # already discovered fallback source is attempted. Keep the same
             # twelve-candidate cap and prefer each source's first candidate.
-            selected = _fair_research_candidates(candidate_groups) if len(candidate_groups) > 1 else candidates
+            selected = fair_research_candidates(candidate_groups) if len(candidate_groups) > 1 else candidates
             yield from with_attachments(selected)
             if (
                 self.browser_adapter is not None
@@ -459,7 +459,7 @@ class ResearchArchiveCollector:
                             "source": "controlled_browser",
                             "stage": "discovery",
                             "status": "failed",
-                            **_error_details(exc),
+                            **archive_error_details(exc),
                         }
                     )
 
@@ -512,7 +512,7 @@ class ResearchArchiveCollector:
                         if isinstance(exc, _ArchiveBodyUnusable) else candidate.url,
                         "stage": "document",
                         "status": "rejected",
-                        **_error_details(exc),
+                        **archive_error_details(exc),
                         "retryable": not isinstance(exc, ArchiveEvidenceError),
                     }
                 )
@@ -610,7 +610,7 @@ class ResearchArchiveCollector:
             if candidate.title
             else ArchiveCandidate(**{**candidate.__dict__, "title": str(cached.get("title") or "")})
         )
-        relevance = _relevance_basis(
+        relevance = research_relevance_basis(
             full_text,
             reuse_candidate,
             dimension=dimension,
@@ -668,7 +668,7 @@ class ResearchArchiveCollector:
         deadline: float | None = None,
     ) -> EvidenceInput:
         observed = self.clock().astimezone(timezone.utc)
-        _check_url(candidate.url, dimension)
+        check_research_url(candidate.url, dimension)
         _check_document_url(candidate.url)
         reused = self._try_reuse_immutable_url(
             candidate=candidate,
@@ -823,7 +823,7 @@ class ResearchArchiveCollector:
                 "publisher_published_at": None,
                 "visible_by": observed.isoformat(),
             }
-        relevance = _relevance_basis(
+        relevance = research_relevance_basis(
             text, candidate, dimension=dimension, symbol=symbol, subject=subject,
             subject_terms=subject_terms,
         )
@@ -947,7 +947,7 @@ class ResearchArchiveCollector:
             if not identity or parsed.query or parsed.fragment:
                 continue
             try:
-                _check_url(url, dimension)
+                check_research_url(url, dimension)
             except ArchiveEvidenceError:
                 continue
             rows.append(
@@ -1105,7 +1105,7 @@ class ResearchArchiveCollector:
         result = []
         for row in (payload.get("data") or [])[:50]:
             doc_id = str(row.get("infoCode") or "")
-            published = _parse_time(row.get("publishDate"))
+            published = parse_publication_time(row.get("publishDate"))
             if (
                 not doc_id
                 or not re.fullmatch(r"[A-Za-z0-9_-]+", doc_id)
@@ -1166,7 +1166,7 @@ class ResearchArchiveCollector:
         for row in payload.get("results") or []:
             url = str(row.get("url") or row.get("href") or "")
             try:
-                _check_url(url, dimension)
+                check_research_url(url, dimension)
             except ArchiveEvidenceError:
                 continue
             candidates.append(
@@ -1198,7 +1198,7 @@ class ResearchArchiveCollector:
             for link in item.get("links") or []:
                 url = str(link.get("url") or "")
                 try:
-                    _check_url(url, dimension)
+                    check_research_url(url, dimension)
                     _check_document_url(url)
                 except ArchiveEvidenceError:
                     continue
@@ -1235,7 +1235,7 @@ def _check_document_url(url: str) -> None:
         )
 
 
-def _research_subject_term(value: Any) -> str | None:
+def research_subject_term(value: Any) -> str | None:
     """Filter exact fallback labels, not real industries containing those words.
 
     Native fetchers substitute 综合 when company industry is missing. It is
@@ -1247,7 +1247,7 @@ def _research_subject_term(value: Any) -> str | None:
     return term if term.casefold() not in {"", "综合", "未知", "unknown", "—"} else None
 
 
-def _relevance_basis(
+def research_relevance_basis(
     text: str, candidate: ArchiveCandidate, *, dimension: str, symbol: str, subject: str,
     subject_terms: tuple[str, ...] = (),
 ) -> dict[str, Any]:
@@ -1261,7 +1261,7 @@ def _relevance_basis(
     code = "".join(c for c in symbol if c.isdigit())[-6:]
     terms = list(dict.fromkeys(
         term for value in [subject, *subject_terms]
-        if (term := _research_subject_term(value)) is not None
+        if (term := research_subject_term(value)) is not None
     ))
     matched_subjects = [term for term in terms if term in text]
     identity = None
@@ -1297,7 +1297,7 @@ def _relevance_basis(
     }
 
 
-def _error_details(exc: Exception) -> dict[str, Any]:
+def archive_error_details(exc: Exception) -> dict[str, Any]:
     if isinstance(exc, _ArchiveBodyUnusable):
         # This branch never serializes arbitrary exception text, headers or URL.
         return {
@@ -1319,7 +1319,7 @@ def _error_details(exc: Exception) -> dict[str, Any]:
     }
 
 
-def _check_url(url: str, dimension: str) -> None:
+def check_research_url(url: str, dimension: str) -> None:
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
     if (
@@ -1342,11 +1342,11 @@ def _check_url(url: str, dimension: str) -> None:
 
 def _metadata_time(metadata: dict[str, str], keys: tuple[str, ...]) -> datetime | None:
     return next(
-        (parsed for key in keys if (parsed := _parse_time(metadata.get(key)))), None
+        (parsed for key in keys if (parsed := parse_publication_time(metadata.get(key)))), None
     )
 
 
-def _parse_time(value: Any) -> datetime | None:
+def parse_publication_time(value: Any) -> datetime | None:
     if not value:
         return None
     text = str(value).strip().replace("/", "-")

@@ -12,7 +12,7 @@ from research_system.market_data.historical import capability_for_dimension
 RESEARCH_PROMPT_TRANSPORT_VERSION = "uzi-dc-research-transport-v1"
 
 
-def _keyed_tables(value, *, path=""):
+def keyed_tables(value, *, path=""):
     """Lossless row/column transport for repeated scalar field dictionaries."""
     if not isinstance(value, (dict, list)) or path == "snapshot_inputs":
         return value
@@ -30,11 +30,11 @@ def _keyed_tables(value, *, path=""):
         if len(canonical_json(candidate)) < len(canonical_json(value)):
             return candidate
     if isinstance(value, list):
-        return [_keyed_tables(item, path=f"{path}/{index}") for index, item in enumerate(value)]
-    return {key: _keyed_tables(item, path=f"{path}/{key}" if path else key) for key, item in value.items()}
+        return [keyed_tables(item, path=f"{path}/{index}") for index, item in enumerate(value)]
+    return {key: keyed_tables(item, path=f"{path}/{key}" if path else key) for key, item in value.items()}
 
 
-def _same_value_references(value):
+def same_value_references(value):
     """Losslessly share large identical subtrees using backward JSON pointers.
 
     Canonical JSON comparison distinguishes false/0 and null/empty values.
@@ -98,7 +98,7 @@ def background_view(context, *, enrichment_version):
     view = compact_evidence_view(view, max_sequence_items=20, max_text_chars=800,
         truncations=truncations, preserve_sequences_at=frozenset({"snapshot_inputs"}),
         indexed_sequences=True)
-    view = _same_value_references(_keyed_tables(view))
+    view = same_value_references(keyed_tables(view))
     view["prompt_view"] = {
         "version": RESEARCH_PROMPT_TRANSPORT_VERSION, "enrichment_version": enrichment_version,
         "read_only": True, "fixed_input_hash": canonical_hash(context), "truncations": truncations,

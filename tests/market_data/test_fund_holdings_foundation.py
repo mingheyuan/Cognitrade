@@ -565,7 +565,7 @@ class FundTopHoldingsContractTests(unittest.TestCase):
             )
 
     def test_equal_priority_conflict_ignores_observed_current_day_timestamps(self) -> None:
-        from research_system.market_data.ingestion import _conflict_values_differ
+        from research_system.market_data.ingestion import conflict_values_differ
 
         first = {
             "fund_code": "020464",
@@ -597,7 +597,7 @@ class FundTopHoldingsContractTests(unittest.TestCase):
         }
         for field in ("cutoff_at", "availability_at", "lineage"):
             self.assertFalse(
-                _conflict_values_differ(
+                conflict_values_differ(
                     dimension="fund_top_holdings",
                     field_path=field,
                     left=second[field],
@@ -610,7 +610,7 @@ class FundTopHoldingsContractTests(unittest.TestCase):
         # Real differences in holdings or immutable provider_published_at still conflict.
         changed_holdings = {**second, "holdings": [{"symbol": "688981.SH", "fund_weight_pct": 9.1}]}
         self.assertTrue(
-            _conflict_values_differ(
+            conflict_values_differ(
                 dimension="fund_top_holdings",
                 field_path="holdings",
                 left=changed_holdings["holdings"],
@@ -643,7 +643,7 @@ class FundTopHoldingsContractTests(unittest.TestCase):
         }
         for field in ("availability_at", "lineage"):
             self.assertTrue(
-                _conflict_values_differ(
+                conflict_values_differ(
                     dimension="fund_top_holdings",
                     field_path=field,
                     left=immutable_second[field],

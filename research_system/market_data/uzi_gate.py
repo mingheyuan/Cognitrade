@@ -53,7 +53,7 @@ def native_snapshot_usable(snapshot: Any) -> bool:
     return bool(native_payload(snapshot))
 
 
-def _native_result(snapshot: Any, *, version: str = PROJECTION_VERSION) -> dict[str, Any]:
+def project_gate_result(snapshot: Any, *, version: str = PROJECTION_VERSION) -> dict[str, Any]:
     return project_native_result(snapshot, version=version)
 
 
@@ -78,7 +78,7 @@ def evaluate_uzi_collection_gate(
 
     raw = {
         "dimensions": {
-            dimension: _native_result(snapshot, version=projection_version)
+            dimension: project_gate_result(snapshot, version=projection_version)
             for dimension, snapshot in snapshots.items()
             if snapshot is not None and dimension != "similar_stocks"
         }

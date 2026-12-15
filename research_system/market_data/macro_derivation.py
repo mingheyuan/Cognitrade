@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from time import monotonic
 
+from research_system.common.timeutil import as_aware_utc
 from research_system.market_data import native_macro
 from research_system.market_data.contracts import (
     EvidenceGrade,
@@ -20,10 +21,10 @@ from research_system.market_data.contracts import (
     cutoff_at_for_date,
 )
 from research_system.market_data.moat_derivation import (
-    _identity,
-    _input_ok,
-    _limit_representation_inputs,
-    _scope,
+    build_derivation_scope,
+    derivation_snapshot_identity,
+    is_valid_derivation_input,
+    limit_representation_inputs,
 )
 from research_system.market_data.models import MarketDataCollectionJob
 from research_system.market_data.native_projection import project_native_result
@@ -35,8 +36,7 @@ from research_system.market_data.research_archive_text import (
 from research_system.market_data.research_enrichment import _document_error
 from research_system.market_data.resolver import (
     SnapshotResolver,
-    _database_utc,
-    _snapshot_pit_visibility_errors,
+    snapshot_pit_visibility_errors,
 )
 from research_system.market_data.uzi_adapter import UziSnapshotAdapter
 
@@ -52,7 +52,7 @@ class MacroDependencyError(ValueError):
 
 
 def _document_ok(evidence, cutoff):
-    return not _document_error(evidence, cutoff) and _database_utc(evidence.published_at) >= cutoff - timedelta(days=WINDOW_DAYS)
+    return not _document_error(evidence, cutoff) and as_aware_utc(evidence.published_at) >= cutoff - timedelta(days=WINDOW_DAYS)
 
 
 def _bound_text(snapshot, evidence):
@@ -73,7 +73,7 @@ def _bound_text(snapshot, evidence):
 
 def prepare_macro_derivation(database, *, spec, as_of_date, registry, deadline_at, cancellation):
     """Read only existing same-stock PIT snapshot bindings; never fetch sources."""
-    scope = _scope(spec, as_of_date)
+    scope = build_derivation_scope(spec, as_of_date)
     packet = {"version": VERSION, "scope": scope, "inputs": [], "documents": [],
               "status": "missing_dependency", "reason_code": "macro_basic_dependency_missing",
               "deadline_at": deadline_at, "_cancellation": cancellation, "document_rejections": []}
@@ -87,20 +87,20 @@ def prepare_macro_derivation(database, *, spec, as_of_date, registry, deadline_a
         chosen = {row.dimension: repo.require_snapshot(row.snapshot_id)
                   for row in coverage.dimensions if row.snapshot_id}
         original = chosen.get("3_macro")
-        if _input_ok(repo, original, scope, cutoff):
-            packet["original"] = _identity(original)
+        if is_valid_derivation_input(repo, original, scope, cutoff):
+            packet["original"] = derivation_snapshot_identity(original)
         basic = chosen.get("0_basic")
-        if not _input_ok(repo, basic, scope, cutoff):
+        if not is_valid_derivation_input(repo, basic, scope, cutoff):
             return packet
         packet["basic"] = deepcopy(project_native_result(basic).get("data") or {})
-        packet["inputs"].append(_identity(basic))
+        packet["inputs"].append(derivation_snapshot_identity(basic))
         seen = set()
         # Public macro publications need not contain the company's name. Their
         # existing snapshot binding, not a newly widened URL set, fixes scope.
         priority = {"3_macro": 0, "13_policy": 1, "7_industry": 2}
         candidates = [(dimension, snapshot) for dimension, snapshot in
                       sorted(chosen.items(), key=lambda pair: (priority.get(pair[0], 3), pair[0]))
-                      if _input_ok(repo, snapshot, scope, cutoff)]
+                      if is_valid_derivation_input(repo, snapshot, scope, cutoff)]
         evidence_by_snapshot = {snapshot.id: sorted(repo.list_snapshot_evidence(snapshot.id), key=lambda row: row.id)
                                 for _, snapshot in candidates}
         explicit_owners = {}
@@ -131,13 +131,13 @@ def prepare_macro_derivation(database, *, spec, as_of_date, registry, deadline_a
                     "document_hash": evidence.content_hash, "text_hash": sha256(text.encode()).hexdigest(),
                     "title": evidence.title or "", "url": evidence.source_url, "inline_content": text,
                     "inline_content_hash": sha256(evidence.inline_content.encode()).hexdigest(), "text_binding": text_binding,
-                    "published_at": _database_utc(evidence.published_at).isoformat(),
+                    "published_at": as_aware_utc(evidence.published_at).isoformat(),
                 })
                 if not explicit_owners and len(packet["documents"]) >= MAX_DOCUMENTS:
                     break
             if not explicit_owners and len(packet["documents"]) >= MAX_DOCUMENTS:
                 break
-        _limit_representation_inputs(packet, {row.id: row for row in chosen.values()},
+        limit_representation_inputs(packet, {row.id: row for row in chosen.values()},
             binding_key="text_binding", error_type=MacroDependencyError, maximum=MAX_DOCUMENTS)
         packet["document_selection"] = {
             "scope": "research_documents_of_same_symbol_selected_pit_snapshots",
@@ -157,7 +157,7 @@ def prepare_macro_derivation(database, *, spec, as_of_date, registry, deadline_a
 
 def macro_derivation_ingest(repository, *, packet, task, as_of_date, registry):
     """Construct a new revision within the caller's fenced transaction."""
-    expected = _scope({"id": task.id, "job_id": task.job_id, "symbol": task.symbol,
+    expected = build_derivation_scope({"id": task.id, "job_id": task.job_id, "symbol": task.symbol,
                        "market": task.market, "exchange_timezone": task.exchange_timezone}, as_of_date)
     if task.dimension != "3_macro" or packet["scope"] != expected or packet["version"] != VERSION:
         raise MacroDependencyError("macro_task_scope_mismatch")
@@ -178,7 +178,7 @@ def macro_derivation_ingest(repository, *, packet, task, as_of_date, registry):
     cutoff = cutoff_at_for_date(as_of_date, task.exchange_timezone)
     for identity in identities.values():
         row = locked.get(identity["snapshot_id"])
-        if not _input_ok(repository, row, expected, cutoff) or row.content_hash != identity["content_hash"]:
+        if not is_valid_derivation_input(repository, row, expected, cutoff) or row.content_hash != identity["content_hash"]:
             raise MacroDependencyError("macro_input_changed_or_pit_invalid")
         if row.dimension != identity["dimension"] or row.as_of_date.isoformat() != identity["as_of_date"]:
             raise MacroDependencyError("macro_input_scope_mismatch")
@@ -217,13 +217,13 @@ def macro_derivation_ingest(repository, *, packet, task, as_of_date, registry):
                 raise MacroDependencyError("macro_document_hash_mismatch")
             if (document["inline_content"] != text or document["text_binding"] != text_binding or document["url"] != evidence.source_url
                     or document["title"] != (evidence.title or "")
-                    or document["published_at"] != _database_utc(evidence.published_at).isoformat()):
+                    or document["published_at"] != as_aware_utc(evidence.published_at).isoformat()):
                 raise MacroDependencyError("macro_document_recording_mismatch")
             evidence_inputs.append(EvidenceInput(
                 provider=evidence.provider, source_url=evidence.source_url, source_kind=evidence.source_kind,
                 title=evidence.title, mime_type=evidence.mime_type, content_hash=evidence.content_hash,
                 content_ref=evidence.content_ref, inline_content=evidence.inline_content,
-                published_at=_database_utc(evidence.published_at), observed_at=_database_utc(evidence.observed_at),
+                published_at=as_aware_utc(evidence.published_at), observed_at=as_aware_utc(evidence.observed_at),
                 grade=evidence.grade, immutable_proof=evidence.immutable_proof,
                 metadata={**deepcopy(evidence.metadata_json or {}), "purpose": "macro_archive_input",
                           "field_paths": ["raw.web_search_snippets"]}))
@@ -256,7 +256,7 @@ def macro_derivation_ingest(repository, *, packet, task, as_of_date, registry):
         count = sum(groups[key]["evidence_count"] for key in native_macro.QUERIES)
         outcome = "unavailable" if not count else "partial" if missing else "available"
         now = datetime.now(timezone.utc)
-        published = max(_database_utc(basic.published_at), *(item.published_at for item in evidence_inputs))
+        published = max(as_aware_utc(basic.published_at), *(item.published_at for item in evidence_inputs))
         # Corpus dependencies are not automatically supporting evidence. Only
         # documents represented in the rows native actually consumed belong
         # to the new macro support set; keep the full corpus in the receipt.
@@ -331,7 +331,7 @@ def macro_derivation_ingest(repository, *, packet, task, as_of_date, registry):
 
 def validate_persisted_macro(repository, snapshot, packet):
     cutoff = cutoff_at_for_date(snapshot.as_of_date, snapshot.exchange_timezone)
-    if _snapshot_pit_visibility_errors(repository, snapshot, cutoff):
+    if snapshot_pit_visibility_errors(repository, snapshot, cutoff):
         raise MacroDependencyError("macro_output_pit_invalid")
     from research_system.market_data.preferred_archive_sources import expected_native_result
     expected = expected_native_result(packet)

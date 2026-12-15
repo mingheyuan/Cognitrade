@@ -13,6 +13,7 @@ from typing import Any
 
 from sqlalchemy import select
 
+from research_system.common.timeutil import as_aware_utc
 from research_system.contracts.collection_jobs import CollectionJobRequest
 from research_system.market_data.contracts import (
     EvidenceInput,
@@ -33,13 +34,12 @@ from research_system.market_data.research_archive import (
     ArchiveEvidenceError,
     ResearchArchiveCollector,
     ResearchDocumentStore,
-    _error_details,
-    _research_subject_term,
+    archive_error_details,
+    research_subject_term,
 )
 from research_system.market_data.resolver import (
     SnapshotResolver,
-    _database_utc,
-    _snapshot_pit_visibility_errors,
+    snapshot_pit_visibility_errors,
 )
 from research_system.runtime.event_store import record_runtime_failure
 
@@ -234,7 +234,7 @@ def recover_research_documents(
                         cutoff_at=cutoff_at_for_date(as_of, zone),
                         limit=100,
                     ):
-                        if _snapshot_pit_visibility_errors(
+                        if snapshot_pit_visibility_errors(
                             repository, prior, cutoff_at_for_date(as_of, zone)
                         ):
                             continue
@@ -265,8 +265,8 @@ def recover_research_documents(
                 # only an old archive timestamp to backdate newer raw inputs.
                 refresh_observed_at = max(
                     [
-                        _database_utc(snapshot.observed_at),
-                        _database_utc(archive_owner.observed_at),
+                        as_aware_utc(snapshot.observed_at),
+                        as_aware_utc(archive_owner.observed_at),
                         *(row.observed_at for row, _, _ in originals),
                     ]
                 )
@@ -289,7 +289,7 @@ def recover_research_documents(
                         raw.get("industry"), basic_raw.get("industry"),
                         raw.get("name"), basic_raw.get("name"),
                     )
-                    if (term := _research_subject_term(value)) is not None
+                    if (term := research_subject_term(value)) is not None
                 ),
                 symbol,
             )
@@ -320,7 +320,7 @@ def recover_research_documents(
                         "sw_level1",
                         "sw_level2",
                     )
-                    if (term := _research_subject_term(context.get(key))) is not None
+                    if (term := research_subject_term(context.get(key))) is not None
                 )
             )
             subject_context = [
@@ -338,7 +338,7 @@ def recover_research_documents(
                 refresh_observed_at = max(
                     refresh_observed_at,
                     *(
-                        _database_utc(row.observed_at)
+                        as_aware_utc(row.observed_at)
                         for row in (snapshot, basic, industry)
                         if row is not None
                     ),
@@ -433,7 +433,7 @@ def recover_research_documents(
                 "symbol": symbol,
                 "dimension": dimension,
                 "status": "failed",
-                **_error_details(exc),
+                **archive_error_details(exc),
                 "retryable": True,
             }
         attempts.append(attempt)
@@ -523,8 +523,8 @@ def _evidence_input(row) -> EvidenceInput:
         content_hash=row.content_hash,
         content_ref=row.content_ref,
         inline_content=row.inline_content,
-        published_at=_database_utc(row.published_at),
-        observed_at=_database_utc(row.observed_at),
+        published_at=as_aware_utc(row.published_at),
+        observed_at=as_aware_utc(row.observed_at),
         grade=row.grade,
         immutable_proof=row.immutable_proof,
         is_manual=row.is_manual,
@@ -695,7 +695,7 @@ def _validate_refresh_inputs(repository, inputs, cutoff, originals):
             row is None
             or row.revoked_at is not None
             or row.content_hash != identity["content_hash"]
-            or _snapshot_pit_visibility_errors(repository, row, cutoff)
+            or snapshot_pit_visibility_errors(repository, row, cutoff)
         ):
             raise ArchiveEvidenceError(
                 "archive_refresh_input_changed",
@@ -804,7 +804,7 @@ def persist_research_documents(
         # precede the current raw snapshot or any newly bound proof.
         observed_at = max(
             observed_at,
-            _database_utc(original.observed_at),
+            as_aware_utc(original.observed_at),
             *(row.observed_at for row in [*evidence, *fresh]),
         )
     if now > cutoff:
@@ -818,8 +818,8 @@ def persist_research_documents(
         as_of_date=original.as_of_date,
         status=original.status,
         payload=deepcopy(original.payload_json),
-        effective_at=_database_utc(original.effective_at),
-        published_at=_database_utc(original.published_at),
+        effective_at=as_aware_utc(original.effective_at),
+        published_at=as_aware_utc(original.published_at),
         observed_at=observed_at or now,
         ingested_at=now,
         source_version=original.source_version,
@@ -834,10 +834,10 @@ def persist_research_documents(
         series_points=[
             SeriesPointInput(
                 series_key=row.series_key,
-                point_at=_database_utc(row.point_at),
-                effective_at=_database_utc(row.effective_at),
-                published_at=_database_utc(row.published_at),
-                observed_at=_database_utc(row.observed_at),
+                point_at=as_aware_utc(row.point_at),
+                effective_at=as_aware_utc(row.effective_at),
+                published_at=as_aware_utc(row.published_at),
+                observed_at=as_aware_utc(row.observed_at),
                 value=row.value_json,
                 source_version=row.source_version,
                 metadata=row.metadata_json,

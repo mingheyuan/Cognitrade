@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import date, datetime, timezone
 from zoneinfo import ZoneInfo
 
+from research_system.common.timeutil import as_aware_utc
 from research_system.market_data.commodity_pit import (
     commodity_empty_query_errors,
     commodity_fact_date_errors,
@@ -39,14 +40,6 @@ from research_system.market_data.uzi_gate import (
 )
 
 
-def _database_utc(value: datetime) -> datetime:
-    # SQLite drops timezone offsets even for DateTime(timezone=True).  The schema
-    # contract stores UTC only, so attach UTC when reading a naive SQLite value.
-    if value.tzinfo is None or value.utcoffset() is None:
-        return value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc)
-
-
 def _safe_non_data_disclosure(snapshot: MarketDataSnapshot) -> bool:
     payload = dict(snapshot.payload_json or {})
     return bool(
@@ -76,7 +69,7 @@ def _matches_profile_dependency(snapshot: MarketDataSnapshot, basic: MarketDataS
             and snapshot.dimension not in check["pending_dimensions"])
 
 
-def _snapshot_pit_visibility_errors(
+def snapshot_pit_visibility_errors(
     repository: MarketDataRepository,
     snapshot: MarketDataSnapshot,
     cutoff_at: datetime,
@@ -142,8 +135,15 @@ def _snapshot_pit_visibility_errors(
         if series_points is None
         else series_points
     )
+    return observation_errors(snapshot, cutoff, evidence, series_points)
+
+
+def observation_errors(
+    snapshot: MarketDataSnapshot, cutoff: datetime,
+    evidence: list[MarketDataEvidence], series_points: list[MarketDataSeriesPoint],
+) -> list[str]:
     errors: list[str] = []
-    if _database_utc(snapshot.published_at) > cutoff:
+    if as_aware_utc(snapshot.published_at) > cutoff:
         errors.append("snapshot was published after cutoff")
 
     # One immutable B proof is sufficient to establish that the snapshot
@@ -152,7 +152,7 @@ def _snapshot_pit_visibility_errors(
     # collection attempt; an older, misclassified A association must not
     # permanently poison an otherwise valid reconstruction.
     reconstruction_proven = any(
-        _database_utc(item.published_at) <= cutoff
+        as_aware_utc(item.published_at) <= cutoff
         and item.grade == EvidenceGrade.B.value
         and bool(item.immutable_proof)
         for item in evidence
@@ -161,15 +161,15 @@ def _snapshot_pit_visibility_errors(
         snapshot.evidence_grade == EvidenceGrade.B.value
         and reconstruction_proven
     )
-    if _database_utc(snapshot.observed_at) > cutoff and not (
+    if as_aware_utc(snapshot.observed_at) > cutoff and not (
         reconstruction_snapshot
     ):
         errors.append("snapshot was not observable by cutoff")
 
     for item in evidence:
-        if _database_utc(item.published_at) > cutoff:
+        if as_aware_utc(item.published_at) > cutoff:
             errors.append("snapshot evidence was published after cutoff")
-        if _database_utc(item.observed_at) > cutoff and not (
+        if as_aware_utc(item.observed_at) > cutoff and not (
             bool(item.immutable_proof)
             and (
                 item.grade == EvidenceGrade.B.value
@@ -179,10 +179,10 @@ def _snapshot_pit_visibility_errors(
             errors.append("snapshot evidence was not observable by cutoff")
 
     for point in series_points:
-        if _database_utc(point.published_at) > cutoff:
+        if as_aware_utc(point.published_at) > cutoff:
             errors.append("snapshot series point was published after cutoff")
         if (
-            _database_utc(point.observed_at) > cutoff
+            as_aware_utc(point.observed_at) > cutoff
             and not reconstruction_snapshot
         ):
             errors.append("snapshot series point was not observable by cutoff")
@@ -413,14 +413,14 @@ class SnapshotResolver:
                 0 if _matches_profile_dependency(row, profile_basic, profile_materials) else 1,
                 0 if native_snapshot_usable(row) else 1,
                 int(row.source_priority),
-                -_database_utc(row.published_at).timestamp(),
+                -as_aware_utc(row.published_at).timestamp(),
             )
         )
         snapshot = next(
             (
                 row
                 for row in candidates
-                if not _snapshot_pit_visibility_errors(
+                if not snapshot_pit_visibility_errors(
                     self.repository,
                     row,
                     cutoff_at,
@@ -448,7 +448,7 @@ class SnapshotResolver:
                     if row.contract_version == self.registry.contract_version
                     and row.revoked_at is None
                     and _safe_non_data_disclosure(row)
-                    and not _snapshot_pit_visibility_errors(
+                    and not snapshot_pit_visibility_errors(
                         self.repository, row, cutoff_at,
                     )
                 ),
@@ -463,7 +463,7 @@ class SnapshotResolver:
                 as_of_date=as_of_date,
                 snapshot_id=snapshot.id,
             )
-            observed_at = _database_utc(snapshot.observed_at)
+            observed_at = as_aware_utc(snapshot.observed_at)
             stale = (
                 current_day
                 and (now - observed_at).total_seconds() > contract.freshness_seconds
@@ -517,7 +517,7 @@ class SnapshotResolver:
                 conflict=bool(conflicts),
                 eligible=usable,
                 reason=native_reason,
-                published_at=_database_utc(snapshot.published_at),
+                published_at=as_aware_utc(snapshot.published_at),
                 observed_at=observed_at,
                 degraded=quality in {"degraded", "partial"} or not usable,
                 excluded_from_scoring=safe_degradation,
@@ -554,7 +554,7 @@ class SnapshotResolver:
             EvidenceGrade.B.value,
         }:
             return "snapshot evidence grade is not A/B"
-        if _database_utc(snapshot.published_at) > cutoff_at:
+        if as_aware_utc(snapshot.published_at) > cutoff_at:
             return "snapshot was published after cutoff"
         contract_errors = validate_persisted_snapshot_contract(
             snapshot,
@@ -580,11 +580,11 @@ class SnapshotResolver:
         for item in evidence:
             if item.grade not in {EvidenceGrade.A.value, EvidenceGrade.B.value}:
                 return "snapshot has grade C evidence"
-            if _database_utc(item.published_at) > cutoff_at:
+            if as_aware_utc(item.published_at) > cutoff_at:
                 return "snapshot evidence was published after cutoff"
             if (
                 item.grade == EvidenceGrade.A.value
-                and _database_utc(item.observed_at) > cutoff_at
+                and as_aware_utc(item.observed_at) > cutoff_at
             ):
                 return "grade A evidence was observed after cutoff"
             if item.grade == EvidenceGrade.B.value and not item.immutable_proof:

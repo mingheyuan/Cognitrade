@@ -4,7 +4,10 @@ from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from research_system.market_data.research_archive import RESEARCH_SOURCES, _check_url
+from research_system.market_data.research_archive import (
+    RESEARCH_SOURCES,
+    check_research_url,
+)
 
 
 class ResearchDocumentRequest(BaseModel):
@@ -29,7 +32,7 @@ class ResearchDocumentRequest(BaseModel):
         sensitive = ("token", "secret", "password", "signature", "credential", "api_key", "apikey", "authorization")
         if any(any(part in key.lower() for part in sensitive) for key, _ in parse_qsl(parsed.query)):
             raise ValueError("credential-bearing research URL")
-        _check_url(self.url, self.dimension)
+        check_research_url(self.url, self.dimension)
         # Fragments are client-side anchors, not different fetched documents.
         self.url = urlunsplit(parsed._replace(fragment=""))
         return self

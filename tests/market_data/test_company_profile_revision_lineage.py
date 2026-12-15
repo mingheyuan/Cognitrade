@@ -12,9 +12,9 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import update
 
-from research_system.market_data.bundles import CompanyProfileDependencyError, _require_company_profile_dependencies
-from research_system.market_data.company_profile_dependencies import check_company_profile_dependencies, _native_result_hash
-from research_system.market_data.company_profile_revision import CompanyProfileRefusal, _evidence_input, persist_company_profile_revisions
+from research_system.market_data.bundles import CompanyProfileDependencyError, require_company_profile_dependencies
+from research_system.market_data.company_profile_dependencies import check_company_profile_dependencies, native_result_hash
+from research_system.market_data.company_profile_revision import CompanyProfileRefusal, build_profile_evidence_input, persist_company_profile_revisions
 from research_system.market_data.contracts import canonical_hash
 from research_system.market_data.dimension_contracts import DEFAULT_DIMENSION_REGISTRY, DIMENSION_IDS
 from research_system.market_data.ingestion import SnapshotIngestionService
@@ -67,7 +67,7 @@ def bind_receipts(state, rows, basic, dimensions):
             materials = result["8_materials"]
             manifest["company_profile_materials_input"] = {
                 "snapshot_id": materials.id, "snapshot_hash": materials.content_hash,
-                "raw_result_hash": _native_result_hash(materials),
+                "raw_result_hash": native_result_hash(materials),
             }
         result[key] = ingest.ingest(_input(
             key, payload=deepcopy(old.payload_json), query_manifest=manifest,
@@ -108,10 +108,10 @@ def test_actual_bundle_guard_still_rejects_old_industry_and_peers_after_second_r
     first = revise(state, "industry", 1)
     rows["0_basic"] = first
     with pytest.raises(CompanyProfileDependencyError):
-        _require_company_profile_dependencies(rows)
+        require_company_profile_dependencies(rows)
     rows["0_basic"] = revise(state, "main_business", 2)
     with pytest.raises(CompanyProfileDependencyError):
-        _require_company_profile_dependencies(rows)
+        require_company_profile_dependencies(rows)
 
 
 def test_partial_parent_receipts_are_reused_without_dropping_remaining_obligations(session, tmp_path, record_property):
@@ -265,7 +265,7 @@ def test_valid_hash_and_fingerprint_do_not_replace_ancestor_fact_validation(sess
     refingerprint(payload, marker)
     state.basic = SnapshotIngestionService(state.repo).ingest(_input(
         "0_basic", payload=payload, query_manifest=manifest,
-        evidence=[_evidence_input(state.proof)],
+        evidence=[build_profile_evidence_input(state.proof)],
     ))
     with pytest.raises(CompanyProfileRefusal, match=reason):
         scope_for(state)

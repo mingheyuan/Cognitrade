@@ -9,7 +9,7 @@ from research_system.market_data.commodity_pit import (
     commodity_empty_query_errors,
     commodity_fact_date_errors,
 )
-from research_system.market_data.resolver import _snapshot_pit_visibility_errors
+from research_system.market_data.resolver import snapshot_pit_visibility_errors
 
 AS_OF = date(2026, 9, 2)
 
@@ -115,7 +115,7 @@ def test_legacy_future_quote_cannot_hide_behind_safe_envelope(dimension, wrapper
         query_manifest_json={"pit_safe": True, "pit_mode": "historical_reconstruction"},
     )
     repository = Mock()
-    errors = _snapshot_pit_visibility_errors(
+    errors = snapshot_pit_visibility_errors(
         repository, snapshot, datetime(2026, 9, 2, 15, 59, tzinfo=timezone.utc)
     )
     assert errors and "2026-09-03" in errors[0]

@@ -14,7 +14,7 @@ from research_system.market_data.dimension_contracts import DEFAULT_DIMENSION_RE
 from research_system.market_data.ingestion import (
     SnapshotIngestionError,
     SnapshotIngestionService,
-    _evidence_insert_if_absent,
+    evidence_insert_if_absent,
 )
 from research_system.market_data.models import (
     MarketDataEvidence,
@@ -267,7 +267,7 @@ def test_reusing_existing_proof_never_updates_its_original_metadata_or_reference
     "name,dialect", [("sqlite", sqlite.dialect), ("postgresql", postgresql.dialect)]
 )
 def test_atomic_insert_sql_targets_only_evidence_key_and_never_updates(name, dialect):
-    statement = _evidence_insert_if_absent(
+    statement = evidence_insert_if_absent(
         name, {"evidence_key": "a" * 64, "provider": "fixture"}
     )
     sql = str(statement.compile(dialect=dialect()))

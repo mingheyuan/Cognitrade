@@ -22,9 +22,9 @@ from research_system.market_data.company_profile_dependencies import (
 )
 from research_system.market_data.company_profile_revision import (
     CompanyProfileRefusal,
-    _check_snapshot,
-    _document,
-    _evidence_input,
+    build_profile_document,
+    build_profile_evidence_input,
+    check_profile_snapshot,
 )
 from research_system.market_data.contracts import (
     CollectionStatus,
@@ -48,7 +48,7 @@ from research_system.market_data.research_archive_text import (
 )
 from research_system.market_data.resolver import (
     SnapshotResolver,
-    _snapshot_pit_visibility_errors,
+    snapshot_pit_visibility_errors,
 )
 from research_system.market_data.uzi_adapter import UziSnapshotAdapter
 from research_system.market_data.uzi_gate import native_snapshot_usable
@@ -148,9 +148,9 @@ def _documents(repository, snapshot, cutoff):
     bindings = snapshot_text_bindings(snapshot, proofs)
     evidence, text_bindings = [], []
     for proof in proofs:
-        if _document(snapshot, proof, bindings, cutoff) is None:
+        if build_profile_document(snapshot, proof, bindings, cutoff) is None:
             continue
-        evidence.append(_evidence_input(proof))
+        evidence.append(build_profile_evidence_input(proof))
         if proof.evidence_key in bindings:
             text_bindings.append({"evidence_key": proof.evidence_key, "binding": deepcopy(bindings[proof.evidence_key])})
     return evidence, text_bindings
@@ -164,7 +164,7 @@ def _packet(repository, registry, scope, requested):
     cutoff = cutoff_at_for_date(scope[3], scope[2])
     if (basic.symbol, basic.market, basic.exchange_timezone, basic.as_of_date) != scope:
         raise CompanyProfileRefusal("basic_scope_mismatch")
-    _check_snapshot(repository, basic, basic.content_hash, cutoff)
+    check_profile_snapshot(repository, basic, basic.content_hash, cutoff)
     _documents(repository, basic, cutoff)
     check = check_company_profile_dependencies(chosen)
     if check["status"] == "invalid":
@@ -175,7 +175,7 @@ def _packet(repository, registry, scope, requested):
         source = repository.require_snapshot(identity["snapshot_id"])
         if (source.symbol, source.market, source.exchange_timezone, source.as_of_date) != scope:
             raise CompanyProfileRefusal("source_scope_mismatch")
-        _check_snapshot(repository, source, identity["snapshot_hash"], cutoff)
+        check_profile_snapshot(repository, source, identity["snapshot_hash"], cutoff)
     targets = [key for key in SUPPORTED if key in requested and key in check["required_dimensions"]
                and (key in check["pending_dimensions"] or not native_snapshot_usable(chosen[key]))]
     if "8_materials" in targets and "9_futures" in requested and "9_futures" in check["required_dimensions"]:
@@ -188,7 +188,7 @@ def _packet(repository, registry, scope, requested):
         if material is None or "8_materials" in check["pending_dimensions"]:
             blocked["9_futures"] = "materials_dependency_unbound"
         else:
-            _check_snapshot(repository, material, material.content_hash, cutoff)
+            check_profile_snapshot(repository, material, material.content_hash, cutoff)
             fixed_materials = project_native_result(material, version="uzi-dim-result-v3")
             materials_input = _identity(material)
         if blocked:
@@ -201,7 +201,7 @@ def _packet(repository, registry, scope, requested):
         if old is not None:
             if (old.symbol, old.market, old.exchange_timezone, old.as_of_date) != scope:
                 raise CompanyProfileRefusal("dependency_scope_mismatch")
-            _check_snapshot(repository, old, old.content_hash, cutoff)
+            check_profile_snapshot(repository, old, old.content_hash, cutoff)
             originals[key] = _identity(old)
         archives[key] = _documents(repository, old, cutoff)
     native_basic = project_native_result(basic, version="uzi-dim-result-v3")
@@ -258,7 +258,7 @@ def _recompute_fixed(database, *, registry, scope, job_id, expected_basic, cance
             return {"status": "missing_dependency", "pending_dimensions": check["pending_dimensions"]}
         identities, inputs = {}, []
         for key, snapshot in sorted(chosen.items()):
-            _check_snapshot(repository, snapshot, snapshot.content_hash, cutoff)
+            check_profile_snapshot(repository, snapshot, snapshot.content_hash, cutoff)
             identities[key] = _identity(snapshot)
             inputs.append(_native_input_row(snapshot, evidence=repository.list_snapshot_evidence(snapshot.id), cutoff_at=cutoff))
         raw = build_uzi_raw(inputs, scope[0])
@@ -275,7 +275,7 @@ def _recompute_fixed(database, *, registry, scope, job_id, expected_basic, cance
         if {key: _identity(row) for key, row in current.items()} != identities:
             raise CompanyProfileRefusal("recompute_inputs_changed")
         for key, snapshot in current.items():
-            _check_snapshot(repository, snapshot, identities[key]["snapshot_hash"], cutoff)
+            check_profile_snapshot(repository, snapshot, identities[key]["snapshot_hash"], cutoff)
     return {**computed, "elapsed_seconds": elapsed, "snapshot_inputs": identities,
             "projection_version": PROJECTION_VERSION, "model_executions": 0, "published": False}
 
@@ -422,7 +422,7 @@ def _persist(repository, *, registry, job, scope, requested, packet, rows, cance
         if derived is not None:
             _, _, validate_derived = _historical_derivation_tools(dimension)
             validate_derived(repository, snapshot, derived)
-        if _snapshot_pit_visibility_errors(repository, snapshot, cutoff):
+        if snapshot_pit_visibility_errors(repository, snapshot, cutoff):
             raise CompanyProfileRefusal("rebuild_pit_invalid")
         if project_native_result(snapshot, version="uzi-dim-result-v3") != native_result:
             raise CompanyProfileRefusal("persisted_native_projection_changed")

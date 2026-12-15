@@ -39,14 +39,15 @@ from domain_packs.finance_ashare.subagents.uzi_llm_support import (
     parse_uzi_structured,
 )
 from domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive import (
-    DEFAULT_PROMPT_VIEW_MAX_CHARACTERS,
     _GROUPS,
+    DEFAULT_PROMPT_VIEW_MAX_CHARACTERS,
     QUALITATIVE_SOURCE_ATTRIBUTION_RULES,
     QualitativeGroupResult,
     _check_qualitative_prompt_budget,
     _group_user_prompt,
     _validate_group,
 )
+from research_system.common.timeutil import as_aware_utc
 from research_system.contracts.collection_jobs import CollectionJobProgress
 from research_system.market_data.bundles import native_transport_facts
 from research_system.market_data.company_profile_dependencies import (
@@ -102,8 +103,7 @@ from research_system.market_data.research_suggestions import (
 )
 from research_system.market_data.resolver import (
     SnapshotResolver,
-    _database_utc,
-    _snapshot_pit_visibility_errors,
+    snapshot_pit_visibility_errors,
 )
 from research_system.runtime.event_store import record_runtime_failure
 
@@ -264,9 +264,9 @@ def _document_error(evidence, cutoff) -> str | None:
         or not evidence.source_url or evidence.grade not in {"A", "B"}
     ):
         return "original_document_required"
-    if _database_utc(evidence.published_at) > cutoff:
+    if as_aware_utc(evidence.published_at) > cutoff:
         return "evidence_after_cutoff"
-    if _database_utc(evidence.observed_at) > cutoff and not (
+    if as_aware_utc(evidence.observed_at) > cutoff and not (
         evidence.grade == "B" and evidence.immutable_proof
         and (evidence.metadata_json or {}).get("evidence_mode")
         in {"public_archive_reconstruction", "contemporaneous_archive"}
@@ -296,9 +296,9 @@ def _document_view(evidence, bindings):
 def _research_documents(snapshot, evidence, cutoff):
     bindings = snapshot_text_bindings(snapshot, evidence)
     return [{"evidence_id": row.id, "document_hash": row.content_hash,
-             "url": row.source_url, "published_at": _database_utc(row.published_at).isoformat(),
-             "observed_at": _database_utc(row.observed_at).isoformat(),
-             "retrieved_at": _database_utc(row.observed_at).date().isoformat(),
+             "url": row.source_url, "published_at": as_aware_utc(row.published_at).isoformat(),
+             "observed_at": as_aware_utc(row.observed_at).isoformat(),
+             "retrieved_at": as_aware_utc(row.observed_at).date().isoformat(),
              **_document_view(row, bindings), **research_publication_projection(row)}
             for row in evidence if _document_error(row, cutoff) is None]
 
@@ -311,7 +311,7 @@ def _validate_fact(repository, snapshot, proposal: FactProposal):
     if snapshot.revoked_at is not None or snapshot.status == "revoked":
         raise FactRefusal("input_revoked")
     cutoff = cutoff_at_for_date(snapshot.as_of_date, snapshot.exchange_timezone)
-    if _snapshot_pit_visibility_errors(repository, snapshot, cutoff):
+    if snapshot_pit_visibility_errors(repository, snapshot, cutoff):
         raise FactRefusal("input_pit_invalid")
     raw = dict(snapshot.payload_json.get("raw") or {})
     if proposal.old_exists != (proposal.field in raw) or canonical_json(raw.get(proposal.field)) != canonical_json(proposal.old_value):
@@ -379,7 +379,7 @@ def _evidence_inputs(repository, snapshot_id):
         provider=row.provider, source_url=row.source_url, source_kind=row.source_kind,
         title=row.title, mime_type=row.mime_type, content_hash=row.content_hash,
         content_ref=row.content_ref, inline_content=row.inline_content,
-        published_at=_database_utc(row.published_at), observed_at=_database_utc(row.observed_at),
+        published_at=as_aware_utc(row.published_at), observed_at=as_aware_utc(row.observed_at),
         grade=row.grade, immutable_proof=row.immutable_proof, is_manual=row.is_manual,
         metadata=deepcopy(row.metadata_json or {}),
     ) for row in repository.list_snapshot_evidence(snapshot_id)]
@@ -449,17 +449,17 @@ def persist_fact_revisions(repository, *, proposals, registry, job_id: str, now=
             symbol=original.symbol, market=original.market, exchange_timezone=original.exchange_timezone,
             dimension=original.dimension, contract_version=original.contract_version,
             as_of_date=original.as_of_date, status=original.status, payload=payload,
-            effective_at=_database_utc(original.effective_at),
-            published_at=max([_database_utc(original.published_at), *(row.published_at for row in evidence)]),
+            effective_at=as_aware_utc(original.effective_at),
+            published_at=max([as_aware_utc(original.published_at), *(row.published_at for row in evidence)]),
             observed_at=now, ingested_at=now, source_version=original.source_version,
             source_priority=original.source_priority, origin="derived", query_manifest=manifest,
             validation=deepcopy(original.validation_json), field_sources=fields, evidence=evidence,
             collection_task_id=original.collection_task_id,
             provider_attempt_id=f"{ENRICHMENT_VERSION}:{job_id}:{manifest['research_enrichment']['proposal_hash']}",
             series_points=[SeriesPointInput(
-                series_key=row.series_key, point_at=_database_utc(row.point_at),
-                effective_at=_database_utc(row.effective_at), published_at=_database_utc(row.published_at),
-                observed_at=_database_utc(row.observed_at), value=row.value_json,
+                series_key=row.series_key, point_at=as_aware_utc(row.point_at),
+                effective_at=as_aware_utc(row.effective_at), published_at=as_aware_utc(row.published_at),
+                observed_at=as_aware_utc(row.observed_at), value=row.value_json,
                 source_version=row.source_version, metadata=row.metadata_json,
             ) for row in repository.list_snapshot_series_points(snapshot_id)],
         )
@@ -471,7 +471,7 @@ def persist_fact_revisions(repository, *, proposals, registry, job_id: str, now=
                     raise FactRefusal(reason)
                 revision = SnapshotIngestionService(repository, registry=registry).ingest(ingest)
                 cutoff = cutoff_at_for_date(revision.as_of_date, revision.exchange_timezone)
-                if _snapshot_pit_visibility_errors(repository, revision, cutoff):
+                if snapshot_pit_visibility_errors(repository, revision, cutoff):
                     raise FactRefusal("revision_pit_invalid")
                 projection = project_native_result(revision)
                 if any(projection.get("data", {}).get(row.field) != row.new_value for row in facts):

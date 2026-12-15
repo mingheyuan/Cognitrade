@@ -23,11 +23,12 @@ from pydantic import (
     field_validator,
 )
 
+from research_system.common.timeutil import as_aware_utc
 from research_system.market_data.company_profile_dependencies import (
     DEPENDENCY_LINEAGE_RULES_VERSION,
     DEPENDENCY_LINEAGE_VERSION,
-    _fingerprint_error,
     profile_consumer_input_hash,
+    profile_fingerprint_error,
 )
 from research_system.market_data.contracts import (
     EvidenceInput,
@@ -51,8 +52,7 @@ from research_system.market_data.research_archive_text import (
     verified_text_projection,
 )
 from research_system.market_data.resolver import (
-    _database_utc,
-    _snapshot_pit_visibility_errors,
+    snapshot_pit_visibility_errors,
 )
 from research_system.runtime.event_store import record_runtime_failure
 
@@ -112,7 +112,7 @@ def _snapshot_identity(snapshot):
     return {"snapshot_id": snapshot.id, "snapshot_hash": snapshot.content_hash}
 
 
-def _check_snapshot(repository, snapshot, expected_hash, cutoff):
+def check_profile_snapshot(repository, snapshot, expected_hash, cutoff):
     if snapshot.content_hash != expected_hash:
         raise CompanyProfileRefusal("input_hash_mismatch")
     if snapshot.revoked_at is not None or snapshot.status == "revoked":
@@ -121,39 +121,39 @@ def _check_snapshot(repository, snapshot, expected_hash, cutoff):
         symbol=snapshot.symbol, market=snapshot.market, exchange_timezone=snapshot.exchange_timezone,
         dimension=snapshot.dimension, contract_version=snapshot.contract_version,
         as_of_date=snapshot.as_of_date, status=snapshot.status, evidence_grade=snapshot.evidence_grade,
-        payload=snapshot.payload_json, effective_at=_database_utc(snapshot.effective_at),
-        published_at=_database_utc(snapshot.published_at), source_version=snapshot.source_version,
+        payload=snapshot.payload_json, effective_at=as_aware_utc(snapshot.effective_at),
+        published_at=as_aware_utc(snapshot.published_at), source_version=snapshot.source_version,
         source_priority=snapshot.source_priority, query_manifest=snapshot.query_manifest_json,
         field_sources=snapshot.field_sources_json,
         series_hashes=[row.content_hash for row in repository.list_snapshot_series_points(snapshot.id)],
     )
     if digest != expected_hash:
         raise CompanyProfileRefusal("input_content_hash_mismatch")
-    if _snapshot_pit_visibility_errors(repository, snapshot, cutoff):
+    if snapshot_pit_visibility_errors(repository, snapshot, cutoff):
         raise CompanyProfileRefusal("input_pit_invalid")
 
 
-def _evidence_input(row):
+def build_profile_evidence_input(row):
     return EvidenceInput(
         provider=row.provider, source_url=row.source_url, source_kind=row.source_kind,
         title=row.title, mime_type=row.mime_type, content_hash=row.content_hash,
         content_ref=row.content_ref, inline_content=row.inline_content,
-        published_at=_database_utc(row.published_at), observed_at=_database_utc(row.observed_at),
+        published_at=as_aware_utc(row.published_at), observed_at=as_aware_utc(row.observed_at),
         grade=row.grade, immutable_proof=row.immutable_proof, is_manual=row.is_manual,
         metadata=deepcopy(row.metadata_json or {}),
     )
 
 
-def _document(snapshot, proof, bindings, cutoff):
+def build_profile_document(snapshot, proof, bindings, cutoff):
     if proof.source_kind != "research_document":
         return None
     if (not proof.inline_content or not proof.content_ref or not proof.content_hash
             or not proof.source_url or not proof.source_url.startswith(("http://", "https://"))
             or proof.grade not in {"A", "B"}):
         raise CompanyProfileRefusal("original_document_required")
-    if _database_utc(proof.published_at) > cutoff:
+    if as_aware_utc(proof.published_at) > cutoff:
         raise CompanyProfileRefusal("evidence_after_cutoff")
-    if _database_utc(proof.observed_at) > cutoff and not (
+    if as_aware_utc(proof.observed_at) > cutoff and not (
         proof.grade == "B" and proof.immutable_proof
         and (proof.metadata_json or {}).get("evidence_mode")
         in {"public_archive_reconstruction", "contemporaneous_archive"}
@@ -173,8 +173,8 @@ def _document(snapshot, proof, bindings, cutoff):
         "source_snapshot_id": snapshot.id, "source_snapshot_hash": snapshot.content_hash,
         "evidence_id": proof.id, "evidence_key": proof.evidence_key,
         "document_hash": proof.content_hash, "url": proof.source_url, "title": proof.title,
-        "published_at": _database_utc(proof.published_at).isoformat(),
-        "observed_at": _database_utc(proof.observed_at).isoformat(),
+        "published_at": as_aware_utc(proof.published_at).isoformat(),
+        "observed_at": as_aware_utc(proof.observed_at).isoformat(),
         "grade": proof.grade, "immutable_proof": proof.immutable_proof,
         "inline_content": text, "text_content_hash": sha256(text.encode("utf-8")).hexdigest(),
         "text_mode": "explicit_bound_text" if expected is not None else "legacy_inline",
@@ -199,7 +199,7 @@ def build_company_profile_scope(repository, *, basic_snapshot, source_snapshots,
     cutoff = require_aware_utc(cutoff_at, field_name="cutoff_at") if cutoff_at is not None else day_cutoff
     if cutoff > day_cutoff:
         raise CompanyProfileRefusal("cutoff_outside_target_day")
-    _check_snapshot(repository, basic, basic_snapshot.content_hash, cutoff)
+    check_profile_snapshot(repository, basic, basic_snapshot.content_hash, cutoff)
     source_by_id = {row.id: row for row in source_snapshots}
     if len(source_by_id) != len(source_snapshots):
         raise CompanyProfileRefusal("duplicate_source_snapshot")
@@ -211,14 +211,14 @@ def build_company_profile_scope(repository, *, basic_snapshot, source_snapshots,
             basic.symbol, basic.market, basic.as_of_date, basic.exchange_timezone,
         ):
             raise CompanyProfileRefusal("source_scope_mismatch")
-        _check_snapshot(repository, row, supplied.content_hash, cutoff)
+        check_profile_snapshot(repository, row, supplied.content_hash, cutoff)
         sources.append(row)
     for row in {entry.id: entry for entry in [basic, *sources]}.values():
         proofs = repository.list_snapshot_evidence(row.id)
         bindings = snapshot_text_bindings(row, proofs)
         for proof in proofs:
             _stop(deadline_at, cancellation)
-            document = _document(row, proof, bindings, cutoff)
+            document = build_profile_document(row, proof, bindings, cutoff)
             if document is not None:
                 documents.append(document)
     # The existing profile receipt/scope contract fixes v3, independently of
@@ -229,7 +229,7 @@ def build_company_profile_scope(repository, *, basic_snapshot, source_snapshots,
         "version": COMPANY_PROFILE_VERSION,
         "target": {**_snapshot_identity(basic), "symbol": basic.symbol, "market": basic.market,
                    "as_of_date": basic.as_of_date.isoformat(), "exchange_timezone": basic.exchange_timezone,
-                   "quote_observed_at": _database_utc(basic.observed_at).isoformat(),
+                   "quote_observed_at": as_aware_utc(basic.observed_at).isoformat(),
                    "raw": raw},
         "cutoff_at": cutoff.isoformat(),
         "allowed_fields": list(PROFILE_FIELDS), "read_only": True,
@@ -266,7 +266,7 @@ def _citation_documents(citations, scope):
     return selected
 
 
-def _validate_proposal(item, scope):
+def validate_profile_proposal(item, scope):
     from research_system.market_data.research_suggestions import literal_text_present
 
     proposal = CompanyProfileProposal.model_validate(item)
@@ -360,7 +360,7 @@ def _profile_lineage(repository, basic, cutoff, *, deadline_at=None, cancellatio
         marker = cursor.query_manifest_json["company_profile_revision"]
         if not isinstance(marker, dict):
             raise CompanyProfileRefusal("profile_lineage_marker_invalid")
-        error = _fingerprint_error(cursor, marker)
+        error = profile_fingerprint_error(cursor, marker)
         if error:
             raise CompanyProfileRefusal(error)
         if marker["input_snapshot_id"] in seen:
@@ -370,7 +370,7 @@ def _profile_lineage(repository, basic, cutoff, *, deadline_at=None, cancellatio
             if (row.dimension != "0_basic" or any(getattr(row, field) != getattr(basic, field)
                     for field in ("symbol", "market", "as_of_date", "exchange_timezone", "contract_version"))):
                 raise CompanyProfileRefusal("profile_lineage_scope_mismatch")
-            _check_snapshot(repository, row, digest, cutoff)
+            check_profile_snapshot(repository, row, digest, cutoff)
         before = deepcopy(project_native_result(parent, version="uzi-dim-result-v3").get("data") or {})
         after = deepcopy(project_native_result(cursor, version="uzi-dim-result-v3").get("data") or {})
         sources = []
@@ -380,7 +380,7 @@ def _profile_lineage(repository, basic, cutoff, *, deadline_at=None, cancellatio
             if any(getattr(source, field) != getattr(basic, field)
                    for field in ("symbol", "market", "as_of_date", "exchange_timezone")):
                 raise CompanyProfileRefusal("profile_lineage_source_scope_mismatch")
-            _check_snapshot(repository, source, identity["snapshot_hash"], cutoff)
+            check_profile_snapshot(repository, source, identity["snapshot_hash"], cutoff)
             sources.append(source)
         documents = []
         for row in {entry.id: entry for entry in [parent, *sources]}.values():
@@ -388,7 +388,7 @@ def _profile_lineage(repository, basic, cutoff, *, deadline_at=None, cancellatio
             bindings = snapshot_text_bindings(row, proofs)
             for proof in proofs:
                 _stop(deadline_at, cancellation)
-                document = _document(row, proof, bindings, cutoff)
+                document = build_profile_document(row, proof, bindings, cutoff)
                 if document is not None:
                     documents.append(document)
         fact_scope = {"target": {**_snapshot_identity(parent), "raw": before}, "documents": documents}
@@ -397,7 +397,7 @@ def _profile_lineage(repository, basic, cutoff, *, deadline_at=None, cancellatio
         expected_payload["raw"] = deepcopy(before)
         for fact in marker["facts"]:
             try:
-                proposal, cited = _validate_proposal(fact, fact_scope)
+                proposal, cited = validate_profile_proposal(fact, fact_scope)
             except CompanyProfileRefusal:
                 raise
             except (KeyError, TypeError, ValueError, IndexError):  # Reject malformed historical lineage without disclosing stored fields.
@@ -415,9 +415,9 @@ def _profile_lineage(repository, basic, cutoff, *, deadline_at=None, cancellatio
             raise CompanyProfileRefusal("profile_lineage_payload_changed")
         if (any(getattr(cursor, field) != getattr(parent, field) for field in (
                 "source_version", "source_priority", "status"))
-                or any(_database_utc(getattr(cursor, field)) != _database_utc(getattr(parent, field))
+                or any(as_aware_utc(getattr(cursor, field)) != as_aware_utc(getattr(parent, field))
                        for field in ("observed_at", "effective_at"))
-                or _database_utc(cursor.published_at) > _database_utc(parent.observed_at)
+                or as_aware_utc(cursor.published_at) > as_aware_utc(parent.observed_at)
                 or sorted(row.content_hash for row in repository.list_snapshot_series_points(cursor.id))
                 != sorted(row.content_hash for row in repository.list_snapshot_series_points(parent.id))):
             raise CompanyProfileRefusal("profile_lineage_quote_changed")
@@ -456,8 +456,8 @@ def _profile_lineage(repository, basic, cutoff, *, deadline_at=None, cancellatio
 def _revision_result(revision, basic_id, facts_count):
     return {"snapshot_id": revision.id, "content_hash": revision.content_hash,
             "input_snapshot_id": basic_id, "dimension": "0_basic", "facts_count": facts_count,
-            "published_at": _database_utc(revision.published_at).isoformat(),
-            "observed_at": _database_utc(revision.observed_at).isoformat(),
+            "published_at": as_aware_utc(revision.published_at).isoformat(),
+            "observed_at": as_aware_utc(revision.observed_at).isoformat(),
             "native_projection": project_native_result(revision)}
 
 
@@ -503,7 +503,7 @@ def persist_company_profile_revisions(repository, *, proposals, scope, authorize
         for item in proposals:
             _stop(deadline_at, cancellation)
             try:
-                proposal, documents = _validate_proposal(item, current)
+                proposal, documents = validate_profile_proposal(item, current)
                 if proposal.field in fields:
                     raise CompanyProfileRefusal("duplicate_field_proposal")
                 accepted.append(proposal)
@@ -540,7 +540,7 @@ def persist_company_profile_revisions(repository, *, proposals, scope, authorize
             if (marker.get("version") == COMPANY_PROFILE_VERSION and marker.get("job_id") == job_id
                     and marker.get("scope_hash") == current["scope_hash"]
                     and marker.get("dependency_fingerprint") == dependency_fingerprint):
-                _check_snapshot(repository, candidate, candidate.content_hash, datetime.fromisoformat(scope["cutoff_at"]))
+                check_profile_snapshot(repository, candidate, candidate.content_hash, datetime.fromisoformat(scope["cutoff_at"]))
                 result.update(dependency_fingerprint=dependency_fingerprint, rebuild_required=rebuild)
                 result["revisions"].append(_revision_result(candidate, basic.id, len(accepted)))
                 return result
@@ -549,7 +549,7 @@ def persist_company_profile_revisions(repository, *, proposals, scope, authorize
             "version": COMPANY_PROFILE_VERSION, "job_id": job_id,
             "input_snapshot_id": basic.id, "input_snapshot_hash": basic.content_hash,
             "scope_hash": current["scope_hash"], "derived_at": now.isoformat(),
-            "quote_observed_at_preserved": _database_utc(basic.observed_at).isoformat(),
+            "quote_observed_at_preserved": as_aware_utc(basic.observed_at).isoformat(),
             "facts": facts, "source_snapshot_inputs": [{"snapshot_id": key, "snapshot_hash": digest} for key, digest in inputs],
             "dependency_fingerprint": dependency_fingerprint, "rebuild_required": rebuild,
             "ready_to_freeze": False, "collector_envelope_preserved": True,
@@ -560,7 +560,7 @@ def persist_company_profile_revisions(repository, *, proposals, scope, authorize
         for source_id, _proof_id in used_documents:
             proof_by_id.update({row.id: row for row in repository.list_snapshot_evidence(source_id)
                                 if (source_id, row.id) in used_documents})
-        evidence = [_evidence_input(row) for row in proof_by_id.values()]
+        evidence = [build_profile_evidence_input(row) for row in proof_by_id.values()]
         bindings = snapshot_text_bindings(basic, originals)
         bindings.update({row["evidence_key"]: row["text_extraction"] for row in used_documents.values()
                          if "text_extraction" in row})
@@ -583,22 +583,22 @@ def persist_company_profile_revisions(repository, *, proposals, scope, authorize
                 field_sources[proposal.field] = deepcopy(field_sources[f"raw.{proposal.field}"])
         # The shared snapshot schema cannot publish after its unchanged quote
         # observation. Refuse that case instead of refreshing old price data.
-        published = max(_database_utc(basic.published_at), *(row.published_at for row in evidence))
-        if published > _database_utc(basic.observed_at):
+        published = max(as_aware_utc(basic.published_at), *(row.published_at for row in evidence))
+        if published > as_aware_utc(basic.observed_at):
             raise CompanyProfileRefusal("profile_publication_after_quote_observation")
         ingest = SnapshotIngestInput(
             symbol=basic.symbol, market=basic.market, exchange_timezone=basic.exchange_timezone,
             dimension="0_basic", contract_version=basic.contract_version, as_of_date=basic.as_of_date,
-            status=basic.status, payload=payload, effective_at=_database_utc(basic.effective_at),
-            published_at=published, observed_at=_database_utc(basic.observed_at), ingested_at=now,
+            status=basic.status, payload=payload, effective_at=as_aware_utc(basic.effective_at),
+            published_at=published, observed_at=as_aware_utc(basic.observed_at), ingested_at=now,
             source_version=basic.source_version, source_priority=basic.source_priority, origin="derived",
             query_manifest=manifest, validation=deepcopy(basic.validation_json), field_sources=field_sources,
             evidence=evidence, collection_task_id=basic.collection_task_id,
             provider_attempt_id=f"{COMPANY_PROFILE_VERSION}:{job_id}:{dependency_fingerprint}",
             series_points=[SeriesPointInput(
-                series_key=row.series_key, point_at=_database_utc(row.point_at),
-                effective_at=_database_utc(row.effective_at), published_at=_database_utc(row.published_at),
-                observed_at=_database_utc(row.observed_at), value=row.value_json,
+                series_key=row.series_key, point_at=as_aware_utc(row.point_at),
+                effective_at=as_aware_utc(row.effective_at), published_at=as_aware_utc(row.published_at),
+                observed_at=as_aware_utc(row.observed_at), value=row.value_json,
                 source_version=row.source_version, metadata=deepcopy(row.metadata_json or {}),
             ) for row in repository.list_snapshot_series_points(basic.id)],
         )
@@ -607,7 +607,7 @@ def persist_company_profile_revisions(repository, *, proposals, scope, authorize
             if write_fence is not None and not write_fence(repository.session):
                 raise CompanyProfileRefusal("worker_lease_lost")
             revision = SnapshotIngestionService(repository, registry=registry).ingest(ingest)
-            if _snapshot_pit_visibility_errors(repository, revision, datetime.fromisoformat(scope["cutoff_at"])):
+            if snapshot_pit_visibility_errors(repository, revision, datetime.fromisoformat(scope["cutoff_at"])):
                 raise CompanyProfileRefusal("revision_pit_invalid")
             if any(project_native_result(revision).get("data", {}).get(row.field) != row.new_value for row in accepted):
                 raise CompanyProfileRefusal("native_projection_mismatch")

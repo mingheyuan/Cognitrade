@@ -165,8 +165,8 @@ def test_collection_budget_survives_ingestion_and_is_carried_to_postfetch(state,
                 row["snapshot_id"] for row in stage["persisted_snapshots"]}
     # Re-reading the same current attempt must use post-fetch consumption, not
     # the older structured receipt or a resolver's preferred valid snapshot.
-    from research_system.market_data.native_postfetch import _collection_search_budgets
-    loaded = _collection_search_budgets(state.database, job_id=job["id"],
+    from research_system.market_data.native_postfetch import collect_search_budgets
+    loaded = collect_search_budgets(state.database, job_id=job["id"],
         task_ids=[row["id"] for row in job["tasks"]],
         scopes=[{"symbol": "688041.SH", "as_of_date": state.today}])
     assert loaded["688041.SH"] == budget
@@ -175,7 +175,7 @@ def test_collection_budget_survives_ingestion_and_is_carried_to_postfetch(state,
     with state.database.session() as session:
         for task in session.scalars(select(MarketDataCollectionTask).where(MarketDataCollectionTask.job_id == job["id"])):
             task.attempt_count += 1
-    assert _collection_search_budgets(state.database, job_id=job["id"],
+    assert collect_search_budgets(state.database, job_id=job["id"],
         task_ids=[row["id"] for row in job["tasks"]],
         scopes=[{"symbol": "688041.SH", "as_of_date": state.today}]) == {}
 
@@ -195,7 +195,7 @@ def test_scoped_stage_only_requests_authorized_dimension(state):
     ("skipped", None),
 ])
 def test_budget_loader_does_not_guess_current_consumption(state, case, expected):
-    from research_system.market_data.native_postfetch import _collection_search_budgets
+    from research_system.market_data.native_postfetch import collect_search_budgets
 
     state.coordinator.run_job_now(state.job["id"])
     with state.database.session() as session:
@@ -224,7 +224,7 @@ def test_budget_loader_does_not_guess_current_consumption(state, case, expected)
             session.add(revised)
             session.flush()
             result.snapshot_id = revised.id
-    values = _collection_search_budgets(state.database, job_id=state.job["id"],
+    values = collect_search_budgets(state.database, job_id=state.job["id"],
         task_ids=[task["id"] for task in state.job["tasks"]],
         scopes=[{"symbol": "688041.SH", "as_of_date": state.today}])
     assert values == ({"688041.SH": {"reason_code": expected}} if expected else {})

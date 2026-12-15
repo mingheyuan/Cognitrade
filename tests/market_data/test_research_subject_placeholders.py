@@ -12,7 +12,7 @@ from research_system.market_data.repository import MarketDataRepository
 from research_system.market_data.research_archive import (
     ArchiveCandidate,
     ArchiveEvidenceError,
-    _relevance_basis,
+    research_relevance_basis,
 )
 from research_system.market_data.research_collection import recover_research_documents
 from research_system.strategies.database import StrategyDatabase
@@ -56,7 +56,7 @@ def test_actual_policy_generic_word_is_not_company_relevance(
     assert len(document_hash) == 64
     assert "综合" in excerpt and "海光信息" not in excerpt
     with pytest.raises(ArchiveEvidenceError) as error:
-        _relevance_basis(
+        research_relevance_basis(
             title + "\n" + excerpt, ArchiveCandidate(url, title),
             dimension="13_policy", symbol="688041.SH", subject="综合",
             subject_terms=("综合", "海光信息"),
@@ -68,7 +68,7 @@ def test_actual_policy_generic_word_is_not_company_relevance(
 @pytest.mark.parametrize("dimension", ["13_policy", "8_materials", "9_futures"])
 def test_only_placeholders_cannot_bypass_requested_subject_check(placeholder, dimension):
     with pytest.raises(ArchiveEvidenceError) as error:
-        _relevance_basis(
+        research_relevance_basis(
             "综合政策通知涉及原材料采购及期货合约规定。",
             ArchiveCandidate("https://www.gov.cn/zhengce/example.htm"),
             dimension=dimension, symbol="688041.SH", subject=placeholder,
@@ -79,7 +79,7 @@ def test_only_placeholders_cannot_bypass_requested_subject_check(placeholder, di
 
 @pytest.mark.parametrize("term", ["海光信息", "集成电路设计", "废弃资源综合利用业", "综合金融"])
 def test_real_company_or_specific_industry_is_preserved(term):
-    result = _relevance_basis(
+    result = research_relevance_basis(
         f"本政策规定对{term}适用。",
         ArchiveCandidate("https://www.gov.cn/zhengce/example.htm"),
         dimension="13_policy", symbol="688041.SH", subject="综合",
@@ -91,14 +91,14 @@ def test_real_company_or_specific_industry_is_preserved(term):
 
 def test_global_macro_and_existing_unscoped_policy_rules_are_unchanged():
     candidate = ArchiveCandidate("https://www.gov.cn/zhengce/example.htm")
-    macro = _relevance_basis(
+    macro = research_relevance_basis(
         "货币政策和利率影响整体经济。", candidate,
         dimension="3_macro", symbol="688041.SH", subject="综合",
         subject_terms=("unknown", "海光信息"),
     )
     assert macro["subject_basis"] == "market_wide_macro"
     assert macro["matched_subject_terms"] == []
-    unscoped = _relevance_basis(
+    unscoped = research_relevance_basis(
         "本政策规定实施办法。", candidate,
         dimension="13_policy", symbol="", subject="",
     )
@@ -106,7 +106,7 @@ def test_global_macro_and_existing_unscoped_policy_rules_are_unchanged():
 
 
 def test_publisher_bound_company_document_does_not_need_industry_match():
-    result = _relevance_basis(
+    result = research_relevance_basis(
         "公司年度报告披露主营业务及行业情况。",
         ArchiveCandidate(
             "https://static.cninfo.com.cn/finalpage/2026-08-14/1225472510.PDF",

@@ -12,6 +12,7 @@ from datetime import date, datetime, timezone
 from hashlib import sha256
 from time import monotonic
 
+from research_system.common.timeutil import as_aware_utc
 from research_system.market_data import native_moat
 from research_system.market_data.contracts import (
     EvidenceGrade,
@@ -28,8 +29,7 @@ from research_system.market_data.research_archive_text import (
 from research_system.market_data.research_enrichment import _document_error
 from research_system.market_data.resolver import (
     SnapshotResolver,
-    _database_utc,
-    _snapshot_pit_visibility_errors,
+    snapshot_pit_visibility_errors,
 )
 from research_system.market_data.uzi_adapter import UziSnapshotAdapter
 
@@ -43,22 +43,22 @@ class MoatDependencyError(ValueError):
         super().__init__(reason)
 
 
-def _scope(spec, as_of):
+def build_derivation_scope(spec, as_of):
     return {"job_id": spec["job_id"], "task_id": spec["id"],
             "symbol": spec["symbol"], "market": spec["market"],
             "exchange_timezone": spec["exchange_timezone"], "as_of_date": as_of.isoformat()}
 
 
-def _identity(snapshot):
+def derivation_snapshot_identity(snapshot):
     return {"snapshot_id": snapshot.id, "content_hash": snapshot.content_hash,
             "dimension": snapshot.dimension, "as_of_date": snapshot.as_of_date.isoformat()}
 
 
-def _input_ok(repository, snapshot, scope, cutoff):
+def is_valid_derivation_input(repository, snapshot, scope, cutoff):
     return bool(snapshot and snapshot.revoked_at is None and snapshot.status != "revoked"
                 and snapshot.symbol == scope["symbol"] and snapshot.market == scope["market"]
                 and snapshot.as_of_date <= date.fromisoformat(scope["as_of_date"])
-                and not _snapshot_pit_visibility_errors(repository, snapshot, cutoff))
+                and not snapshot_pit_visibility_errors(repository, snapshot, cutoff))
 
 
 def _text_bindings(snapshot, evidence):
@@ -126,7 +126,7 @@ def _select_document_representations(documents, *, binding_key, error_type):
     return selected, receipts
 
 
-def _limit_representation_inputs(packet, snapshots, *, binding_key, error_type, maximum):
+def limit_representation_inputs(packet, snapshots, *, binding_key, error_type, maximum):
     documents, receipts = _select_document_representations(
         packet["documents"], binding_key=binding_key, error_type=error_type)
     packet["documents"] = documents[:maximum]
@@ -138,12 +138,12 @@ def _limit_representation_inputs(packet, snapshots, *, binding_key, error_type, 
                [receipt["selected"], *receipt["equivalent_full_text_inputs"], *receipt["superseded_inline_inputs"]]]
     for row in [*packet["documents"], *lineage]:
         if not any(item["snapshot_id"] == row["snapshot_id"] for item in packet["inputs"]):
-            packet["inputs"].append(_identity(snapshots[row["snapshot_id"]]))
+            packet["inputs"].append(derivation_snapshot_identity(snapshots[row["snapshot_id"]]))
 
 
 def prepare_moat_derivation(database, *, spec, as_of_date, registry, deadline_at, cancellation):
     """Freeze existing dependencies and replay outside a database transaction."""
-    scope = _scope(spec, as_of_date)
+    scope = build_derivation_scope(spec, as_of_date)
     packet = {"version": VERSION, "scope": scope, "inputs": [], "documents": [],
               "status": "missing_dependency", "reason_code": "moat_basic_dependency_missing",
               "deadline_at": deadline_at}
@@ -159,10 +159,10 @@ def prepare_moat_derivation(database, *, spec, as_of_date, registry, deadline_at
         chosen = {row.dimension: repo.require_snapshot(row.snapshot_id)
                   for row in coverage.dimensions if row.snapshot_id}
         original = chosen.get("14_moat")
-        if _input_ok(repo, original, scope, cutoff):
-            packet["original"] = _identity(original)
+        if is_valid_derivation_input(repo, original, scope, cutoff):
+            packet["original"] = derivation_snapshot_identity(original)
         basic = chosen.get("0_basic")
-        if not _input_ok(repo, basic, scope, cutoff):
+        if not is_valid_derivation_input(repo, basic, scope, cutoff):
             return packet
         raw = project_native_result(basic).get("data") or {}
         name = str(raw.get("name") or raw.get("short_name") or "").strip()
@@ -170,10 +170,10 @@ def prepare_moat_derivation(database, *, spec, as_of_date, registry, deadline_at
             return packet
         packet["basic"] = deepcopy(raw)
         packet["basic"]["name"] = name
-        packet["inputs"].append(_identity(basic))
+        packet["inputs"].append(derivation_snapshot_identity(basic))
         candidates = []
         for dimension, snapshot in sorted(chosen.items()):
-            if not _input_ok(repo, snapshot, scope, cutoff):
+            if not is_valid_derivation_input(repo, snapshot, scope, cutoff):
                 continue
             proofs = repo.list_snapshot_evidence(snapshot.id)
             bindings = _text_bindings(snapshot, proofs)
@@ -208,7 +208,7 @@ def prepare_moat_derivation(database, *, spec, as_of_date, registry, deadline_at
             packet["documents"].append(document)
             if not bound_ids and len(packet["documents"]) >= MAX_DOCUMENTS:
                 break
-        _limit_representation_inputs(packet, {row.id: row for row in chosen.values()},
+        limit_representation_inputs(packet, {row.id: row for row in chosen.values()},
             binding_key="text_extraction", error_type=MoatDependencyError, maximum=MAX_DOCUMENTS)
         packet["document_selection"] = {
             "scope": "research_documents_of_same_symbol_selected_pit_snapshots",
@@ -234,7 +234,7 @@ def moat_derivation_ingest(repository, *, packet, task, as_of_date, registry):
     The caller ingests and links the result under the same fence/savepoint.
     This function has no standalone write authority.
     """
-    expected = _scope({"id": task.id, "job_id": task.job_id, "symbol": task.symbol,
+    expected = build_derivation_scope({"id": task.id, "job_id": task.job_id, "symbol": task.symbol,
                        "market": task.market, "exchange_timezone": task.exchange_timezone}, as_of_date)
     if task.dimension != "14_moat" or packet["scope"] != expected:
         raise MoatDependencyError("moat_task_scope_mismatch")
@@ -250,7 +250,7 @@ def moat_derivation_ingest(repository, *, packet, task, as_of_date, registry):
     cutoff = cutoff_at_for_date(as_of_date, task.exchange_timezone)
     for identity in identities.values():
         row = locked.get(identity["snapshot_id"])
-        if not _input_ok(repository, row, expected, cutoff) or row.content_hash != identity["content_hash"]:
+        if not is_valid_derivation_input(repository, row, expected, cutoff) or row.content_hash != identity["content_hash"]:
             raise MoatDependencyError("moat_input_changed_or_pit_invalid")
         if row.dimension != identity["dimension"] or row.as_of_date.isoformat() != identity["as_of_date"]:
             raise MoatDependencyError("moat_input_scope_mismatch")
@@ -297,7 +297,7 @@ def moat_derivation_ingest(repository, *, packet, task, as_of_date, registry):
                 source_kind=evidence.source_kind, title=evidence.title,
                 mime_type=evidence.mime_type, content_hash=evidence.content_hash,
                 content_ref=evidence.content_ref, inline_content=evidence.inline_content,
-                published_at=_database_utc(evidence.published_at), observed_at=_database_utc(evidence.observed_at),
+                published_at=as_aware_utc(evidence.published_at), observed_at=as_aware_utc(evidence.observed_at),
                 grade=evidence.grade, immutable_proof=evidence.immutable_proof,
                 metadata={**deepcopy(evidence.metadata_json or {}), "purpose": "moat_archive_input",
                           "field_paths": ["raw.web_search_snippets"]},
@@ -315,7 +315,7 @@ def moat_derivation_ingest(repository, *, packet, task, as_of_date, registry):
             raise MoatDependencyError("moat_recording_changed")
         native = deepcopy(replay["native_result"])
         now = datetime.now(timezone.utc)
-        published = max(_database_utc(basic_snapshot.published_at), *(item.published_at for item in evidence_inputs))
+        published = max(as_aware_utc(basic_snapshot.published_at), *(item.published_at for item in evidence_inputs))
         evidence_inputs.append(EvidenceInput(
             provider=VERSION, source_kind="historical_derivation",
             content_hash=canonical_hash({"inputs": packet["inputs"], "recording_hash": replay["recording_hash"]}),
@@ -372,7 +372,7 @@ def moat_derivation_ingest(repository, *, packet, task, as_of_date, registry):
 
 def validate_persisted_moat(repository, snapshot, packet):
     cutoff = cutoff_at_for_date(snapshot.as_of_date, snapshot.exchange_timezone)
-    if _snapshot_pit_visibility_errors(repository, snapshot, cutoff):
+    if snapshot_pit_visibility_errors(repository, snapshot, cutoff):
         raise MoatDependencyError("moat_output_pit_invalid")
     from research_system.market_data.preferred_archive_sources import expected_native_result
     expected = expected_native_result(packet)

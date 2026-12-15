@@ -17,7 +17,7 @@ from research_system.adapters.vendors.baostock_socket_safety import baostock_ses
 from research_system.common.symbols import parse_price_evidence_code
 from research_system.contracts import KlineSnapshot
 from research_system.market_data.dimension_contracts import get_dimension_contract
-from research_system.market_data.ingestion import _query_proof_errors
+from research_system.market_data.ingestion import query_proof_errors
 from research_system.runtime.event_store import record_runtime_failure
 
 FIELDS = ("corporate_actions", "adjustment_factors")
@@ -42,7 +42,7 @@ def has_complete_price_evidence(snapshot: Any, as_of_date: date) -> bool:
             return False
         if proof.get("query_scope") != "field" or proof.get("field") != field:
             return False
-        if _query_proof_errors(
+        if query_proof_errors(
             proof, label=field, expected_count=len(values), require_zero=not values
         ):
             return False

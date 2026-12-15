@@ -76,7 +76,7 @@ FundSnapshotLoader = Callable[..., Mapping[str, Any]]
 Clock = Callable[[], datetime]
 
 
-def _bundle_proposal_requires_degraded_ack(proposal: Mapping[str, Any]) -> bool:
+def bundle_proposal_requires_degraded_ack(proposal: Mapping[str, Any]) -> bool:
     """Keep report readiness separate from strict data completeness.
 
     ``BundlePublisher.propose().degraded`` means the report gate itself did
@@ -3973,7 +3973,7 @@ class FundHoldingCollectionCoordinator:
                 for dimension in list(bundle.get("missing_dimensions") or [])
             }
         )
-        degraded = any(_bundle_proposal_requires_degraded_ack(item) for item in bundles)
+        degraded = any(bundle_proposal_requires_degraded_ack(item) for item in bundles)
         return {
             **proposal_payload,
             "proposal_hash": canonical_hash(proposal_payload),
