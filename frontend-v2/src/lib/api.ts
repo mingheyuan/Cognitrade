@@ -67,10 +67,13 @@ export function setStoredToken(token: string): void {
 }
 
 export function getStoredApiBase(): string {
+  // Pages accepts an API v1 endpoint, while each request supplies its own version.
+  const configured: string | undefined = import.meta.env.VITE_COGNITRADE_API_BASE_URL
+  const root = configured?.trim().replace(/\/+$/, '').replace(/\/api\/v1$/, '') ?? ''
   try {
-    return (localStorage.getItem(BASE_STORAGE_KEY) || '').trim().replace(/\/+$/, '')
+    return localStorage.getItem(BASE_STORAGE_KEY)?.trim().replace(/\/+$/, '') || root
   } catch {
-    return ''
+    return root
   }
 }
 
