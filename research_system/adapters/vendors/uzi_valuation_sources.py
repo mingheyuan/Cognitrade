@@ -62,7 +62,7 @@ def complete_cninfo(data, field_sources, *, ticker, target, trace):
     """Last resort: issuer-specific CSRC static weighted PE, never a market mean."""
     if positive(data.get("industry_pe")):
         return data, field_sources, False
-    from .akshare_pit_context_adapter import AkSharePitContextAdapter
+    from ..akshare.pit_context import AkSharePitContextAdapter
     from .uzi_request_timeout import remaining_request_budget, uzi_request_timeout_scope
 
     provider = "akshare_cninfo_valuation"

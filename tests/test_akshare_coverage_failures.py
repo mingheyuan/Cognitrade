@@ -9,7 +9,7 @@ import pandas as pd
 import pytest
 
 from research_system.adapters.akshare import catalyst, lhb, queries, sector
-from research_system.adapters.vendors import akshare_pit_context_adapter as pit
+from research_system.adapters.akshare import pit_context as pit
 from research_system.adapters.vendors import akshare_utils
 
 

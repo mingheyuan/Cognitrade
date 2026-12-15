@@ -16,7 +16,7 @@ from research_system.adapters.akshare.catalyst import (
     AkShareCatalystAdapter,
     describe_disclosure_error,
 )
-from research_system.adapters.vendors.akshare_pit_context_adapter import (
+from research_system.adapters.akshare.pit_context import (
     AkSharePitContextAdapter,
 )
 from research_system.adapters.akshare.sector import AkShareSectorAdapter

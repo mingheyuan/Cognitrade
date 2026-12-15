@@ -5,7 +5,7 @@ from unittest.mock import Mock
 import pytest
 
 from research_system.adapters.vendors import tushare_dimension_router as router
-from research_system.adapters.vendors.akshare_pit_context_adapter import AkSharePitContextAdapter
+from research_system.adapters.akshare.pit_context import AkSharePitContextAdapter
 from research_system.adapters.vendors.uzi_valuation_sources import POLICY, complete
 from research_system.runtime.platform.settings import Settings
 from domain_packs.finance_ashare.vendor.uzi_3_9_2 import source_priority

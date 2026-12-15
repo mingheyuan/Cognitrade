@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 from domain_packs.finance_ashare.tools.snapshot_collector import run_snapshot_skill
-from research_system.adapters.vendors.akshare_pit_context_adapter import (
+from research_system.adapters.akshare.pit_context import (
     AkSharePitContextAdapter,
 )
 from research_system.market_data.uzi_adapter import UziSnapshotAdapter
@@ -118,11 +118,11 @@ def test_industry_archive_filters_future_classification_and_uses_cutoff_metrics(
 
     with (
         patch(
-            "research_system.adapters.vendors.akshare_pit_context_adapter.ak.stock_industry_change_cninfo",
+            "research_system.adapters.akshare.pit_context.ak.stock_industry_change_cninfo",
             return_value=_classification_rows(),
         ),
         patch(
-            "research_system.adapters.vendors.akshare_pit_context_adapter.ak.stock_industry_pe_ratio_cninfo",
+            "research_system.adapters.akshare.pit_context.ak.stock_industry_pe_ratio_cninfo",
             side_effect=metrics,
         ),
     ):
@@ -183,11 +183,11 @@ def test_chain_uses_only_report_visible_before_cutoff() -> None:
     )
     with (
         patch(
-            "research_system.adapters.vendors.akshare_pit_context_adapter.ak.stock_zygc_em",
+            "research_system.adapters.akshare.pit_context.ak.stock_zygc_em",
             return_value=_business_rows(),
         ),
         patch(
-            "research_system.adapters.vendors.akshare_pit_context_adapter.ak.stock_zh_a_disclosure_report_cninfo",
+            "research_system.adapters.akshare.pit_context.ak.stock_zh_a_disclosure_report_cninfo",
             return_value=announcements,
         ),
     ):
@@ -220,11 +220,11 @@ def test_chain_promotes_half_year_only_after_actual_publication() -> None:
     )
     with (
         patch(
-            "research_system.adapters.vendors.akshare_pit_context_adapter.ak.stock_zygc_em",
+            "research_system.adapters.akshare.pit_context.ak.stock_zygc_em",
             return_value=_business_rows(),
         ),
         patch(
-            "research_system.adapters.vendors.akshare_pit_context_adapter.ak.stock_zh_a_disclosure_report_cninfo",
+            "research_system.adapters.akshare.pit_context.ak.stock_zh_a_disclosure_report_cninfo",
             return_value=announcements,
         ),
     ):

@@ -8,7 +8,7 @@ from unittest.mock import Mock
 import pandas as pd
 import pytest
 
-from research_system.adapters.vendors.akshare_pit_context_adapter import AkSharePitContextAdapter
+from research_system.adapters.akshare.pit_context import AkSharePitContextAdapter
 from domain_packs.finance_ashare.vendor.uzi_3_9_2 import Uzi392FetcherRuntime
 from domain_packs.finance_ashare.vendor.uzi_3_9_2 import source_priority
 
@@ -50,8 +50,8 @@ def test_company_membership_selects_issuer_and_cutoff_then_exact_csrc_row(monkey
     def classification(**kwargs):
         queries.append(kwargs)
         return pd.DataFrame(rows)
-    monkeypatch.setattr("research_system.adapters.vendors.akshare_pit_context_adapter.ak.stock_industry_change_cninfo", classification)
-    monkeypatch.setattr("research_system.adapters.vendors.akshare_pit_context_adapter.ak.stock_industry_pe_ratio_cninfo",
+    monkeypatch.setattr("research_system.adapters.akshare.pit_context.ak.stock_industry_change_cninfo", classification)
+    monkeypatch.setattr("research_system.adapters.akshare.pit_context.ak.stock_industry_pe_ratio_cninfo",
                         lambda **_k: aggregate())
     result=AkSharePitContextAdapter().get_company_cninfo_metrics(symbol="002371.SZ",as_of_date=TARGET)
     assert queries == [{"symbol":"002371","start_date":"19900101","end_date":"20260924"}]
@@ -62,9 +62,9 @@ def test_company_membership_selects_issuer_and_cutoff_then_exact_csrc_row(monkey
 
 
 def test_missing_csrc_does_not_substitute_sw_or_another_issuer(monkeypatch):
-    monkeypatch.setattr("research_system.adapters.vendors.akshare_pit_context_adapter.ak.stock_industry_change_cninfo",
+    monkeypatch.setattr("research_system.adapters.akshare.pit_context.ak.stock_industry_change_cninfo",
         lambda **_k: pd.DataFrame([membership("000001"), membership(standard="申银万国行业分类标准")]))
-    monkeypatch.setattr("research_system.adapters.vendors.akshare_pit_context_adapter.ak.stock_industry_pe_ratio_cninfo",
+    monkeypatch.setattr("research_system.adapters.akshare.pit_context.ak.stock_industry_pe_ratio_cninfo",
         lambda **_k: pytest.fail("no company CSRC classification"))
     result=AkSharePitContextAdapter().get_company_cninfo_metrics(symbol="002371.SZ",as_of_date=TARGET)
     assert result["metrics"] == {}
@@ -75,9 +75,9 @@ def test_normal_runtime_uses_membership_without_calling_name_mapper(runtime,monk
     import fetch_industry as native
     legacy=Mock(side_effect=AssertionError("primary succeeded; mapper must not run"))
     monkeypatch.setattr(native,"_cninfo_industry_metrics",legacy)
-    monkeypatch.setattr("research_system.adapters.vendors.akshare_pit_context_adapter.ak.stock_industry_change_cninfo",
+    monkeypatch.setattr("research_system.adapters.akshare.pit_context.ak.stock_industry_change_cninfo",
         lambda **_k: pd.DataFrame([membership()]))
-    monkeypatch.setattr("research_system.adapters.vendors.akshare_pit_context_adapter.ak.stock_industry_pe_ratio_cninfo",
+    monkeypatch.setattr("research_system.adapters.akshare.pit_context.ak.stock_industry_pe_ratio_cninfo",
         lambda **_k: aggregate())
     result=runtime.collect("7_industry",ticker="002371.SZ",industry="半导体设备")
     assert result["data"]["cninfo_metrics"]["company_count"] == 405
@@ -96,8 +96,8 @@ def test_primary_failure_calls_existing_mapper_and_preserves_failure_trace(runti
         order.append("company")
         if failure=="exception": raise ConnectionError("must-not-leak")
         return pd.DataFrame([] if failure=="missing_classification" else [membership()])
-    monkeypatch.setattr("research_system.adapters.vendors.akshare_pit_context_adapter.ak.stock_industry_change_cninfo",classification)
-    monkeypatch.setattr("research_system.adapters.vendors.akshare_pit_context_adapter.ak.stock_industry_pe_ratio_cninfo",
+    monkeypatch.setattr("research_system.adapters.akshare.pit_context.ak.stock_industry_change_cninfo",classification)
+    monkeypatch.setattr("research_system.adapters.akshare.pit_context.ak.stock_industry_pe_ratio_cninfo",
                         lambda **_k: pd.DataFrame())
     def legacy(name):
         assert name=="半导体设备"
@@ -120,9 +120,9 @@ def test_pipeline_lane_keeps_company_provenance_after_native_adapter_strips_meta
     monkeypatch.setattr(run_real_test,"_arm_mini_racer_sentinel",lambda *_a:None)
     monkeypatch.setattr(run_real_test,"_disarm_mini_racer_sentinel",lambda:None)
     monkeypatch.setattr(native,"_cninfo_industry_metrics",lambda *_a:pytest.fail("unexpected mapper"))
-    monkeypatch.setattr("research_system.adapters.vendors.akshare_pit_context_adapter.ak.stock_industry_change_cninfo",
+    monkeypatch.setattr("research_system.adapters.akshare.pit_context.ak.stock_industry_change_cninfo",
         lambda **_k:pd.DataFrame([membership()]))
-    monkeypatch.setattr("research_system.adapters.vendors.akshare_pit_context_adapter.ak.stock_industry_pe_ratio_cninfo",
+    monkeypatch.setattr("research_system.adapters.akshare.pit_context.ak.stock_industry_pe_ratio_cninfo",
         lambda **_k:aggregate())
     _,result,_=source_priority.run_pipeline_dimension(pipeline._run_fetcher_job,"7_industry","002371.SZ",
         {"0_basic":{"data":{"industry":"半导体设备"}}})
@@ -134,9 +134,9 @@ def test_pipeline_lane_keeps_company_provenance_after_native_adapter_strips_meta
 def test_concurrent_company_queries_do_not_mix_memberships(runtime,monkeypatch):
     import fetch_industry as native
     monkeypatch.setattr(native,"_cninfo_industry_metrics",lambda *_a:pytest.fail("unexpected mapper"))
-    monkeypatch.setattr("research_system.adapters.vendors.akshare_pit_context_adapter.ak.stock_industry_change_cninfo",
+    monkeypatch.setattr("research_system.adapters.akshare.pit_context.ak.stock_industry_change_cninfo",
         lambda **k:pd.DataFrame([membership(k["symbol"],"专用设备制造业" if k["symbol"]=="002371" else "货币金融服务")]))
-    monkeypatch.setattr("research_system.adapters.vendors.akshare_pit_context_adapter.ak.stock_industry_pe_ratio_cninfo",
+    monkeypatch.setattr("research_system.adapters.akshare.pit_context.ak.stock_industry_pe_ratio_cninfo",
         lambda **_k:pd.concat([aggregate(),aggregate("货币金融服务")]))
     with ThreadPoolExecutor(max_workers=2) as pool:
         a,b=list(pool.map(lambda symbol:runtime.collect("7_industry",ticker=symbol,industry="半导体设备"),

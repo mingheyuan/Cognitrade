@@ -10,7 +10,7 @@ from domain_packs.finance_ashare.skills.uzi_source_snapshot.skill import (
     UziSourceSnapshotSkill,
 )
 from domain_packs.finance_ashare.tools import snapshot_collector as collector
-from research_system.adapters.vendors.akshare_pit_context_adapter import (
+from research_system.adapters.akshare.pit_context import (
     AkSharePitContextAdapter,
 )
 from research_system.market_data.contracts import canonical_hash, cutoff_at_for_date
