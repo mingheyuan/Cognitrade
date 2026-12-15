@@ -206,13 +206,13 @@ def test_stock_budget_lifecycle_and_receipt(tmp_path, monkeypatch, failure):
 
 
 def test_stock_budget_receipt_survives_snapshot_projection():
-    from domain_packs.finance_ashare.tools.snapshot_collector import (
-        _project_uzi_symbol_snapshot,
+    from domain_packs.finance_ashare.tools.snapshots.fetch import (
+        project_uzi_symbol_snapshot,
     )
 
     receipt = {"scope_id": "recorded-stock-wave", "scope": "stock_collection",
                "cap": "30", "used": 30, "skipped": 4}
-    result = _project_uzi_symbol_snapshot(query="fixture", requested_symbol="688041.SH",
+    result = project_uzi_symbol_snapshot(query="fixture", requested_symbol="688041.SH",
         snapshot_type="macro", symbol_result={"ticker": "688041.SH",
             "dimensions": {"3_macro": {"data": {"macro": "fixture"}, "source": "recorded"}},
             "_uzi_execution": {"lane": "skill_main_process", "search_budget": receipt}})

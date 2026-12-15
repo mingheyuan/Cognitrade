@@ -4,8 +4,8 @@ from copy import deepcopy
 
 import pytest
 
-from domain_packs.finance_ashare.tools.snapshot_collector import (
-    _project_uzi_symbol_snapshot,
+from domain_packs.finance_ashare.tools.snapshots.fetch import (
+    project_uzi_symbol_snapshot,
 )
 
 
@@ -16,7 +16,7 @@ def project(value):
         "_uzi_execution": {"lane": "pipeline", "fallback_reason": None},
     }
     before = deepcopy(source)
-    result = _project_uzi_symbol_snapshot(
+    result = project_uzi_symbol_snapshot(
         query="688041.SH", requested_symbol="688041.SH",
         snapshot_type="similar_stocks", symbol_result=source,
     )

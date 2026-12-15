@@ -9,8 +9,8 @@ from functools import partial
 
 import pytest
 
-from domain_packs.finance_ashare.tools.snapshot_collector import (
-    _project_uzi_symbol_snapshot,
+from domain_packs.finance_ashare.tools.snapshots.fetch import (
+    project_uzi_symbol_snapshot,
 )
 from domain_packs.finance_ashare.vendor.uzi_3_9_2 import runtime as host
 from domain_packs.finance_ashare.vendor.uzi_3_9_2 import skill_envelope, skill_schedule
@@ -117,7 +117,7 @@ def _compare(tmp_path, monkeypatch, *, value, failed):
     assert sorted(calls) == expected_calls
     assert actual["_uzi_bonus_results"] == answers
     for kind, key in [("fund_holders", "fund_managers"), ("similar_stocks", "similar_stocks")]:
-        projected = _project_uzi_symbol_snapshot(query="test", requested_symbol="688041.SH", snapshot_type=kind, symbol_result=actual)
+        projected = project_uzi_symbol_snapshot(query="test", requested_symbol="688041.SH", snapshot_type=kind, symbol_result=actual)
         facts = projected["facts"]
         assert facts["_uzi_raw_result"] == answers[key]
         assert facts["_uzi_top_level_fields"][key]["value"] == ([] if failed else value)

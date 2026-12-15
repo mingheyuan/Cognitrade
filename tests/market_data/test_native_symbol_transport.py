@@ -7,8 +7,8 @@ from types import SimpleNamespace
 import pytest
 
 from domain_packs.finance_ashare.subagents.uzi_392_native_methods import build_uzi_raw
-from domain_packs.finance_ashare.tools.snapshot_collector import (
-    _project_uzi_symbol_snapshot,
+from domain_packs.finance_ashare.tools.snapshots.fetch import (
+    project_uzi_symbol_snapshot,
 )
 from research_system.market_data.bundles import (
     BundleIntegrityError,
@@ -44,7 +44,7 @@ def _source(extra):
                     "code": "600519", "name": "贵州茅台", "industry": "白酒", "price": 100,
                     "market_cap_raw": 1_000_000, "pe_ttm": 20, "pb": 3,
                 }}}}
-    projected = _project_uzi_symbol_snapshot(
+    projected = project_uzi_symbol_snapshot(
         query="600519", requested_symbol="600519.SH", snapshot_type="market", symbol_result=deepcopy(original),
     )
     projected.update(retrieved_at="2026-08-20T02:30:00+00:00", snapshot_date="2026-08-20")
@@ -97,7 +97,7 @@ def test_skill_bonus_error_survives_database_without_becoming_verified_empty(dat
     native = {"ticker": "600519.SH", "market": "A", "fetched_at": "2026-08-20T10:30:00", "dimensions": {},
               field: [], "_uzi_bonus_results": {field: failure},
               "_uzi_execution": {"lane": "skill_main_process", "input_contract": "native-skill-main-envelope-v2"}}
-    source = _project_uzi_symbol_snapshot(query="test", requested_symbol="600519.SH", snapshot_type=kind, symbol_result=native)
+    source = project_uzi_symbol_snapshot(query="test", requested_symbol="600519.SH", snapshot_type=kind, symbol_result=native)
     source.update(retrieved_at="2026-08-20T02:30:00+00:00", snapshot_date="2026-08-20")
     value = UziSnapshotAdapter().adapt(source, symbol="600519.SH", market="CN_EQUITY", exchange_timezone="Asia/Shanghai", as_of_date=AS_OF)
     assert value.payload["_uzi_raw_result"] == failure

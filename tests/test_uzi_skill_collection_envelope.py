@@ -272,13 +272,13 @@ def test_native_safe_valuation_retains_original_empty_fields_and_source(tmp_path
 
 
 def test_collection_contract_and_original_error_survive_snapshot_adapter(tmp_path):
-    from domain_packs.finance_ashare.tools.snapshot_collector import (
-        _project_uzi_symbol_snapshot,
+    from domain_packs.finance_ashare.tools.snapshots.fetch import (
+        project_uzi_symbol_snapshot,
     )
     from research_system.market_data.uzi_adapter import UziSnapshotAdapter
 
     envelope = {"data": {}, "source": "fixture-timeout", "error": "fixture timed out", "_timeout": True, "fallback": True}
-    snapshot = _project_uzi_symbol_snapshot(
+    snapshot = project_uzi_symbol_snapshot(
         query="fixture", requested_symbol="688041.SH", snapshot_type="macro",
         symbol_result={"ticker": "688041.SH", "market": "A", "dimensions": {"3_macro": envelope},
                        "_uzi_execution": {"lane": "skill_main_process", "input_contract": skill_envelope.CONTRACT_VERSION}},
