@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any, Literal, NotRequired, TypedDict
 
@@ -45,6 +46,35 @@ class RecoveryReceipt(TypedDict):
     dropped_fields: list[dict[str, object]]
     provider_id: NotRequired[str]
     rejection_reason: NotRequired[str]
+
+
+@dataclass(frozen=True)
+class RecoverySource:
+    metadata: dict[str, object]
+    provider_id: str
+
+    @classmethod
+    def from_provider(cls, payload: Mapping[str, object], default_provider_id: str) -> RecoverySource:
+        raw = payload.get("source")
+        source = dict(raw) if isinstance(raw, dict) else {}
+        return cls(source, str(source.get("provider_id") or source.get("source_id") or default_provider_id))
+
+
+def parse_recovery_facts(payload: Mapping[str, object]) -> dict[str, object]:
+    facts = payload.get("facts")
+    return facts if isinstance(facts, dict) else {}
+
+
+def record_recovery_failure(
+    snapshot: Mapping[str, object], dimension: str, provider_id: str,
+    as_of_date: date | None, error_type: str,
+) -> dict[str, object]:
+    failed = append_recovery_failure(snapshot, provider_id, error_type)
+    if as_of_date is None:
+        return failed
+    return reject_historical_recovery(
+        failed, dimension=dimension, as_of_date=as_of_date, rejection_reason=error_type,
+    )
 
 
 def parse_recovery_date(value: object) -> date | None:
@@ -313,7 +343,6 @@ def merge_recovered_fields(
         }
     )
     return merged_snapshot
-
 
 
 def _parse_facts(snapshot: Mapping[str, Any]) -> dict[str, object]:
