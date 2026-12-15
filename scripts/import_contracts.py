@@ -9,24 +9,31 @@ from collections.abc import Iterator
 from importlib.util import resolve_name
 from pathlib import Path
 
-from grimp import ImportGraph
+from grimp import DetailedImport, ImportGraph
 from importlinter.domain.contract import Contract, ContractCheck
 
 ROOT = Path(__file__).resolve().parents[1]
 PROJECTS = ("research_system", "domain_packs", "scripts", "tests")
 
 
-def direct_edges(graph: ImportGraph, package: str) -> Iterator[tuple[str, str]]:
+def direct_edges(graph: ImportGraph, package: str) -> Iterator[DetailedImport]:
     for source in {package} | graph.find_descendants(package):
         for target in graph.find_modules_directly_imported_by(source):
-            for _ in graph.get_import_details(importer=source, imported=target):
-                yield source, target
+            yield from graph.get_import_details(importer=source, imported=target)
 
 
 def contract_dependencies(graph: ImportGraph) -> Iterator[str]:
-    for source, target in direct_edges(graph, "research_system.contracts"):
+    for edge in direct_edges(graph, "research_system.contracts"):
+        source, target = edge["importer"], edge["imported"]
         top = target.partition(".")[0]
         if top in sys.stdlib_module_names or top == "pydantic":
+            continue
+        # Pydantic rejects typing.TypedDict on the Python 3.11 CI runtime.
+        if (
+            target == "typing_extensions"
+            and edge["line_contents"].strip()
+            == "from typing_extensions import TypedDict"
+        ):
             continue
         package = ".".join(target.split(".")[:2])
         if package not in {"research_system.contracts", "research_system.common"}:
@@ -34,7 +41,8 @@ def contract_dependencies(graph: ImportGraph) -> Iterator[str]:
 
 
 def api_dependencies(graph: ImportGraph) -> Iterator[str]:
-    for source, target in direct_edges(graph, "research_system.api"):
+    for edge in direct_edges(graph, "research_system.api"):
+        source, target = edge["importer"], edge["imported"]
         parts = target.split(".")
         if len(parts) > 2 and parts[0] == "research_system" and parts[1] != "api":
             yield f"{source} -> {target}"
@@ -109,8 +117,14 @@ class ProjectImports(Contract):
     def check(self, graph: ImportGraph, verbose: bool) -> ContractCheck:
         rule = self.contract_options["id"]
         prefix = f"{rule} "
-        lines = (ROOT / "import_linter_baseline.txt").read_text(encoding="utf-8").splitlines()
-        allowed = [line.removeprefix(prefix) for line in lines if line.startswith(prefix)]
+        lines = (
+            (ROOT / "import_linter_baseline.txt")
+            .read_text(encoding="utf-8")
+            .splitlines()
+        )
+        allowed = [
+            line.removeprefix(prefix) for line in lines if line.startswith(prefix)
+        ]
         return check_edges(dependencies(rule, graph, ROOT), allowed)
 
     def render_broken_contract(self, check: ContractCheck) -> None:

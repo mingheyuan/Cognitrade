@@ -33,27 +33,46 @@ def connect(graph: ImportGraph, source: str, target: str) -> None:
 
 @pytest.mark.parametrize(
     "target",
-    ["research_system.contracts.fields", "research_system.common", "pydantic", "datetime"],
+    [
+        "research_system.contracts.fields",
+        "research_system.common",
+        "pydantic",
+        "datetime",
+    ],
 )
 def test_contracts_can_use_shared_types(graph: ImportGraph, target: str) -> None:
     connect(graph, "research_system.contracts.jobs", target)
     assert list(contract_dependencies(graph)) == []
 
 
-@pytest.mark.parametrize("target", ["sqlalchemy", "research_system.runtime", "domain_packs"])
-def test_contracts_reject_implementation_dependencies(graph: ImportGraph, target: str) -> None:
+@pytest.mark.parametrize(
+    "target", ["sqlalchemy", "research_system.runtime", "domain_packs"]
+)
+def test_contracts_reject_implementation_dependencies(
+    graph: ImportGraph, target: str
+) -> None:
     connect(graph, "research_system.contracts.jobs", target)
-    assert list(contract_dependencies(graph)) == [f"research_system.contracts.jobs -> {target}"]
+    assert list(contract_dependencies(graph)) == [
+        f"research_system.contracts.jobs -> {target}"
+    ]
 
 
 def test_api_only_reaches_package_exports(graph: ImportGraph) -> None:
     source = "research_system.api.routes.reports"
-    for target in ("research_system.api.models", "research_system.runtime", "research_system.runtime.jobs"):
+    for target in (
+        "research_system.api.models",
+        "research_system.runtime",
+        "research_system.runtime.jobs",
+    ):
         connect(graph, source, target)
-    assert list(api_dependencies(graph)) == [f"{source} -> research_system.runtime.jobs"]
+    assert list(api_dependencies(graph)) == [
+        f"{source} -> research_system.runtime.jobs"
+    ]
 
 
-def test_domain_dependencies_retain_the_full_namespace_and_multiplicity(tmp_path: Path) -> None:
+def test_domain_dependencies_retain_the_full_namespace_and_multiplicity(
+    tmp_path: Path,
+) -> None:
     file = tmp_path / "research_system" / "task.py"
     file.parent.mkdir()
     file.write_text(
@@ -70,7 +89,9 @@ def test_domain_dependencies_retain_the_full_namespace_and_multiplicity(tmp_path
     ]
 
 
-def test_relative_and_aliased_private_names_include_tests_and_exclude_vendor(tmp_path: Path) -> None:
+def test_relative_and_aliased_private_names_include_tests_and_exclude_vendor(
+    tmp_path: Path,
+) -> None:
     for folder in ("tests", "domain_packs/example/vendor"):
         file = tmp_path / folder / "caller.py"
         file.parent.mkdir(parents=True)
@@ -94,3 +115,25 @@ def test_growing_and_obsolete_allowances_both_fail() -> None:
     assert not check_edges(iter([edge, edge]), [edge]).kept
     assert check_edges(iter([]), [edge]).metadata["stale"] == [edge]
     assert not check_edges(iter([]), [edge]).kept
+
+
+@pytest.mark.parametrize(
+    ("statement", "permitted"),
+    [
+        ("from typing_extensions import TypedDict", True),
+        ("import typing_extensions", False),
+        ("from typing_extensions import Protocol", False),
+        ("from typing_extensions import TypedDict, Protocol", False),
+    ],
+)
+def test_only_the_pydantic_typed_dict_backport_is_permitted(
+    graph: ImportGraph, statement: str, permitted: bool
+) -> None:
+    graph.add_import(
+        importer="research_system.contracts.jobs",
+        imported="typing_extensions",
+        line_number=3,
+        line_contents=statement,
+    )
+    violations = list(contract_dependencies(graph))
+    assert (not violations) is permitted

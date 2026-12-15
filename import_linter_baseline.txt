@@ -1,4 +1,3 @@
-contracts research_system.contracts.collection_jobs -> typing_extensions
 packs research_system/adapters/vendors/chairman_disclosures.py -> domain_packs.finance_ashare.native_sources
 packs research_system/adapters/vendors/lhb_semantics.py -> domain_packs.finance_ashare.subagents.uzi_panel_context
 packs research_system/adapters/vendors/tushare_commodity_adapter.py -> domain_packs.finance_ashare.skills.uzi_source_snapshot.skill
