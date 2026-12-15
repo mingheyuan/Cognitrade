@@ -213,7 +213,6 @@ max-statements = 60
 "research_system/runtime/providers/structured_output.py" = ["C901"]
 "research_system/runtime/roles.py" = ["UP017"]
 "research_system/runtime/storage/__init__.py" = ["F822"]
-"research_system/runtime/storage/jsonl.py" = ["TRY300", "UP035"]
 "research_system/runtime/storage/runs/__init__.py" = ["F822"]
 "research_system/runtime/storage/runs/retention.py" = ["TRY300", "UP017"]
 "research_system/runtime/turn_context.py" = ["UP035", "UP037"]

@@ -77,7 +77,7 @@ def test_failed_copy_preserves_both_filesystem_errors(tmp_path: Path) -> None:
     target.mkdir()
     with (
         patch.object(Path, "replace", side_effect=PermissionError("rename denied")),
-        patch("research_system.runtime.storage.jsonl.time.sleep"),
+        patch("research_system.common.json_files.time.sleep"),
         pytest.raises(PermissionError, match="rename denied") as error,
     ):
         write_json(target, {"status": "running"})
