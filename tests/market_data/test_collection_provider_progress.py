@@ -46,7 +46,7 @@ def test_starting_to_collecting_is_immediate_without_fake_dimension_completion(c
             seen.append(session.scalar(select(func.count()).select_from(MarketDataCollectionTaskResult)))
         return []
     coordinator.collector = collector
-    with patch("research_system.market_data.collection.monotonic", side_effect=lambda: tick[0]):
+    with patch("research_system.market_data.collection_requests.monotonic", side_effect=lambda: tick[0]):
         coordinator.run_job_now(job["id"])
     assert len(seen) == 2
     progress = seen[0]["progress"]
@@ -70,7 +70,7 @@ def test_unchanged_callbacks_are_throttled_but_later_elapsed_is_persisted(coordi
             kwargs["progress_callback"](event)
         return []
     coordinator.collector = collector
-    with patch("research_system.market_data.collection.monotonic", side_effect=lambda: tick[0]), \
+    with patch("research_system.market_data.collection_requests.monotonic", side_effect=lambda: tick[0]), \
             patch.object(coordinator, "_record_provider_progress", wraps=coordinator._record_provider_progress) as writes:
         coordinator.run_job_now(job["id"])
     collecting = [call.kwargs for call in writes.call_args_list if call.kwargs["phase"] == "collecting"]
@@ -93,7 +93,7 @@ def test_symbol_change_is_not_throttled_and_unscoped_wave_does_not_invent_active
             seen.append(read(coordinator, job)["progress"]["provider"])
         return []
     coordinator.collector = collector
-    with patch("research_system.market_data.collection.monotonic", side_effect=lambda: tick[0]):
+    with patch("research_system.market_data.collection_requests.monotonic", side_effect=lambda: tick[0]):
         coordinator.run_job_now(job["id"])
     assert seen[0]["symbol"] is None
     assert seen[0]["scope_symbols"] == symbols
