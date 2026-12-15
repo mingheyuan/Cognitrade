@@ -64,7 +64,6 @@ from domain_packs.finance_ashare.tools.snapshots.pit import (
 from domain_packs.finance_ashare.tools.snapshots.quality import (
     UNAVAILABLE_QUALITY_STATUSES,
     apply_dimension_quality_contract as _apply_dimension_quality_contract,
-    missing_dimension_value,
     normalize_json_value,
     normalize_snapshot_quality as _normalize_snapshot_quality,
     parse_dimension_observations,
@@ -74,21 +73,17 @@ from domain_packs.finance_ashare.tools.snapshots.quality import (
 )
 from domain_packs.finance_ashare.tools.snapshots.recovery import (
     append_recovery_failure,
-    append_recovery_trace,
     attach_recovery_receipt,
     build_recovery_receipt,
     disable_historical_recovery,
-    find_future_dated_paths,
-    merge_recovered_fields,
-    parse_recovery_date,
     record_recovery_failure,
     reject_historical_recovery,
-    replace_failed_result,
 )
 from domain_packs.finance_ashare.tools.snapshots.recovery.capital_flow import recover_capital_flow_snapshot
 from domain_packs.finance_ashare.tools.snapshots.recovery.governance import recover_governance_snapshot
 from domain_packs.finance_ashare.tools.snapshots.recovery.kline import recover_kline_snapshot
 from domain_packs.finance_ashare.tools.snapshots.recovery.lhb import recover_lhb_snapshot
+from domain_packs.finance_ashare.tools.snapshots.recovery.market import recover_market_snapshot
 from domain_packs.finance_ashare.tools.snapshots.recovery.valuation import (
     recover_valuation_snapshot,
     valuation_has_core,
@@ -122,7 +117,6 @@ from research_system.adapters.vendors.tushare_client import TushareClientError
 from research_system.adapters.vendors.uzi_request_timeout import (
     uzi_request_timeout_scope,
 )
-from research_system.common.numbers import parse_finite_float_with_flags
 from research_system.runtime.platform.settings import Settings
 
 
@@ -2320,9 +2314,6 @@ def _scoped_capital_flow_recovery_snapshot(
     return checked
 
 
-_HISTORICAL_UNADJUSTED_DECLARED = frozenset(
-    {"", "none", "raw", "unadjusted", "raw_unadjusted"}
-)
 _HISTORICAL_BOUNDED_MARKET_SOURCES = frozenset({"tushare", "tushare_proxy"})
 _HISTORICAL_MARKET_OVERVIEW_KEYS = frozenset(
     {
@@ -2412,345 +2403,12 @@ def _recover_market_snapshot(
         )
     )
     if recovery is None:
-        failed = append_recovery_failure(
-            snapshot, "market_fallback", error_type or "ProviderError"
+        return record_recovery_failure(
+            snapshot, "0_basic", "market_fallback", as_of_date, error_type or "ProviderError",
         )
-        if as_of_date is not None:
-            return reject_historical_recovery(
-                failed,
-                dimension="0_basic",
-                as_of_date=as_of_date,
-                rejection_reason=error_type or "ProviderError",
-            )
-        return failed
-    recovery_facts = (
-        recovery.get("facts") if isinstance(recovery.get("facts"), dict) else {}
+    return recover_market_snapshot(
+        snapshot=snapshot, symbol=symbol, recovery=recovery, as_of_date=as_of_date,
     )
-    if str(recovery_facts.get("availability") or "").lower() != "available":
-        if as_of_date is not None:
-            return reject_historical_recovery(
-                snapshot,
-                dimension="0_basic",
-                as_of_date=as_of_date,
-                rejection_reason="recovery_unavailable",
-                recovery=recovery,
-            )
-        return append_recovery_trace(snapshot, recovery)
-
-    overview = (
-        dict(recovery_facts.get("market_overview") or {})
-        if isinstance(recovery_facts.get("market_overview"), dict)
-        else {}
-    )
-    history = (
-        dict(recovery_facts.get("market_hist") or {})
-        if isinstance(recovery_facts.get("market_hist"), dict)
-        else {}
-    )
-    latest_bar = (
-        dict(history.get("latest_bar") or {})
-        if isinstance(history.get("latest_bar"), dict)
-        else {}
-    )
-    recovery_source = (
-        dict(recovery.get("source") or {})
-        if isinstance(recovery.get("source"), dict)
-        else {}
-    )
-    recovery_provider_id = str(
-        recovery_source.get("provider_id")
-        or recovery_source.get("source_id")
-        or "market_fallback"
-    )
-    recovery_source_id = str(recovery_source.get("source_id") or "")
-
-    if as_of_date is not None:
-        source_mode = str(
-            history.get("source_mode")
-            or recovery_facts.get("source_mode")
-            or ""
-        ).strip()
-        if source_mode == "quote_snapshot_fallback":
-            return reject_historical_recovery(
-                snapshot,
-                dimension="0_basic",
-                as_of_date=as_of_date,
-                rejection_reason="quote_snapshot_fallback_not_pit_safe",
-                recovery=recovery,
-                provider_id=recovery_provider_id,
-            )
-        future_violations = find_future_dated_paths(
-            {
-                "market_hist": history,
-                "market_overview": overview,
-                "query_window": recovery_facts.get("query_window"),
-            },
-            as_of_date,
-        )
-        if future_violations:
-            return reject_historical_recovery(
-                snapshot,
-                dimension="0_basic",
-                as_of_date=as_of_date,
-                rejection_reason=f"future_dated_field:{future_violations[0]}",
-                recovery=recovery,
-                provider_id=recovery_provider_id,
-            )
-        adjust_value = history.get("adjust")
-        if (
-            adjust_value is None
-            or str(adjust_value).strip().lower()
-            not in _HISTORICAL_UNADJUSTED_DECLARED
-        ):
-            return reject_historical_recovery(
-                snapshot,
-                dimension="0_basic",
-                as_of_date=as_of_date,
-                rejection_reason="market_hist_not_unadjusted",
-                recovery=recovery,
-                provider_id=recovery_provider_id,
-            )
-        bars = list(history.get("bars") or [])
-        for row in bars:
-            if not isinstance(row, Mapping):
-                return reject_historical_recovery(
-                    snapshot,
-                    dimension="0_basic",
-                    as_of_date=as_of_date,
-                    rejection_reason="invalid_market_hist_bar",
-                    recovery=recovery,
-                    provider_id=recovery_provider_id,
-                )
-            bar_day = parse_recovery_date(row.get("date") or row.get("trade_date"))
-            if bar_day is None or bar_day > as_of_date:
-                return reject_historical_recovery(
-                    snapshot,
-                    dimension="0_basic",
-                    as_of_date=as_of_date,
-                    rejection_reason="market_hist_bar_date_invalid_or_future",
-                    recovery=recovery,
-                    provider_id=recovery_provider_id,
-                )
-        latest_day = parse_recovery_date(
-            latest_bar.get("date") or latest_bar.get("trade_date")
-        )
-        latest_close = parse_finite_float_with_flags(latest_bar.get("close"))
-        if (
-            latest_day is None
-            or latest_day > as_of_date
-            or latest_close is None
-            or latest_close <= 0
-        ):
-            return reject_historical_recovery(
-                snapshot,
-                dimension="0_basic",
-                as_of_date=as_of_date,
-                rejection_reason="latest_bar_date_or_close_unproven",
-                recovery=recovery,
-                provider_id=recovery_provider_id,
-            )
-
-        is_pit_bounded_overview = (
-            recovery_source_id in {"tushare", "tushare_proxy", "tushare_market"}
-            or recovery_provider_id.startswith("tushare")
-            or (
-                parse_recovery_date(
-                    overview.get("date")
-                    or overview.get("trade_date")
-                    or overview.get("as_of_date")
-                )
-                is not None
-            )
-        )
-        dropped_fields: list[dict[str, Any]] = []
-        sanitized_overview: dict[str, Any] = {
-            "latest_bar": dict(latest_bar),
-        }
-        projected: dict[str, Any] = {
-            "code": symbol,
-            "name": latest_bar.get("name"),
-            "price": latest_close,
-            "change_pct": latest_bar.get("pct_change"),
-            "open": latest_bar.get("open"),
-            "prev_close": latest_bar.get("pre_close"),
-            "high": latest_bar.get("high"),
-            "low": latest_bar.get("low"),
-            "currency": "CNY",
-            "market_hist": {
-                "adjust": str(adjust_value),
-                "bars": bars,
-                "latest_bar": dict(latest_bar),
-                "start_date": history.get("start_date"),
-                "end_date": history.get("end_date"),
-            },
-        }
-        if isinstance(recovery_facts.get("query_window"), dict):
-            q_end = parse_recovery_date(recovery_facts["query_window"].get("end"))
-            if q_end == as_of_date:
-                projected["query_window"] = dict(recovery_facts["query_window"])
-        if is_pit_bounded_overview:
-            overview_fields = {
-                "name": overview.get("security_name") or latest_bar.get("name"),
-                "industry": overview.get("industry"),
-                "market_cap_raw": overview.get("market_cap"),
-                "circulating_cap_raw": overview.get("float_market_cap"),
-                "pb": overview.get("pb"),
-                "pe_ttm": overview.get("pe_ttm"),
-                "pe_dynamic": overview.get("pe_dynamic"),
-            }
-            for key, value in overview_fields.items():
-                if not missing_dimension_value(value):
-                    projected[key] = value
-            for key in (
-                "security_name",
-                "industry",
-                "market_cap",
-                "float_market_cap",
-                "pb",
-                "pe_ttm",
-                "pe_dynamic",
-            ):
-                if not missing_dimension_value(overview.get(key)):
-                    sanitized_overview[key] = overview.get(key)
-        else:
-            for key in (
-                "security_name",
-                "industry",
-                "market_cap",
-                "float_market_cap",
-                "pb",
-                "pe_ttm",
-                "pe_dynamic",
-                "latest_price",
-                "pct_change",
-                "turnover_rate",
-            ):
-                if not missing_dimension_value(overview.get(key)):
-                    dropped_fields.append(
-                        {
-                            "field": f"market_overview.{key}",
-                            "reason": "undated_live_overview_field_dropped",
-                        }
-                    )
-            if not missing_dimension_value(latest_bar.get("name")):
-                sanitized_overview["security_name"] = latest_bar.get("name")
-        projected["market_overview"] = sanitized_overview
-
-        merged = merge_recovered_fields(
-            snapshot,
-            recovery=recovery,
-            projected=projected,
-            partial_reason="uzi_market_historical_pit_recovery_applied",
-            force_fields={"code", "price", "market_hist", "market_overview", "currency"},
-        )
-        raw_data = {
-            key: merged["facts"][key]
-            for key in (
-                "code",
-                "name",
-                "price",
-                "change_pct",
-                "open",
-                "prev_close",
-                "high",
-                "low",
-                "industry",
-                "market_cap_raw",
-                "circulating_cap_raw",
-                "pb",
-                "pe_ttm",
-                "pe_dynamic",
-            )
-            if key in merged["facts"] and not missing_dimension_value(merged["facts"][key])
-        }
-        swapped = replace_failed_result(
-            merged,
-            symbol=symbol,
-            recovered_data=raw_data,
-            recovery_source=recovery_source,
-            recovery_provider_id=recovery_provider_id,
-            always_update_source=True,
-        )
-        accepted = [
-            key
-            for key, value in projected.items()
-            if not missing_dimension_value(value)
-        ]
-        receipt = build_recovery_receipt(
-            status="passed",
-            dimension="0_basic",
-            as_of_date=as_of_date,
-            accepted_fields=accepted,
-            dropped_fields=dropped_fields,
-            provider_id=recovery_provider_id,
-        )
-        return attach_recovery_receipt(swapped, receipt)
-
-    projected = {
-        "name": overview.get("security_name") or latest_bar.get("name"),
-        "price": overview.get("latest_price") or latest_bar.get("close"),
-        "change_pct": overview.get("pct_change") or latest_bar.get("pct_change"),
-        "industry": overview.get("industry"),
-        "market_cap_raw": overview.get("market_cap"),
-        "circulating_cap_raw": overview.get("float_market_cap"),
-        "pb": overview.get("pb"),
-        "pe_dynamic": overview.get("pe_dynamic"),
-        "open": (overview.get("spot") or {}).get("今开") or latest_bar.get("open"),
-        "prev_close": (overview.get("spot") or {}).get("昨收")
-        or latest_bar.get("pre_close"),
-        "high": (overview.get("spot") or {}).get("最高") or latest_bar.get("high"),
-        "low": (overview.get("spot") or {}).get("最低") or latest_bar.get("low"),
-    }
-    if not any(not missing_dimension_value(value) for value in projected.values()):
-        return append_recovery_trace(snapshot, recovery)
-    projected["market_overview"] = {
-        "security_name": projected["name"],
-        "industry": projected["industry"],
-        "latest_price": projected["price"],
-        "pct_change": projected["change_pct"],
-        "market_cap": projected["market_cap_raw"],
-        "float_market_cap": projected["circulating_cap_raw"],
-        "pb": projected["pb"],
-        "pe_dynamic": projected["pe_dynamic"],
-        "latest_bar": {
-            "close": projected["price"],
-            "pct_change": projected["change_pct"],
-            "open": projected["open"],
-            "pre_close": projected["prev_close"],
-            "high": projected["high"],
-            "low": projected["low"],
-        },
-        "valuation": {
-            "pb": projected["pb"],
-            "pe_dynamic": projected["pe_dynamic"],
-            "market_cap": projected["market_cap_raw"],
-        },
-    }
-    if history:
-        projected["market_hist"] = dict(history)
-    merged = merge_recovered_fields(
-        snapshot,
-        recovery=recovery,
-        projected=projected,
-        partial_reason="uzi_market_incomplete_provider_fields_recovered",
-        force_fields={"price"},
-    )
-    if (snapshot.get("facts") or {}).get("_uzi_raw_result", {}).get("_timeout"):
-        merged = replace_failed_result(
-            merged,
-            symbol=symbol,
-            recovered_data={
-                "code": symbol,
-                **{
-                    k: v
-                    for k, v in projected.items()
-                    if k != "market_overview" and k != "market_hist" and not missing_dimension_value(v)
-                },
-            },
-            recovery_source=recovery_source,
-            recovery_provider_id=recovery_provider_id,
-        )
-    return merged
 
 
 def _recover_kline_snapshot(

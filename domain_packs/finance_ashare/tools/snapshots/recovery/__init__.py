@@ -77,6 +77,12 @@ def record_recovery_failure(
     )
 
 
+def parse_native_timeout(snapshot: Mapping[str, Any]) -> bool:
+    return bool(
+        (snapshot.get("facts") or {}).get("_uzi_raw_result", {}).get("_timeout")
+    )
+
+
 def parse_recovery_date(value: object) -> date | None:
     if isinstance(value, datetime):
         return value.date()
@@ -86,6 +92,16 @@ def parse_recovery_date(value: object) -> date | None:
     if len(text) >= 8 and text[:8].isdigit():
         return parse_digit_date(text[:8])
     return parse_optional_date(text)
+
+
+def parse_bar_rejection(name: str, rows: Sequence[object], day: date) -> str | None:
+    for row in rows:
+        if not isinstance(row, Mapping):
+            return f"invalid_{name}_bar"
+        bar_day = parse_recovery_date(row.get("date") or row.get("trade_date"))
+        if bar_day is None or bar_day > day:
+            return f"{name}_bar_date_invalid_or_future"
+    return None
 
 
 def find_future_dated_paths(

@@ -17,6 +17,8 @@ from . import (
     build_recovery_receipt,
     find_future_dated_paths,
     merge_recovered_fields,
+    parse_bar_rejection,
+    parse_native_timeout,
     parse_recovery_date,
     parse_recovery_facts,
     reject_historical_recovery,
@@ -92,12 +94,9 @@ class _Series:
             ("ohlcv", self.bars),
             ("_unadjusted_ohlcv", list(unadjusted or [])),
         ):
-            for row in rows:
-                if not isinstance(row, Mapping):
-                    return f"invalid_{name}_bar"
-                bar_day = parse_recovery_date(row.get("date") or row.get("trade_date"))
-                if bar_day is None or bar_day > day:
-                    return f"{name}_bar_date_invalid_or_future"
+            reason = parse_bar_rejection(name, rows, day)
+            if reason is not None:
+                return reason
         return None
 
 
@@ -219,12 +218,6 @@ def _parse_live_prices(series: _Series) -> dict[str, object]:
     }
 
 
-def _parse_native_timeout(snapshot: Mapping[str, Any]) -> bool:
-    return bool(
-        (snapshot.get("facts") or {}).get("_uzi_raw_result", {}).get("_timeout")
-    )
-
-
 def recover_kline_snapshot(
     *,
     snapshot: Mapping[str, object],
@@ -259,7 +252,7 @@ def recover_kline_snapshot(
         partial_reason="uzi_kline_display_window_recovered_as_full_unadjusted_history",
         force_fields={"ohlcv", "history", "ohlcv_adjustment"},
     )
-    if _parse_native_timeout(snapshot):
+    if parse_native_timeout(snapshot):
         return replace_failed_result(
             merged,
             symbol=symbol,
