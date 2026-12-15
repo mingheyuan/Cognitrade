@@ -366,7 +366,7 @@ def safe_source_url(value: Any) -> str | None:
 
 def _native_field_contracts():
     """Share the pinned native declarations with ingestion validation."""
-    from research_system.market_data.native_field_contracts import native_field_contracts
+    from research_system.contracts.native_fields import native_field_contracts
 
     return native_field_contracts()
 
@@ -408,7 +408,7 @@ def observe_data_fields(*, payload: dict, field_sources: dict, attributes: dict,
         attributes.update(native_gap_basis="contract_presence_projection",
                           native_reported_quality=pipeline.get("quality"),
                           native_reported_gaps_available=isinstance(reported_gaps, list))
-        from research_system.market_data.native_field_contracts import (
+        from research_system.contracts.native_fields import (
             EVIDENCE_INSUFFICIENT,
             native_allowed_empty_fields,
             native_contract_data,

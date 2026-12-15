@@ -44,7 +44,7 @@ SUPPORTED_DIMENSIONS = {
 
 
 def has_data(value: Any) -> bool:
-    from research_system.market_data.native_field_contracts import native_empty_value
+    from research_system.contracts.native_fields import native_empty_value
 
     # Source selection must agree with native validation: a preferred "—" or
     # "N/A" must not prevent an actual value from a lower-priority source.

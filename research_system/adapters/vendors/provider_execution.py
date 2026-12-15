@@ -274,7 +274,7 @@ def _select_observations(primary: Mapping[str, Any], secondary: Mapping[str, Any
 
 
 def _empty_field(value: object) -> bool:
-    from research_system.market_data.native_field_contracts import native_empty_value
+    from research_system.contracts.native_fields import native_empty_value
 
     return native_empty_value(value) or isinstance(value, float) and not math.isfinite(value)
 

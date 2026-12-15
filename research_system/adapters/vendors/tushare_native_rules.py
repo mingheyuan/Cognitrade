@@ -24,7 +24,7 @@ def macro_evidence_status(result, *, check_material=True):
     Unrelated envelopes and explicit provider failures are left unchanged.
     """
     from copy import deepcopy
-    from research_system.market_data.native_field_contracts import (
+    from research_system.contracts.native_fields import (
         EVIDENCE_INSUFFICIENT, native_empty_value, native_field_quality,
     )
     if not isinstance(result, dict) or result.get("error") or result.get("_timeout"):

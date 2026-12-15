@@ -47,7 +47,7 @@ def parse_foreign_report_day(value):
 
 
 def _present(value):
-    from research_system.market_data.native_field_contracts import native_empty_value
+    from research_system.contracts.native_fields import native_empty_value
     return not native_empty_value(value) and (not isinstance(value, float) or math.isfinite(value))
 
 
