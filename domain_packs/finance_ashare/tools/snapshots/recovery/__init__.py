@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
-from typing import Any, Literal, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, Protocol, TypedDict
 
 from research_system.common.timeutil import parse_digit_date, parse_optional_date
 
 from ..quality import missing_dimension_value
+
+if TYPE_CHECKING:
+    from research_system.adapters.vendors.provider_registry import (
+        VendorProviderRegistry,
+    )
 
 _HISTORICAL_RECOVERY_POLICY_VERSION = "pit_recovery_whitelist_v1"
 _HISTORICAL_RECOVERY_DATE_KEYS = frozenset(
@@ -501,3 +506,72 @@ def parse_recovery_summary(
         "playwright_stage": dict(playwright or {}),
         "qualitative_agent_evidence_stage": dict(agent_evidence or {}),
     }
+
+
+class RecoveryHandler(Protocol):
+    def __call__(
+        self,
+        *,
+        snapshot: dict[str, object],
+        query: str,
+        symbol: str | None,
+        provider_registry: VendorProviderRegistry | None,
+        as_of_date: date | None = ...,
+        cutoff_at: datetime | None = ...,
+    ) -> dict[str, object]: ...
+
+
+class RecoveryProjector(Protocol):
+    def __call__(
+        self,
+        *,
+        snapshot: Mapping[str, object],
+        symbol: str,
+        recovery: Mapping[str, object],
+        as_of_date: date | None,
+    ) -> dict[str, object]: ...
+
+
+@dataclass(frozen=True)
+class ProviderRecovery:
+    dimension: str
+    failure_source: str
+    load: Callable[
+        [str, str, VendorProviderRegistry | None, date | None, datetime | None],
+        tuple[dict[str, object] | None, str | None],
+    ]
+    project: RecoveryProjector
+
+    def __call__(
+        self,
+        *,
+        snapshot: dict[str, object],
+        query: str,
+        symbol: str | None,
+        provider_registry: VendorProviderRegistry | None,
+        as_of_date: date | None = None,
+        cutoff_at: datetime | None = None,
+    ) -> dict[str, object]:
+        if not symbol:
+            if as_of_date is None:
+                return snapshot
+            return reject_historical_recovery(
+                snapshot,
+                dimension=self.dimension,
+                as_of_date=as_of_date,
+                rejection_reason="missing_symbol",
+            )
+        recovery, error_type = self.load(
+            query, symbol, provider_registry, as_of_date, cutoff_at
+        )
+        if recovery is None:
+            return record_recovery_failure(
+                snapshot,
+                self.dimension,
+                self.failure_source,
+                as_of_date,
+                error_type or "ProviderError",
+            )
+        return self.project(
+            snapshot=snapshot, symbol=symbol, recovery=recovery, as_of_date=as_of_date
+        )

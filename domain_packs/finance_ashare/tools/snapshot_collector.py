@@ -14,7 +14,7 @@ from functools import partial
 from pathlib import Path
 from threading import Event, Lock
 from time import monotonic, sleep
-from typing import Any, ParamSpec, Protocol, TypedDict, TypeVar, Unpack, cast
+from typing import Any, Literal, ParamSpec, Protocol, TypedDict, TypeVar, Unpack, cast
 
 import requests
 
@@ -95,10 +95,11 @@ from domain_packs.finance_ashare.tools.snapshots.quality import (
     normalize_snapshot_quality as _normalize_snapshot_quality,
 )
 from domain_packs.finance_ashare.tools.snapshots.recovery import (
+    ProviderRecovery,
+    RecoveryHandler,
     RecoveryStages,
     append_recovery_failure,
     disable_historical_recovery,
-    record_recovery_failure,
     reject_historical_recovery,
     select_recovery_inputs,
 )
@@ -1177,142 +1178,52 @@ def _run_recovery_with_deadline(
         executor.shutdown(wait=False, cancel_futures=True)
 
 
-def _recover_market_snapshot(
-    *,
-    snapshot: dict[str, Any],
-    query: str,
-    symbol: str | None,
-    provider_registry: VendorProviderRegistry | None,
-    as_of_date: date | None = None,
-    cutoff_at: datetime | None = None,
-) -> dict[str, Any]:
-    if not symbol:
-        if as_of_date is not None:
-            return reject_historical_recovery(
-                snapshot,
-                dimension="0_basic",
-                as_of_date=as_of_date,
-                rejection_reason="missing_symbol",
-            )
-        return snapshot
-    registry = provider_registry or _default_provider_registry()
-    # The native UZI path already attempted its AkShare/XueQiu chain.  Start
-    # recovery at the independent zero-key providers to avoid repeating the
-    # same failing transport before reaching eFinance or BaoStock.
-    fallback_settings = registry.settings.model_copy(deep=True)
-    fallback_settings.provider_policy_overrides["market"] = (
-        "efinance_market,baostock_market,direct_http_market,tushare_market"
-    )
-    fallback_registry = VendorProviderRegistry(
-        fallback_settings,
-        data_sources=registry.data_sources,
-    )
-    recovery, error_type = _run_recovery_with_deadline(
-        lambda: _BasicMarketSnapshotSkill(fallback_registry).run(
-            query=query,
-            symbol=symbol,
-            as_of_date=as_of_date,
-            cutoff_at=cutoff_at,
-        )
-    )
-    if recovery is None:
-        return record_recovery_failure(
-            snapshot, "0_basic", "market_fallback", as_of_date, error_type or "ProviderError",
-        )
-    return recover_market_snapshot(
-        snapshot=snapshot, symbol=symbol, recovery=recovery, as_of_date=as_of_date,
-    )
+_RecoveryKind = Literal["market", "kline", "lhb", "capital_flow"]
+
+# Native market fetches have already tried AkShare and XueQiu. Historical
+# bars start with direct HTTP to recover the full unadjusted series.
+_RECOVERY_SOURCES = {
+    "market": ("market", "efinance_market,baostock_market,direct_http_market,tushare_market"),
+    "kline": ("market", "direct_http_market,efinance_market,baostock_market,tushare_market"),
+    "capital_flow": ("capital_flow", "akshare_margin,efinance_capital_flow,tushare_capital_flow"),
+}
 
 
-def _recover_kline_snapshot(
-    *,
-    snapshot: dict[str, Any],
-    query: str,
-    symbol: str | None,
-    provider_registry: VendorProviderRegistry | None,
-    as_of_date: date | None = None,
-    cutoff_at: datetime | None = None,
-) -> dict[str, Any]:
-    """Recover the full unadjusted history hidden by UZI's 60-row view shape."""
-
-    if not symbol:
-        if as_of_date is not None:
-            return reject_historical_recovery(
-                snapshot,
-                dimension="2_kline",
-                as_of_date=as_of_date,
-                rejection_reason="missing_symbol",
-            )
-        return snapshot
-    registry = provider_registry or _default_provider_registry()
-    fallback_settings = registry.settings.model_copy(deep=True)
-    fallback_settings.provider_policy_overrides["market"] = (
-        "direct_http_market,efinance_market,baostock_market,tushare_market"
-    )
-    fallback_registry = VendorProviderRegistry(
-        fallback_settings,
-        data_sources=registry.data_sources,
-    )
-    if as_of_date is not None:
-        recovery, error_type = _run_recovery_with_deadline(
-            lambda: KlineSnapshotSkill(provider_registry=fallback_registry).run(
-                query=query,
-                symbol=symbol,
-                as_of_date=as_of_date,
-                cutoff_at=cutoff_at,
-            )
-        )
-    else:
-        recovery, error_type = _run_recovery_with_deadline(
-            lambda: KlineSnapshotSkill(provider_registry=fallback_registry).run(
-                query=query,
-                symbol=symbol,
-            )
-        )
-    if recovery is None:
-        return record_recovery_failure(
-            snapshot, "2_kline", "kline_history_fallback", as_of_date, error_type or "ProviderError",
-        )
-    return recover_kline_snapshot(
-        snapshot=snapshot, symbol=symbol, recovery=recovery, as_of_date=as_of_date,
-    )
+def _recovery_registry(kind: _RecoveryKind, registry: VendorProviderRegistry) -> VendorProviderRegistry:
+    if kind == "lhb":
+        return registry
+    category, providers = _RECOVERY_SOURCES[kind]
+    settings = registry.settings.model_copy(deep=True)
+    settings.provider_policy_overrides[category] = providers
+    return VendorProviderRegistry(settings, data_sources=registry.data_sources)
 
 
-def _recover_lhb_snapshot(
-    *,
-    snapshot: dict[str, Any],
-    query: str,
-    symbol: str | None,
-    provider_registry: VendorProviderRegistry | None,
-    as_of_date: date | None = None,
-    cutoff_at: datetime | None = None,
-) -> dict[str, Any]:
-    if not symbol:
-        if as_of_date is not None:
-            return reject_historical_recovery(
-                snapshot,
-                dimension="16_lhb",
-                as_of_date=as_of_date,
-                rejection_reason="missing_symbol",
+def _load_recovery(
+    kind: _RecoveryKind, query: str, symbol: str, provider_registry: VendorProviderRegistry | None,
+    as_of_date: date | None, cutoff_at: datetime | None,
+) -> tuple[dict[str, object] | None, str | None]:
+    registry = _recovery_registry(kind, provider_registry or _default_provider_registry())
+
+    def load() -> dict[str, object]:
+        if kind == "market":
+            return _BasicMarketSnapshotSkill(registry).run(
+                query=query, symbol=symbol, as_of_date=as_of_date, cutoff_at=cutoff_at,
             )
-        return snapshot
-    registry = provider_registry or _default_provider_registry()
-    if as_of_date is not None:
-        recovery, error_type = _run_recovery_with_deadline(
-            lambda: LHBSnapshotSkill(registry).run(
-                query=query,
-                symbol=symbol,
-                as_of_date=as_of_date,
-                cutoff_at=cutoff_at,
-            )
-        )
-    else:
-        recovery, error_type = _run_recovery_with_deadline(
-            lambda: LHBSnapshotSkill(registry).run(query=query, symbol=symbol)
-        )
-    if recovery is None:
-        return record_recovery_failure(snapshot, "16_lhb", "lhb_fallback", as_of_date, error_type or "ProviderError")
-    return recover_lhb_snapshot(snapshot=snapshot, symbol=symbol, recovery=recovery, as_of_date=as_of_date)
+        skill: KlineSnapshotSkill | LHBSnapshotSkill | CapitalFlowSnapshotSkill
+        if kind == "kline":
+            skill = KlineSnapshotSkill(provider_registry=registry)
+        elif kind == "lhb":
+            skill = LHBSnapshotSkill(registry)
+        else:
+            skill = CapitalFlowSnapshotSkill(provider_registry=registry)
+        if as_of_date is None:
+            return skill.run(query=query, symbol=symbol)
+        return skill.run(query=query, symbol=symbol, as_of_date=as_of_date, cutoff_at=cutoff_at)
+
+    # The capital-flow chain reserves its own source budget.
+    if kind == "capital_flow":
+        return _run_recovery_with_deadline(load, timeout_seconds=_uzi_per_fetcher_timeout_seconds(kind))
+    return _run_recovery_with_deadline(load)
 
 
 def _recover_governance_snapshot(
@@ -1352,72 +1263,21 @@ def _recover_governance_snapshot(
     return recover_governance_snapshot(snapshot=snapshot, recovery=recovery)
 
 
-def _recover_capital_flow_snapshot(
-    *,
-    snapshot: dict[str, Any],
-    query: str,
-    symbol: str | None,
-    provider_registry: VendorProviderRegistry | None,
-    as_of_date: date | None = None,
-    cutoff_at: datetime | None = None,
-) -> dict[str, Any]:
-    """Recover target-stock capital observations without replacing the pinned UZI fetcher.
-
-    UZI remains the primary collector for the broad capital-flow dimension.
-    When its individual-flow endpoint is empty or the native fetcher times out,
-    the ordinary provider chain fills target-stock observations and their provenance. The
-    untouched UZI result remains in ``_uzi_raw_result`` for parity and replay.
-    """
-
-    if not symbol:
-        if as_of_date is not None:
-            return reject_historical_recovery(
-                snapshot,
-                dimension="12_capital_flow",
-                as_of_date=as_of_date,
-                rejection_reason="missing_symbol",
-            )
-        return snapshot
-    registry = provider_registry or _default_provider_registry()
-    # Keep the legacy fallback tail; registry policy prepends configured proxy
-    # and official TuShare sources. The skill bounds the entire chain so a slow
-    # lower source cannot discard already acquired preferred observations.
-    fallback_settings = registry.settings.model_copy(deep=True)
-    fallback_settings.provider_policy_overrides["capital_flow"] = (
-        "akshare_margin,efinance_capital_flow,tushare_capital_flow"
-    )
-    fallback_registry = VendorProviderRegistry(
-        fallback_settings,
-        data_sources=registry.data_sources,
-    )
-    if as_of_date is not None:
-        recovery, error_type = _run_recovery_with_deadline(
-            lambda: CapitalFlowSnapshotSkill(provider_registry=fallback_registry).run(
-                query=query,
-                symbol=symbol,
-                as_of_date=as_of_date,
-                cutoff_at=cutoff_at,
-            ),
-            timeout_seconds=_uzi_per_fetcher_timeout_seconds("capital_flow"),
-        )
-    else:
-        recovery, error_type = _run_recovery_with_deadline(
-            lambda: CapitalFlowSnapshotSkill(provider_registry=fallback_registry).run(
-                query=query,
-                symbol=symbol,
-            ),
-            timeout_seconds=_uzi_per_fetcher_timeout_seconds("capital_flow"),
-        )
-    if recovery is None:
-        return record_recovery_failure(
-            snapshot, "12_capital_flow", "capital_flow_fallback", as_of_date, error_type or "ProviderError",
-        )
-    return recover_capital_flow_snapshot(
-        snapshot=snapshot, symbol=symbol, recovery=recovery, as_of_date=as_of_date,
-    )
+_recover_market_snapshot = ProviderRecovery(
+    "0_basic", "market_fallback", partial(_load_recovery, "market"), recover_market_snapshot,
+)
+_recover_kline_snapshot = ProviderRecovery(
+    "2_kline", "kline_history_fallback", partial(_load_recovery, "kline"), recover_kline_snapshot,
+)
+_recover_lhb_snapshot = ProviderRecovery(
+    "16_lhb", "lhb_fallback", partial(_load_recovery, "lhb"), recover_lhb_snapshot,
+)
+_recover_capital_flow_snapshot = ProviderRecovery(
+    "12_capital_flow", "capital_flow_fallback", partial(_load_recovery, "capital_flow"), recover_capital_flow_snapshot,
+)
 
 
-_PROVIDER_RECOVERIES = {
+_PROVIDER_RECOVERIES: dict[str, RecoveryHandler] = {
     "market": _recover_market_snapshot,
     "kline": _recover_kline_snapshot,
     "capital_flow": _recover_capital_flow_snapshot,
