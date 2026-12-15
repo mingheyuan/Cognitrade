@@ -9,7 +9,7 @@ import pytest
 from research_system.adapters.vendors import akshare_margin_adapter as margin
 from research_system.adapters.vendors import tushare_dimension_router as router
 from research_system.adapters.vendors.provider_registry import VendorProviderRegistry
-from research_system.adapters.vendors.tushare_signal_adapter import TuShareCapitalFlowAdapter
+from research_system.adapters.tushare.capital_flow import TuShareCapitalFlowAdapter
 from research_system.runtime.platform.settings import Settings
 from domain_packs.finance_ashare.skills.capital_flow_snapshot import skill as capital
 from domain_packs.finance_ashare.vendor.uzi_3_9_2.source_priority import run_preferred_dimension

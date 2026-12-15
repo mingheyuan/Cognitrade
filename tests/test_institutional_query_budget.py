@@ -10,7 +10,7 @@ from research_system.adapters.vendors import uzi_request_timeout as outer
 from research_system.adapters.vendors.provider_execution import execute_provider_chain
 from research_system.adapters.vendors.provider_registry import ProviderSpec
 from research_system.adapters.vendors.tushare_capital_enrichment import enrich_capital_flow
-from research_system.adapters.vendors.tushare_signal_adapter import TuShareCapitalFlowAdapter
+from research_system.adapters.tushare.capital_flow import TuShareCapitalFlowAdapter
 
 CODE = "002371.SZ"
 
@@ -151,7 +151,7 @@ def test_successful_fallback_replaces_the_whole_failed_observation():
 
 @pytest.mark.parametrize("as_of", [None, date(2026, 9, 24)])
 def test_normal_and_historical_adapter_retain_empty_query_diagnostics(as_of):
-    with patch("research_system.adapters.vendors.tushare_signal_adapter.create_tushare_client",
+    with patch("research_system.adapters.tushare.capital_flow.create_tushare_client",
                return_value=Client(lambda *_: [])):
         facts = TuShareCapitalFlowAdapter("dummy", source_id="tushare_proxy").get_capital_flow_snapshot(
             symbol=CODE, as_of_date=as_of)

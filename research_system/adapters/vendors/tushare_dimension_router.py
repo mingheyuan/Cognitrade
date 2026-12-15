@@ -103,6 +103,10 @@ def select_visible_rows(rows: list[dict], cutoff: date, date_field: str, *, publ
 
 
 class DimensionQueries:
+    cutoff_at: datetime | None
+    institutional_budget_seconds: float
+    institutional_coverage: dict[str, object]
+
     def __init__(self, client, target: date):
         self.client = client
         self.target = target

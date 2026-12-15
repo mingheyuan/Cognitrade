@@ -6,7 +6,7 @@ import pytest
 from research_system.adapters.vendors import holder_count_history as holders
 from research_system.adapters.vendors import tushare_dimension_router as router
 from research_system.adapters.vendors.provider_execution import merge_preferred_fields
-from research_system.adapters.vendors.tushare_signal_adapter import TuShareCapitalFlowAdapter
+from research_system.adapters.tushare.capital_flow import TuShareCapitalFlowAdapter
 from domain_packs.finance_ashare.native_sources import merge_native_missing
 
 CODE = "002371.SZ"
@@ -137,7 +137,7 @@ def test_normal_and_backfill_adapter_share_policy_and_announcement_cutoff(monkey
     def client(*args, **kwargs):
         clients.append(DimensionClientStub({"stk_holdernumber": records}))
         return clients[-1]
-    monkeypatch.setattr("research_system.adapters.vendors.tushare_signal_adapter.create_tushare_client", client)
+    monkeypatch.setattr("research_system.adapters.tushare.capital_flow.create_tushare_client", client)
     adapter = TuShareCapitalFlowAdapter("test")
     normal = adapter.get_capital_flow_snapshot(symbol=CODE, as_of_date=date(2026, 10, 23))
     backfill = adapter.get_capital_flow_snapshot(symbol=CODE, as_of_date=date(2026, 9, 24))
