@@ -4,12 +4,17 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any, NotRequired, TypedDict
 
+from research_system.adapters.vendors.provider_execution import (
+    classify_provider_exception,
+    failure_facts,
+)
 from research_system.runtime.platform.settings import Settings
 
 from . import UZI_FETCHER_BY_SNAPSHOT_TYPE
+from .pit import bind_historical_failure, parse_point_in_time_snapshot
 from .quality import parse_pipeline_quality, positive_dimension_value
 from .recovery.valuation import valuation_has_core
 
@@ -415,3 +420,227 @@ def parse_fetcher_snapshot(
     return FetchedDimension(
         snapshot, target, _parse_recovery_request(snapshot_type, data)
     )
+
+
+@dataclass(frozen=True)
+class _FailureSource:
+    skill: str
+    vendor: str
+    provider_id: str
+    source_id: str
+    trace_id: str
+    status: str
+    error_type: str
+
+
+def _build_gap_snapshot(
+    *,
+    query: str,
+    symbol: str,
+    snapshot_type: str,
+    reason: str,
+    facts: Mapping[str, object],
+    source: _FailureSource,
+    wave_timing: Mapping[str, object] | None,
+) -> dict[str, object]:
+    retrieved_at = datetime.now(UTC).isoformat()
+    return {
+        "snapshot_type": snapshot_type,
+        "symbol": symbol,
+        "query": query,
+        "snapshot_date": retrieved_at[:10],
+        "retrieved_at": retrieved_at,
+        "facts": facts,
+        "quality_status": "data_gap",
+        "degraded": True,
+        "degrade_reason": reason,
+        "missing_fields": [snapshot_type],
+        "fallback_applied": True,
+        **({"wave_timing": wave_timing} if wave_timing is not None else {}),
+        "source": {
+            "skill": source.skill,
+            "vendor": source.vendor,
+            "provider_id": source.provider_id,
+            "source_id": source.source_id,
+            "chain_position": 0,
+            "dim": snapshot_type,
+            "from_cache": False,
+        },
+        "source_trace": [
+            {
+                "source_id": source.trace_id,
+                "provider_id": source.provider_id,
+                "status": source.status,
+                "fallback": True,
+                "error_type": source.error_type,
+            }
+        ],
+    }
+
+
+def build_timeout_snapshot(
+    *,
+    query: str,
+    symbol: str,
+    snapshot_type: str,
+    timeout_seconds: float,
+    reason: str | None,
+) -> dict[str, object]:
+    fetcher_id = UZI_FETCHER_BY_SNAPSHOT_TYPE.get(snapshot_type)
+    reason = reason or f"fetcher timeout > {timeout_seconds:g}s"
+    raw_result = {
+        "ticker": symbol,
+        "data": {},
+        "_timeout": True,
+        "fallback": True,
+        "error": reason,
+        "source": "timeout",
+    }
+    facts: dict[str, object] = {
+        "availability": "data_gap",
+        "_uzi_raw_result": raw_result,
+    }
+    if fetcher_id:
+        facts["_uzi_fetcher_id"] = fetcher_id
+    source = _FailureSource(
+        skill=f"uzi_{snapshot_type}_snapshot_skill",
+        vendor="UZI-Skill",
+        provider_id=f"uzi_3_9_2.{fetcher_id}" if fetcher_id else snapshot_type,
+        source_id="timeout",
+        trace_id="timeout",
+        status="data_gap",
+        error_type="fetcher_wave_timeout",
+    )
+    return _build_gap_snapshot(
+        query=query,
+        symbol=symbol,
+        snapshot_type=snapshot_type,
+        reason=reason,
+        facts=facts,
+        source=source,
+        wave_timing={
+            "dimension": fetcher_id or snapshot_type,
+            "symbol": symbol,
+            "timed_out": True,
+            "wave_timeout_seconds": float(timeout_seconds),
+            "wave_deadline_remaining_s": 0.0,
+        },
+    )
+
+
+def build_scoped_capital_snapshot(*, query: str, symbol: str) -> dict[str, object]:
+    reason = "native universe scan skipped for scoped recovery"
+    facts = {
+        "availability": "data_gap",
+        "_uzi_fetcher_id": "12_capital_flow",
+        "_uzi_raw_result": {
+            "ticker": symbol,
+            "data": {},
+            "fallback": True,
+            "source": "scoped_recovery",
+            "error": reason,
+        },
+    }
+    source = _FailureSource(
+        skill="uzi_capital_flow_snapshot_skill",
+        vendor="UZI-Skill",
+        provider_id="uzi_3_9_2.12_capital_flow",
+        source_id="scoped_recovery",
+        trace_id="uzi_3_9_2",
+        status="skipped",
+        error_type="ScopedRecovery",
+    )
+    return _build_gap_snapshot(
+        query=query,
+        symbol=symbol,
+        snapshot_type="capital_flow",
+        reason=reason,
+        facts=facts,
+        source=source,
+        wave_timing=None,
+    )
+
+
+def build_fetcher_failure(
+    *,
+    query: str,
+    symbol: str,
+    snapshot_type: str,
+    exc: Exception,
+    symbol_route_failed: bool = False,
+) -> dict[str, object]:
+    """Represent one native fetcher crash without aborting sibling fetchers."""
+
+    fetcher_id = UZI_FETCHER_BY_SNAPSHOT_TYPE.get(snapshot_type)
+    status = classify_provider_exception(exc)
+    # Provider boundaries expose the exception type and stable taxonomy only;
+    # raw transport text may contain credentials or private upstream details.
+    reason = f"{exc.__class__.__name__}: {status}"
+    raw_result = {
+        "ticker": symbol,
+        "data": {},
+        "fallback": True,
+        "error": reason,
+        "source": "lib.pipeline.collect"
+        if symbol_route_failed
+        else fetcher_id or snapshot_type,
+    }
+    facts = {
+        **failure_facts(status),
+        "availability": "data_gap",
+        "_uzi_raw_result": raw_result,
+    }
+    if fetcher_id and not symbol_route_failed:
+        facts["_uzi_fetcher_id"] = fetcher_id
+    if symbol_route_failed:
+        # Pinned versus/portfolio skip a symbol whose pipeline orchestration
+        # failed (unless a complete report cache is available). Prevent host
+        # recovery from rebuilding it dimension by dimension.
+        facts["_uzi_symbol_route_failed"] = True
+    provider_id = (
+        "uzi_3_9_2.root_collection"
+        if symbol_route_failed
+        else f"uzi_3_9_2.{fetcher_id}"
+        if fetcher_id
+        else snapshot_type
+    )
+    source_id = (
+        "root_symbol_route" if symbol_route_failed else fetcher_id or snapshot_type
+    )
+    source = _FailureSource(
+        skill="uzi_root_collection"
+        if symbol_route_failed
+        else f"uzi_{snapshot_type}_snapshot_skill",
+        vendor="UZI-Skill" if fetcher_id else "finance_ashare",
+        provider_id=provider_id,
+        source_id=source_id,
+        trace_id=source_id,
+        status=status,
+        error_type=exc.__class__.__name__,
+    )
+    return _build_gap_snapshot(
+        query=query,
+        symbol=symbol,
+        snapshot_type=snapshot_type,
+        reason=reason,
+        facts=facts,
+        source=source,
+        wave_timing=None,
+    )
+
+
+def bind_recovery_evidence(
+    checked: dict[str, object],
+    snapshot_type: str,
+    as_of_date: date,
+    cutoff_at: datetime | None,
+) -> dict[str, object]:
+    receipt = checked.get("historical_recovery_receipt")
+    if isinstance(receipt, Mapping) and receipt.get("status") == "passed":
+        return parse_point_in_time_snapshot(
+            checked,
+            snapshot_type=snapshot_type,
+            as_of_date=as_of_date,
+            cutoff_at=cutoff_at,
+        )
+    return bind_historical_failure(checked, as_of_date=as_of_date, cutoff_at=cutoff_at)

@@ -8,7 +8,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import contextmanager
 from copy import deepcopy
-from datetime import date, datetime, timezone
+from datetime import date, datetime
 from pathlib import Path
 from threading import Event, Lock
 from time import monotonic, sleep
@@ -55,7 +55,11 @@ from domain_packs.finance_ashare.tools.snapshots import (
 )
 from domain_packs.finance_ashare.tools.snapshots.cache import SnapshotCache
 from domain_packs.finance_ashare.tools.snapshots.fetch import (
+    bind_recovery_evidence,
     build_fetch_options,
+    build_fetcher_failure as _fetcher_failure_snapshot,
+    build_scoped_capital_snapshot,
+    build_timeout_snapshot,
     parse_fetcher_snapshot,
     project_uzi_symbol_snapshot as _project_uzi_symbol_snapshot,
 )
@@ -77,8 +81,6 @@ from domain_packs.finance_ashare.tools.snapshots.quality import (
 )
 from domain_packs.finance_ashare.tools.snapshots.recovery import (
     append_recovery_failure,
-    attach_recovery_receipt,
-    build_recovery_receipt,
     disable_historical_recovery,
     record_recovery_failure,
     reject_historical_recovery,
@@ -110,10 +112,6 @@ from research_system.adapters.vendors.akshare_utils import initialize_akshare_js
 from research_system.adapters.vendors.baostock_socket_safety import (
     DEFAULT_BAOSTOCK_SOCKET_TIMEOUT_SECONDS,
     install_baostock_socket_safety,
-)
-from research_system.adapters.vendors.provider_execution import (
-    classify_provider_exception,
-    failure_facts,
 )
 from research_system.adapters.vendors.provider_registry import VendorProviderRegistry
 from research_system.adapters.vendors.tushare_client import TushareClientError
@@ -1733,156 +1731,36 @@ def _fetcher_timeout_snapshot(
     as_of_date: date | None = None,
     cutoff_at: datetime | None = None,
 ) -> dict[str, Any]:
-    fetcher_id = _UZI_FETCHER_BY_SNAPSHOT_TYPE.get(snapshot_type)
-    reason = reason or f"fetcher timeout > {timeout_seconds:g}s"
-    raw_result = {
-        "ticker": symbol,
-        "data": {},
-        "_timeout": True,
-        "fallback": True,
-        "error": reason,
-        "source": "timeout",
-    }
-    facts: dict[str, Any] = {
-        "availability": "data_gap",
-        "_uzi_raw_result": raw_result,
-    }
-    if fetcher_id:
-        facts["_uzi_fetcher_id"] = fetcher_id
-    retrieved_at = datetime.now(timezone.utc).isoformat()
-    provider_id = f"uzi_3_9_2.{fetcher_id}" if fetcher_id else snapshot_type
-    snapshot = {
-        "snapshot_type": snapshot_type,
-        "symbol": symbol,
-        "query": query,
-        "snapshot_date": retrieved_at[:10],
-        "retrieved_at": retrieved_at,
-        "facts": facts,
-        "quality_status": "data_gap",
-        "degraded": True,
-        "degrade_reason": reason,
-        "missing_fields": [snapshot_type],
-        "fallback_applied": True,
-        "wave_timing": {
-            "dimension": fetcher_id or snapshot_type,
-            "symbol": symbol,
-            "timed_out": True,
-            "wave_timeout_seconds": float(timeout_seconds),
-            "wave_deadline_remaining_s": 0.0,
-        },
-        "source": {
-            "skill": f"uzi_{snapshot_type}_snapshot_skill",
-            "vendor": "UZI-Skill",
-            "provider_id": provider_id,
-            "source_id": "timeout",
-            "chain_position": 0,
-            "dim": snapshot_type,
-            "from_cache": False,
-        },
-        "source_trace": [
-            {
-                "source_id": "timeout",
-                "provider_id": provider_id,
-                "status": "data_gap",
-                "fallback": True,
-                "error_type": "fetcher_wave_timeout",
-            }
-        ],
-    }
-    handled_recovery_types = {
-        "market",
-        "kline",
-        "valuation",
-        "capital_flow",
-        "governance",
-        "lhb",
-    }
-    if snapshot_type == "market":
-        snapshot = _recover_market_snapshot(
-            snapshot=snapshot,
-            query=query,
-            symbol=symbol,
-            provider_registry=provider_registry,
-            as_of_date=as_of_date,
-            cutoff_at=cutoff_at,
-        )
-    elif snapshot_type == "kline":
-        snapshot = _recover_kline_snapshot(
-            snapshot=snapshot,
-            query=query,
-            symbol=symbol,
-            provider_registry=provider_registry,
-            as_of_date=as_of_date,
-            cutoff_at=cutoff_at,
+    snapshot = build_timeout_snapshot(
+        query=query, symbol=symbol, snapshot_type=snapshot_type, timeout_seconds=timeout_seconds, reason=reason,
+    )
+    provider_recovery = _PROVIDER_RECOVERIES.get(snapshot_type)
+    if provider_recovery is not None:
+        snapshot = provider_recovery(
+            snapshot=snapshot, query=query, symbol=symbol, provider_registry=provider_registry,
+            as_of_date=as_of_date, cutoff_at=cutoff_at,
         )
     elif snapshot_type == "valuation":
         snapshot = recover_valuation_snapshot(
-            snapshot=snapshot,
-            dependencies=dependencies,
-            as_of_date=as_of_date,
-        )
-    elif snapshot_type == "capital_flow":
-        snapshot = _recover_capital_flow_snapshot(
-            snapshot=snapshot,
-            query=query,
-            symbol=symbol,
-            provider_registry=provider_registry,
-            as_of_date=as_of_date,
-            cutoff_at=cutoff_at,
-        )
-    elif snapshot_type == "governance":
-        snapshot = _recover_governance_snapshot(
-            snapshot=snapshot,
-            query=query,
-            symbol=symbol,
-            provider_registry=provider_registry,
-            as_of_date=as_of_date,
-            cutoff_at=cutoff_at,
-        )
-    elif snapshot_type == "lhb":
-        snapshot = _recover_lhb_snapshot(
-            snapshot=snapshot,
-            query=query,
-            symbol=symbol,
-            provider_registry=provider_registry,
-            as_of_date=as_of_date,
-            cutoff_at=cutoff_at,
+            snapshot=snapshot, dependencies=dependencies, as_of_date=as_of_date,
         )
     elif as_of_date is not None:
-        receipt = build_recovery_receipt(
-            status="disabled_in_historical_mode",
-            dimension=fetcher_id or snapshot_type,
-            as_of_date=as_of_date,
-            rejection_reason="no_historical_recovery_handler_for_dimension",
+        snapshot = disable_historical_recovery(
+            snapshot, dimension=_UZI_FETCHER_BY_SNAPSHOT_TYPE.get(snapshot_type, snapshot_type),
+            as_of_date=as_of_date, reason="no_historical_recovery_handler_for_dimension",
         )
-        snapshot = attach_recovery_receipt(snapshot, receipt)
     checked = _apply_dimension_quality_contract(snapshot)
-    if as_of_date is not None:
-        receipt = checked.get("historical_recovery_receipt")
-        if (
-            snapshot_type in handled_recovery_types
-            and not isinstance(receipt, Mapping)
-        ):
-            receipt = build_recovery_receipt(
-                status="rejected",
-                dimension=fetcher_id or snapshot_type,
-                as_of_date=as_of_date,
-                rejection_reason="missing_historical_recovery_receipt",
-            )
-            checked = attach_recovery_receipt(checked, receipt)
-        if isinstance(receipt, Mapping) and receipt.get("status") == "passed":
-            return _annotate_point_in_time_snapshot(
-                checked,
-                snapshot_type=snapshot_type,
-                as_of_date=as_of_date,
-                cutoff_at=cutoff_at,
-            )
-        return _bind_historical_failure(
-            checked,
-            as_of_date=as_of_date,
-            cutoff_at=cutoff_at,
+    if as_of_date is None:
+        return checked
+    if (
+        (provider_recovery is not None or snapshot_type == "valuation")
+        and not isinstance(checked.get("historical_recovery_receipt"), Mapping)
+    ):
+        checked = reject_historical_recovery(
+            checked, dimension=_UZI_FETCHER_BY_SNAPSHOT_TYPE.get(snapshot_type, snapshot_type),
+            as_of_date=as_of_date, rejection_reason="missing_historical_recovery_receipt",
         )
-    return checked
+    return bind_recovery_evidence(checked, snapshot_type, as_of_date, cutoff_at)
 
 
 def _scoped_capital_flow_recovery_snapshot(
@@ -1895,48 +1773,7 @@ def _scoped_capital_flow_recovery_snapshot(
 ) -> dict[str, Any]:
     """Run the target-stock recovery chain without a native universe scan."""
 
-    retrieved_at = datetime.now(timezone.utc).isoformat()
-    snapshot = {
-        "snapshot_type": "capital_flow",
-        "symbol": symbol,
-        "query": query,
-        "snapshot_date": retrieved_at[:10],
-        "retrieved_at": retrieved_at,
-        "facts": {
-            "availability": "data_gap",
-            "_uzi_fetcher_id": "12_capital_flow",
-            "_uzi_raw_result": {
-                "ticker": symbol,
-                "data": {},
-                "fallback": True,
-                "source": "scoped_recovery",
-                "error": "native universe scan skipped for scoped recovery",
-            },
-        },
-        "quality_status": "data_gap",
-        "degraded": True,
-        "degrade_reason": "native universe scan skipped for scoped recovery",
-        "missing_fields": ["capital_flow"],
-        "fallback_applied": True,
-        "source": {
-            "skill": "uzi_capital_flow_snapshot_skill",
-            "vendor": "UZI-Skill",
-            "provider_id": "uzi_3_9_2.12_capital_flow",
-            "source_id": "scoped_recovery",
-            "chain_position": 0,
-            "dim": "capital_flow",
-            "from_cache": False,
-        },
-        "source_trace": [
-            {
-                "source_id": "uzi_3_9_2",
-                "provider_id": "uzi_3_9_2.12_capital_flow",
-                "status": "skipped",
-                "fallback": True,
-                "error_type": "ScopedRecovery",
-            }
-        ],
-    }
+    snapshot = build_scoped_capital_snapshot(query=query, symbol=symbol)
     recovered = _recover_capital_flow_snapshot(
         snapshot=snapshot,
         query=query,
@@ -1946,21 +1783,9 @@ def _scoped_capital_flow_recovery_snapshot(
         cutoff_at=cutoff_at,
     )
     checked = _apply_dimension_quality_contract(recovered)
-    if as_of_date is not None:
-        receipt = checked.get("historical_recovery_receipt")
-        if isinstance(receipt, Mapping) and receipt.get("status") == "passed":
-            return _annotate_point_in_time_snapshot(
-                checked,
-                snapshot_type="capital_flow",
-                as_of_date=as_of_date,
-                cutoff_at=cutoff_at,
-            )
-        return _bind_historical_failure(
-            checked,
-            as_of_date=as_of_date,
-            cutoff_at=cutoff_at,
-        )
-    return checked
+    if as_of_date is None:
+        return checked
+    return bind_recovery_evidence(checked, "capital_flow", as_of_date, cutoff_at)
 
 
 _HISTORICAL_BOUNDED_MARKET_SOURCES = frozenset({"tushare", "tushare_proxy"})
@@ -2284,88 +2109,6 @@ def _peer_observation_count(data: dict[str, Any]) -> int:
         else 0
     )
     return max(local_count, global_count)
-
-
-def _fetcher_failure_snapshot(
-    *,
-    query: str,
-    symbol: str,
-    snapshot_type: str,
-    exc: Exception,
-    symbol_route_failed: bool = False,
-) -> dict[str, Any]:
-    """Represent one native fetcher crash without aborting sibling fetchers."""
-
-    fetcher_id = _UZI_FETCHER_BY_SNAPSHOT_TYPE.get(snapshot_type)
-    status = classify_provider_exception(exc)
-    # Provider boundaries expose the exception type and stable taxonomy only;
-    # raw transport text may contain credentials or private upstream details.
-    reason = f"{exc.__class__.__name__}: {status}"
-    raw_result = {
-        "ticker": symbol,
-        "data": {},
-        "fallback": True,
-        "error": reason,
-        "source": "lib.pipeline.collect"
-        if symbol_route_failed
-        else fetcher_id or snapshot_type,
-    }
-    facts = {
-        **failure_facts(status),
-        "availability": "data_gap",
-        "_uzi_raw_result": raw_result,
-    }
-    if fetcher_id and not symbol_route_failed:
-        facts["_uzi_fetcher_id"] = fetcher_id
-    if symbol_route_failed:
-        # Pinned versus/portfolio skip a symbol whose pipeline orchestration
-        # failed (unless a complete report cache is available). Prevent host
-        # recovery from rebuilding it dimension by dimension.
-        facts["_uzi_symbol_route_failed"] = True
-    retrieved_at = datetime.now(timezone.utc).isoformat()
-    provider_id = (
-        "uzi_3_9_2.root_collection"
-        if symbol_route_failed
-        else f"uzi_3_9_2.{fetcher_id}"
-        if fetcher_id
-        else snapshot_type
-    )
-    source_id = (
-        "root_symbol_route" if symbol_route_failed else fetcher_id or snapshot_type
-    )
-    return {
-        "snapshot_type": snapshot_type,
-        "symbol": symbol,
-        "query": query,
-        "snapshot_date": retrieved_at[:10],
-        "retrieved_at": retrieved_at,
-        "facts": facts,
-        "quality_status": "data_gap",
-        "degraded": True,
-        "degrade_reason": reason,
-        "missing_fields": [snapshot_type],
-        "fallback_applied": True,
-        "source": {
-            "skill": "uzi_root_collection"
-            if symbol_route_failed
-            else f"uzi_{snapshot_type}_snapshot_skill",
-            "vendor": "UZI-Skill" if fetcher_id else "finance_ashare",
-            "provider_id": provider_id,
-            "source_id": source_id,
-            "chain_position": 0,
-            "dim": snapshot_type,
-            "from_cache": False,
-        },
-        "source_trace": [
-            {
-                "source_id": source_id,
-                "provider_id": provider_id,
-                "status": status,
-                "fallback": True,
-                "error_type": exc.__class__.__name__,
-            }
-        ],
-    }
 
 
 def _instantiate_skill(skill_cls, provider_registry: VendorProviderRegistry | None):
