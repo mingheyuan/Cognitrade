@@ -1811,7 +1811,7 @@ class CollectionCoordinatorTests(unittest.TestCase):
         self.assertFalse(
             self.coordinator.leases.renew_agent_recovery_lease(job["id"], "expired-agent")
         )
-        self.coordinator._fail_agent_recovery(
+        self.coordinator.recovery.record_interruption(
             job["id"], "expired", worker_id="expired-agent"
         )
         persisted = self.coordinator.get_job(

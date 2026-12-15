@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import cast
 
-from sqlalchemy import CursorResult, select, update
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from research_system.common.timeutil import timestamp_iso
@@ -22,15 +21,7 @@ _ACTIVE = (CollectionStatus.QUEUED.value, CollectionStatus.RUNNING.value)
 
 
 def lock_for_resume(session: Session, job: MarketDataCollectionJob) -> bool:
-    locked = session.execute(
-        update(MarketDataCollectionJob)
-        .where(
-            MarketDataCollectionJob.id == job.id,
-            MarketDataCollectionJob.job_type.in_(EQUITY_COLLECTION_JOB_TYPES),
-        )
-        .values(updated_at=MarketDataCollectionJob.updated_at)
-    )
-    if cast(CursorResult[tuple[()]], locked).rowcount != 1:
+    if not collection_store.acquire_equity_lock(session, job.id):
         return False
     session.refresh(job)
     return True

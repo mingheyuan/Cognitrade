@@ -18,6 +18,7 @@ from research_system.market_data import (
     collection_controls,
     collection_leases,
     collection_queries,
+    collection_recovery,
     collection_requests,
     collection_resume,
     collection_store,
@@ -274,6 +275,7 @@ class MarketDataCollectionCoordinator:
         self._recovery_futures: dict[str, Future[None]] = {}
         self._cancellations: dict[str, Event] = {}
         self._lock = RLock()
+        self.recovery = collection_recovery.CollectionRecovery(database, self.leases, self._lock)
 
     @property
     def _uses_native_collector(self) -> bool:
@@ -606,47 +608,9 @@ class MarketDataCollectionCoordinator:
             # the checkpoint: another process may already own a running lease.
             return
         try:
-            with self._lock, self.database.session() as session:
-                locked = session.execute(
-                    update(MarketDataCollectionJob)
-                    .where(
-                        MarketDataCollectionJob.id == job_id,
-                        MarketDataCollectionJob.job_type.in_(
-                            EQUITY_COLLECTION_JOB_TYPES
-                        ),
-                    )
-                    .values(updated_at=MarketDataCollectionJob.updated_at)
-                )
-                if locked.rowcount != 1:
-                    return
-                job = session.get(MarketDataCollectionJob, job_id)
-                if job is None or job.job_type not in EQUITY_COLLECTION_JOB_TYPES:
-                    return
-                checkpoint = dict(job.checkpoint_json or {})
-                recovery = dict(checkpoint.get("agent_recovery") or {})
-                if recovery.get("status") != "queued":
-                    return
-                # Explicit Agent recovery is job-scoped. Capture its authority
-                # at claim, separately from ordinary narrowed retry waves.
-                recovery_task_ids = tuple(session.scalars(
-                    select(MarketDataCollectionTask.id).where(
-                        MarketDataCollectionTask.job_id == job_id,
-                    )
-                ))
-                recovery.update(
-                    {
-                        "status": "running",
-                        "started_at": iso(started_at),
-                        "attempt": int(recovery.get("attempt") or 0) + 1,
-                        "lease_owner": worker_id,
-                        "lease_until": iso(started_at + COLLECTION_LEASE_DURATION),
-                        "message": "正在按 UZI 自查问题执行 provider、WebSearch、MX 与浏览器补采",
-                    }
-                )
-                checkpoint["agent_recovery"] = recovery
-                job.checkpoint_json = checkpoint
-                job.updated_at = started_at
-
+            recovery_task_ids = self.recovery.claim(job_id, worker_id, started_at)
+            if recovery_task_ids is None:
+                return
             with self.leases.lease_heartbeat(
                 job_id,
                 worker_id,
@@ -673,194 +637,24 @@ class MarketDataCollectionCoordinator:
                     ),
                 )
             if cancellation.is_set() or lease_signals.cancel_requested.is_set():
-                self._cancel_agent_recovery(job_id, worker_id=worker_id)
+                self.recovery.record_interruption(job_id, None, worker_id=worker_id)
                 return
             if lease_signals.lost.is_set():
                 return
             completed_at = datetime.now(timezone.utc)
-            cancelled = False
             with self._lock:
-                with self.database.session() as session:
-                    if not self.leases.fence_agent_worker(session, job_id, worker_id):
-                        return
-                    job = session.get(MarketDataCollectionJob, job_id)
-                    if job is None:
-                        return
-                    checkpoint = dict(job.checkpoint_json or {})
-                    previous = dict(checkpoint.get("agent_recovery") or {})
-                    # Cancellation may have been requested by another process,
-                    # so the in-memory Event is insufficient.  The durable
-                    # checkpoint is authoritative immediately before completion.
-                    cancelled = bool(
-                        cancellation.is_set()
-                        or previous.get("status") == "cancelling"
-                        or job.cancel_requested
-                    )
-                    checkpoint.pop("publication_candidate", None)
-                    if cancelled:
-                        checkpoint["agent_recovery"] = {
-                            **previous,
-                            "status": "cancelled",
-                            "lease_owner": None,
-                            "lease_until": None,
-                            "completed_at": iso(completed_at),
-                            "message": "Agent 缺口补采已取消；草稿 Snapshot 保持不变",
-                        }
-                        checkpoint["publication"] = {
-                            "status": "blocked",
-                            "error_code": "agent_recovery_cancelled",
-                            "error_message": "Agent 补采已取消，可重新启动补采或重新采集后再冻结",
-                            "updated_at": iso(completed_at),
-                        }
-                    else:
-                        provider = dict(result.get("provider_recovery") or {})
-                        checkpoint["agent_recovery"] = {
-                            "status": "succeeded",
-                            "requested_at": previous.get("requested_at"),
-                            "requested_by": previous.get("requested_by"),
-                            "attempt": int(previous.get("attempt") or 1),
-                            "started_at": iso(started_at),
-                            "completed_at": iso(completed_at),
-                            "lease_owner": None,
-                            "lease_until": None,
-                            "attempted": int(result.get("attempted") or 0)
-                            + int(provider.get("attempted_dimensions") or 0),
-                            "succeeded": int(result.get("succeeded") or 0)
-                            + int(provider.get("persisted_snapshot_count") or 0),
-                            "failed": int(result.get("failed") or 0)
-                            + len(list(provider.get("failures") or [])),
-                            "persisted_snapshot_count": int(
-                                result.get("persisted_snapshot_count") or 0
-                            )
-                            + int(provider.get("persisted_snapshot_count") or 0),
-                            "coverage": list(result.get("coverage") or []),
-                            "stages": dict(result.get("stages") or {}),
-                            "provider_recovery": {
-                                "attempted_dimensions": int(
-                                    provider.get("attempted_dimensions") or 0
-                                ),
-                                "persisted_snapshot_count": int(
-                                    provider.get("persisted_snapshot_count") or 0
-                                ),
-                                "failure_count": len(
-                                    list(provider.get("failures") or [])
-                                ),
-                            },
-                            "historical_only": bool(result.get("historical_only")),
-                            "disclosure": result.get("disclosure"),
-                            "message": (
-                                "历史截面不可使用当前网络证据补采；已保留并披露降级数据"
-                                if result.get("historical_only")
-                                else "Agent 补采完成；请核对新的冻结候选"
-                            ),
-                        }
-                        checkpoint["publication"] = {
-                            "status": "blocked",
-                            "error_code": "publication_candidate_recomputing",
-                            "error_message": "正在根据补采结果重新计算冻结候选",
-                            "updated_at": iso(completed_at),
-                        }
-                    job.checkpoint_json = checkpoint
-                    # Agent recovery is part of the mutable draft lifecycle.  Move
-                    # the candidate evaluation anchor forward so snapshots appended
-                    # by this recovery wave are eligible for the next freeze proposal.
-                    job.completed_at = completed_at
-                    job.updated_at = completed_at
-                if not cancelled:
+                if self.recovery.complete_locked(
+                    job_id, worker_id, cancellation, result,
+                    started_at=started_at, completed_at=completed_at,
+                ):
                     self._refresh_publication_candidate(job_id)
         except DraftAgentRecoveryError as exc:
-            self._fail_agent_recovery(job_id, exc.code, worker_id=worker_id)
+            self.recovery.record_interruption(job_id, exc.code, worker_id=worker_id)
         except Exception as exc:  # noqa: BLE001 - persist only a sanitized worker failure
             record_runtime_failure("market.recover_job", exc)
-            self._fail_agent_recovery(
+            self.recovery.record_interruption(
                 job_id, exc.__class__.__name__, worker_id=worker_id
             )
-
-    def _fail_agent_recovery(
-        self,
-        job_id: str,
-        error_code: str,
-        *,
-        worker_id: str | None = None,
-    ) -> None:
-        now = datetime.now(timezone.utc)
-        with self._lock, self.database.session() as session:
-            if worker_id is not None and not self.leases.fence_agent_worker(
-                session, job_id, worker_id
-            ):
-                return
-            job = session.get(MarketDataCollectionJob, job_id, with_for_update=True)
-            if job is None:
-                return
-            checkpoint = dict(job.checkpoint_json or {})
-            previous = dict(checkpoint.get("agent_recovery") or {})
-            checkpoint.pop("publication_candidate", None)
-            if previous.get("status") == "cancelling" or job.cancel_requested:
-                checkpoint["agent_recovery"] = {
-                    **previous,
-                    "status": "cancelled",
-                    "lease_owner": None,
-                    "lease_until": None,
-                    "completed_at": iso(now),
-                    "message": "Agent 缺口补采已取消；草稿 Snapshot 保持不变",
-                }
-                checkpoint["publication"] = {
-                    "status": "blocked",
-                    "error_code": "agent_recovery_cancelled",
-                    "error_message": "Agent 补采已取消，可重新启动补采或重新采集后再冻结",
-                    "updated_at": iso(now),
-                }
-            else:
-                checkpoint["agent_recovery"] = {
-                    **previous,
-                    "status": "failed",
-                    "lease_owner": None,
-                    "lease_until": None,
-                    "completed_at": iso(now),
-                    "failed": max(int(previous.get("failed") or 0), 1),
-                    "error_code": str(error_code),
-                    "message": "Agent 补采未完成，可稍后重试；详细上游文本未持久化",
-                }
-                checkpoint["publication"] = {
-                    "status": "blocked",
-                    "error_code": "agent_recovery_failed",
-                    "error_message": "Agent 补采未完成，不能冻结",
-                    "updated_at": iso(now),
-                }
-            job.checkpoint_json = checkpoint
-            job.updated_at = now
-
-    def _cancel_agent_recovery(
-        self, job_id: str, *, worker_id: str | None = None
-    ) -> None:
-        now = datetime.now(timezone.utc)
-        with self._lock, self.database.session() as session:
-            if worker_id is not None and not self.leases.fence_agent_worker(
-                session, job_id, worker_id
-            ):
-                return
-            job = session.get(MarketDataCollectionJob, job_id, with_for_update=True)
-            if job is None:
-                return
-            checkpoint = dict(job.checkpoint_json or {})
-            previous = dict(checkpoint.get("agent_recovery") or {})
-            checkpoint.pop("publication_candidate", None)
-            checkpoint["agent_recovery"] = {
-                **previous,
-                "status": "cancelled",
-                "lease_owner": None,
-                "lease_until": None,
-                "completed_at": iso(now),
-                "message": "Agent 缺口补采已取消；草稿 Snapshot 保持不变",
-            }
-            checkpoint["publication"] = {
-                "status": "blocked",
-                "error_code": "agent_recovery_cancelled",
-                "error_message": "Agent 补采已取消，可重新启动补采或重新采集后再冻结",
-                "updated_at": iso(now),
-            }
-            job.checkpoint_json = checkpoint
-            job.updated_at = now
 
     @trace_collection
     def _run_job(self, job_id: str, cancellation: Event) -> None:

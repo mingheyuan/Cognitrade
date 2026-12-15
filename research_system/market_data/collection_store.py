@@ -110,8 +110,8 @@ class CollectionStore:
             )
 
 
-def lock_equity_job(session: Session, job_id: str) -> MarketDataCollectionJob | None:
-    """Acquire a portable write/row lock and return freshly loaded state."""
+def acquire_equity_lock(session: Session, job_id: str) -> bool:
+    """Take a portable write lock only for an equity collection job."""
 
     locked = session.execute(
         update(MarketDataCollectionJob)
@@ -121,7 +121,12 @@ def lock_equity_job(session: Session, job_id: str) -> MarketDataCollectionJob | 
         )
         .values(updated_at=MarketDataCollectionJob.updated_at)
     )
-    if cast(CursorResult[tuple[()]], locked).rowcount != 1:
+    return cast(CursorResult[tuple[()]], locked).rowcount == 1
+
+
+def lock_equity_job(session: Session, job_id: str) -> MarketDataCollectionJob | None:
+    """Refresh any state already loaded by this session before the write lock."""
+    if not acquire_equity_lock(session, job_id):
         return None
     job = session.get(MarketDataCollectionJob, job_id)
     if job is not None:
