@@ -1,6 +1,8 @@
 """Requests and durable progress for equity and fund collection jobs."""
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import Field, JsonValue
 from typing_extensions import TypedDict
 
@@ -66,6 +68,12 @@ class ArchiveProgress(StoredRecord):
         return self.deadline_exceeded is True and self.failed is not None and self.failed > 0
 
 
+CollectionStage = Literal[
+    "research_archive", "native_postfetch", "research_enrichment", "company_profile_dependency_rebuild",
+    "native_quant_auxiliary",
+]
+
+
 class CollectionJobProgress(VersionedDocument):
     completed: int | None = None
     total: int | None = None
@@ -78,6 +86,21 @@ class CollectionJobProgress(VersionedDocument):
     research_enrichment: dict[str, JsonValue] | None = None
     company_profile_dependency_rebuild: dict[str, JsonValue] | None = None
     native_quant_auxiliary: dict[str, JsonValue] | None = None
+
+    def record_stage(self, stage: CollectionStage, receipt: dict[str, JsonValue]) -> None:
+        # Each stage owns only its receipt. The lease holder may have recorded provider
+        # timing or a sibling receipt since this worker started.
+        match stage:
+            case "research_archive":
+                self.research_archive = ArchiveProgress.model_validate(receipt)
+            case "native_postfetch":
+                self.native_postfetch = receipt
+            case "research_enrichment":
+                self.research_enrichment = receipt
+            case "company_profile_dependency_rebuild":
+                self.company_profile_dependency_rebuild = receipt
+            case "native_quant_auxiliary":
+                self.native_quant_auxiliary = receipt
 
     def equity_settlement(self, *, completed: int, total: int, by_status: dict[str, int]) -> CollectionJobProgress:
         # Task counters replace in-flight counts. Each research stage owns its receipt.

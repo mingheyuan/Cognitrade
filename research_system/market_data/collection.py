@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 
 LOGGER = logging.getLogger(__name__)
 
-from pydantic import ValidationError
+from pydantic import JsonValue, ValidationError
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 
@@ -24,6 +24,8 @@ from research_system.contracts.collection_jobs import (
     ArchiveProgress,
     CollectionJobProgress,
     CollectionJobRequest,
+    CollectionStage,
+    ProviderProgress,
 )
 from research_system.market_data.agent_recovery import (
     DraftAgentRecoveryError,
@@ -56,7 +58,6 @@ from research_system.market_data.ingestion import (
     SnapshotIngestionService,
     observe_snapshot,
 )
-from research_system.runtime.event_store import record_runtime_failure, trace_collection, telemetry_enabled
 from research_system.market_data.job_diagnostics import classify_collection_failure
 from research_system.market_data.kline_price_evidence import (
     BaoStockPriceEvidenceCollector,
@@ -75,6 +76,11 @@ from research_system.market_data.research_collection import recover_research_doc
 from research_system.market_data.resolver import SnapshotResolver
 from research_system.market_data.uzi_adapter import UziSnapshotAdapter
 from research_system.runtime.core.id_utils import generate_ulid
+from research_system.runtime.event_store import (
+    record_runtime_failure,
+    telemetry_enabled,
+    trace_collection,
+)
 from research_system.runtime.platform.settings import Settings
 from research_system.strategies.database import StrategyDatabase
 
@@ -262,18 +268,18 @@ class MarketDataCollectionCoordinator:
                 "采集并发必须在 1 到 5 之间",
                 status_code=422,
             )
-        request = {
-            "symbols": normalized_symbols,
-            "start_date": start_date.isoformat(),
-            "end_date": end_date.isoformat(),
-            "dimensions": normalized_dimensions,
-            "mode": mode,
-            "max_concurrency": concurrency,
-            "publish_when_complete": bool(publish_when_complete),
-            "origin": normalized_origin,
-            "subscription_id": str(subscription_id or "").strip() or None,
-            "parent_job_id": str(parent_job_id or "").strip() or None,
-        }
+        request = CollectionJobRequest(
+            symbols=normalized_symbols,
+            start_date=start_date.isoformat(),
+            end_date=end_date.isoformat(),
+            dimensions=normalized_dimensions,
+            mode=mode,
+            max_concurrency=concurrency,
+            publish_when_complete=bool(publish_when_complete),
+            origin=normalized_origin,
+            subscription_id=str(subscription_id or "").strip() or None,
+            parent_job_id=str(parent_job_id or "").strip() or None,
+        )
         if research_document_requests:
             from research_system.market_data.research_requests import ResearchDocumentRequest
             try:
@@ -287,14 +293,17 @@ class MarketDataCollectionCoordinator:
             except (ValueError, TypeError):
                 raise CollectionJobError("research_document_scope_invalid",
                     "定向补证需要单股单日、明确启用原文归档，且 URL 和维度必须属于支持范围", status_code=422) from None
-            request["research_document_requests"] = list({(row.dimension, row.url): row.model_dump() for row in leads}.values())
+            request.research_document_requests = [
+                {"dimension": dimension, "url": url}
+                for dimension, url in dict.fromkeys((row.dimension, row.url) for row in leads)
+            ]
         if self.research_archive_enabled and (
             include_research_archive is True or (
                 include_research_archive is None and normalized_origin == "manual"
                 and set(normalized_dimensions) == set(self.registry.dimension_ids)
             )
         ):
-            request["include_research_archive"] = True
+            request.include_research_archive = True
         expected_job_type = (
             "current_refresh"
             if start_date == end_date
@@ -374,12 +383,10 @@ class MarketDataCollectionCoordinator:
                         end_date=end_date,
                         max_concurrency=concurrency,
                         publish_when_complete=bool(publish_when_complete),
-                        request_json=request,
-                        progress_json={
-                            "completed": 0,
-                            "total": len(normalized_symbols)
-                            * len(normalized_dimensions),
-                        },
+                        request_json=request.to_db(),
+                        progress_json=CollectionJobProgress(
+                            completed=0, total=len(normalized_symbols) * len(normalized_dimensions),
+                        ).to_db(),
                         checkpoint_json={},
                         requested_by=actor_id,
                     )
@@ -2374,7 +2381,10 @@ class MarketDataCollectionCoordinator:
         results: dict[str, dict[str, Any]] = {}
         stage_started_at: dict[str, str | None] = {}
 
-        def persist(progress, *, status="running", stage_name="research_archive"):
+        def persist(
+            progress: Mapping[str, JsonValue], *, status: str = "running",
+            stage_name: CollectionStage = "research_archive",
+        ) -> None:
             with self.database.session() as session:
                 if not owns_worker(session):
                     return
@@ -2385,7 +2395,7 @@ class MarketDataCollectionCoordinator:
                 # must not appear to have spent time executing.
                 if stage_name not in stage_started_at:
                     stage_started_at[stage_name] = None if status == "not_run" else iso(now)
-                stage = {
+                stage: dict[str, JsonValue] = {
                     "status": status,
                     **progress,
                     "pipeline_started_at": pipeline_started_at,
@@ -2395,7 +2405,9 @@ class MarketDataCollectionCoordinator:
                     stage["completed_at"] = iso(now)
                 results[stage_name] = stage
                 job.checkpoint_json = {**dict(job.checkpoint_json or {}), stage_name: stage}
-                job.progress_json = {**dict(job.progress_json or {}), stage_name: stage}
+                durable = CollectionJobProgress.from_db(job.progress_json)
+                durable.record_stage(stage_name, stage)
+                job.progress_json = durable.to_db()
                 job.updated_at = now
 
         # The first collection used to return raw snapshots before reaching
@@ -3559,32 +3571,32 @@ class MarketDataCollectionCoordinator:
         """
 
         now = datetime.now(timezone.utc)
-        provider = {
-            "as_of_date": as_of_date.isoformat(),
-            "phase": str(phase or "collecting"),
-            "snapshot_type": str(snapshot_type or "") or None,
+        provider = ProviderProgress(
+            as_of_date=as_of_date.isoformat(),
+            phase=str(phase or "collecting"),
+            snapshot_type=str(snapshot_type or "") or None,
             # The native root callback currently identifies a wave, not every
             # active stock. Infer only an unambiguous single-stock wave.
-            "symbol": symbol,
-            "scope_symbols": list(scope_symbols),
-            "activity_scope": "symbol" if symbol else "provider_wave",
-            "started_at": started_at,
-            "elapsed_seconds": round(max(0.0, elapsed_seconds), 3),
-            "completed": max(0, int(completed)),
-            "total": max(0, int(total)),
-            "updated_at": iso(now),
-        }
+            symbol=symbol,
+            scope_symbols=list(scope_symbols),
+            activity_scope="symbol" if symbol else "provider_wave",
+            started_at=started_at,
+            elapsed_seconds=round(max(0.0, elapsed_seconds), 3),
+            completed=max(0, int(completed)),
+            total=max(0, int(total)),
+            updated_at=iso(now),
+        )
         with self.database.session() as session:
             if not self._fence_collection_worker(session, job_id, worker_id):
                 return
             job = session.get(MarketDataCollectionJob, job_id)
             if job is None:
                 return
-            progress = dict(job.progress_json or {})
-            progress["provider"] = provider
-            job.progress_json = progress
+            progress = CollectionJobProgress.from_db(job.progress_json)
+            progress.provider = provider
+            job.progress_json = progress.to_db()
             checkpoint = dict(job.checkpoint_json or {})
-            checkpoint["provider_progress"] = provider
+            checkpoint["provider_progress"] = provider.model_dump(mode="json", exclude_unset=True)
             job.checkpoint_json = checkpoint
             job.updated_at = now
 
@@ -3601,7 +3613,7 @@ class MarketDataCollectionCoordinator:
         ]
         progress = CollectionJobProgress.from_db(job.progress_json)
         settled = progress.equity_settlement(completed=len(finished), total=len(tasks), by_status=dict(counts))
-        job.progress_json = settled.public_payload()
+        job.progress_json = settled.to_db()
         checkpoint = dict(job.checkpoint_json or {})
         checkpoint["finished_task_ids"] = finished
         job.checkpoint_json = checkpoint
@@ -4248,7 +4260,7 @@ class MarketDataCollectionCoordinator:
         self,
         job: MarketDataCollectionJob,
         *,
-        request: Mapping[str, Any],
+        request: CollectionJobRequest,
     ) -> None:
         if job.job_type not in EQUITY_COLLECTION_JOB_TYPES:
             raise CollectionJobError(
@@ -4257,8 +4269,7 @@ class MarketDataCollectionCoordinator:
                 status_code=409,
             )
         stored = CollectionJobRequest.from_db(job.request_json)
-        proposed = CollectionJobRequest.model_validate(request)
-        if canonical_hash(stored.equity_identity()) != canonical_hash(proposed.equity_identity()):
+        if canonical_hash(stored.equity_identity()) != canonical_hash(request.equity_identity()):
             raise CollectionJobError(
                 "collection_idempotency_conflict",
                 "idempotency_key 已绑定其他股票采集请求",
@@ -4271,7 +4282,7 @@ class MarketDataCollectionCoordinator:
         tenant_id: str,
         user_id: str,
         idempotency_key: str,
-        request: Mapping[str, Any],
+        request: CollectionJobRequest,
     ) -> str | None:
         with self.database.session() as session:
             job = self._find_idempotent_job(

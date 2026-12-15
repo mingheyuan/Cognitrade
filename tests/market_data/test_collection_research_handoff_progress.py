@@ -28,7 +28,10 @@ def test_source_settlement_is_durable_before_entering_research(symbols, monkeypa
         view = coordinator.get_job(job_id, tenant_id="tenant", user_id="user")
         with database.session() as session:
             row = session.get(MarketDataCollectionJob, job_id)
+            assert row.progress_json["schema_version"] == "1"
             durable = dict(row.progress_json)
+            del durable["schema_version"]
+            assert "schema_version" not in view["progress"]
             finished = list(row.checkpoint_json.get("finished_task_ids") or [])
         observed.append((view, durable, finished))
         return {}

@@ -278,23 +278,23 @@ class FundHoldingCollectionCoordinator:
                 "采集并发必须在 1 到 5 之间",
                 status_code=422,
             )
-        request = {
-            "fund_code": normalized_code,
-            "symbols": [normalized_code],
-            "as_of_date": resolved_as_of.isoformat(),
-            "start_date": resolved_as_of.isoformat(),
-            "end_date": resolved_as_of.isoformat(),
-            "dimensions": [self._fund_dimension],
-            "equity_dimensions": normalized_dimensions,
-            "mode": mode,
-            "max_concurrency": concurrency,
-            "publish_when_complete": bool(publish_when_complete),
-            "origin": normalized_origin,
-            "subscription_id": normalized_subscription_id,
-            "asset_family": "fund",
-            "top_n": 10,
-            "investment_cycle": investment_cycle,
-        }
+        request = CollectionJobRequest(
+            fund_code=normalized_code,
+            symbols=[normalized_code],
+            as_of_date=resolved_as_of.isoformat(),
+            start_date=resolved_as_of.isoformat(),
+            end_date=resolved_as_of.isoformat(),
+            dimensions=[self._fund_dimension],
+            equity_dimensions=normalized_dimensions,
+            mode=mode,
+            max_concurrency=concurrency,
+            publish_when_complete=bool(publish_when_complete),
+            origin=normalized_origin,
+            subscription_id=normalized_subscription_id,
+            asset_family="fund",
+            top_n=10,
+            investment_cycle=investment_cycle,
+        )
         resolved_key = str(idempotency_key or generate_ulid())
         created = False
         try:
@@ -347,8 +347,8 @@ class FundHoldingCollectionCoordinator:
                         end_date=resolved_as_of,
                         max_concurrency=concurrency,
                         publish_when_complete=bool(publish_when_complete),
-                        request_json=request,
-                        progress_json={"completed": 0, "total": 1},
+                        request_json=request.to_db(),
+                        progress_json=CollectionJobProgress(completed=0, total=1).to_db(),
                         checkpoint_json={},
                         requested_by=actor_id,
                     )
@@ -421,7 +421,7 @@ class FundHoldingCollectionCoordinator:
     def _validate_idempotent_job(
         existing: MarketDataCollectionJob,
         *,
-        request: Mapping[str, Any],
+        request: CollectionJobRequest,
     ) -> str:
         if existing.job_type != FUND_HOLDING_JOB_TYPE:
             raise CollectionJobError(
@@ -430,7 +430,7 @@ class FundHoldingCollectionCoordinator:
                 status_code=409,
             )
         stored = CollectionJobRequest.from_db(existing.request_json)
-        if canonical_hash(stored.public_payload()) != canonical_hash(dict(request)):
+        if canonical_hash(stored.public_payload()) != canonical_hash(request.public_payload()):
             raise CollectionJobError(
                 "collection_idempotency_conflict",
                 "idempotency_key 已绑定其他基金采集请求",
@@ -1270,11 +1270,11 @@ class FundHoldingCollectionCoordinator:
         job.lease_owner = None
         job.lease_until = None
         job.error_summary = reason
-        job.progress_json = {
-            "completed": 1,
-            "total": 1,
-            "by_status": {CollectionStatus.CANCELLED.value: 1},
-        }
+        job.progress_json = CollectionJobProgress(
+            completed=1,
+            total=1,
+            by_status={CollectionStatus.CANCELLED.value: 1},
+        ).to_db()
         job.updated_at = now
         job.completed_at = now
         task.status = CollectionStatus.CANCELLED.value
@@ -1772,13 +1772,13 @@ class FundHoldingCollectionCoordinator:
                         else CollectionStatus.PARTIAL.value
                     )
                     job.status = final_status
-                    job.progress_json = {
-                        "completed": 1,
-                        "total": 1,
-                        "by_status": {final_status: 1},
-                        "child_complete": completed_count,
-                        "child_total": len(holdings),
-                    }
+                    job.progress_json = CollectionJobProgress(
+                        completed=1,
+                        total=1,
+                        by_status={final_status: 1},
+                        child_complete=completed_count,
+                        child_total=len(holdings),
+                    ).to_db()
                     job.error_summary = (
                         None
                         if portfolio_complete
@@ -3434,13 +3434,13 @@ class FundHoldingCollectionCoordinator:
             task.updated_at = now
             task.completed_at = now
             job.status = final_status
-            job.progress_json = {
-                "completed": 1,
-                "total": 1,
-                "by_status": {final_status: 1},
-                "child_complete": completed_count,
-                "child_total": len(holdings),
-            }
+            job.progress_json = CollectionJobProgress(
+                completed=1,
+                total=1,
+                by_status={final_status: 1},
+                child_complete=completed_count,
+                child_total=len(holdings),
+            ).to_db()
             job.error_summary = None if complete else "fund_child_collection_incomplete"
             job.lease_owner = None
             job.lease_until = None
@@ -3530,11 +3530,11 @@ class FundHoldingCollectionCoordinator:
             }
             job.checkpoint_json = checkpoint
             job.status = CollectionStatus.FAILED.value
-            job.progress_json = {
-                "completed": 1,
-                "total": 1,
-                "by_status": {CollectionStatus.FAILED.value: 1},
-            }
+            job.progress_json = CollectionJobProgress(
+                completed=1,
+                total=1,
+                by_status={CollectionStatus.FAILED.value: 1},
+            ).to_db()
             job.error_summary = f"{error.code}: {error.message}"
             job.lease_owner = None
             job.lease_until = None
@@ -3599,11 +3599,11 @@ class FundHoldingCollectionCoordinator:
         task.completed_at = now
         job.status = CollectionStatus.CANCELLED.value
         job.cancel_requested = True
-        job.progress_json = {
-            "completed": 1,
-            "total": 1,
-            "by_status": {CollectionStatus.CANCELLED.value: 1},
-        }
+        job.progress_json = CollectionJobProgress(
+            completed=1,
+            total=1,
+            by_status={CollectionStatus.CANCELLED.value: 1},
+        ).to_db()
         job.lease_owner = None
         job.lease_until = None
         job.updated_at = now

@@ -13,6 +13,7 @@ from typing import Any
 
 from sqlalchemy import select
 
+from research_system.contracts.collection_jobs import CollectionJobRequest
 from research_system.market_data.contracts import (
     EvidenceInput,
     SeriesPointInput,
@@ -96,7 +97,7 @@ def recover_research_documents(
         if job is None:
             raise ValueError("collection job not found")
         max_workers = min(5, max(1, int(job.max_concurrency)))
-        requested_documents = list((job.request_json or {}).get("research_document_requests") or [])
+        requested_documents = CollectionJobRequest.from_db(job.request_json).research_document_requests
         refresh_originals = job.mode == "force_all" and job.origin == "manual"
         query = select(MarketDataCollectionTask).where(MarketDataCollectionTask.job_id == job_id)
         if task_ids is not None:

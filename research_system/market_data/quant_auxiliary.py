@@ -24,6 +24,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import select
 
 from research_system.common.timeutil import timestamp_utc, utc_now
+from research_system.contracts.collection_jobs import CollectionJobRequest
 from research_system.market_data.contracts import (
     canonical_hash,
     canonical_json,
@@ -923,7 +924,7 @@ def collect_job_quant_auxiliary_inputs(
         job = session.get(MarketDataCollectionJob, job_id)
         if job is None:
             raise ValueError("collection job not found")
-        if not (recovery or (job.request_json or {}).get("include_research_archive")):
+        if not (recovery or CollectionJobRequest.from_db(job.request_json).include_research_archive):
             return {
                 "status": "not_requested",
                 "total": 0,

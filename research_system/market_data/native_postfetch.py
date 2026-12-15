@@ -19,6 +19,7 @@ from domain_packs.finance_ashare.tools.uzi_native_postfetch import (
 from domain_packs.finance_ashare.vendor.uzi_3_9_2.search_budget import (
     normalize_search_budget,
 )
+from research_system.contracts.collection_jobs import CollectionJobRequest
 from research_system.market_data.agent_recovery import (
     _load_draft_inputs,
     _persist_recovered_snapshots,
@@ -99,7 +100,7 @@ def run_collection_postfetch(database, *, job_id, registry, settings, task_ids,
         if not write_fence(session) or cancellation.is_set():
             return {"status": "not_run", "reason_code": "postfetch_worker_stopped"}
         job = session.get(MarketDataCollectionJob, job_id)
-        if job is None or job.cancel_requested or not (job.request_json or {}).get("include_research_archive") or (
+        if job is None or job.cancel_requested or not CollectionJobRequest.from_db(job.request_json).include_research_archive or (
             ((job.checkpoint_json or {}).get("publication") or {}).get("status") == "published"
         ):
             return {"status": "not_run", "reason_code": "postfetch_job_not_mutable"}

@@ -47,6 +47,7 @@ from domain_packs.finance_ashare.subagents.uzi_qualitative_deep_dive import (
     _group_user_prompt,
     _validate_group,
 )
+from research_system.contracts.collection_jobs import CollectionJobProgress
 from research_system.market_data.bundles import native_transport_facts
 from research_system.market_data.company_profile_dependencies import (
     check_company_profile_dependencies,
@@ -994,7 +995,9 @@ def run_research_enrichment(database, *, job_id, registry, provider, deadline_at
             if job is None:
                 raise ValueError("collection job not found")
             job.checkpoint_json = {**dict(job.checkpoint_json or {}), "research_enrichment": deepcopy(result)}
-            job.progress_json = {**dict(job.progress_json or {}), "research_enrichment": deepcopy(result)}
+            progress = CollectionJobProgress.from_db(job.progress_json)
+            progress.research_enrichment = deepcopy(result)
+            job.progress_json = progress.to_db()
 
     with database.session() as session:
         job = session.get(MarketDataCollectionJob, job_id)

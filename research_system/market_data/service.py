@@ -19,6 +19,7 @@ from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.exc import OperationalError
 
+from research_system.contracts.collection_jobs import CollectionJobProgress
 from research_system.market_data.bundles import (
     BundleIntegrityError,
     BundleMaterializer,
@@ -902,7 +903,7 @@ class MarketDataCenterService:
             "max_concurrency": int(job.max_concurrency),
             "publish_when_complete": bool(job.publish_when_complete),
             "scoped_retry_supported": True,
-            "progress": dict(job.progress_json or {}),
+            "progress": CollectionJobProgress.from_db(job.progress_json).public_payload(),
             "checkpoint": compact_checkpoint,
             "agent_recovery": checkpoint.get("agent_recovery"),
             **_collection_publication_fields(job, checkpoint),
