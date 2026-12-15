@@ -8,6 +8,7 @@ from unittest.mock import patch
 import pytest
 from sqlalchemy import delete, select, update
 
+from research_system.market_data import fund_collection_jobs
 from research_system.market_data.bundles import BundlePublisher
 from research_system.market_data.collection import (
     CollectionJobError,
@@ -1042,7 +1043,7 @@ def test_fund_job_lock_refreshes_a_stale_identity_map(harness) -> None:
         )
         assert cached.error_summary is None
 
-        locked = coordinator._lock_fund_job(session, parent["id"])
+        locked = fund_collection_jobs.lock_fund_job(session, parent["id"])
 
         assert locked is cached
         assert locked.error_summary == "fresh-from-database"
@@ -1547,7 +1548,7 @@ def test_price_only_basic_after_retry_requires_explicit_degraded_freeze() -> Non
     try:
         job_id = create_parent_job(coordinator, as_of_date=as_of)["id"]
         with database.session() as session:
-            coordinator._parent_task(session, job_id).max_attempts = 1
+            fund_collection_jobs.parent_task(session, job_id).max_attempts = 1
         coordinator.run_job_now(job_id)
         result = coordinator.get_job(job_id, tenant_id="tenant", user_id="user")
         assert len(equity.run_calls) == 1
@@ -2576,8 +2577,8 @@ def test_restart_only_requeues_parent_after_lease_expiry(harness) -> None:
 
 def test_running_fund_parent_renews_its_durable_lease(monkeypatch) -> None:
     monkeypatch.setattr(
-        "research_system.market_data.fund_holding_collection."
-        "_FUND_LEASE_RENEW_INTERVAL_SECONDS",
+        "research_system.market_data.fund_collection_leases."
+        "RENEW_INTERVAL_SECONDS",
         0.02,
     )
     database = StrategyDatabase("sqlite://")
@@ -2628,20 +2629,20 @@ def test_fund_heartbeat_db_errors_stop_at_local_deadline_without_hot_loop(
 ) -> None:
     _database, _skill, _adapter, _equity, coordinator = harness
     monkeypatch.setattr(
-        "research_system.market_data.fund_holding_collection."
-        "_FUND_DURABLE_SIGNAL_POLL_SECONDS",
+        "research_system.market_data.fund_collection_leases."
+        "DURABLE_SIGNAL_POLL_SECONDS",
         0.01,
     )
     stop = Event()
     lost = Event()
     cancelled = Event()
     with patch.object(
-        coordinator,
-        "_inspect_fund_collection_lease",
+        coordinator.leases,
+        "inspect_lease",
         side_effect=RuntimeError("transient database outage"),
     ) as inspect:
         heartbeat = Thread(
-            target=coordinator._heartbeat_fund_collection_lease,
+            target=coordinator.leases.heartbeat,
             args=(
                 "missing-job",
                 "missing-task",

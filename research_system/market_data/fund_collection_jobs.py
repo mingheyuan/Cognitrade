@@ -5,13 +5,15 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Iterable
 from datetime import date, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
+from sqlalchemy import CursorResult, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from research_system.contracts.collection_jobs import CollectionJobRequest
 from research_system.market_data.collection_jobs import (
+    EQUITY_COLLECTION_JOB_TYPES,
     CollectionJobError,
     CollectionLaunch,
     claim_authorized_subscription,
@@ -22,7 +24,10 @@ from research_system.market_data.collection_jobs import (
 from research_system.market_data.collection_store import CollectionStore
 from research_system.market_data.contracts import CollectionStatus, canonical_hash
 from research_system.market_data.dimension_contracts import DimensionRegistry
-from research_system.market_data.models import MarketDataCollectionTask
+from research_system.market_data.models import (
+    MarketDataCollectionJob,
+    MarketDataCollectionTask,
+)
 from research_system.runtime.core.id_utils import generate_ulid
 
 if TYPE_CHECKING:
@@ -254,3 +259,109 @@ def create_or_replay_fund(
             return winner, False
     else:
         return job_id, created
+
+
+def lock_fund_job(session: Session, job_id: str) -> MarketDataCollectionJob | None:
+    """Take a write lock that also serializes correctly on SQLite."""
+
+    locked = session.execute(
+        update(MarketDataCollectionJob)
+        .where(
+            MarketDataCollectionJob.id == job_id,
+            MarketDataCollectionJob.job_type == FUND_HOLDING_JOB_TYPE,
+        )
+        .values(updated_at=MarketDataCollectionJob.updated_at)
+    )
+    if cast(CursorResult[tuple[()]], locked).rowcount != 1:
+        return None
+    job = session.get(MarketDataCollectionJob, job_id)
+    if job is not None:
+        session.refresh(job)
+    return job
+
+
+def owned_parent_job(
+    session: Session,
+    job_id: str,
+    *,
+    tenant_id: str,
+    user_id: str,
+    lock: bool = False,
+) -> MarketDataCollectionJob:
+    job = (
+        lock_fund_job(session, job_id)
+        if lock
+        else session.get(MarketDataCollectionJob, job_id)
+    )
+    if (
+        job is None
+        or job.job_type != FUND_HOLDING_JOB_TYPE
+        or job.tenant_id != tenant_id
+        or job.user_id != user_id
+    ):
+        raise CollectionJobError(
+            "collection_job_not_found",
+            "未找到基金持仓扩展任务",
+            status_code=404,
+        )
+    return job
+
+
+def parent_task(session: Session, job_id: str) -> MarketDataCollectionTask:
+    tasks = list(
+        session.scalars(
+            select(MarketDataCollectionTask).where(
+                MarketDataCollectionTask.job_id == job_id
+            )
+        )
+    )
+    if len(tasks) != 1:
+        raise RuntimeError(
+            "fund holding expansion requires exactly one parent task"
+        )
+    return tasks[0]
+
+
+def cancel_linked_active_children(
+    session: Session,
+    *,
+    parent_job_id: str,
+    now: datetime,
+    reason: str,
+) -> None:
+    children = list(
+        session.scalars(
+            select(MarketDataCollectionJob).where(
+                MarketDataCollectionJob.parent_job_id == parent_job_id,
+                MarketDataCollectionJob.job_type.in_(EQUITY_COLLECTION_JOB_TYPES),
+                MarketDataCollectionJob.status.in_(
+                    (CollectionStatus.QUEUED.value, CollectionStatus.RUNNING.value)
+                ),
+            )
+        )
+    )
+    for child in children:
+        child.status = CollectionStatus.CANCELLED.value
+        child.cancel_requested = True
+        child.lease_owner = None
+        child.lease_until = None
+        child.error_summary = reason
+        child.updated_at = now
+        child.completed_at = now
+        session.query(MarketDataCollectionTask).filter(
+            MarketDataCollectionTask.job_id == child.id,
+            MarketDataCollectionTask.status.in_(
+                (CollectionStatus.QUEUED.value, CollectionStatus.RUNNING.value)
+            ),
+        ).update(
+            {
+                "status": CollectionStatus.CANCELLED.value,
+                "retryable": False,
+                "next_retry_at": None,
+                "lease_owner": None,
+                "lease_until": None,
+                "updated_at": now,
+                "completed_at": now,
+            },
+            synchronize_session=False,
+        )
