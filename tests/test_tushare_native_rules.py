@@ -3,6 +3,9 @@ from datetime import date
 
 import pytest
 
+from research_system.adapters.tushare.context import (
+    collect_context_dimension,
+)
 from research_system.adapters.tushare.native_rules import (
     MACRO_FIELDS,
     macro_evidence_status,
@@ -14,9 +17,6 @@ from research_system.adapters.tushare.native_rules import (
 from research_system.adapters.tushare.text import (
     collect_macro_evidence,
     collect_text_dimension,
-)
-from research_system.adapters.vendors.tushare_context_adapter import (
-    collect_context_dimension,
 )
 
 

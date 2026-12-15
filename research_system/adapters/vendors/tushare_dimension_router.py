@@ -668,7 +668,7 @@ def collect_preferred_dimension(
             elif dimension == "12_capital_flow":
                 data = collect_capital_flow(query, code)
             elif dimension in {"3_macro", "4_peers", "5_chain", "14_moat", "similar_stocks"}:
-                from .tushare_context_adapter import collect_context_dimension
+                from ..tushare.context import collect_context_dimension
                 data = collect_context_dimension(dimension, query, code, dependencies=dependencies, historical=historical)
             elif dimension in {"13_policy", "15_events", "17_sentiment"}:
                 from ..tushare.text import collect_text_dimension

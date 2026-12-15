@@ -4,7 +4,7 @@ import unittest
 from copy import deepcopy
 from datetime import date
 
-from research_system.adapters.vendors.tushare_context_adapter import collect_context_dimension
+from research_system.adapters.tushare.context import collect_context_dimension
 
 
 class _Queries:
