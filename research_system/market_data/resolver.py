@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from datetime import date, datetime, timezone
+from typing import Any, Protocol
 from zoneinfo import ZoneInfo
 
 from research_system.common.timeutil import as_aware_utc
@@ -27,11 +29,7 @@ from research_system.market_data.dimension_contracts import (
 )
 from research_system.market_data.historical import is_safe_degradation_manifest
 from research_system.market_data.ingestion import validate_persisted_snapshot_contract
-from research_system.market_data.models import (
-    MarketDataEvidence,
-    MarketDataSeriesPoint,
-    MarketDataSnapshot,
-)
+from research_system.market_data.models import MarketDataSnapshot
 from research_system.market_data.repository import MarketDataRepository
 from research_system.market_data.uzi_gate import (
     evaluate_uzi_collection_gate,
@@ -40,8 +38,55 @@ from research_system.market_data.uzi_gate import (
 )
 
 
-def _safe_non_data_disclosure(snapshot: MarketDataSnapshot) -> bool:
-    payload = dict(snapshot.payload_json or {})
+class TimedObservation(Protocol):
+    @property
+    def published_at(self) -> datetime: ...
+
+    @property
+    def observed_at(self) -> datetime: ...
+
+
+class EvidenceObservation(TimedObservation, Protocol):
+    @property
+    def grade(self) -> str: ...
+
+    @property
+    def immutable_proof(self) -> bool: ...
+
+
+class SnapshotObservation(TimedObservation, Protocol):
+    """Both immutable ORM rows and the bounded reference query supply these fields."""
+
+    @property
+    def id(self) -> str: ...
+
+    @property
+    def dimension(self) -> str: ...
+
+    @property
+    def status(self) -> str: ...
+
+    @property
+    def evidence_grade(self) -> str: ...
+
+    @property
+    def as_of_date(self) -> date: ...
+
+    @property
+    def exchange_timezone(self) -> str: ...
+
+    @property
+    def payload_json(self) -> Mapping[str, Any] | None: ...
+
+    @property
+    def query_manifest_json(self) -> Mapping[str, Any] | None: ...
+
+
+def parse_visibility_payload(snapshot: SnapshotObservation) -> Mapping[str, Any]:
+    return dict(snapshot.payload_json or {})
+
+
+def _safe_non_data_disclosure(snapshot: SnapshotObservation, payload: Mapping[str, Any]) -> bool:
     return bool(
         snapshot.status == SnapshotStatus.DATA_GAP.value
         and is_safe_degradation_manifest(snapshot.query_manifest_json)
@@ -71,11 +116,11 @@ def _matches_profile_dependency(snapshot: MarketDataSnapshot, basic: MarketDataS
 
 def snapshot_pit_visibility_errors(
     repository: MarketDataRepository,
-    snapshot: MarketDataSnapshot,
+    snapshot: SnapshotObservation,
     cutoff_at: datetime,
     *,
-    evidence: list[MarketDataEvidence] | None = None,
-    series_points: list[MarketDataSeriesPoint] | None = None,
+    evidence: Sequence[EvidenceObservation] | None = None,
+    series_points: Sequence[TimedObservation] | None = None,
 ) -> list[str]:
     """Return hard PIT violations without changing UZI quality semantics.
 
@@ -88,8 +133,9 @@ def snapshot_pit_visibility_errors(
 
     cutoff = require_aware_utc(cutoff_at, field_name="cutoff_at")
     manifest = dict(snapshot.query_manifest_json or {})
+    payload = parse_visibility_payload(snapshot)
     price_errors = commodity_fact_date_errors(
-        dict(snapshot.payload_json or {}), dimension=snapshot.dimension,
+        payload, dimension=snapshot.dimension,
         as_of_date=min(
             snapshot.as_of_date,
             cutoff.astimezone(ZoneInfo(snapshot.exchange_timezone)).date(),
@@ -119,7 +165,7 @@ def snapshot_pit_visibility_errors(
         return [
             "snapshot observation date differs from target without historical reconstruction"
         ]
-    if _safe_non_data_disclosure(snapshot):
+    if _safe_non_data_disclosure(snapshot, payload):
         # This is a post-hoc statement that no recoverable data exists, not a
         # market fact.  Keeping its empty slot makes the gap auditable while
         # ``excluded_from_scoring`` prevents it from leaking into a backtest.
@@ -139,8 +185,8 @@ def snapshot_pit_visibility_errors(
 
 
 def observation_errors(
-    snapshot: MarketDataSnapshot, cutoff: datetime,
-    evidence: list[MarketDataEvidence], series_points: list[MarketDataSeriesPoint],
+    snapshot: SnapshotObservation, cutoff: datetime,
+    evidence: Sequence[EvidenceObservation], series_points: Sequence[TimedObservation],
 ) -> list[str]:
     errors: list[str] = []
     if as_aware_utc(snapshot.published_at) > cutoff:
@@ -221,42 +267,7 @@ class SnapshotResolver:
             current.astimezone(ZoneInfo(exchange_timezone)).date() == as_of_date
         )
 
-        # A revised identity defines the source input of its dependent rows.
-        # Resolve it once first, even for custom registry orderings. Old
-        # registries/Bundles without a profile marker keep their old policy.
-        basic_contract = next((item for item in self.registry if item.dimension == "0_basic"), None)
-        basic_coverage = self._resolve_dimension(
-            symbol=symbol, market=market, as_of_date=as_of_date, cutoff_at=cutoff,
-            now=current, current_day=is_current_local_date, contract=basic_contract,
-        ) if basic_contract is not None else None
-        basic = (self.repository.get_snapshot(basic_coverage.snapshot_id)
-                 if basic_coverage is not None and basic_coverage.snapshot_id else None)
-        # Native dimension 9 consumes dimension 8's exact result. Resolve that
-        # one explicit dependency before futures, not a generic dependency DAG.
-        material_contract = next((item for item in self.registry if item.dimension == "8_materials"), None)
-        material_coverage = self._resolve_dimension(
-            symbol=symbol, market=market, as_of_date=as_of_date, cutoff_at=cutoff,
-            now=current, current_day=is_current_local_date, contract=material_contract,
-            profile_basic=basic,
-        ) if material_contract is not None else None
-        materials = (self.repository.get_snapshot(material_coverage.snapshot_id)
-                     if material_coverage is not None and material_coverage.snapshot_id else None)
-        dimensions = [
-            basic_coverage if contract.dimension == "0_basic" else
-            material_coverage if contract.dimension == "8_materials" else self._resolve_dimension(
-                symbol=symbol,
-                market=market,
-                as_of_date=as_of_date,
-                cutoff_at=cutoff,
-                now=current,
-                current_day=is_current_local_date,
-                contract=contract,
-                profile_basic=basic,
-                profile_materials=materials,
-            )
-            for contract in self.registry
-        ]
-
+        dimensions = self._resolve_coverage_rows(symbol, market, as_of_date, cutoff, current, is_current_local_date)
         selected_snapshots = {
             item.dimension: self.repository.get_snapshot(item.snapshot_id)
             for item in dimensions
@@ -282,8 +293,58 @@ class SnapshotResolver:
             if uses_uzi_gate
             else {}
         )
-        uzi_integrity = dict(uzi_integrity_by_profile.get("medium") or {})
+        return self._summarize_coverage(
+            symbol, market, exchange_timezone, as_of_date, cutoff, dimensions, uses_uzi_gate, uzi_integrity_by_profile
+        )
 
+    def _resolve_coverage_rows(
+        self, symbol: str, market: str, as_of_date: date, cutoff: datetime, current: datetime,
+        is_current_local_date: bool,
+    ) -> list[DimensionCoverage]:
+        # A revised identity defines the source input of its dependent rows.
+        # Resolve it once first, even for custom registry orderings. Old
+        # registries/Bundles without a profile marker keep their old policy.
+        basic_contract = next((item for item in self.registry if item.dimension == "0_basic"), None)
+        basic_coverage = self._resolve_dimension(
+            symbol=symbol, market=market, as_of_date=as_of_date, cutoff_at=cutoff,
+            now=current, current_day=is_current_local_date, contract=basic_contract,
+        ) if basic_contract is not None else None
+        basic = (self.repository.get_snapshot(basic_coverage.snapshot_id)
+                 if basic_coverage is not None and basic_coverage.snapshot_id else None)
+        # Native dimension 9 consumes dimension 8's exact result. Resolve that
+        # one explicit dependency before futures, not a generic dependency DAG.
+        material_contract = next((item for item in self.registry if item.dimension == "8_materials"), None)
+        material_coverage = self._resolve_dimension(
+            symbol=symbol, market=market, as_of_date=as_of_date, cutoff_at=cutoff,
+            now=current, current_day=is_current_local_date, contract=material_contract,
+            profile_basic=basic,
+        ) if material_contract is not None else None
+        materials = (self.repository.get_snapshot(material_coverage.snapshot_id)
+                     if material_coverage is not None and material_coverage.snapshot_id else None)
+        dependencies = {
+            item.dimension: item for item in (basic_coverage, material_coverage) if item is not None
+        }
+        return [
+            dependencies[contract.dimension] if contract.dimension in dependencies else self._resolve_dimension(
+                symbol=symbol,
+                market=market,
+                as_of_date=as_of_date,
+                cutoff_at=cutoff,
+                now=current,
+                current_day=is_current_local_date,
+                contract=contract,
+                profile_basic=basic,
+                profile_materials=materials,
+            )
+            for contract in self.registry
+        ]
+
+    def _summarize_coverage(
+        self, symbol: str, market: str, exchange_timezone: str, as_of_date: date, cutoff: datetime,
+        dimensions: list[DimensionCoverage], uses_uzi_gate: bool,
+        uzi_integrity_by_profile: dict[str, dict[str, object]],
+    ) -> CoverageResult:
+        uzi_integrity = dict(uzi_integrity_by_profile["medium"]) if uses_uzi_gate else {}
         structural_count = sum(item.snapshot_id is not None for item in dimensions)
         ready_count = sum(item.eligible for item in dimensions)
         degraded_count = sum(item.degraded for item in dimensions)
@@ -447,7 +508,7 @@ class SnapshotResolver:
                     for row in disclosure_candidates
                     if row.contract_version == self.registry.contract_version
                     and row.revoked_at is None
-                    and _safe_non_data_disclosure(row)
+                    and _safe_non_data_disclosure(row, parse_visibility_payload(row))
                     and not snapshot_pit_visibility_errors(
                         self.repository, row, cutoff_at,
                     )
