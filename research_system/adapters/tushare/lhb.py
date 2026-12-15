@@ -7,8 +7,8 @@ import time
 from pathlib import Path
 from typing import Protocol
 
-from research_system.adapters.tushare.pledge import MarketRows, fetch_market_rows
 from research_system.adapters.tushare.queries import QUERY_ERRORS
+from research_system.adapters.tushare.row_cache import MarketRows, fetch_market_rows
 
 _LOGGER = logging.getLogger(__name__)
 
