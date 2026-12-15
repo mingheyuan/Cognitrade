@@ -37,6 +37,8 @@ if TYPE_CHECKING:
     from .core.artifact_board import ArtifactBoard
     from .core.tool_registry import CoreToolError
     from .diagnostics.doctoring.doctor import build_status, run_doctor
+    from .domain_packs.finance import finance
+    from .domain_packs.providers import SnapshotCollector
     from .storage.runs.retention import RunRetentionService
 
 __all__ = [
@@ -46,6 +48,7 @@ __all__ = [
     "HumanApprovalStore",
     "RunRetentionService",
     "Settings",
+    "SnapshotCollector",
     "agent_os",
     "append_jsonl",
     "approval_policy_fingerprint",
@@ -57,6 +60,7 @@ __all__ = [
     "domain_packs",
     "ensure_workspace_layout",
     "execution",
+    "finance",
     "generate_ulid",
     "load_settings_env_values",
     "localize_public_error_fields",
@@ -97,6 +101,14 @@ _EXPORTS = {
 
 def __getattr__(name: str) -> object:
     # Agent services depend on schemas that also import runtime primitives.
+    if name == "finance":
+        from .domain_packs.finance import finance
+
+        return finance
+    if name == "SnapshotCollector":
+        from .domain_packs.providers import SnapshotCollector
+
+        return SnapshotCollector
     if name == "AgentOS":
         from .agent_os import AgentOS
 

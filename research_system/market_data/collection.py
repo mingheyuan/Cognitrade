@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import os
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from copy import deepcopy
@@ -15,13 +15,10 @@ from time import monotonic
 from typing import Any, TypedDict, cast
 from zoneinfo import ZoneInfo
 
-LOGGER = logging.getLogger(__name__)
-
 from pydantic import JsonValue, ValidationError
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 
-from domain_packs.finance_ashare.tools.snapshot_collector import collect_snapshots
 from research_system.contracts.collection_jobs import (
     ArchiveProgress,
     CollectionJobProgress,
@@ -86,6 +83,8 @@ from research_system.market_data.research_collection import recover_research_doc
 from research_system.market_data.resolver import SnapshotResolver
 from research_system.market_data.uzi_adapter import UziSnapshotAdapter
 from research_system.runtime.core.id_utils import generate_ulid
+from research_system.runtime.domain_packs.finance import finance
+from research_system.runtime.domain_packs.providers import SnapshotCollector
 from research_system.runtime.event_store import (
     record_runtime_failure,
     telemetry_enabled,
@@ -94,7 +93,8 @@ from research_system.runtime.event_store import (
 from research_system.runtime.platform.settings import Settings
 from research_system.strategies.database import StrategyDatabase
 
-SnapshotCollector = Callable[..., list[dict[str, Any]]]
+LOGGER = logging.getLogger(__name__)
+collect_snapshots = finance.collect_snapshots
 DEFAULT_COLLECTION_CONCURRENCY = 5
 # Long provider calls keep ownership alive through a dedicated heartbeat. A
 # short lease bounds how long a crashed process can leave a task looking active.

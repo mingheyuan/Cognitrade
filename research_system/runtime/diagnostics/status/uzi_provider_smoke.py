@@ -11,10 +11,12 @@ import tempfile
 import time
 from typing import Any
 
-from domain_packs.finance_ashare.tools.snapshot_collector import collect_snapshots
 from research_system.adapters.vendors.provider_registry import VendorProviderRegistry
+from research_system.runtime.domain_packs.finance import finance
+from research_system.runtime.domain_packs.providers import SnapshotCollector
 from research_system.runtime.platform.settings import Settings
 
+collect_snapshots = finance.collect_snapshots
 
 UZI_FETCHER_DIMENSIONS: tuple[tuple[str, str], ...] = (
     ("0_basic", "market"),
@@ -75,7 +77,7 @@ def run_uzi_provider_smoke(
     sector: str | None = None,
     dimensions: Iterable[str] | None = None,
     max_workers: int = 1,
-    collector: Callable[..., list[dict[str, Any]]] = collect_snapshots,
+    collector: SnapshotCollector = collect_snapshots,
 ) -> dict[str, Any]:
     """Probe UZI's 22 real provider dimensions without exposing raw observations.
 

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from datetime import UTC, date, datetime
 from pathlib import Path
 from threading import RLock
@@ -11,10 +11,9 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from domain_packs.finance_ashare.tools.fund_master import FundSecurityMaster
 from domain_packs.finance_ashare.tools.security_master import AShareSecurityMaster
-from domain_packs.finance_ashare.tools.snapshot_collector import collect_snapshots
 from research_system.common import first_float
 from research_system.market_data import MarketDataServiceError
-from research_system.runtime import record_runtime_failure
+from research_system.runtime import SnapshotCollector, finance, record_runtime_failure
 
 _EXCHANGE_FUND_PREFIXES = ("50", "51", "52", "56", "58", "15", "16")
 _STOCK_ONLY_PREFIXES = ("60", "68", "30", "002", "003", "43", "83", "87", "92")
@@ -22,7 +21,7 @@ _LIVE_QUOTE_TTL_SECONDS = 15.0
 _OTC_NAV_TTL_SECONDS = 60.0
 
 
-SnapshotCollector = Callable[..., list[dict[str, Any]]]
+collect_snapshots = finance.collect_snapshots
 _MARKET_DATA_SNAPSHOT_TYPES = (
     "market",
     "kline",

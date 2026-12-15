@@ -1,6 +1,44 @@
 """Interfaces supplied by the installed finance domain."""
 
-from typing import Protocol
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable, Mapping
+from datetime import date, datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:
+    from research_system.adapters.vendors.provider_registry import (
+        VendorProviderRegistry,
+    )
+
+
+class Cancellation(Protocol):
+    def is_set(self) -> bool: ...
+
+
+class SnapshotCollector(Protocol):
+    def __call__(
+        self,
+        *,
+        query: str,
+        symbols: Iterable[str],
+        snapshot_types: Iterable[str],
+        sector: str | None = ...,
+        cancellation: Cancellation | None = ...,
+        cache_root: Path | None = ...,
+        research_profile: str | None = ...,
+        max_workers: int | None = ...,
+        provider_registry: VendorProviderRegistry | None = ...,
+        progress_callback: Callable[[dict[str, object]], None] | None = ...,
+        uzi_root_route: bool = ...,
+        uzi_root_route_mode: str = ...,
+        no_resume: bool = ...,
+        as_of_date: date | None = ...,
+        cutoff_at: datetime | None = ...,
+        fixed_basic_by_symbol: Mapping[str, dict[str, object]] | None = ...,
+        fixed_materials_by_symbol: Mapping[str, dict[str, object]] | None = ...,
+    ) -> list[dict[str, object]]: ...
 
 
 class Methodology(Protocol):
@@ -13,6 +51,9 @@ class PublicationProvider(Methodology, Protocol):
 
 
 class FinanceProvider(Protocol):
+    @property
+    def collect_snapshots(self) -> SnapshotCollector: ...
+
     @property
     def methodology(self) -> Methodology: ...
 
