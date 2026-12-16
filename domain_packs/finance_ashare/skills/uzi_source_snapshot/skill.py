@@ -77,6 +77,7 @@ from research_system.adapters.vendors.uzi_web_search_adapter import UziWebSearch
 from research_system.adapters.vendors.yfinance_fundamental_adapter import (
     YFinanceFundamentalAdapter,
 )
+from research_system.common.timeutil import parse_date_object
 from research_system.configuration import Settings
 from research_system.contracts.providers import ProviderError
 from research_system.market_data.instruments import SecurityIdentityResolver
@@ -782,10 +783,9 @@ class UziSourceSnapshotSkill:
 
     @staticmethod
     def _calendar_date(value: object) -> date | None:
-        if isinstance(value, datetime):
-            return value.date()
-        if isinstance(value, date):
-            return value
+        day = parse_date_object(value)
+        if day is not None:
+            return day
         text = str(value or "").strip().replace("/", "-")
         for fmt, width in (
             ("%Y-%m-%d", 10),

@@ -9,6 +9,8 @@ from __future__ import annotations
 from datetime import date, datetime
 import math
 
+from research_system.common.timeutil import parse_date_object
+
 POLICY = "main-flow-cny-latest-days-v1"
 AMOUNT = "主力净流入-净额"
 ALIASES = (AMOUNT, "主力净流入", "main_net_inflow")
@@ -16,18 +18,20 @@ SERIES = ("main_fund_flow_20d", "recent_flows", "money_flow")
 GROUP = frozenset((*SERIES, "latest_flow", "main_5d", "main_20d", "main_flow_coverage"))
 
 
-def _day(value):
-    if isinstance(value, datetime):
-        return value.date()
-    if isinstance(value, date):
-        return value
+def _day(value: object) -> date | None:
+    day = parse_date_object(value)
+    if day is not None:
+        return day
     text = str(value or "").strip().replace("/", "-")
     for fmt in ("%Y-%m-%d", "%Y%m%d"):
         try:
-            return datetime.strptime(text[:10], fmt).date()
+            day = datetime.strptime(text[:10], fmt).date()
         except ValueError:
-            pass
-    return None
+            # Both dashed and compact days occur in cash-flow feeds.
+            day = None
+        else:
+            break
+    return day
 
 
 def _amount(row):

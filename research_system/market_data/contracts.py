@@ -81,22 +81,24 @@ def require_aware_utc(value: datetime, *, field_name: str = "datetime") -> datet
     return value.astimezone(timezone.utc)
 
 
-def _canonical_value(value: Any) -> Any:
-    if isinstance(value, BaseModel):
-        return _canonical_value(value.model_dump(mode="python", exclude_none=False))
-    if isinstance(value, Enum):
-        return value.value
-    if isinstance(value, datetime):
-        return require_aware_utc(value).isoformat().replace("+00:00", "Z")
-    if isinstance(value, date):
-        return value.isoformat()
-    if isinstance(value, Decimal):
-        return str(value)
-    if isinstance(value, dict):
-        return {str(key): _canonical_value(value[key]) for key in sorted(value, key=str)}
-    if isinstance(value, (list, tuple)):
-        return [_canonical_value(item) for item in value]
-    return value
+def _canonical_value(value: object) -> object:
+    match value:
+        case BaseModel():
+            return _canonical_value(value.model_dump(mode="python", exclude_none=False))
+        case Enum():
+            return value.value
+        case datetime():
+            return require_aware_utc(value).isoformat().replace("+00:00", "Z")
+        case date():
+            return value.isoformat()
+        case Decimal():
+            return str(value)
+        case dict():
+            return {str(key): _canonical_value(value[key]) for key in sorted(value, key=str)}
+        case list() | tuple():
+            return [_canonical_value(item) for item in value]
+        case _:
+            return value
 
 
 def canonical_json(value: Any) -> str:

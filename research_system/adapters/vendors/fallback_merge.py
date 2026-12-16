@@ -2,14 +2,13 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from copy import deepcopy
-from typing import Any
 
 
 def merge_provider_facts(
     *,
-    primary_facts: dict[str, Any],
-    fallback_fact_sets: Iterable[tuple[str, dict[str, Any]]],
-) -> dict[str, Any]:
+    primary_facts: dict[str, object],
+    fallback_fact_sets: Iterable[tuple[str, dict[str, object]]],
+) -> dict[str, object]:
     merged = deepcopy(primary_facts)
     field_sources: dict[str, str] = dict.fromkeys(primary_facts, "primary")
     fallback_sources: list[str] = []
@@ -35,13 +34,7 @@ def merge_provider_facts(
     return merged
 
 
-def _is_missing_value(value: Any) -> bool:
-    if value is None:
+def _is_missing_value(value: object) -> bool:
+    if value is None or value == "":
         return True
-    if value == "":
-        return True
-    if isinstance(value, dict):
-        return len(value) == 0
-    if isinstance(value, list):
-        return len(value) == 0
-    return False
+    return isinstance(value, (dict, list)) and len(value) == 0

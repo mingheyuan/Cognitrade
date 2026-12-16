@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from typing import Any
+
+from research_system.common.records import parse_mapping
 
 _CHINESE_TEXT = re.compile(r"[\u3400-\u9fff]")
 _TECHNICAL_ERROR_TEXT = re.compile(
@@ -170,60 +173,61 @@ def localize_runtime_event(event: dict[str, Any]) -> dict[str, Any]:
     return public
 
 
+def _has_failure_status(value: Mapping[str, object], failed_context: bool) -> bool:
+    metadata = parse_mapping(value.get("metadata"))
+    raw_status = (
+        value.get("status")
+        or value.get("verdict")
+        or value.get("availability")
+        or value.get("conclusion_status")
+        or value.get("delivery_status")
+        or metadata.get("status")
+    )
+    status = str(raw_status or "").lower()
+    failure_statuses = {
+        "failed",
+        "timed_out",
+        "gated",
+        "rejected",
+        "cancelled",
+        "revoked",
+        "expired",
+        "fail",
+        "needs_review",
+        "data_gap",
+        "degraded",
+        "provider_unavailable",
+        "unavailable",
+        "parse_failed",
+        "rate_limited",
+        "error",
+        "blocked",
+        "unhealthy",
+        "synthesis_unavailable",
+    }
+    return status in failure_statuses if raw_status is not None else failed_context
+
+
 def localize_public_error_fields(
     value: Any, *, field_name: str = "", failed_context: bool = False
 ) -> Any:
     """Localize display text without rewriting machine-readable recovery contracts."""
-    if isinstance(value, dict):
-        metadata = (
-            value.get("metadata") if isinstance(value.get("metadata"), dict) else {}
-        )
-        raw_status = (
-            value.get("status")
-            or value.get("verdict")
-            or value.get("availability")
-            or value.get("conclusion_status")
-            or value.get("delivery_status")
-            or metadata.get("status")
-        )
-        status = str(raw_status or "").lower()
-        failure_statuses = {
-            "failed",
-            "timed_out",
-            "gated",
-            "rejected",
-            "cancelled",
-            "revoked",
-            "expired",
-            "fail",
-            "needs_review",
-            "data_gap",
-            "degraded",
-            "provider_unavailable",
-            "unavailable",
-            "parse_failed",
-            "rate_limited",
-            "error",
-            "blocked",
-            "unhealthy",
-            "synthesis_unavailable",
-        }
-        current_failed = (
-            status in failure_statuses if raw_status is not None else failed_context
-        )
-        return {
-            key: localize_public_error_fields(
-                item, field_name=str(key), failed_context=current_failed
-            )
-            for key, item in value.items()
-        }
-    if isinstance(value, list):
-        return [
-            localize_public_error_fields(
-                item, field_name=field_name, failed_context=failed_context
-            )
-            for item in value
-        ]
+    match value:
+        case dict():
+            current_failed = _has_failure_status(value, failed_context)
+            return {
+                key: localize_public_error_fields(
+                    item, field_name=str(key), failed_context=current_failed
+                )
+                for key, item in value.items()
+            }
+        case list():
+            return [
+                localize_public_error_fields(
+                    item, field_name=field_name, failed_context=failed_context
+                )
+                for item in value
+            ]
     normalized_key = field_name.lower()
     if normalized_key in _MACHINE_FIELDS:
         return value

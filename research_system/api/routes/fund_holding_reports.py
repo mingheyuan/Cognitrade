@@ -44,32 +44,34 @@ def _scope(principal: ApiPrincipal) -> dict[str, str]:
 
 
 def _translate(exc: Exception) -> ApiError:
-    if isinstance(exc, FundHoldingBatchNotFound):
-        return ApiError(404, "fund_holding_batch_not_found", "未找到基金持仓报告批次")
-    if isinstance(exc, FundSnapshotUnavailableError):
-        return ApiError(409, "fund_snapshot_unavailable", "原运行中没有可用的 fund_snapshot")
-    if isinstance(exc, FundCandidateUnavailableError):
-        return ApiError(409, "fund_candidate_unavailable", "原快照中不存在所选基金")
-    if isinstance(exc, FundTypeUnsupportedError):
-        return ApiError(409, "fund_type_not_supported", "持仓股票报告仅支持权益类基金")
-    if isinstance(exc, StaleHoldingsConfirmationRequired):
-        return ApiError(
-            409,
-            "stale_holdings_confirmation_required",
-            "持仓披露已超过 180 天，需要明确确认后才能继续",
-            details={
-                "disclosure_date": exc.frozen.get("disclosure_date"),
-                "disclosure_age_days": exc.frozen.get("disclosure_age_days"),
-                "stale_level": exc.frozen.get("stale_level"),
-            },
-        )
-    if isinstance(exc, FundHoldingBatchConflict):
-        return ApiError(409, "fund_holding_batch_conflict", public_error_message(exc, fallback="基金持仓报告批次状态冲突"))
-    if isinstance(exc, FundHoldingReportsUnavailable):
-        return ApiError(409, "fund_holding_reports_unavailable", public_error_message(exc, fallback="没有可用的基金持仓报告"))
-    if isinstance(exc, ValueError):
-        return ApiError(422, "invalid_fund_holding_report_request", public_error_message(exc, fallback="基金持仓报告请求无效"))
-    raise exc
+    match exc:
+        case FundHoldingBatchNotFound():
+            return ApiError(404, "fund_holding_batch_not_found", "未找到基金持仓报告批次")
+        case FundSnapshotUnavailableError():
+            return ApiError(409, "fund_snapshot_unavailable", "原运行中没有可用的 fund_snapshot")
+        case FundCandidateUnavailableError():
+            return ApiError(409, "fund_candidate_unavailable", "原快照中不存在所选基金")
+        case FundTypeUnsupportedError():
+            return ApiError(409, "fund_type_not_supported", "持仓股票报告仅支持权益类基金")
+        case StaleHoldingsConfirmationRequired():
+            return ApiError(
+                409,
+                "stale_holdings_confirmation_required",
+                "持仓披露已超过 180 天，需要明确确认后才能继续",
+                details={
+                    "disclosure_date": exc.frozen.get("disclosure_date"),
+                    "disclosure_age_days": exc.frozen.get("disclosure_age_days"),
+                    "stale_level": exc.frozen.get("stale_level"),
+                },
+            )
+        case FundHoldingBatchConflict():
+            return ApiError(409, "fund_holding_batch_conflict", public_error_message(exc, fallback="基金持仓报告批次状态冲突"))
+        case FundHoldingReportsUnavailable():
+            return ApiError(409, "fund_holding_reports_unavailable", public_error_message(exc, fallback="没有可用的基金持仓报告"))
+        case ValueError():
+            return ApiError(422, "invalid_fund_holding_report_request", public_error_message(exc, fallback="基金持仓报告请求无效"))
+        case _:
+            raise exc
 
 
 async def _call(operation, *args, **kwargs):

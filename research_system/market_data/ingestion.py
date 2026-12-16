@@ -11,7 +11,7 @@ from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from research_system.common import isolate_optional_operation
-from research_system.common.records import iter_mappings, parse_record, parse_values
+from research_system.common.records import iter_mappings, parse_mapping, parse_record, parse_values
 from research_system.market_data.contracts import (
     EvidenceGrade,
     EvidenceInput,
@@ -25,6 +25,7 @@ from research_system.market_data.dimension_contracts import (
     AuditRequirement,
     DimensionContract,
     DimensionRegistry,
+    FieldQueryRequirement,
     FieldValueRequirement,
     SnapshotValidation,
 )
@@ -39,7 +40,7 @@ from research_system.market_data.models import (
 from research_system.market_data.repository import MarketDataRepository
 from research_system.runtime.event_store import observe_data_fields, telemetry_enabled, telemetry_event
 
-from research_system.common.timeutil import as_aware_utc
+from research_system.common.timeutil import as_aware_utc, parse_date_object, parse_iso_day_prefix
 
 
 class SnapshotIngestionError(ValueError):
@@ -79,9 +80,8 @@ def observe_snapshot(snapshot, *, registry=DEFAULT_DIMENSION_REGISTRY, evidence=
                 and isinstance(value, (list, tuple, dict))
                 and not value
                 and path in query_paths
-                and _empty_field_is_proven(contract, manifest, path, value)
+                and (proof := _verified_empty_query(contract, manifest, path, value)) is not None
             ):
-                proof = _field_query(manifest, path)
                 allowed_empty_fields[path] = (
                     "ingestion_not_applicable_proof"
                     if proof.get("not_applicable") is True
@@ -170,13 +170,13 @@ def snapshot_content_hash(
     as_of_date,
     status: SnapshotStatus | str,
     evidence_grade: EvidenceGrade | str,
-    payload: dict[str, Any],
+    payload: Mapping[str, object],
     effective_at: datetime,
     published_at: datetime,
     source_version: str | None,
     source_priority: int,
-    query_manifest: dict[str, Any],
-    field_sources: dict[str, Any],
+    query_manifest: Mapping[str, object],
+    field_sources: Mapping[str, object],
     series_hashes: list[str],
 ) -> str:
     return canonical_hash(
@@ -214,14 +214,16 @@ def _path_value(payload: Any, path: str) -> tuple[bool, Any]:
     return True, value
 
 
-def _is_present(value: Any) -> bool:
-    if value is None:
-        return False
-    if isinstance(value, str):
-        return bool(value.strip())
-    if isinstance(value, (dict, list, tuple, set)):
-        return bool(value)
-    return True
+def _is_present(value: object) -> bool:
+    match value:
+        case None:
+            return False
+        case str():
+            return bool(value.strip())
+        case dict() | list() | tuple() | set():
+            return bool(value)
+        case _:
+            return True
 
 
 def _minimum_grade(evidence: list[EvidenceInput]) -> EvidenceGrade:
@@ -235,49 +237,20 @@ def _json_value(value: Any) -> Any:
     return json.loads(canonical_json(value))
 
 
-def _date_value(value: Any) -> date | None:
-    if isinstance(value, datetime):
-        return value.date()
-    if isinstance(value, date):
-        return value
+def _date_value(value: object) -> date | None:
     if not isinstance(value, str):
-        return None
+        return parse_date_object(value)
     text = value.strip()
-    if not text:
-        return None
-    candidates = [text, text[:10]]
-    for candidate in candidates:
-        try:
-            return datetime.fromisoformat(candidate.replace("Z", "+00:00")).date()
-        except ValueError:
-            try:
-                return date.fromisoformat(candidate)
-            except ValueError:
-                continue
-    if len(text) >= 4 and text[:4].isdigit():
+    parsed = parse_iso_day_prefix(text)
+    if parsed is None and len(text) >= 4 and text[:4].isdigit():
         year = int(text[:4])
         if 1900 <= year <= 2200:
             return date(year, 1, 1)
-    return None
+    return parsed
 
 
-def _strict_date_value(value: Any) -> date | None:
-    if isinstance(value, datetime):
-        return value.date()
-    if isinstance(value, date):
-        return value
-    if not isinstance(value, str) or not value.strip():
-        return None
-    text = value.strip()
-    for candidate in (text, text[:10]):
-        try:
-            return datetime.fromisoformat(candidate.replace("Z", "+00:00")).date()
-        except ValueError:
-            try:
-                return date.fromisoformat(candidate)
-            except ValueError:
-                continue
-    return None
+def _strict_date_value(value: object) -> date | None:
+    return parse_iso_day_prefix(value.strip()) if isinstance(value, str) else parse_date_object(value)
 
 
 def _strict_datetime_value(value: Any) -> datetime | None:
@@ -295,10 +268,8 @@ def _strict_datetime_value(value: Any) -> datetime | None:
     return resolved.astimezone(timezone.utc)
 
 
-def _collection_length(value: Any) -> int | None:
-    if isinstance(value, (list, tuple, dict)):
-        return len(value)
-    return None
+def _collection_length(value: object) -> int | None:
+    return len(value) if isinstance(value, (list, tuple, dict)) else None
 
 
 def _query_window_days(query_window: Any) -> int | None:
@@ -417,20 +388,16 @@ def query_proof_errors(
     return errors
 
 
-def _field_query(query_manifest: dict[str, Any], path: str) -> dict[str, Any] | None:
-    field_queries = query_manifest.get("field_queries")
-    if not isinstance(field_queries, dict):
-        return None
+def _field_query(query_manifest: Mapping[str, object], path: str) -> dict[str, object] | None:
+    field_queries = parse_mapping(query_manifest.get("field_queries"))
     query = field_queries.get(path)
     return query if isinstance(query, dict) else None
 
 
 def _coverage_claim_valid(
-    query_manifest: dict[str, Any], claim_key: str, *, actual_count: int
+    query_manifest: Mapping[str, object], claim_key: str, *, actual_count: int
 ) -> bool:
-    coverage = query_manifest.get("coverage")
-    if not isinstance(coverage, dict):
-        return False
+    coverage = parse_mapping(query_manifest.get("coverage"))
     claim = coverage.get(claim_key)
     if not isinstance(claim, dict) or claim.get("complete") is not True:
         return False
@@ -505,7 +472,7 @@ def _number_constraint_error(value: Any, constraint: str, *, label: str) -> str 
 
 
 def field_value_errors(
-    payload: dict[str, Any], contract: DimensionContract
+    payload: Mapping[str, object], contract: DimensionContract
 ) -> list[str]:
     errors: list[str] = []
     for requirement in contract.field_value_requirements:
@@ -605,7 +572,7 @@ def parse_row_errors(
 
 
 def _validate_field_sources(
-    required_fields: tuple[str, ...], field_sources: dict[str, Any]
+    required_fields: tuple[str, ...], field_sources: Mapping[str, object]
 ) -> list[str]:
     if "$" in field_sources and _is_present(field_sources["$"]):
         return []
@@ -624,7 +591,7 @@ def _validate_field_sources(
 
 
 def _validate_verified_empty(
-    contract: DimensionContract, query_manifest: dict[str, Any]
+    contract: DimensionContract, query_manifest: Mapping[str, object]
 ) -> list[str]:
     if not contract.permits_verified_empty:
         return [f"{contract.dimension} does not permit verified_empty"]
@@ -653,53 +620,50 @@ def _validate_verified_empty(
     )
 
 
-def _field_query_requirement(contract: DimensionContract, path: str):
+def _field_query_requirement(contract: DimensionContract, path: str) -> FieldQueryRequirement | None:
     return next(
         (item for item in contract.field_query_requirements if item.path == path),
         None,
     )
 
 
-def _field_query_errors(
-    contract: DimensionContract,
-    query_manifest: dict[str, Any],
-    path: str,
-    value: Any,
+def _proof_errors(
+    requirement: FieldQueryRequirement, proof: dict[str, object] | None, value: object
 ) -> list[str]:
-    requirement = _field_query_requirement(contract, path)
-    if requirement is None:
-        return [f"field {path} has no query-proof contract"]
     count = _collection_length(value)
-    expected_count = count if requirement.result_count_matches_payload else None
     return query_proof_errors(
-        _field_query(query_manifest, path),
-        label=f"field {path}",
-        expected_count=expected_count,
+        proof,
+        label=f"field {requirement.path}",
+        expected_count=count if requirement.result_count_matches_payload else None,
         require_zero=count == 0,
         minimum_window_days=requirement.minimum_window_days,
         allow_not_applicable=requirement.allow_not_applicable,
     )
 
 
-def _empty_field_is_proven(
-    contract: DimensionContract,
-    query_manifest: dict[str, Any],
-    path: str,
-    value: Any,
-) -> bool:
+def _field_query_errors(
+    contract: DimensionContract, query_manifest: Mapping[str, object], path: str, value: object
+) -> list[str]:
     requirement = _field_query_requirement(contract, path)
-    return bool(
-        requirement is not None
-        and requirement.allow_empty
-        and not _is_present(value)
-        and not _field_query_errors(contract, query_manifest, path, value)
-    )
+    if requirement is None:
+        return [f"field {path} has no query-proof contract"]
+    return _proof_errors(requirement, _field_query(query_manifest, path), value)
+
+
+def _verified_empty_query(
+    contract: DimensionContract, query_manifest: Mapping[str, object], path: str, value: object
+) -> dict[str, object] | None:
+    requirement = _field_query_requirement(contract, path)
+    if requirement is None or not requirement.allow_empty or _is_present(value):
+        return None
+    proof = _field_query(query_manifest, path)
+    return None if _proof_errors(requirement, proof, value) else proof
 
 
 def validate_available_snapshot_payload(
     *,
-    payload: dict[str, Any],
-    query_manifest: dict[str, Any],
+    payload: Mapping[str, object],
+    query_manifest: Mapping[str, object],
     contract: DimensionContract,
 ) -> list[str]:
     if contract.field_contract_basis == "native_uzi":
@@ -827,9 +791,9 @@ def validate_available_snapshot_payload(
 def validate_snapshot_contract_payload(
     *,
     status: SnapshotStatus | str,
-    payload: dict[str, Any],
-    query_manifest: dict[str, Any],
-    field_sources: dict[str, Any],
+    payload: Mapping[str, object],
+    query_manifest: Mapping[str, object],
+    field_sources: Mapping[str, object],
     contract: DimensionContract,
 ) -> list[str]:
     try:
@@ -850,7 +814,7 @@ def validate_snapshot_contract_payload(
             found, value = _path_value(payload, path)
             if found and (
                 _is_present(value)
-                or _empty_field_is_proven(contract, query_manifest, path, value)
+                or _verified_empty_query(contract, query_manifest, path, value) is not None
             ):
                 continue
             missing_fields.append(path)

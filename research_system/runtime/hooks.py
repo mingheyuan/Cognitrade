@@ -336,29 +336,31 @@ class HookRuntime:
         return allowed, current
 
     @staticmethod
-    def _normalize_decision(value: Any) -> StopHookOutcome:
-        if value is None:
-            return StopHookOutcome(should_stop=True)
-        if isinstance(value, StopHookOutcome):
-            return value
-        if isinstance(value, bool):
-            return StopHookOutcome(should_stop=value, should_block=not value)
-        if isinstance(value, str):
-            return StopHookOutcome(
-                should_stop=False,
-                should_block=True,
-                block_reason=value.strip() or "hook requested continuation",
-                continuation_fragments=[PromptFragment(text=value.strip())] if value.strip() else [],
-            )
-        if isinstance(value, dict):
-            payload = dict(value)
-            fragments = payload.get("continuation_fragments") or []
-            payload["continuation_fragments"] = [
-                item if isinstance(item, PromptFragment) else PromptFragment.model_validate(item)
-                for item in fragments
-            ]
-            return StopHookOutcome.model_validate(payload)
-        raise TypeError(f"unsupported stop hook result: {type(value).__name__}")
+    def _normalize_decision(value: object) -> StopHookOutcome:
+        match value:
+            case None:
+                return StopHookOutcome(should_stop=True)
+            case StopHookOutcome():
+                return value
+            case bool():
+                return StopHookOutcome(should_stop=value, should_block=not value)
+            case str():
+                return StopHookOutcome(
+                    should_stop=False,
+                    should_block=True,
+                    block_reason=value.strip() or "hook requested continuation",
+                    continuation_fragments=[PromptFragment(text=value.strip())] if value.strip() else [],
+                )
+            case dict():
+                payload = dict(value)
+                fragments = payload.get("continuation_fragments") or []
+                payload["continuation_fragments"] = [
+                    item if isinstance(item, PromptFragment) else PromptFragment.model_validate(item)
+                    for item in fragments
+                ]
+                return StopHookOutcome.model_validate(payload)
+            case _:
+                raise TypeError(f"unsupported stop hook result: {type(value).__name__}")
 
     @staticmethod
     def _summary(outcome: StopHookOutcome) -> str:

@@ -8,8 +8,10 @@ rewrite a frozen payload or treat a future catalyst/contract expiry as a quote.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import date, datetime
+from datetime import date
 from typing import Any
+
+from research_system.common.timeutil import parse_date_object
 
 _DIMENSIONS = {"8_materials", "9_futures", "materials", "futures"}
 _ROW_DATE_KEYS = {"date", "日期", "交易日期", "trade_date", "datetime"}
@@ -29,20 +31,18 @@ _SKIP_BRANCHES = {
 }
 
 
-def _day(value: Any) -> date | None:
-    if isinstance(value, datetime):
-        return value.date()
-    if isinstance(value, date):
-        return value
+def _day(value: object) -> date | None:
     if not isinstance(value, str):
-        return None
+        return parse_date_object(value)
     raw = value.strip().replace("/", "-")
     if len(raw) == 8 and raw.isdigit():
         raw = f"{raw[:4]}-{raw[4:6]}-{raw[6:]}"
     try:
-        return date.fromisoformat(raw[:10])
+        day = date.fromisoformat(raw[:10])
     except ValueError:
-        return None
+        # Malformed labels do not establish an observation date.
+        day = None
+    return day
 
 
 def commodity_fact_date_errors(

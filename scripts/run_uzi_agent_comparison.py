@@ -907,12 +907,14 @@ def recovery_content_hash(value: Any) -> str:
     """Hash business content, never provider/random execution identities."""
     metadata = {"id", "request_id", "response_id", "provider_request_id", "run_id", "trace_id",
                 "generated_at", "reviewed_at", "created_at", "updated_at"}
-    def clean(item):
-        if isinstance(item, dict):
-            return {key: clean(child) for key, child in item.items() if key not in metadata}
-        if isinstance(item, list):
-            return [clean(child) for child in item]
-        return item
+    def clean(item: object) -> object:
+        match item:
+            case dict():
+                return {key: clean(child) for key, child in item.items() if key not in metadata}
+            case list():
+                return [clean(child) for child in item]
+            case _:
+                return item
     return digest(encoded(clean(value)).encode())
 
 

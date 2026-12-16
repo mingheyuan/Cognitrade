@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from datetime import date, datetime
 from importlib import import_module
-from typing import Any
+from typing import TypedDict
 
 import requests
 
@@ -14,6 +15,19 @@ from research_system.adapters.vendors.provider_execution import (
     RESPONSE_ERRORS,
     record_source_failure,
 )
+from research_system.common.timeutil import parse_date_object
+
+
+class CapitalFlowSnapshot(TypedDict):
+    symbol: str
+    normalized_symbol: str
+    latest_flow: dict[str, object]
+    recent_flows: list[dict[str, object]]
+    main_fund_flow_20d: list[dict[str, object]]
+    main_20d: str
+    main_5d: str
+    main_flow_rank: None
+    main_flow_rank_status: str
 
 
 class EFinanceCapitalFlowAdapter:
@@ -23,7 +37,7 @@ class EFinanceCapitalFlowAdapter:
 
     def get_capital_flow_snapshot(
         self, *, symbol: str, as_of_date: date | None = None
-    ) -> dict[str, Any]:
+    ) -> CapitalFlowSnapshot:
         provider_symbol = self._provider_symbol(symbol)
         bounded_error: Exception | None = None
         try:
@@ -82,7 +96,7 @@ class EFinanceCapitalFlowAdapter:
         }
 
     @classmethod
-    def _date_value(cls, row: dict[str, Any]) -> date | None:
+    def _date_value(cls, row: Mapping[str, object]) -> date | None:
         normalized = cls._date_sort_key(row).replace("/", "-")[:10]
         fmt = "%Y-%m-%d" if "-" in normalized else "%Y%m%d"
         try:
@@ -96,7 +110,7 @@ class EFinanceCapitalFlowAdapter:
     @staticmethod
     def _bounded_history_rows(
         provider_symbol: str, *, limit: int = 60
-    ) -> list[dict[str, Any]]:
+    ) -> list[dict[str, object]]:
         market = "1" if provider_symbol.startswith(("5", "6", "9")) else "0"
         fields = {
             "f51": "日期",
@@ -140,12 +154,12 @@ class EFinanceCapitalFlowAdapter:
             return []
         columns = list(fields.values())
         name = str(data.get("name") or "")
-        rows: list[dict[str, Any]] = []
+        rows: list[dict[str, object]] = []
         for encoded in klines:
             values = str(encoded or "").split(",")
             if len(values) != len(columns):
                 continue
-            row = dict(zip(columns, values, strict=True))
+            row: dict[str, object] = dict(zip(columns, values, strict=True))
             row.update({"股票代码": provider_symbol, "股票名称": name})
             rows.append(row)
         return rows
@@ -166,7 +180,7 @@ class EFinanceCapitalFlowAdapter:
         return raw
 
     @staticmethod
-    def _normalize_row(row: dict[str, Any]) -> dict[str, Any]:
+    def _normalize_row(row: Mapping[str, object]) -> dict[str, object]:
         aliases = {
             "日期": "date",
             "股票名称": "name",
@@ -199,16 +213,13 @@ class EFinanceCapitalFlowAdapter:
         return normalized
 
     @staticmethod
-    def _date_sort_key(row: dict[str, Any]) -> str:
+    def _date_sort_key(row: Mapping[str, object]) -> str:
         value = row.get("date") or row.get("日期") or ""
-        if isinstance(value, datetime):
-            return value.date().isoformat()
-        if isinstance(value, date):
-            return value.isoformat()
-        return str(value)
+        day = parse_date_object(value)
+        return day.isoformat() if day is not None else str(value)
 
     @staticmethod
-    def _summary(rows: list[dict[str, Any]]) -> str:
+    def _summary(rows: Sequence[Mapping[str, object]]) -> str:
         values = [coerce_numeric(row.get("main_net_inflow")) for row in rows]
         total = sum(value for value in values if value is not None)
         if not any(value is not None for value in values):

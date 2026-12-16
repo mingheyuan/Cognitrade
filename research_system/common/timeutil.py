@@ -76,13 +76,40 @@ def parse_optional_date(value: object) -> date | None:
         return None
 
 
+def parse_date_object(value: object) -> date | None:
+    """Read a local calendar day without interpreting a provider's date text."""
+    match value:
+        case datetime():
+            return value.date()
+        case date():
+            return value
+        case _:
+            return None
+
+
 def parse_calendar_date(value: object) -> date | None:
     """Use the local calendar day of a holdings disclosure."""
-    if isinstance(value, datetime):
-        return value.date()
-    if isinstance(value, date):
-        return value
-    return parse_optional_date(value)
+    day = parse_date_object(value)
+    return day if day is not None else parse_optional_date(value)
+
+
+def parse_iso_day_prefix(text: str) -> date | None:
+    if not text:
+        return None
+    for candidate in (text, text[:10]):
+        try:
+            # Legacy feeds normalize every Z before falling back to the date prefix.
+            normalized = candidate.replace("Z", "+00:00")
+            return datetime.fromisoformat(normalized).date()
+        except ValueError:
+            # A provider can supply a bare date or a timestamp with a non-ISO suffix.
+            try:
+                day = date.fromisoformat(candidate)
+            except ValueError:
+                day = None
+        if day is not None:
+            return day
+    return None
 
 
 def parse_digit_date(value: object) -> date | None:

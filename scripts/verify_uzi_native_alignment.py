@@ -51,22 +51,23 @@ def digest(content: bytes) -> str:
 
 def json_value(value: Any) -> Any:
     """Lossless tags for non-JSON native numbers; never turn NaN into zero/null."""
-    if value is None or isinstance(value, (str, bool, int)):
-        return value
-    if isinstance(value, float):
-        return value if math.isfinite(value) else {"$native_float": str(value)}
-    if isinstance(value, dict):
-        if not all(isinstance(key, str) for key in value):
-            raise TypeError("Non-string business mapping key")
-        return {key: json_value(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [json_value(item) for item in value]
-    if isinstance(value, tuple):
-        return {"$native_tuple": [json_value(item) for item in value]}
-    if dataclasses.is_dataclass(value):
-        return json_value(dataclasses.asdict(value))
-    if isinstance(value, (datetime_module.datetime, datetime_module.date)):
-        return {"$native_datetime": value.isoformat()}
+    match value:
+        case None | str() | bool() | int():
+            return value
+        case float():
+            return value if math.isfinite(value) else {"$native_float": str(value)}
+        case dict():
+            if not all(isinstance(key, str) for key in value):
+                raise TypeError("Non-string business mapping key")
+            return {key: json_value(item) for key, item in value.items()}
+        case list():
+            return [json_value(item) for item in value]
+        case tuple():
+            return {"$native_tuple": [json_value(item) for item in value]}
+        case _ if dataclasses.is_dataclass(value):
+            return json_value(dataclasses.asdict(value))
+        case datetime_module.datetime() | datetime_module.date():
+            return {"$native_datetime": value.isoformat()}
     if hasattr(value, "item") and type(value).__module__.startswith("numpy"):
         return json_value(value.item())
     raise TypeError(f"Unsupported native output type: {type(value).__name__}")

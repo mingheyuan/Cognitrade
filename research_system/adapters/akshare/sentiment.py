@@ -14,6 +14,7 @@ from research_system.adapters.akshare.queries import (
     call_with_retry,
     record_table_failure,
 )
+from research_system.common.timeutil import parse_date_object
 from research_system.contracts.providers import ProviderError
 
 if TYPE_CHECKING:
@@ -21,10 +22,9 @@ if TYPE_CHECKING:
 
 
 def _parse_news_date(value: object) -> date | None:
-    if isinstance(value, datetime):
-        return value.date()
-    if isinstance(value, date):
-        return value
+    day = parse_date_object(value)
+    if day is not None:
+        return day
     text = str(value or "").strip().replace("/", "-")[:10]
     try:
         parsed = datetime.strptime(text, "%Y-%m-%d" if "-" in text else "%Y%m%d").date()

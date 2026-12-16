@@ -16,6 +16,7 @@ from research_system.adapters.akshare.mapping import (
 from research_system.adapters.vendors.provider_execution import (
     classify_provider_exception,
 )
+from research_system.common.timeutil import parse_date_object
 
 if TYPE_CHECKING:
     from pandas import DataFrame
@@ -41,10 +42,9 @@ def _parse_flow_date(row_or_value: object) -> date:
             ),
             None,
         )
-    if isinstance(value, datetime):
-        return value.date()
-    if isinstance(value, date):
-        return value
+    day = parse_date_object(value)
+    if day is not None:
+        return day
     text = str(value or "").strip().replace("/", "-")[:10]
     try:
         parsed = datetime.strptime(text, "%Y-%m-%d" if "-" in text else "%Y%m%d").date()

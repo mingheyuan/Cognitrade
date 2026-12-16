@@ -29,13 +29,17 @@ from research_system.contracts.providers import ProviderError
 
 
 def has_observation(value: object) -> bool:
-    if value is None:
-        return False
-    if isinstance(value, str):
-        return value.strip() not in {"", "—", "-", "N/A", "n/a", "null", "NaN"}
-    if isinstance(value, (dict, list, tuple)):
-        return bool(value)
-    return not isinstance(value, float) or math.isfinite(value)
+    match value:
+        case None:
+            return False
+        case str():
+            return value.strip() not in {"", "—", "-", "N/A", "n/a", "null", "NaN"}
+        case dict() | list() | tuple():
+            return bool(value)
+        case float():
+            return math.isfinite(value)
+        case _:
+            return True
 
 
 def read_optional_rows(q: RowSource, api: str, **params: object) -> Rows:

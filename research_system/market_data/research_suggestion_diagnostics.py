@@ -31,19 +31,24 @@ _VALIDATION_CODES = frozenset({
 })
 
 
-def _shape(value):
-    if isinstance(value, str):
-        return {"type": "string", "length": len(value), "sha256": sha256(value.encode()).hexdigest()}
-    if value is None:
-        return {"type": "null"}
-    if isinstance(value, bool):
-        return {"type": "boolean"}
-    if isinstance(value, (int, float)):
-        return {"type": "integer" if isinstance(value, int) else "number",
-                "finite": not isinstance(value, float) or math.isfinite(value)}
-    if isinstance(value, (list, dict)):
-        return {"type": "list" if isinstance(value, list) else "object", "length": len(value)}
-    return {"type": "unsupported"}
+def _shape(value: object) -> dict[str, str | int | bool]:
+    match value:
+        case str():
+            return {"type": "string", "length": len(value), "sha256": sha256(value.encode()).hexdigest()}
+        case None:
+            return {"type": "null"}
+        case bool():
+            return {"type": "boolean"}
+        case int():
+            return {"type": "integer", "finite": True}
+        case float():
+            return {"type": "number", "finite": math.isfinite(value)}
+        case list():
+            return {"type": "list", "length": len(value)}
+        case dict():
+            return {"type": "object", "length": len(value)}
+        case _:
+            return {"type": "unsupported"}
 
 
 def _identifier(value):

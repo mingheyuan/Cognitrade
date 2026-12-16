@@ -17,6 +17,7 @@ import math
 import re
 import unicodedata
 
+from research_system.common.timeutil import parse_date_object
 from research_system.common.numbers import parse_bounded_float
 
 
@@ -57,22 +58,21 @@ def _controller_names(value):
     return sorted(set(name for name in names if name))
 
 
-def parse_pledge_day(value):
-    if isinstance(value, datetime):
-        return value.date()
-    if isinstance(value, date):
-        return value
+def parse_pledge_day(value: object) -> date | None:
     if not isinstance(value, str):
-        return None
+        return parse_date_object(value)
     text = value.strip()
     try:
         if re.fullmatch(r"\d{8}", text):
-            return datetime.strptime(text, "%Y%m%d").date()
-        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
-            return date.fromisoformat(text)
+            day = datetime.strptime(text, "%Y%m%d").date()
+        elif re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+            day = date.fromisoformat(text)
+        else:
+            day = None
     except ValueError:
-        pass
-    return None
+        # Invalid calendar days cannot establish a pledge disclosure date.
+        day = None
+    return day
 
 
 def _totals(row):
@@ -93,9 +93,10 @@ def derive_controller_pledge(basic_rows, detail_rows, *, ticker: str, cutoff: da
     or legal entity has its own denominator; cumulative observations are never
     summed, even if the API returns several pledge events from one announcement.
     """
-    cutoff = parse_pledge_day(cutoff)
-    if cutoff is None:
+    cutoff_day = parse_pledge_day(cutoff)
+    if cutoff_day is None:
         raise ValueError("controller pledge cutoff must be a valid date")
+    cutoff = cutoff_day
     ticker = str(ticker).strip().upper()
     coverage = {
         "policy": POLICY,
@@ -129,7 +130,7 @@ def derive_controller_pledge(basic_rows, detail_rows, *, ticker: str, cutoff: da
             continue
         if started is not None and started > cutoff:
             continue
-        details.append(row)
+        details.append((announced, row))
     coverage["detail_visible_row_count"] = len(details)
     coverage["detail_unresolved_row_count"] = unresolved_details
     profiles = [row for row in basic_rows or [] if _same_ticker(row, ticker)]
@@ -148,10 +149,10 @@ def derive_controller_pledge(basic_rows, detail_rows, *, ticker: str, cutoff: da
     problems = {}
     for controller in names:
         visible = []
-        for row in details:
+        for announced, row in details:
             if _name(row.get("holder_name")) != controller:
                 continue
-            visible.append((parse_pledge_day(row["ann_date"]), row))
+            visible.append((announced, row))
         if not visible:
             missing.append(controller)
             problems[controller] = "no_visible_matching_pledge_detail"
@@ -329,10 +330,14 @@ def apply_pledge_status(data, *, ticker, cutoff, detail_query_status, stat_histo
         else:
             coverage.update(reason="pledge_queries_not_completed", status_category="unconfirmed")
         return result
-    visible = [row for row in stat_history or [] if _same_ticker(row, ticker)
-               and parse_pledge_day(row.get("end_date")) is not None and parse_pledge_day(row["end_date"]) <= cutoff]
-    latest = max((parse_pledge_day(row["end_date"]) for row in visible), default=None)
-    latest_rows = [_statistic(row, ticker) for row in visible if parse_pledge_day(row["end_date"]) == latest]
+    visible = [
+        (day, row)
+        for row in stat_history or []
+        if _same_ticker(row, ticker)
+        and (day := parse_pledge_day(row.get("end_date"))) is not None and day <= cutoff
+    ]
+    latest = max((day for day, _ in visible), default=None)
+    latest_rows = [_statistic(row, ticker) for day, row in visible if day == latest]
     latest_stat = None
     if latest_rows:
         if any(row is None for row in latest_rows) or any(row != latest_rows[0] for row in latest_rows):
@@ -355,7 +360,8 @@ def apply_pledge_status(data, *, ticker, cutoff, detail_query_status, stat_histo
     current_stat = next((row for row in market_stats if row["ts_code"] == ticker), None)
     zero_stat, method = None, None
     if current_stat and _zero_statistic(current_stat):
-        if latest_stat and (parse_pledge_day(latest_stat["end_date"]) > parse_pledge_day(current_stat["end_date"])
+        # _statistic and _market_proof emit canonical ISO calendar days.
+        if latest_stat and (date.fromisoformat(latest_stat["end_date"]) > date.fromisoformat(current_stat["end_date"])
                             or (latest_stat["end_date"] == current_stat["end_date"] and latest_stat != current_stat)):
             coverage.update(reason="newer_company_statistic_conflicts_with_market_period", status_category="unconfirmed")
             return result
@@ -366,7 +372,7 @@ def apply_pledge_status(data, *, ticker, cutoff, detail_query_status, stat_histo
             return result
         zero_stat, method = latest_stat, "direct_stat_zero"
     elif (latest_stat and _zero_statistic(latest_stat) and proof and proof["target_absent"]
-          and proof["all_rows_have_positive_pledge_count"] and parse_pledge_day(proof["statistics_date"]) >= latest):
+          and proof["all_rows_have_positive_pledge_count"] and date.fromisoformat(proof["statistics_date"]) >= date.fromisoformat(latest_stat["end_date"])):
         zero_stat, method = latest_stat, "inferred_zero"
     if zero_stat is None:
         coverage.update(reason="query_succeeded_no_controller_pledge_status_confirmed", status_category="unconfirmed")

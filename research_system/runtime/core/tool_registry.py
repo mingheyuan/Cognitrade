@@ -1251,28 +1251,32 @@ def redact_arguments(arguments: dict[str, object]) -> dict[str, object]:
 
 
 def _redact_event_value(value: object) -> object:
-    if isinstance(value, dict):
-        return {
-            str(key): (
-                "<redacted>"
-                if re.search(r"token|secret|password|api[_-]?key", str(key), re.IGNORECASE)
-                else _redact_event_value(item)
-            )
-            for key, item in value.items()
-        }
-    if isinstance(value, (list, tuple)):
-        return [_redact_event_value(item) for item in value]
-    return value
+    match value:
+        case dict():
+            return {
+                str(key): (
+                    "<redacted>"
+                    if re.search(r"token|secret|password|api[_-]?key", str(key), re.IGNORECASE)
+                    else _redact_event_value(item)
+                )
+                for key, item in value.items()
+            }
+        case list() | tuple():
+            return [_redact_event_value(item) for item in value]
+        case _:
+            return value
 
 
 def _truncate_event_strings(value: object) -> object:
-    if isinstance(value, dict):
-        return {str(key): _truncate_event_strings(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_truncate_event_strings(item) for item in value]
-    if isinstance(value, str) and len(value) > 2_000:
-        return f"{value[:2_000]}…"
-    return value
+    match value:
+        case dict():
+            return {str(key): _truncate_event_strings(item) for key, item in value.items()}
+        case list():
+            return [_truncate_event_strings(item) for item in value]
+        case str() if len(value) > 2_000:
+            return f"{value[:2_000]}…"
+        case _:
+            return value
 
 
 __all__ = [

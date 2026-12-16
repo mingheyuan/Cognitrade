@@ -8,6 +8,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Literal
 
 from research_system.common.records import parse_record, parse_values
+from research_system.common.timeutil import parse_date_object
 
 HistoricalStrategy = Literal[
     "current_only",
@@ -548,41 +549,44 @@ def _walk(value: Any) -> Iterable[Any]:
                 yield from child
 
 
-def _record_date(value: Any) -> date | None:
+def _record_date(value: object) -> date | None:
+    candidates: Iterable[object]
     if isinstance(value, Mapping):
         candidates = (value.get(field) for field in _DATE_FIELDS)
     else:
         candidates = (value,)
-    for candidate in candidates:
-        if isinstance(candidate, datetime):
-            return candidate.date()
-        if isinstance(candidate, date):
-            return candidate
-        match = _DATE_PREFIX.match(str(candidate or "").strip())
-        if match:
-            try:
-                return date.fromisoformat(match.group("date"))
-            except ValueError:
-                continue
-        text = str(candidate or "").strip().upper()
-        compact = re.match(r"^(?P<year>20\d{2})(?P<month>\d{2})(?P<day>\d{2})$", text)
-        if compact:
-            try:
-                return date(
-                    int(compact.group("year")),
-                    int(compact.group("month")),
-                    int(compact.group("day")),
-                )
-            except ValueError:
-                continue
-        quarter = re.match(r"^(?P<year>20\d{2}|\d{2})Q(?P<quarter>[1-4])$", text)
-        if quarter:
-            year = int(quarter.group("year"))
-            year = 2000 + year if year < 100 else year
-            quarter_number = int(quarter.group("quarter"))
-            month_day = ((3, 31), (6, 30), (9, 30), (12, 31))[quarter_number - 1]
-            return date(year, *month_day)
-    return None
+    return next((day for item in candidates if (day := _parse_history_day(item)) is not None), None)
+
+
+def _parse_history_day(candidate: object) -> date | None:
+    day = parse_date_object(candidate)
+    if day is not None:
+        return day
+    match = _DATE_PREFIX.match(str(candidate or "").strip())
+    if match:
+        try:
+            day = date.fromisoformat(match.group("date"))
+        except ValueError:
+            # A malformed ISO prefix excludes this field, even if the suffix resembles a quarter.
+            day = None
+        return day
+    text = str(candidate or "").strip().upper()
+    compact = re.match(r"^(?P<year>20\d{2})(?P<month>\d{2})(?P<day>\d{2})$", text)
+    if compact:
+        try:
+            day = date(int(compact.group("year")), int(compact.group("month")), int(compact.group("day")))
+        except ValueError:
+            # An invalid compact day cannot displace a later field with a valid record date.
+            day = None
+        return day
+    quarter = re.match(r"^(?P<year>20\d{2}|\d{2})Q(?P<quarter>[1-4])$", text)
+    if not quarter:
+        return None
+    year = int(quarter.group("year"))
+    year = 2000 + year if year < 100 else year
+    quarter_number = int(quarter.group("quarter"))
+    month_day = ((3, 31), (6, 30), (9, 30), (12, 31))[quarter_number - 1]
+    return date(year, *month_day)
 
 
 def _institutional_history_rows(value: Mapping[str, Any]) -> list[dict[str, Any]]:

@@ -232,30 +232,32 @@ def _execute_node_executor(
 
 
 def _normalize_output(output: object) -> NodeExecutionOutput:
-    if isinstance(output, NodeExecutionOutput):
-        return output
-    if isinstance(output, ArtifactDraft):
-        return NodeExecutionOutput(artifacts=[output])
-    if isinstance(output, list):
-        return NodeExecutionOutput(
-            artifacts=[
-                item
-                if isinstance(item, ArtifactDraft)
-                else ArtifactDraft.model_validate(item)
-                for item in output
-            ]
-        )
-    if isinstance(output, dict):
-        if (
-            "artifacts" in output
-            or "usage" in output
-            or "notes" in output
-            or "messages" in output
-            or "control_requests" in output
-        ):
-            return NodeExecutionOutput.model_validate(output)
-        return NodeExecutionOutput(artifacts=[ArtifactDraft.model_validate(output)])
-    raise TypeError(f"unsupported capability output: {type(output).__name__}")
+    match output:
+        case NodeExecutionOutput():
+            return output
+        case ArtifactDraft():
+            return NodeExecutionOutput(artifacts=[output])
+        case list():
+            return NodeExecutionOutput(
+                artifacts=[
+                    item
+                    if isinstance(item, ArtifactDraft)
+                    else ArtifactDraft.model_validate(item)
+                    for item in output
+                ]
+            )
+        case dict():
+            if (
+                "artifacts" in output
+                or "usage" in output
+                or "notes" in output
+                or "messages" in output
+                or "control_requests" in output
+            ):
+                return NodeExecutionOutput.model_validate(output)
+            return NodeExecutionOutput(artifacts=[ArtifactDraft.model_validate(output)])
+        case _:
+            raise TypeError(f"unsupported capability output: {type(output).__name__}")
 
 
 def _validate_node_authorization(

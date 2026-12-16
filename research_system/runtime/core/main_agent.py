@@ -909,11 +909,13 @@ class MainAgent:
                 tools=schemas,
                 temperature=0.2,
             )
-        if isinstance(raw, AgentTurnResponse):
-            return raw
-        if isinstance(raw, str):
-            return AgentTurnResponse(message=raw)
-        return AgentTurnResponse.model_validate(raw)
+        match raw:
+            case AgentTurnResponse():
+                return raw
+            case str():
+                return AgentTurnResponse(message=raw)
+            case _:
+                return AgentTurnResponse.model_validate(raw)
 
     @staticmethod
     def _response_progress(

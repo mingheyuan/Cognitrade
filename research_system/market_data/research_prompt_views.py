@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from hashlib import sha256
+from typing import overload
 
 from research_system.market_data.contracts import canonical_hash, canonical_json
 from research_system.market_data.historical import capability_for_dimension
@@ -35,26 +36,37 @@ def keyed_tables(value, *, path=""):
     return {key: keyed_tables(item, path=f"{path}/{key}" if path else key) for key, item in value.items()}
 
 
-def same_value_references(value):
+@overload
+def same_value_references(value: dict[str, object]) -> dict[str, object]: ...
+
+
+@overload
+def same_value_references(value: object) -> object: ...
+
+
+def same_value_references(value: object) -> object:
     """Losslessly share large identical subtrees using backward JSON pointers.
 
     Canonical JSON comparison distinguishes false/0 and null/empty values.
     References concern values only, not evidence or permission equivalence.
     """
-    seen = {}
-    def visit(item, pointer):
+    seen: dict[str, str] = {}
+
+    def visit(item: object, pointer: str) -> object:
         if isinstance(item, (dict, list)):
             encoded = canonical_json(item)
             if len(encoded) >= 512:
                 if encoded in seen:
                     return {"__uzi_same_value_reference__": seen[encoded]}
                 seen[encoded] = pointer
-        if isinstance(item, dict):
-            return {key: visit(child, pointer + "/" + key.replace("~", "~0").replace("/", "~1"))
-                    for key, child in item.items()}
-        if isinstance(item, list):
-            return [visit(child, pointer + "/" + str(index)) for index, child in enumerate(item)]
-        return item
+        match item:
+            case dict():
+                return {key: visit(child, pointer + "/" + key.replace("~", "~0").replace("/", "~1"))
+                        for key, child in item.items()}
+            case list():
+                return [visit(child, pointer + "/" + str(index)) for index, child in enumerate(item)]
+            case _:
+                return item
     return visit(value, "")
 
 
