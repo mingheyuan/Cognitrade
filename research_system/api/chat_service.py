@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 from _thread import RLock as RLockType
+from collections.abc import Mapping
 from threading import RLock
-from typing import Any
+from typing import Protocol, cast
 
 from research_system.api.chat_store import ChatThreadStore
 from research_system.api.errors import ApiError
@@ -10,6 +11,21 @@ from research_system.runtime import Settings, localize_public_error_fields
 from research_system.schemas import RequestEnvelope, ResponseEnvelope
 
 _CHAT_STORE_LOCK = RLock()
+
+
+class _RunService(Protocol):
+    def run(self, request: RequestEnvelope, *, run_id: str | None = None) -> ResponseEnvelope: ...
+
+
+def _parse_turn_metadata(row: Mapping[str, object]) -> Mapping[str, object]:
+    # Unversioned assistant messages may lack completion and clarification state.
+    metadata = row.get("metadata")
+    return metadata if isinstance(metadata, dict) else {}
+
+
+def _result_artifact_ids(response: ResponseEnvelope) -> list[object]:
+    ids = response.result.get("final_artifact_ids") if response.result is not None else None
+    return list(ids) if ids else []
 
 
 class ChatService:
@@ -43,24 +59,24 @@ class ChatService:
         scope: str = "active",
         user_id: str | None = None,
         tenant_id: str | None = None,
-    ) -> list[dict[str, Any]]:
+    ) -> list[dict[str, object]]:
         with self._lock:
             store = ChatThreadStore(self.settings)
             rows = store.list_threads(
                 limit=limit,
                 scope=scope,
             )
-            if user_id is None and tenant_id is None:
-                return localize_public_error_fields(rows)
-            return localize_public_error_fields([
-                row
-                for row in rows
-                if self._metadata_matches_scope(
-                    store.load_thread_metadata(thread_id=str(row.get("thread_id") or "")) or {},
-                    user_id=user_id,
-                    tenant_id=tenant_id,
-                )
-            ])
+            if user_id is not None or tenant_id is not None:
+                rows = [
+                    row
+                    for row in rows
+                    if self._metadata_matches_scope(
+                        store.load_thread_metadata(thread_id=str(row.get("thread_id") or "")),
+                        user_id=user_id,
+                        tenant_id=tenant_id,
+                    )
+                ]
+            return cast(list[dict[str, object]], localize_public_error_fields(rows))
 
     def get_thread(
         self,
@@ -68,11 +84,12 @@ class ChatService:
         *,
         user_id: str | None = None,
         tenant_id: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, object]:
         with self._lock:
             self._assert_thread_scope(thread_id, user_id=user_id, tenant_id=tenant_id)
-            return localize_public_error_fields(
-                ChatThreadStore(self.settings).thread_detail(thread_id)
+            return cast(
+                dict[str, object],
+                localize_public_error_fields(ChatThreadStore(self.settings).thread_detail(thread_id)),
             )
 
     def preview_thread(
@@ -82,14 +99,17 @@ class ChatService:
         turn_limit: int = 3,
         user_id: str | None = None,
         tenant_id: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, object]:
         with self._lock:
             self._assert_thread_scope(thread_id, user_id=user_id, tenant_id=tenant_id)
-            return localize_public_error_fields(
-                ChatThreadStore(self.settings).preview_thread(
-                    thread_id,
-                    turn_limit=turn_limit,
-                )
+            return cast(
+                dict[str, object],
+                localize_public_error_fields(
+                    ChatThreadStore(self.settings).preview_thread(
+                        thread_id,
+                        turn_limit=turn_limit,
+                    )
+                ),
             )
 
     def rename_thread(
@@ -99,7 +119,7 @@ class ChatService:
         thread_label: str,
         user_id: str | None = None,
         tenant_id: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, str]:
         with self._lock:
             self._assert_thread_scope(thread_id, user_id=user_id, tenant_id=tenant_id)
             return ChatThreadStore(self.settings).rename_thread(
@@ -128,7 +148,7 @@ class ChatService:
         *,
         user_id: str | None = None,
         tenant_id: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, object]:
         with self._lock:
             self._assert_thread_scope(thread_id, user_id=user_id, tenant_id=tenant_id)
             self._ensure_index_record(thread_id)
@@ -140,7 +160,7 @@ class ChatService:
         *,
         user_id: str | None = None,
         tenant_id: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, object]:
         with self._lock:
             self._assert_thread_scope(thread_id, user_id=user_id, tenant_id=tenant_id)
             self._ensure_index_record(thread_id)
@@ -152,11 +172,12 @@ class ChatService:
         *,
         user_id: str | None = None,
         tenant_id: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, object]:
         with self._lock:
             self._assert_thread_scope(thread_id, user_id=user_id, tenant_id=tenant_id)
-            return localize_public_error_fields(
-                ChatThreadStore(self.settings).compact_thread(thread_id)
+            return cast(
+                dict[str, object],
+                localize_public_error_fields(ChatThreadStore(self.settings).compact_thread(thread_id)),
             )
 
     def submit_research(
@@ -164,7 +185,7 @@ class ChatService:
         thread_id: str,
         request: RequestEnvelope,
         *,
-        run_service,
+        run_service: _RunService,
         user_id: str | None = None,
         tenant_id: str | None = None,
     ) -> ResponseEnvelope:
@@ -213,9 +234,7 @@ class ChatService:
                 metadata={
                     "status": response.status,
                     "clarification_pending": response.status == "needs_clarification",
-                    "final_artifact_ids": list(
-                        ((response.result or {}).get("final_artifact_ids") or [])
-                    ),
+                    "final_artifact_ids": _result_artifact_ids(response),
                 },
                 recorded_at=recorded_at,
             )
@@ -242,7 +261,7 @@ class ChatService:
                     continue
                 if str(row.get("run_id") or "") != str(response.run_id or ""):
                     continue
-                metadata = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+                metadata = _parse_turn_metadata(row)
                 if metadata.get("background_completed"):
                     return
                 break
@@ -258,9 +277,7 @@ class ChatService:
                     "status": response.status,
                     "background_completed": True,
                     "clarification_pending": response.status == "needs_clarification",
-                    "final_artifact_ids": list(
-                        ((response.result or {}).get("final_artifact_ids") or [])
-                    ),
+                    "final_artifact_ids": _result_artifact_ids(response),
                 },
                 recorded_at=recorded_at,
             )
@@ -271,7 +288,7 @@ class ChatService:
         for row in reversed(rows):
             if str(row.get("role") or "") != "assistant":
                 continue
-            metadata = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+            metadata = _parse_turn_metadata(row)
             if str(metadata.get("status") or "") != "needs_clarification":
                 return None
             run_id = str(row.get("run_id") or "").strip()
@@ -294,7 +311,7 @@ class ChatService:
         self._require_thread(thread_id)
         if user_id is None and tenant_id is None:
             return
-        metadata = ChatThreadStore(self.settings).load_thread_metadata(thread_id=thread_id) or {}
+        metadata = ChatThreadStore(self.settings).load_thread_metadata(thread_id=thread_id)
         if self._metadata_matches_scope(
             metadata,
             user_id=user_id,
@@ -305,16 +322,16 @@ class ChatService:
 
     @staticmethod
     def _metadata_matches_scope(
-        metadata: dict[str, Any],
+        metadata: Mapping[str, object] | None,
         *,
         user_id: str | None,
         tenant_id: str | None,
     ) -> bool:
         if user_id is None and tenant_id is None:
             return True
-        stored_user_id = str(metadata.get("user_id") or "").strip() or None
-        stored_tenant_id = str(metadata.get("tenant_id") or "").strip() or None
-        if stored_user_id is None and stored_tenant_id is None:
+        stored_user_id = (str(metadata.get("user_id") or "").strip() or None) if metadata else None
+        stored_tenant_id = (str(metadata.get("tenant_id") or "").strip() or None) if metadata else None
+        if not stored_user_id and not stored_tenant_id:
             return user_id == "api_token" and tenant_id == "api_token"
         if user_id is not None and stored_user_id != user_id:
             return False
@@ -328,7 +345,7 @@ class ChatService:
     @staticmethod
     def _result_summary(response: ResponseEnvelope) -> str:
         for artifact in response.artifacts:
-            content = artifact.get("content") if isinstance(artifact, dict) else None
+            content = artifact.get("content")
             if not isinstance(content, dict):
                 continue
             conclusion = str(content.get("conclusion") or "").strip()
