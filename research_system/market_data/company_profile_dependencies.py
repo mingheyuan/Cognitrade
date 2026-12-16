@@ -9,13 +9,16 @@ cannot substitute for it. Old snapshots without a profile marker are unchanged.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from types import SimpleNamespace
 from typing import Any
 
 from research_system.common.hashing import is_plain_sha256
 from research_system.market_data.contracts import canonical_hash
 from research_system.market_data.dimension_contracts import DIMENSION_IDS
-from research_system.market_data.native_projection import project_native_result
+from research_system.market_data.native_projection import (
+    NativeSnapshotView,
+    is_projection_row,
+    project_native_result,
+)
 
 DEPENDENCY_RECEIPT_VERSION = "company-profile-dependency-v1"
 DEPENDENCY_CHECK_VERSION = "company-profile-dependency-check-v1"
@@ -104,7 +107,7 @@ def _lineage_error(basic, marker):
     return None
 
 
-def _get(row: Any, key: str, default=None):
+def _get(row: Any, key: str, default: Any = None) -> Any:
     return (
         row.get(key, default)
         if isinstance(row, Mapping)
@@ -116,21 +119,20 @@ def _id(value):
     return type(value) is str and bool(value.strip())
 
 
-def native_result_hash(snapshot):
+def native_result_hash(snapshot: object) -> str:
     # Receipt v1 permanently binds v3, even if the default projection changes.
-    view = SimpleNamespace(
-        **{
-            field: _get(snapshot, field)
-            for field in (
-                "payload_json",
-                "query_manifest_json",
-                "source_version",
-                "validation_json",
-                "status",
-                "dimension",
-            )
-        }
-    )
+    if is_projection_row(snapshot):
+        view = NativeSnapshotView(
+            snapshot.payload_json, snapshot.query_manifest_json, snapshot.source_version,
+            snapshot.validation_json, snapshot.status, snapshot.dimension,
+        )
+    else:
+        # Historical receipts can be mappings or external column projections.
+        view = NativeSnapshotView(
+            _get(snapshot, "payload_json"), _get(snapshot, "query_manifest_json"),
+            _get(snapshot, "source_version"), _get(snapshot, "validation_json"),
+            _get(snapshot, "status"), _get(snapshot, "dimension"),
+        )
     return canonical_hash(project_native_result(view, version="uzi-dim-result-v3"))
 
 

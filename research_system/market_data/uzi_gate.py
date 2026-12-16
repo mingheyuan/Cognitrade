@@ -6,12 +6,14 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from research_system.common.records import parse_record
+from research_system.market_data.models import MarketDataSnapshot
 from research_system.market_data.native_projection import (
     PROJECTION_VERSION,
+    NativeSnapshotView,
     native_payload,
     native_quality,
     project_native_result,
+    read_native_validation,
 )
 
 _UZI_UNAVAILABLE_QUALITIES = frozenset(
@@ -44,8 +46,8 @@ def _native_integrity_module():
     return importlib.import_module("lib.data_integrity")
 
 
-def native_snapshot_usable(snapshot: Any) -> bool:
-    validation = parse_record(getattr(snapshot, "validation_json", None))
+def native_snapshot_usable(snapshot: object) -> bool:
+    validation = read_native_validation(snapshot)
     quality = native_quality(snapshot)
     if validation.get("native_available") is False:
         return False
@@ -56,6 +58,17 @@ def native_snapshot_usable(snapshot: Any) -> bool:
 
 def project_gate_result(snapshot: Any, *, version: str = PROJECTION_VERSION) -> dict[str, Any]:
     return project_native_result(snapshot, version=version)
+
+
+def _snapshot_market(snapshot: object) -> object:
+    if type(snapshot) is MarketDataSnapshot:
+        market = snapshot.market
+    elif type(snapshot) is NativeSnapshotView:
+        # Profile receipts contain no market. The first supplied row still wins.
+        market = ""
+    else:
+        market = getattr(snapshot, "market", "")
+    return market
 
 
 def evaluate_uzi_collection_gate(
@@ -147,7 +160,7 @@ def evaluate_uzi_collection_gate(
             str(
                 next(
                     (
-                        getattr(snapshot, "market", "")
+                        _snapshot_market(snapshot)
                         for snapshot in snapshots.values()
                         if snapshot is not None
                     ),

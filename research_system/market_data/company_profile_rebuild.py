@@ -11,7 +11,6 @@ from collections import defaultdict
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from time import monotonic
-from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
@@ -33,6 +32,7 @@ from research_system.market_data.company_profile_revision import (
 )
 from research_system.market_data.contracts import (
     CollectionStatus,
+    SnapshotIngestInput,
     canonical_hash,
     cutoff_at_for_date,
 )
@@ -44,6 +44,7 @@ from research_system.market_data.models import (
 )
 from research_system.market_data.native_projection import (
     PROJECTION_VERSION,
+    NativeSnapshotView,
     project_native_result,
 )
 from research_system.market_data.repository import MarketDataRepository
@@ -226,10 +227,15 @@ def _packet(repository, registry, scope, requested):
             "reused_inputs": reused, "reused_snapshot_ids": [row["snapshot_id"] for row in reused]}
 
 
-def _view(ingest):
-    return SimpleNamespace(payload_json=ingest.payload, query_manifest_json=ingest.query_manifest,
-        source_version=ingest.source_version, validation_json=ingest.validation,
-        status=ingest.status, dimension=ingest.dimension)
+def _view(ingest: SnapshotIngestInput) -> NativeSnapshotView:
+    return NativeSnapshotView(
+        payload_json=ingest.payload,
+        query_manifest_json=ingest.query_manifest,
+        source_version=ingest.source_version,
+        validation_json=ingest.validation,
+        status=ingest.status,
+        dimension=ingest.dimension,
+    )
 
 
 def _upstream_issues(native, basic):

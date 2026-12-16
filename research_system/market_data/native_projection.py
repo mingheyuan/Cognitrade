@@ -9,14 +9,17 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from copy import deepcopy
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, TypeGuard
 
 from research_system.common.records import (
     parse_optional_mapping,
     parse_record,
+    parse_section,
     parse_values,
 )
 from research_system.market_data.contracts import canonical_hash
+from research_system.market_data.models import MarketDataSnapshot
 
 LEGACY_PROJECTION_VERSION = "legacy-v1"
 V2_PROJECTION_VERSION = "uzi-dim-result-v2"
@@ -47,15 +50,60 @@ UNAVAILABLE_QUALITIES = frozenset(
 )
 
 
-def native_quality(snapshot: Any) -> str:
-    manifest = parse_record(getattr(snapshot, "query_manifest_json", None))
-    validation = parse_record(getattr(snapshot, "validation_json", None))
+@dataclass(frozen=True, slots=True)
+class NativeSnapshotView:
+    """The six columns used to project an uncommitted company profile revision."""
+
+    payload_json: Mapping[str, object] | None
+    query_manifest_json: Mapping[str, object] | None
+    source_version: str | None
+    validation_json: Mapping[str, object] | None
+    status: str | None
+    dimension: str | None
+
+
+def is_projection_row(snapshot: object) -> TypeGuard[MarketDataSnapshot | NativeSnapshotView]:
+    return type(snapshot) in (MarketDataSnapshot, NativeSnapshotView)
+
+
+# Embedded replay clients supply partial records and lazy properties. Read only
+# the columns used by the selected projection, at their original decision points.
+def _read_payload(snapshot: object) -> dict[str, object]:
+    raw = snapshot.payload_json if is_projection_row(snapshot) else getattr(snapshot, "payload_json", None)
+    return parse_record(raw)
+
+
+def _read_manifest(snapshot: object) -> dict[str, object]:
+    raw = (
+        snapshot.query_manifest_json
+        if is_projection_row(snapshot)
+        else getattr(snapshot, "query_manifest_json", None)
+    )
+    return parse_record(raw)
+
+
+def read_native_validation(snapshot: object) -> dict[str, object]:
+    raw = snapshot.validation_json if is_projection_row(snapshot) else getattr(snapshot, "validation_json", None)
+    return parse_record(raw)
+
+
+def _read_source_version(snapshot: object) -> object:
+    return snapshot.source_version if is_projection_row(snapshot) else getattr(snapshot, "source_version", None)
+
+
+def _read_dimension(snapshot: object) -> object:
+    return snapshot.dimension if is_projection_row(snapshot) else getattr(snapshot, "dimension", "")
+
+
+def native_quality(snapshot: object) -> str:
+    manifest = _read_manifest(snapshot)
+    validation = read_native_validation(snapshot)
     return (
         str(
             manifest.get("native_quality_status")
             or validation.get("native_quality_status")
             or validation.get("requested_status")
-            or getattr(snapshot, "status", "")
+            or (snapshot.status if is_projection_row(snapshot) else getattr(snapshot, "status", ""))
             or "data_gap"
         )
         .strip()
@@ -65,7 +113,7 @@ def native_quality(snapshot: Any) -> str:
 
 
 def native_payload(
-    snapshot: Any, *, version: str = PROJECTION_VERSION
+    snapshot: object, *, version: str = PROJECTION_VERSION
 ) -> dict[str, object]:
     if version not in PROJECTION_VERSIONS:
         raise ValueError(f"unsupported snapshot projection version: {version}")
@@ -82,8 +130,8 @@ def native_payload(
         return _native_payload_v4(snapshot)
     # Frozen v1/v2 manifests must retain their exact old projection, including
     # its strict-outcome clearing and original raw/envelope precedence.
-    payload = parse_record(getattr(snapshot, "payload_json", None))
-    manifest = parse_record(getattr(snapshot, "query_manifest_json", None))
+    payload = _read_payload(snapshot)
+    manifest = _read_manifest(snapshot)
     outcome = str(manifest.get("collection_outcome") or "").strip().lower()
     if outcome == "verified_empty":
         observation = manifest.get("native_empty_observation")
@@ -144,7 +192,7 @@ def _disclosure_only(data: Mapping[str, Any]) -> bool:
     )
 
 
-def _historical_availability_payload(snapshot: Any) -> dict[str, object]:
+def _historical_availability_payload(snapshot: object) -> dict[str, object]:
     """Expose an owned, recorded availability decision as native-readable notes.
 
     Like UZI's no-login fetch result, a known limitation is not an unexplained
@@ -152,11 +200,11 @@ def _historical_availability_payload(snapshot: Any) -> dict[str, object]:
     response, zero-result query, or historical observation. No market fields,
     error or timeout are invented. Unknown/failed/unsafe inputs stay unchanged.
     """
-    payload = parse_record(getattr(snapshot, "payload_json", None))
-    manifest = parse_record(getattr(snapshot, "query_manifest_json", None))
+    payload = _read_payload(snapshot)
+    manifest = _read_manifest(snapshot)
     degradation = manifest.get("degradation")
     if (
-        getattr(snapshot, "source_version", None) != "cognitrade-historical-disclosure-v1"
+        _read_source_version(snapshot) != "cognitrade-historical-disclosure-v1"
         or native_quality(snapshot) != "data_gap"
         or _pit_rejected(manifest)
         or manifest.get("pit_safe") is not True
@@ -191,7 +239,7 @@ def _historical_availability_payload(snapshot: Any) -> dict[str, object]:
     }
 
 
-def stored_native_payload(snapshot: Any, *, version: str = PROJECTION_VERSION) -> dict[str, object]:
+def stored_native_payload(snapshot: object, *, version: str = PROJECTION_VERSION) -> dict[str, object]:
     """Read the hash-bound source of a bounded-zero query, never its status.
 
     Verified-empty snapshots keep their strict empty payload contract. New
@@ -199,8 +247,8 @@ def stored_native_payload(snapshot: Any, *, version: str = PROJECTION_VERSION) -
     snapshot hash). Old manifests still use their original v1–v6 projection;
     missing historical bytes cannot be recovered from a zero-count marker.
     """
-    stored = parse_record(getattr(snapshot, "payload_json", None))
-    manifest = parse_record(getattr(snapshot, "query_manifest_json", None))
+    stored = _read_payload(snapshot)
+    manifest = _read_manifest(snapshot)
     marker = manifest.get("native_empty_input")
     if version not in {V7_PROJECTION_VERSION, PROJECTION_VERSION} or stored or marker is None:
         return stored
@@ -212,9 +260,11 @@ def stored_native_payload(snapshot: Any, *, version: str = PROJECTION_VERSION) -
     return dict(marker["payload"])
 
 
-def _native_payload_v3(snapshot: Any, *, payload=None, promote_verified_empty=True) -> dict[str, object]:
-    payload = parse_record(getattr(snapshot, "payload_json", None)) if payload is None else payload
-    manifest = parse_record(getattr(snapshot, "query_manifest_json", None))
+def _native_payload_v3(
+    snapshot: object, *, payload: Mapping[str, object] | None = None, promote_verified_empty: bool = True,
+) -> dict[str, object]:
+    payload = _read_payload(snapshot) if payload is None else payload
+    manifest = _read_manifest(snapshot)
     if _pit_rejected(manifest):
         return {}
     envelope_data = _parse_envelope_data(payload)
@@ -246,9 +296,9 @@ def _native_payload_v3(snapshot: Any, *, payload=None, promote_verified_empty=Tr
     )
 
 
-def _gap_disclosure(snapshot: Any) -> dict[str, object]:
-    manifest = parse_record(getattr(snapshot, "query_manifest_json", None))
-    payload = parse_record(getattr(snapshot, "payload_json", None))
+def _gap_disclosure(snapshot: object) -> dict[str, object]:
+    manifest = _read_manifest(snapshot)
+    payload = _read_payload(snapshot)
     if _pit_rejected(manifest):
         return {
             "reason_code": "point_in_time_input_rejected",
@@ -274,16 +324,17 @@ def _gap_disclosure(snapshot: Any) -> dict[str, object]:
         "collection_outcome": outcome,
         "reason_code": disclosure.get("reason_code") or payload.get("reason_code"),
         "message": disclosure.get("message") or payload.get("message"),
-        "missing_fields": list(
+        "missing_fields": parse_values(
             disclosure.get("missing_fields")
-            or (manifest.get("field_coverage") or {}).get("missing_fields")
-            or []
+            or parse_section(manifest.get("field_coverage")).get("missing_fields")
         ),
         "is_research_fact": False,
     }
 
 
-def _native_payload_v4(snapshot: Any, *, payload=None, promote_verified_empty=True) -> dict[str, object]:
+def _native_payload_v4(
+    snapshot: object, *, payload: Mapping[str, object] | None = None, promote_verified_empty: bool = True,
+) -> dict[str, object]:
     """Separate collector display/replay mirrors from native report facts.
 
     The collector emits these exact aliases beside ``_uzi_raw_result`` for
@@ -294,19 +345,19 @@ def _native_payload_v4(snapshot: Any, *, payload=None, promote_verified_empty=Tr
     envelope. If upstream itself returned that key, it remains native data.
     Persisted payloads and v1/v2/v3 manifests are never rewritten.
     """
-    payload = parse_record(getattr(snapshot, "payload_json", None)) if payload is None else payload
+    payload = _read_payload(snapshot) if payload is None else payload
     data = _native_payload_v3(snapshot, payload=payload, promote_verified_empty=promote_verified_empty)
     original = _parse_envelope_data(payload)
     alias = {
         "0_basic": "market_overview",
         "1_financials": "financial_abstract",
         "2_kline": "history",
-    }.get(str(getattr(snapshot, "dimension", "")))
+    }.get(str(_read_dimension(snapshot)))
     if original is None:
         return data
     if alias and alias not in original:
         data.pop(alias, None)
-    dimension = str(getattr(snapshot, "dimension", ""))
+    dimension = str(_read_dimension(snapshot))
     if dimension == "2_kline":
         _exclude_replay_price_sidecar(data, original)
     if dimension == "6_fund_holders" and "fund_managers" not in original:
@@ -354,7 +405,7 @@ def _exclude_replay_price_sidecar(data: dict[str, object], original: Mapping[str
 
 
 def project_native_result(
-    snapshot: Any, *, version: str = PROJECTION_VERSION
+    snapshot: object, *, version: str = PROJECTION_VERSION
 ) -> dict[str, object]:
     if version not in PROJECTION_VERSIONS:
         raise ValueError(f"unsupported snapshot projection version: {version}")
@@ -362,16 +413,16 @@ def project_native_result(
     envelope = stored.get("_uzi_raw_result")
     result = deepcopy(dict(envelope)) if isinstance(envelope, Mapping) else {}
     quality = native_quality(snapshot)
-    manifest = parse_record(getattr(snapshot, "query_manifest_json", None))
+    manifest = _read_manifest(snapshot)
     result["data"] = native_payload(snapshot, version=version)
     result.setdefault(
-        "source", str(getattr(snapshot, "source_version", None) or "database")
+        "source", str(_read_source_version(snapshot) or "database")
     )
     result.setdefault("fallback", quality in UNAVAILABLE_QUALITIES)
     result.setdefault(
         "_pipeline",
         {
-            "dim_key": str(getattr(snapshot, "dimension", "") or ""),
+            "dim_key": str(_read_dimension(snapshot) or ""),
             "quality": (
                 "partial"
                 if quality in {"degraded", "partial"}
