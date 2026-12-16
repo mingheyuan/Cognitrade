@@ -19,6 +19,7 @@ from research_system.api.dependencies import (
 )
 from research_system.api.errors import ApiError
 from research_system.api.route_support import call_strategy_service as _call
+from research_system.common import iter_records, parse_records, parse_section
 from research_system.runtime import Settings
 from research_system.strategies import (
     FORMAL_FACTOR_CATALOG,
@@ -333,7 +334,7 @@ async def get_uzi_factors(
 
 def _read_run_uzi_artifacts(artifact_board_path: Path) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     native_content: dict[str, Any] | None = None
-    weights_by_symbol: dict[str, tuple[str | None, float | None]] = {}
+    weights_by_symbol: dict[str, tuple[object, float | None]] = {}
     if not artifact_board_path.is_file():
         return None, weights_by_symbol
     try:
@@ -351,12 +352,10 @@ def _read_run_uzi_artifacts(artifact_board_path: Path) -> tuple[dict[str, Any] |
                     native_content = item["content"]
                 elif atype == "research_report" and isinstance(item.get("content"), dict):
                     holdings = item["content"].get("portfolio_holdings") or []
-                    for h in holdings:
-                        if not isinstance(h, dict):
-                            continue
+                    for h in iter_records(holdings):
                         sym = str(h.get("ticker") or h.get("symbol") or "").strip().upper()
                         if sym:
-                            w = h.get("weight")
+                            w: Any = h.get("weight")
                             try:
                                 w_num = float(w) if w is not None else None
                             except (TypeError, ValueError):
@@ -447,7 +446,7 @@ def extract_uzi_factors_from_runs(
             "stocks": [],
         }
 
-    results = list(native_content.get("results") or [])
+    results = parse_records(native_content.get("results"))
     hc = native_content.get("holding_context") or {}
     if isinstance(hc, dict):
         for sym_k, ctx_v in hc.items():
@@ -463,8 +462,6 @@ def extract_uzi_factors_from_runs(
     enriched: list[dict[str, Any]] = []
     target = str(symbol or "").strip().upper()
     for r in results:
-        if not isinstance(r, dict):
-            continue
         sym = str(r.get("symbol") or "").strip().upper()
         if target and sym not in {target, target.split(".")[0]} and not sym.startswith(f"{target.split('.')[0]}."):
             continue
@@ -472,7 +469,7 @@ def extract_uzi_factors_from_runs(
         enriched.append(
             {
                 **r,
-                "name": ctx_name or (r.get("synthesis") or {}).get("name") or sym,
+                "name": ctx_name or parse_section(r.get("synthesis")).get("name") or sym,
                 "weight": ctx_weight,
             }
         )

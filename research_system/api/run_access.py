@@ -4,6 +4,11 @@ from __future__ import annotations
 
 from typing import Protocol
 
+from research_system.common import (
+    iter_records,
+    parse_optional_record,
+    parse_required_record,
+)
 from research_system.runtime import (
     AgentOS,
     localize_runtime_event,
@@ -101,11 +106,11 @@ class RunAccess:
         if user_id is None and tenant_id is None:
             return True
         try:
-            request = read_json(self.agent_os.run_store.load_run_paths(run_id).request)
+            request = parse_optional_record(read_json(self.agent_os.run_store.load_run_paths(run_id).request))
         except FileNotFoundError:
             # A disappearing run cannot establish a match for a scoped request.
             request = None
-        if not isinstance(request, dict):
+        if request is None:
             return False
         if (
             request.get("user_id") in (None, "")
@@ -135,17 +140,16 @@ class RunAccess:
 
     def _request_envelope(self, run_id: str) -> RequestEnvelope:
         root = self.agent_os.run_store.load_run_paths(run_id).root
-        payload = read_json(root / "request.json")
-        if isinstance(payload, dict):
-            return RequestEnvelope.model_validate(payload)
-        raise ValueError(f"missing request payload: {run_id}")
+        payload = parse_required_record(
+            read_json(root / "request.json"), lambda: ValueError(f"missing request payload: {run_id}")
+        )
+        return RequestEnvelope.model_validate(payload)
 
     def _execution_events(self, run_id: str) -> list[dict[str, object]]:
         root = self.agent_os.run_store.load_run_paths(run_id).root
         return [
             localize_runtime_event(row)
-            for row in read_jsonl(root / "execution_events.jsonl")
-            if isinstance(row, dict)
+            for row in iter_records(read_jsonl(root / "execution_events.jsonl"))
         ]
 
     def _thread_payload(

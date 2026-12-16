@@ -14,7 +14,7 @@ from threading import RLock
 from typing import Literal, Protocol, cast
 
 from research_system.api.run_access import RunAccess
-from research_system.common import isolate_optional_operation
+from research_system.common import isolate_optional_operation, parse_optional_record
 from research_system.runtime import (
     localize_runtime_error,
     parse_utc_datetime,
@@ -38,17 +38,18 @@ class ChatCompletion(Protocol):
 
 def parse_pending_owner(payload: object) -> Literal["holdings", "report", "run"]:
     """Route before validation so fund children keep their own concurrency budget."""
-    if isinstance(payload, dict):
-        constraints = payload.get("constraints")
-        if isinstance(constraints, dict):
+    record = parse_optional_record(payload)
+    if record is not None:
+        constraints = parse_optional_record(record.get("constraints"))
+        if constraints is not None:
             if constraints.get("fund_holding_report_child") is True:
                 return "holdings"
             if constraints.get("data_source_mode") == "bundle_only" or constraints.get(
                 "report_manifest_id"
             ):
                 return "report"
-        slots = payload.get("slots")
-        if isinstance(slots, dict) and slots.get("report_data_manifest"):
+        slots = parse_optional_record(record.get("slots"))
+        if slots is not None and slots.get("report_data_manifest"):
             return "report"
     return "run"
 
@@ -75,12 +76,13 @@ def parse_failed_request_id(payload: object) -> str:
 
 
 def _parse_chat_thread(payload: object) -> str | None:
-    if isinstance(payload, dict):
-        constraints = payload.get("constraints")
-        if isinstance(constraints, dict) and constraints.get("background"):
-            slots = payload.get("slots")
-            chat_id = slots.get("chat_thread_id") if isinstance(slots, dict) else None
-            return str(payload.get("thread_id") or chat_id or "").strip()
+    record = parse_optional_record(payload)
+    if record is not None:
+        constraints = parse_optional_record(record.get("constraints"))
+        if constraints is not None and constraints.get("background"):
+            slots = parse_optional_record(record.get("slots"))
+            chat_id = slots.get("chat_thread_id") if slots is not None else None
+            return str(record.get("thread_id") or chat_id or "").strip()
     return None
 
 
@@ -197,8 +199,8 @@ class BackgroundRuns(RunAccess, ABC):
             return False
         lease_path = root / self._LEASE_FILE
         now = datetime.now(UTC)
-        existing = read_json(lease_path)
-        if isinstance(existing, dict):
+        existing = parse_optional_record(read_json(lease_path))
+        if existing is not None:
             expires_at = parse_utc_datetime(existing.get("expires_at"))
             if expires_at is not None and expires_at > now:
                 return False
@@ -232,8 +234,8 @@ class BackgroundRuns(RunAccess, ABC):
         if root is None:
             return
         lease_path = root / self._LEASE_FILE
-        lease = read_json(lease_path)
-        if isinstance(lease, dict) and lease.get("worker_id") == self._worker_id:
+        lease = parse_optional_record(read_json(lease_path))
+        if lease is not None and lease.get("worker_id") == self._worker_id:
             lease_path.unlink(missing_ok=True)
 
     def _mark_background_failed(

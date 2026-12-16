@@ -8,6 +8,7 @@ from threading import RLock
 from typing import Any
 
 from research_system.api.run_access import RunAccess
+from research_system.common import iter_records, parse_optional_record, parse_records
 from research_system.runtime import read_json, record_runtime_failure
 from research_system.schemas import ExecutionRunSnapshot, MainAgentState
 
@@ -16,11 +17,9 @@ _RunFingerprint = tuple[_FileStamp | None, ...]
 
 
 def _parse_artifact_message(artifacts: list[object] | None) -> str | None:
-    for artifact in reversed(artifacts or []):
-        if not isinstance(artifact, dict):
-            continue
-        content = artifact.get("content")
-        if isinstance(content, dict):
+    for artifact in iter_records(reversed(artifacts or [])):
+        content = parse_optional_record(artifact.get("content"))
+        if content is not None:
             artifact_type = str(artifact.get("artifact_type") or "")
             if artifact_type == "assistant_message" and content.get("message"):
                 return str(content["message"]).strip()
@@ -116,8 +115,8 @@ class RunHistory(RunAccess):
             "task_selection": turn.get("task_selection") or {},
             "child_turn_ids": [
                 item.get("child_turn_id")
-                for item in list(turn.get("child_turns") or [])
-                if isinstance(item, dict) and item.get("child_turn_id")
+                for item in parse_records(turn.get("child_turns"))
+                if item.get("child_turn_id")
             ],
             "message": message,
             "display_summary": f"{status}: {message}"
@@ -138,10 +137,10 @@ class RunHistory(RunAccess):
         message_from_artifact = _parse_artifact_message(detail.get("artifacts"))
         if message_from_artifact is not None:
             return message_from_artifact
-        response = read_json(
-            self.agent_os.run_store.load_run_paths(run_id).root / "response.json"
+        response = parse_optional_record(
+            read_json(self.agent_os.run_store.load_run_paths(run_id).root / "response.json")
         )
-        if isinstance(response, dict) and response.get("message"):
+        if response is not None and response.get("message"):
             return str(response["message"]).strip()
         request = detail.get("request") or {}
         return str(request.get("user_query") or "").strip()

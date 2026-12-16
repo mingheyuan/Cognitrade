@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
+from research_system.common import parse_optional_record, parse_required_record
 from research_system.runtime import AgentOS, ArtifactBoard, read_json
 
 
@@ -23,17 +25,23 @@ class AgentOSDashboardService:
         tenant_id: str | None = None,
     ) -> dict[str, Any]:
         manifest = self.agent_os.registry.get(domain_id)
-        views = manifest.metadata.get("dashboard_views") or {}
-        config = views.get(view_id) if isinstance(views, dict) else None
-        if not isinstance(config, dict):
-            raise KeyError(f"unknown dashboard view: {domain_id}:{view_id}")
-        resource_configs = config.get("resources") or {}
-        if not isinstance(resource_configs, dict):
-            raise ValueError(f"dashboard view resources must be an object: {domain_id}:{view_id}")
-
+        views = parse_optional_record(manifest.metadata.get("dashboard_views"))
+        config = parse_required_record(
+            views.get(view_id) if views else None,
+            lambda: KeyError(f"unknown dashboard view: {domain_id}:{view_id}"),
+        )
+        resource_configs = config.get("resources")
+        entries = (
+            parse_required_record(
+                resource_configs,
+                lambda: ValueError(f"dashboard view resources must be an object: {domain_id}:{view_id}"),
+            ).items()
+            if resource_configs else ()
+        )
         resources: dict[str, dict[str, Any]] = {}
-        for resource_id, resource_config in resource_configs.items():
-            if not isinstance(resource_config, dict):
+        for resource_id, value in entries:
+            resource_config = parse_optional_record(value)
+            if resource_config is None:
                 raise ValueError(
                     f"dashboard resource must be an object: {domain_id}:{view_id}:{resource_id}"
                 )
@@ -223,15 +231,15 @@ class AgentOSDashboardService:
 
     @staticmethod
     def _run_matches_scope(
-        root,
+        root: Path,
         *,
         user_id: str | None,
         tenant_id: str | None,
     ) -> bool:
         if user_id is None and tenant_id is None:
             return True
-        request = read_json(root / "request.json")
-        if not isinstance(request, dict):
+        request = parse_optional_record(read_json(root / "request.json"))
+        if request is None:
             return user_id == "api_token" and tenant_id == "api_token"
         if (
             request.get("user_id") in (None, "")

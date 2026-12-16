@@ -5,6 +5,7 @@ import secrets
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from research_system.common import parse_required_list, parse_required_record
 from research_system.runtime import load_settings_env_values
 
 _DEFAULT_CORS_ORIGINS = (
@@ -144,12 +145,14 @@ def _parse_principal_bindings(raw: str) -> tuple[ApiPrincipalBinding, ...]:
         payload = json.loads(raw)
     except json.JSONDecodeError as exc:
         raise ValueError("COGNITRADE_API_PRINCIPALS must be valid JSON") from exc
-    if not isinstance(payload, list):
-        raise ValueError("COGNITRADE_API_PRINCIPALS must be a JSON list")
+    entries = parse_required_list(
+        payload, lambda: ValueError("COGNITRADE_API_PRINCIPALS must be a JSON list")
+    )
     bindings: list[ApiPrincipalBinding] = []
-    for item in payload:
-        if not isinstance(item, dict):
-            raise ValueError("COGNITRADE_API_PRINCIPALS entries must be objects")
+    for entry in entries:
+        item = parse_required_record(
+            entry, lambda: ValueError("COGNITRADE_API_PRINCIPALS entries must be objects")
+        )
         raw_roles = item.get("roles") or ("user",)
         if isinstance(raw_roles, str):
             raw_roles = (raw_roles,)

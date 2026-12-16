@@ -7,6 +7,7 @@ from typing import Protocol, cast
 
 from research_system.api.chat_store import ChatThreadStore
 from research_system.api.errors import ApiError
+from research_system.common import parse_optional_record
 from research_system.runtime import Settings, localize_public_error_fields
 from research_system.schemas import RequestEnvelope, ResponseEnvelope
 
@@ -345,8 +346,8 @@ class ChatService:
     @staticmethod
     def _result_summary(response: ResponseEnvelope) -> str:
         for artifact in response.artifacts:
-            content = artifact.get("content")
-            if not isinstance(content, dict):
+            content = parse_optional_record(artifact.get("content"))
+            if content is None:
                 continue
             conclusion = str(content.get("conclusion") or "").strip()
             if conclusion:

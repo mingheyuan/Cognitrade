@@ -10,7 +10,7 @@ from pathlib import Path
 from threading import RLock
 from typing import Any, TypedDict, cast
 
-from research_system.common import utc_now_iso
+from research_system.common import parse_optional_record, utc_now_iso
 from research_system.market_data import ReportInputError
 from research_system.runtime import (
     AgentOS,
@@ -203,7 +203,7 @@ class HoldingBatchStore:
 
     @staticmethod
     def _has_manifest(state: Mapping[str, object]) -> bool:
-        return isinstance(state.get("_report_data_manifest"), dict) or bool(
+        return parse_optional_record(state.get("_report_data_manifest")) is not None or bool(
             state.get("_report_data_manifest_ref")
         )
 
@@ -217,8 +217,8 @@ class HoldingBatchStore:
         with self._lock:
             payload = self._batch_read_cache.get(key)
             if payload is None:
-                raw = self._read_json(path)
-                if not isinstance(raw, dict):
+                raw = parse_optional_record(self._read_json(path))
+                if raw is None:
                     return None
                 payload = raw
                 self._batch_read_cache[key] = payload
@@ -244,10 +244,10 @@ class HoldingBatchStore:
         """Load exactly the frozen content, never replace it with newer evidence."""
         content_hash = finance.report_recovery.content_hash
 
-        inline = state.get("_report_data_manifest")
+        inline = parse_optional_record(state.get("_report_data_manifest"))
         relative = str(state.get("_report_data_manifest_ref") or "")
         if not relative:
-            return inline if isinstance(inline, dict) else None
+            return inline
         digest = str(state.get("_report_data_manifest_content_hash") or "")
         root = self.agent_os.run_store.load_run_paths(
             str(state["batch_id"])
@@ -264,7 +264,7 @@ class HoldingBatchStore:
                 "report_manifest_reference_invalid",
                 "冻结 Manifest 引用无效或不在本批次目录中",
             )
-        if isinstance(inline, dict) and content_hash(inline) != digest:
+        if inline is not None and content_hash(inline) != digest:
             raise ReportInputError(
                 "report_manifest_content_mismatch",
                 "冻结 Manifest 内容不一致，不能混入新证据",
@@ -274,8 +274,8 @@ class HoldingBatchStore:
         with self._lock:
             manifest = self._manifest_cache.get(key)
             if manifest is None:
-                raw = self._read_json(path)
-                if not isinstance(raw, dict) or content_hash(raw) != digest:
+                raw = parse_optional_record(self._read_json(path))
+                if raw is None or content_hash(raw) != digest:
                     raise ReportInputError(
                         "report_manifest_content_mismatch",
                         "冻结 Manifest 文件内容校验失败，请恢复原始输入",
@@ -289,8 +289,8 @@ class HoldingBatchStore:
 
     def _externalize_batch_manifest(self, state: dict[str, object]) -> None:
         """Write one immutable input on creation/explicit update, not on reads."""
-        inline = state.get("_report_data_manifest")
-        if not isinstance(inline, dict):
+        inline = parse_optional_record(state.get("_report_data_manifest"))
+        if inline is None:
             return
         content_hash = finance.report_recovery.content_hash
 
@@ -340,8 +340,8 @@ class HoldingBatchStore:
     def _matches_scope(
         self, root: Path, *, user_id: str | None, tenant_id: str | None
     ) -> bool:
-        request = self._read_json(root / "request.json")
-        if not isinstance(request, dict):
+        request = parse_optional_record(self._read_json(root / "request.json"))
+        if request is None:
             return False
         if user_id is not None and request.get("user_id") != user_id:
             return False
