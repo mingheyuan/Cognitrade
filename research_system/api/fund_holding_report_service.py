@@ -1,19 +1,22 @@
 from __future__ import annotations
 
-import re
 import zipfile
-from collections import Counter, OrderedDict
-from collections.abc import Iterable, Mapping
+from collections import Counter
+from collections.abc import Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
-from copy import deepcopy
 from datetime import date, datetime
 from io import BytesIO
 from pathlib import Path
-from threading import RLock
 from typing import Any, Protocol, cast
 from zoneinfo import ZoneInfo
 
 from research_system.api.agent_os_run_service import AgentOSRunService
+from research_system.api.holding_batch_store import (
+    BATCH_FILE,
+    FundHoldingBatchNotFound,
+    HoldingBatchStore,
+    parse_batch_owner,
+)
 from research_system.api.holding_report_inputs import FundReportInputReader
 from research_system.api.holding_report_recovery import (
     detail_status,
@@ -37,16 +40,14 @@ from research_system.runtime import (
     AgentOS,
     ArtifactBoard,
     Settings,
-    append_jsonl,
     finance,
     generate_ulid,
     localize_public_error_fields,
     localize_runtime_error,
     read_json,
     record_runtime_failure,
-    write_json,
 )
-from research_system.schemas import ArtifactProducer, ArtifactRecord, RequestEnvelope
+from research_system.schemas import RequestEnvelope
 
 _holdings = finance.holdings
 StaleHoldingsConfirmationRequired = _holdings.StaleHoldingsConfirmationRequired
@@ -56,16 +57,12 @@ _renderer = finance.renderer
 render_uzi_native_html = _renderer.render_uzi_native_html
 render_uzi_native_pdf = _renderer.render_uzi_native_pdf
 
-_BATCH_FILE = "fund_holding_batch.json"
 _TERMINAL_ITEM_STATUSES = {
     "completed", "completed_partial", "failed", "cancelled", "unsupported"
 }
 _DELIVERABLE_ITEM_STATUSES = {"completed"}
+_RECOVERABLE_BATCH_STATUSES = {"running"}
 _RECOVERABLE_RUN_STATUSES = {"running", "paused", "waiting_approval", "gated", "timed_out", "failed", "cancelled"}
-
-
-class FundHoldingBatchNotFound(FileNotFoundError):
-    pass
 
 
 class FundHoldingBatchConflict(ValueError):
@@ -99,14 +96,17 @@ def _reference_validator(service: object) -> _ReferenceValidator | None:
     return cast(_ReferenceValidator, validator) if callable(validator) and supports_references else None
 
 
-class FundHoldingReportService(FundReportInputReader):
+class FundHoldingReportService(HoldingBatchStore, FundReportInputReader):
     """Persist and supervise one fund-to-stock-report fan-out outside Pack logic."""
 
     def __init__(
         self, *, settings: Settings, agent_os: AgentOS, run_service: AgentOSRunService,
     ) -> None:
-        self.settings = settings
-        self.agent_os = agent_os
+        # Resolve the configured reader at use time, including for existing batches.
+        def read_document(path: Path) -> object:
+            return read_json(path)
+
+        super().__init__(settings, agent_os, read_document)
         self.run_service = run_service
         # Embedded settings may omit limits; keep the same conversion order.
         local = type(settings) is Settings
@@ -120,14 +120,11 @@ class FundHoldingReportService(FundReportInputReader):
             settings, "fund_holding_report_max_auto_retries", 3,
         )
         self.max_auto_retries = max(0, int(retries))
-        self._lock = RLock()
-        self._manifest_cache: OrderedDict[tuple, dict[str, Any]] = OrderedDict()
-        self._batch_read_cache: OrderedDict[tuple, dict[str, Any]] = OrderedDict()
         self._executor = ThreadPoolExecutor(
             max_workers=self.max_concurrency,
             thread_name_prefix="cognitrade-fund-holding",
         )
-        self._futures: dict[str, Future] = {}
+        self._futures: dict[str, Future[None]] = {}
         self._closed = False
         # A run-only plugin can omit the batch binding.
         if type(run_service) is AgentOSRunService:
@@ -402,7 +399,7 @@ class FundHoldingReportService(FundReportInputReader):
         rows: list[dict[str, Any]] = []
         for root in self._batch_roots():
             state = self._read_batch_file(root)
-            if not isinstance(state, dict):
+            if state is None:
                 continue
             if source_run_id and str(state.get("source_run_id") or "") != source_run_id:
                 continue
@@ -430,7 +427,7 @@ class FundHoldingReportService(FundReportInputReader):
         root = self._batch_root(batch_id)
         self._assert_scope(root, user_id=user_id, tenant_id=tenant_id)
         state = self._read_batch_file(root)
-        if not isinstance(state, dict):
+        if state is None:
             raise FundHoldingBatchNotFound(batch_id)
         return self._public_delivery_state(
             state,
@@ -517,7 +514,7 @@ class FundHoldingReportService(FundReportInputReader):
 
     def history_row(self, batch_id: str) -> dict[str, Any]:
         state = self._read_batch_file(self._batch_root(batch_id))
-        if not isinstance(state, dict):
+        if state is None:
             raise FundHoldingBatchNotFound(batch_id)
         public_state = self._public_delivery_state(state)
         counts = dict(public_state.get("counts") or {})
@@ -673,7 +670,7 @@ class FundHoldingReportService(FundReportInputReader):
         with self._lock:
             state = self._load_batch(batch_id, user_id=user_id, tenant_id=tenant_id)
             frozen_manifest = self._manifest_for_state(state)
-            if isinstance(frozen_manifest, dict):
+            if frozen_manifest is not None:
                 self._trusted_fund_manifest(
                     frozen_manifest,
                     fund_code=str(state.get("fund_code") or ""),
@@ -774,7 +771,7 @@ class FundHoldingReportService(FundReportInputReader):
 
     def is_batch(self, run_id: str) -> bool:
         try:
-            return (self.agent_os.run_store.load_run_paths(run_id).root / _BATCH_FILE).is_file()
+            return (self.agent_os.run_store.load_run_paths(run_id).root / BATCH_FILE).is_file()
         except FileNotFoundError:
             return False
 
@@ -828,9 +825,9 @@ class FundHoldingReportService(FundReportInputReader):
         verified_pins = self._assert_deployed_manifest_pins(state)
         child_run_id = generate_ulid()
         attempt = len(item.get("attempt_run_ids") or []) + 1
-        parent_request = read_json(
+        parent_request = parse_batch_owner(read_json(
             self.agent_os.run_store.load_run_paths(state["batch_id"]).root / "request.json"
-        ) or {}
+        ))
         slots: dict[str, Any] = {"symbols": [item["symbol"]]}
         constraints: dict[str, Any] = {
             **verified_pins,
@@ -843,7 +840,7 @@ class FundHoldingReportService(FundReportInputReader):
             "hidden_from_history": True,
         }
         frozen_manifest = self._manifest_for_state(state)
-        if isinstance(frozen_manifest, dict):
+        if frozen_manifest is not None:
             slots.update(slots_for_manifest(frozen_manifest, symbols=[str(item["symbol"])]))
             constraints.update(
                 {
@@ -1116,7 +1113,7 @@ class FundHoldingReportService(FundReportInputReader):
     def _recover_batches(self) -> None:
         for root in self._batch_roots():
             state = self._read_batch_file(root)
-            if not isinstance(state, dict) or state.get("status") not in {"running"}:
+            if state is None or state.get("status") not in _RECOVERABLE_BATCH_STATUSES:
                 continue
             if (
                 self._has_manifest(state)
@@ -1200,119 +1197,6 @@ class FundHoldingReportService(FundReportInputReader):
             state["completed_at"] = state.get("completed_at") or utc_now_iso()
         state["data_gap"] = list(dict.fromkeys(gaps))
 
-    def _write_batch(self, state: dict[str, Any], *, event_type: str) -> None:
-        self._externalize_batch_manifest(state)
-        state["updated_at"] = utc_now_iso()
-        root = self.agent_os.run_store.load_run_paths(str(state["batch_id"])).root
-        write_json(
-            root / "run_state.json",
-            {
-                "run_id": state["batch_id"],
-                "request_id": state["request_id"],
-                "intent": "fund_holding_research",
-                "status": state["status"],
-                "current_phase": "holding_reports",
-                "active_agent": "fund_holding_report_coordinator",
-                "updated_at": state["updated_at"],
-            },
-        )
-        write_json(
-            root / "summary.json",
-            {
-                "run_id": state["batch_id"],
-                "request_id": state["request_id"],
-                "intent": "fund_holding_research",
-                "domain_id": "finance_ashare",
-                "mode": "fund_holding_batch",
-                "status": state["status"],
-                "message": (
-                    f"{state['fund_name']} 持仓股票报告 "
-                    f"{state['counts'].get('deliverable', 0)}/{state['counts'].get('supported', 0)} 可交付"
-                ),
-                "updated_at": state["updated_at"],
-            },
-        )
-        board = ArtifactBoard(root / "artifact_board.jsonl")
-        previous = board.list_artifacts(
-            thread_id=None,
-            artifact_type="fund_holding_report_batch",
-            status="active",
-        )
-        artifact_content = {
-            key: value
-            for key, value in state.items()
-            if key not in {"request_id", "source_data_gap"} and not key.startswith("_report_data_manifest")
-        }
-        board.add(
-            ArtifactRecord(
-                artifact_type="fund_holding_report_batch",
-                run_id=state["batch_id"],
-                thread_id=f"batch:{state['batch_id']}",
-                request_id=state["request_id"],
-                user_id=(read_json(root / "request.json") or {}).get("user_id"),
-                tenant_id=(read_json(root / "request.json") or {}).get("tenant_id"),
-                producer=ArtifactProducer(
-                    executor="fund_holding_report_coordinator",
-                    capability="finance.fund.holding_reports",
-                    node_id="fund-holding-report-batch",
-                    domain_id="finance_ashare",
-                ),
-                content=artifact_content,
-                source_refs=[
-                    {
-                        "type": "fund_snapshot_artifact" if state.get("source_run_id") else "market_data_bundle",
-                        "id": state["source_artifact_id"] if state.get("source_run_id") else state.get("fund_bundle_id"),
-                        "locator": state.get("source_run_id") or state.get("fund_bundle_id"),
-                    }
-                ],
-                confidence=(
-                    1.0
-                    if state["status"] == "completed"
-                    else 0.6
-                    if state["counts"].get("deliverable")
-                    else 0.0
-                ),
-                risk_flags=list(state.get("data_gap") or []),
-                supersedes_artifact_id=previous[-1].artifact_id if previous else None,
-                metadata={"profile": state["profile"], "managed_batch": True},
-            )
-        )
-        event = {
-            "event_id": generate_ulid(),
-            "request_id": state["request_id"],
-            "run_id": state["batch_id"],
-            "thread_id": f"batch:{state['batch_id']}",
-            "intent": "fund_holding_research",
-            "event_type": event_type,
-            "phase": "holding_reports",
-            "actor": "fund_holding_report_coordinator",
-            "agent": "fund_holding_report_coordinator",
-            "message": f"基金持仓报告批次状态：{state['status']}",
-            "payload": {"status": state["status"], "counts": state["counts"]},
-            "artifacts": [],
-            "created_at": state["updated_at"],
-        }
-        append_jsonl(root / "events.jsonl", event)
-        append_jsonl(root / "execution_events.jsonl", event)
-        if state["status"] in {"completed", "completed_partial", "failed", "cancelled"}:
-            append_jsonl(
-                root / "execution_events.jsonl",
-                {
-                    **event,
-                    "event_id": generate_ulid(),
-                    "event_type": "assistant_message_ready",
-                    "delivery_status": state["status"],
-                    "message": (
-                        f"{state['fund_name']} 持仓股票报告已结束："
-                        f"{state['counts'].get('deliverable', 0)}/"
-                        f"{state['counts'].get('supported', 0)} 可交付。"
-                    ),
-                },
-            )
-        # Publish the batch snapshot last so readers never observe a terminal
-        # state before its Artifact and terminal SSE event are durable.
-        write_json(root / _BATCH_FILE, state)
-
     def _report_state(self, detail: dict[str, Any]) -> tuple[bool, list[str]]:
         return report_state(detail)
 
@@ -1320,138 +1204,16 @@ class FundHoldingReportService(FundReportInputReader):
     _recovery_decision = staticmethod(recovery_decision)
     _recovery_fingerprint = staticmethod(recovery_fingerprint)
 
-    def _find_existing(self, **criteria) -> dict[str, Any] | None:
-        user_id = criteria.pop("user_id", None)
-        tenant_id = criteria.pop("tenant_id", None)
+    def _find_existing(self, *, user_id: str | None, tenant_id: str | None, **criteria: object) -> dict[str, Any] | None:
         for root in self._batch_roots():
             if not self._matches_scope(root, user_id=user_id, tenant_id=tenant_id):
                 continue
             state = self._read_batch_file(root)
-            if not isinstance(state, dict):
+            if state is None:
                 continue
             if all(str(state.get(key) or "") == str(value or "") for key, value in criteria.items()):
                 return self._public(state)
         return None
-
-    def _load_batch(self, batch_id: str, **scope) -> dict[str, Any]:
-        root = self._batch_root(batch_id)
-        self._assert_scope(root, **scope)
-        state = self._read_batch_file(root)
-        if not isinstance(state, dict):
-            raise FundHoldingBatchNotFound(batch_id)
-        return state
-
-    @staticmethod
-    def _has_manifest(state: dict[str, Any]) -> bool:
-        return isinstance(state.get("_report_data_manifest"), dict) or bool(state.get("_report_data_manifest_ref"))
-
-    def _read_batch_file(self, root: Path) -> dict[str, Any] | None:
-        """Cache old inline files on read, but never migrate them just to display progress."""
-        path = root / _BATCH_FILE
-        if not path.is_file():
-            return None
-        stat = path.stat()
-        key = (str(path), stat.st_mtime_ns, stat.st_size)
-        with self._lock:
-            payload = self._batch_read_cache.get(key)
-            if payload is None:
-                payload = read_json(path)
-                if not isinstance(payload, dict):
-                    return None
-                self._batch_read_cache[key] = payload
-                while len(self._batch_read_cache) > 2:
-                    self._batch_read_cache.popitem(last=False)
-            self._batch_read_cache.move_to_end(key)
-            # Mutable coordination state is caller-owned; the large frozen
-            # input is shared read-only until an explicit consumer loads it.
-            result = deepcopy({name: value for name, value in payload.items() if name != "_report_data_manifest"})
-            if "_report_data_manifest" in payload:
-                result["_report_data_manifest"] = payload["_report_data_manifest"]
-            return result
-
-    def _manifest_for_state(self, state: Mapping[str, object]) -> dict[str, Any] | None:
-        """Load exactly the frozen content, never replace it with newer evidence."""
-        content_hash = finance.report_recovery.content_hash
-
-        inline = state.get("_report_data_manifest")
-        relative = str(state.get("_report_data_manifest_ref") or "")
-        if not relative:
-            return inline if isinstance(inline, dict) else None
-        digest = str(state.get("_report_data_manifest_content_hash") or "")
-        root = self.agent_os.run_store.load_run_paths(str(state["batch_id"])).root.resolve()
-        path = (root / relative).resolve()
-        if (not re.fullmatch(r"[0-9a-f]{64}", digest)
-                or Path(relative).is_absolute()
-                or relative != f"inputs/report-data-manifest-{digest}.json"
-                or not path.is_relative_to(root)
-                or not path.is_file()):
-            raise ReportInputError("report_manifest_reference_invalid", "冻结 Manifest 引用无效或不在本批次目录中")
-        if isinstance(inline, dict) and content_hash(inline) != digest:
-            raise ReportInputError("report_manifest_content_mismatch", "冻结 Manifest 内容不一致，不能混入新证据")
-        stat = path.stat()
-        key = (str(path), digest, stat.st_mtime_ns, stat.st_size)
-        with self._lock:
-            manifest = self._manifest_cache.get(key)
-            if manifest is None:
-                manifest = read_json(path)
-                if not isinstance(manifest, dict) or content_hash(manifest) != digest:
-                    raise ReportInputError("report_manifest_content_mismatch", "冻结 Manifest 文件内容校验失败，请恢复原始输入")
-                self._manifest_cache[key] = manifest
-                while len(self._manifest_cache) > 2:
-                    self._manifest_cache.popitem(last=False)
-            self._manifest_cache.move_to_end(key)
-            return manifest
-
-    def _externalize_batch_manifest(self, state: dict[str, Any]) -> None:
-        """Write one immutable input on creation/explicit update, not on reads."""
-        inline = state.get("_report_data_manifest")
-        if not isinstance(inline, dict):
-            return
-        content_hash = finance.report_recovery.content_hash
-
-        digest = content_hash(inline)
-        if state.get("_report_data_manifest_ref"):
-            self._manifest_for_state(state)  # Reject attempts to replace frozen evidence.
-        else:
-            root = self.agent_os.run_store.load_run_paths(str(state["batch_id"])).root.resolve()
-            relative = f"inputs/report-data-manifest-{digest}.json"
-            path = (root / relative).resolve()
-            if not path.is_relative_to(root):
-                raise ReportInputError("report_manifest_reference_invalid", "冻结 Manifest 输入目录不在本批次内")
-            with self._lock:
-                if not path.exists():
-                    write_json(path, inline)
-                state["_report_data_manifest_ref"] = relative
-                state["_report_data_manifest_content_hash"] = digest
-                self._manifest_for_state(state)
-        state.pop("_report_data_manifest", None)
-
-    def _batch_root(self, batch_id: str) -> Path:
-        try:
-            root = self.agent_os.run_store.load_run_paths(batch_id).root
-        except FileNotFoundError as exc:
-            raise FundHoldingBatchNotFound(batch_id) from exc
-        if not (root / _BATCH_FILE).is_file():
-            raise FundHoldingBatchNotFound(batch_id)
-        return root
-
-    def _batch_roots(self) -> list[Path]:
-        root = self.settings.runs_root
-        if not root.exists():
-            return []
-        return [path for path in sorted(root.iterdir(), reverse=True) if path.is_dir() and (path / _BATCH_FILE).is_file()]
-
-    def _matches_scope(self, root: Path, *, user_id: str | None, tenant_id: str | None) -> bool:
-        request = read_json(root / "request.json")
-        if not isinstance(request, dict):
-            return False
-        if user_id is not None and request.get("user_id") != user_id:
-            return False
-        return not (tenant_id is not None and request.get("tenant_id") != tenant_id)
-
-    def _assert_scope(self, root: Path, *, user_id: str | None = None, tenant_id: str | None = None) -> None:
-        if not self._matches_scope(root, user_id=user_id, tenant_id=tenant_id):
-            raise FundHoldingBatchNotFound(root.name)
 
     @staticmethod
     def _item(state: dict[str, Any], *, symbol: str, child_run_id: str) -> dict[str, Any] | None:
@@ -1491,10 +1253,10 @@ class FundHoldingReportService(FundReportInputReader):
         )
         if not should_verify:
             return self._public(state)
-        parent_request = read_json(
+        parent_request = parse_batch_owner(read_json(
             self.agent_os.run_store.load_run_paths(str(state["batch_id"])).root
             / "request.json"
-        ) or {}
+        ))
         resolved_user = user_id if user_id is not None else parent_request.get("user_id")
         resolved_tenant = (
             tenant_id if tenant_id is not None else parent_request.get("tenant_id")
