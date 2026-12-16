@@ -132,6 +132,15 @@ def normalize_yahoo_timeseries(symbol: str, payload: dict[str, Any]) -> dict[str
     }
 
 
+def _fx_provenance(rates: dict[str, float]) -> Mapping[str, dict[str, object]]:
+    from ..tushare.fx import FxRates
+
+    if type(rates) is FxRates:
+        return rates.metadata
+    # External FX sources can supply ordinary yearly rates without provenance.
+    return getattr(rates, "metadata", {})
+
+
 def apply_yearly_fx(
     financials: dict[str, Any],
     yearly_rates: dict[str, float],
@@ -140,7 +149,7 @@ def apply_yearly_fx(
     result = dict(financials)
     result["base_currency"] = base_currency
     periods: dict[str, dict[str, Any]] = {}
-    provenance = getattr(yearly_rates, "metadata", {})
+    provenance = _fx_provenance(yearly_rates)
     used_provenance = {}
     for period, raw_facts in (financials.get("periods") or {}).items():
         facts = dict(raw_facts or {})
@@ -501,7 +510,7 @@ class YahooFxProvider:
                 if not math.isfinite(rate) or rate <= 0:
                     continue
                 result[year] = rate
-                meta = dict(getattr(observed, "metadata", {}).get(year) or {})
+                meta = dict(_fx_provenance(observed).get(year) or {})
                 result.metadata[year] = {**meta, "provider": "yahoo", "origin": "derived", "pair": symbol,
                     "direction": "inverse" if inverse else "direct",
                     "method": "reciprocal_of_yearly_mean_daily_close" if inverse else "yearly_mean_daily_close"}
@@ -584,7 +593,8 @@ def build_global_peer_comparison(
     provider = provider or YahooGlobalPeerProvider()
     target_symbol = (
         provider.validate_symbol(target_symbol)
-        if hasattr(provider, "validate_symbol")
+        # Only injected discovery providers can omit a symbol validator.
+        if type(provider) is YahooGlobalPeerProvider or hasattr(provider, "validate_symbol")
         else str(target_symbol or "").strip().upper()
     )
     target_profile = provider.profile(target_symbol)
@@ -660,7 +670,7 @@ def apply_comparison_fx(
     out["benchmarks"] = _benchmarks(peers)
     out["target_percentile"] = _target_percentile(target["financials"], peers)
     out["fx_currencies"] = sorted(currency for currency, rates in rates_by_currency.items() if rates)
-    out["fx_sources"] = {currency: deepcopy(getattr(rates, "metadata", {}))
+    out["fx_sources"] = {currency: deepcopy(_fx_provenance(rates))
                          for currency, rates in rates_by_currency.items() if rates}
     return out
 

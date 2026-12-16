@@ -678,10 +678,12 @@ def verify_reference_qualitative_reuse(manifest: dict, *, current_requests: dict
     return reused, sources
 
 
-def reference_result(value: dict, isolation) -> dict:
-    count = getattr(isolation, "new_model_requests", 0)
+def reference_result(value: dict[str, object], isolation: object) -> dict[str, object]:
+    # External transports may omit accounting. Roleplay evidence binds only on reuse.
+    count = isolation.new_model_requests if type(isolation) is Isolation else getattr(isolation, "new_model_requests", 0)
     return {**value, "model_requests": count, "new_model_requests": count,
-            "reused_reference_qualitative": list(getattr(isolation, "reused_reference_qualitative", [])),
+            "reused_reference_qualitative": list(isolation.reused_reference_qualitative if type(isolation) is Isolation
+                                                 else getattr(isolation, "reused_reference_qualitative", [])),
             "reused_reference_roleplay": list(getattr(isolation, "reused_reference_roleplay", []))}
 
 
@@ -829,7 +831,7 @@ class Isolation:
         self.output = output.resolve()
         self.active_model_calls = 0
         self.new_model_requests = 0
-        self.reused_reference_qualitative = []
+        self.reused_reference_qualitative: list[dict[str, object]] = []
         self.events = []
         self.lock = threading.Lock()
 
@@ -1168,8 +1170,9 @@ async def reference_work(manifest: dict, output: Path, isolation: Isolation, *, 
             "sources": persona_sources, "new_model_requests": 0, "actual_input_request_validation": "passed"})
     config = manifest["model_configuration"]
     async with codex_model_transport() as client:
-        async def transport(request, timeout):
-            isolation.new_model_requests = getattr(isolation, "new_model_requests", 0) + 1
+        async def transport(request: dict[str, object], timeout: float) -> dict[str, object]:
+            previous = isolation.new_model_requests if type(isolation) is Isolation else getattr(isolation, "new_model_requests", 0)
+            isolation.new_model_requests = previous + 1
             with isolation.model_io():
                 result = await client.execute_async(system_prompt=request["instructions"],
                     user_prompt=request["input"], timeout_seconds=timeout,
