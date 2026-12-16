@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Mapping
 from datetime import date
 from enum import StrEnum
-from typing import Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Literal, TypeGuard, cast
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -187,10 +188,20 @@ UZI_STOCK_FACTOR_KEYS: frozenset[str] = frozenset(
 )
 
 
+# Pydantic accepts a float literal and a different version constant on the
+# subclass. Static typing can only express the numeric type and both versions.
+if TYPE_CHECKING:
+    _MetadataVersion = Literal["1", "2"]
+    _EntryFraction = float
+else:
+    _MetadataVersion = Literal["1"]
+    _EntryFraction = Literal[0.5]
+
+
 class StrategyMetadata(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    schema_version: Literal["1"] = "1"
+    schema_version: _MetadataVersion = "1"
     description: str = Field(default="", max_length=2000)
 
 
@@ -223,7 +234,7 @@ class StrategyPins(BaseModel):
     )
     @classmethod
     def non_empty_pin(cls, value: str) -> str:
-        normalized = str(value or "").strip()
+        normalized = value.strip()
         if not normalized:
             raise ValueError("策略发布固定项不能为空")
         return normalized
@@ -259,7 +270,7 @@ class ReportInputs(BaseModel):
     @field_validator("supported_fund_types")
     @classmethod
     def normalize_fund_types(cls, value: list[str]) -> list[str]:
-        normalized = list(dict.fromkeys(str(item).strip() for item in value if str(item).strip()))
+        normalized = list(dict.fromkeys(clean for item in value if (clean := item.strip())))
         if not normalized:
             raise ValueError("至少需要一种受支持基金类型")
         return normalized
@@ -462,7 +473,7 @@ class FactorEntryRule(BaseModel):
     @field_validator("factor_id")
     @classmethod
     def validate_factor_id(cls, value: str) -> str:
-        cleaned = str(value or "").strip()
+        cleaned = value.strip()
         if cleaned not in UZI_STOCK_FACTOR_KEYS:
             raise ValueError(f"未知的正式 UZI 持仓因子: {cleaned}")
         return cleaned
@@ -493,7 +504,7 @@ class ReportConditionRules(BaseModel):
     model: Literal["report_conditions_v1"] = "report_conditions_v1"
     source: Literal["dashboard.battle_plan"] = "dashboard.battle_plan"
     extractor_version: Literal["uzi-battle-plan-v1"] = "uzi-battle-plan-v1"
-    entry_fraction: Literal[0.5] = 0.5
+    entry_fraction: _EntryFraction = 0.5
     entry_valid_trading_days: Literal[3] = 3
     evaluation: Literal["daily_close_next_open"] = "daily_close_next_open"
     position_plan: Literal["lock_on_entry"] = "lock_on_entry"
@@ -548,14 +559,16 @@ class StrategyDocumentV2(BaseModel):
 StrategyDocument = StrategyDocumentV1 | StrategyDocumentV2
 
 
-def parse_strategy_document(document: StrategyDocument | dict[str, Any]) -> StrategyDocument:
+def parse_strategy_document(document: StrategyDocument | Mapping[str, object]) -> StrategyDocument:
     if isinstance(document, (StrategyDocumentV1, StrategyDocumentV2)):
         return document
-    version = str((document.get("metadata") or {}).get("schema_version") or "1")
+    # Only inspect the discriminator here. The selected model validates the full document.
+    metadata = cast(Mapping[str, object] | None, document.get("metadata"))
+    version = str(metadata.get("schema_version") or "1") if metadata else "1"
     return (StrategyDocumentV2 if version == "2" else StrategyDocumentV1).model_validate(document)
 
 
-def is_report_conditions(document: StrategyDocument) -> bool:
+def is_report_conditions(document: StrategyDocument) -> TypeGuard[StrategyDocumentV2]:
     return isinstance(document, StrategyDocumentV2)
 
 
@@ -606,14 +619,12 @@ def system_template_document() -> StrategyDocumentV1:
     )
 
 
-def canonical_strategy_json(document: StrategyDocument | dict) -> str:
+def canonical_strategy_json(document: StrategyDocument | Mapping[str, object]) -> str:
     # V1 model/serialization are intentionally unchanged: published hashes are immutable.
     validated = parse_strategy_document(document)
     payload = validated.model_dump(mode="json", exclude_none=False)
-    if isinstance(validated, StrategyDocumentV2):
-        report_signal = payload.get("report_signal")
-        if isinstance(report_signal, dict) and report_signal.get("factor_entry") is None:
-            report_signal.pop("factor_entry", None)
+    if is_report_conditions(validated) and validated.report_signal.factor_entry is None:
+        del payload["report_signal"]["factor_entry"]
     return json.dumps(
         payload,
         ensure_ascii=False,
@@ -622,7 +633,7 @@ def canonical_strategy_json(document: StrategyDocument | dict) -> str:
     )
 
 
-def strategy_content_hash(document: StrategyDocument | dict) -> str:
+def strategy_content_hash(document: StrategyDocument | Mapping[str, object]) -> str:
     return hashlib.sha256(canonical_strategy_json(document).encode("utf-8")).hexdigest()
 
 
