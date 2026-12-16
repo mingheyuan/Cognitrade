@@ -7,6 +7,7 @@ import logging
 import re
 import socket
 import ssl
+from collections.abc import Callable
 from contextvars import ContextVar, copy_context
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -15,7 +16,7 @@ from math import isfinite
 from random import random
 from threading import Condition, Event, Lock
 from time import monotonic, sleep
-from typing import Any
+from typing import Any, NamedTuple, cast
 from uuid import uuid4
 
 import httpx
@@ -463,7 +464,7 @@ class _ControlledProvider:
         self._uzi_cancellation = cancellation or getattr(provider, "_uzi_cancellation", None)
         self._uzi_deadline_at = _earliest_deadline(deadline_at, getattr(provider, "_uzi_deadline_at", None))
         self._uzi_progress_callback = callback or getattr(provider, "_uzi_progress_callback", None)
-        self._uzi_request_owner = provider._uzi_request_owner if isinstance(provider, _ControlledProvider) else object()
+        self._uzi_request_owner: object = provider._uzi_request_owner if isinstance(provider, _ControlledProvider) else object()
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._provider, name)
@@ -557,6 +558,279 @@ def resolve_uzi_llm_request_timeout(
     return timeout_seconds
 
 
+class _RequestPolicy(NamedTuple):
+    timeout: float
+    concurrency: int
+    retries: int
+    retry_base: float
+    retry_max: float
+
+
+def _parse_request_policy(provider: Any, profile: str | None, stage: str | None) -> _RequestPolicy:
+    # External model providers may supply only part of the request policy.
+    settings = getattr(provider, "settings", None)
+    timeout_seconds = resolve_uzi_llm_request_timeout(
+        provider,
+        research_profile=profile,
+        uzi_stage=stage,
+    )
+    max_concurrency = int(getattr(settings, "uzi_llm_max_concurrency", DEFAULT_UZI_LLM_MAX_CONCURRENCY))
+    transient_retries = min(
+        2,
+        int(
+            getattr(
+                settings,
+                "uzi_llm_transient_retries",
+                DEFAULT_UZI_LLM_TRANSIENT_RETRIES,
+            )
+        ),
+    )
+    retry_base_seconds = float(
+        getattr(
+            settings,
+            "uzi_llm_retry_base_seconds",
+            DEFAULT_UZI_LLM_RETRY_BASE_SECONDS,
+        )
+    )
+    retry_max_seconds = float(
+        getattr(
+            settings,
+            "uzi_llm_retry_max_seconds",
+            DEFAULT_UZI_LLM_RETRY_MAX_SECONDS,
+        )
+    )
+    if max_concurrency <= 0:
+        raise ValueError("uzi_llm_max_concurrency must be positive")
+    if transient_retries < 0:
+        raise ValueError("uzi_llm_transient_retries must not be negative")
+    if retry_base_seconds <= 0 or retry_max_seconds < retry_base_seconds:
+        raise ValueError("UZI retry delays require 0 < base_seconds <= max_seconds")
+    return _RequestPolicy(
+        timeout_seconds, max_concurrency, transient_retries, retry_base_seconds, retry_max_seconds
+    )
+
+
+def _parse_call_parameters(parse: Callable[..., Any]) -> tuple[inspect.Parameter, ...]:
+    try:
+        parameters = tuple(inspect.signature(parse).parameters.values())
+    except (TypeError, ValueError):
+        # Opaque callables receive only their existing core arguments.
+        parameters = ()
+    return parameters
+
+
+def _supports(parameters: tuple[inspect.Parameter, ...], name: str) -> bool:
+    return any(p.name == name or p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters)
+
+
+def _set_provider_options(
+    parameters: tuple[inspect.Parameter, ...], options: dict[str, object], cancellation: Event | None
+) -> None:
+    if _supports(parameters, "cancellation"):
+        options["cancellation"] = cancellation
+    for key in ("reasoning_effort", "validation_context"):
+        if key in options and not _supports(parameters, key):
+            options.pop(key)
+    if _supports(parameters, "max_retries"):
+        # UZI owns recovery, while stream reconnection shares the original wall deadline.
+        options["max_retries"] = 0
+
+
+def _parse_execution_metadata(provider: object) -> dict[str, object]:
+    # Providers can omit execution metadata. Only pass through the declared fields.
+    metadata = getattr(provider, "last_call_metadata", {})
+    result: dict[str, object] = {}
+    if isinstance(metadata, dict):
+        keys = (
+            "provider",
+            "model",
+            "reasoning_effort",
+            "sdk_version",
+            "runtime_version",
+            "transport_version",
+            "adapter_source_hash",
+            "isolation_hash",
+            "thread_id",
+            "turn_id",
+            "status",
+        )
+        result = {f"sdk_{key}": metadata[key] for key in keys if isinstance(metadata.get(key), str)}
+        if isinstance(metadata.get("frozen_read_audit"), dict):
+            result["frozen_read_audit"] = metadata["frozen_read_audit"]
+        if isinstance(metadata.get("request_trace"), dict):
+            result["sdk_request_trace"] = metadata["request_trace"]
+    return result
+
+
+class _StageRequest:
+    """Share one wall deadline across admission, transport and existing retries."""
+
+    def __init__(
+        self,
+        provider: Any,
+        policy: _RequestPolicy,
+        stage: str | None,
+        cancellation: Event | None,
+        deadline_at: float | None,
+        callback: object,
+        parse: Callable[..., Any],
+        options: dict[str, object],
+    ) -> None:
+        self.provider = provider
+        self.policy = policy
+        self.stage = stage
+        self.cancellation = cancellation
+        self.callback = callback
+        self.parse = parse
+        self.options = options
+        parameters = _parse_call_parameters(parse)
+        self.supports_timeout = _supports(parameters, "timeout_seconds")
+        _set_provider_options(parameters, options, cancellation)
+        self.started = monotonic()
+        dispatch = _STAGE_DISPATCH.get()
+        self.stage_started = dispatch[0] if dispatch is not None else self.started
+        self.executor_wait = max(dispatch[1] - dispatch[0], 0) if dispatch is not None else 0.0
+        limit = self.stage_started + 2 * policy.timeout
+        self.deadline = min(deadline_at, limit) if deadline_at is not None else limit
+        # Count executor wait towards admission. Earlier validation consumes stage time only.
+        self.queue_deadline = min(
+            self.deadline, self.started + max(policy.timeout - self.executor_wait, 0)
+        )
+        if _supports(parameters, "deadline_at"):
+            options["deadline_at"] = self.deadline
+        self.semaphore = uzi_request_semaphore(policy.concurrency)
+        self.owner = provider._uzi_request_owner if isinstance(provider, _ControlledProvider) else None
+        self.request_id = uuid4().hex
+        self.queue_seconds = 0.0
+        self.http_seconds = 0.0
+        self.backoff_seconds = 0.0
+        self.failure: dict[str, object] = {}
+        self.execution: dict[str, object] = {}
+
+    def _emit(self, phase: str, attempt: int) -> None:
+        timing = {
+            "queue_seconds": round(self.queue_seconds, 3),
+            "http_seconds": round(self.http_seconds, 3),
+            "backoff_seconds": round(self.backoff_seconds, 3),
+            "total_seconds": round(monotonic() - self.started, 3),
+            "executor_wait_seconds": round(self.executor_wait, 3),
+            "stage_elapsed_seconds": round(monotonic() - self.stage_started, 3),
+            "local_request_id": self.request_id,
+            "remaining_budget_seconds": round(max(self.deadline - monotonic(), 0), 3),
+            **self.failure,
+            **self.execution,
+        }
+        _LOGGER.info(
+            "UZI model request: stage=%s phase=%s attempt=%s timing=%s",
+            self.stage,
+            phase,
+            attempt,
+            timing,
+        )
+        if callable(self.callback):
+            try:
+                self.callback(
+                    {
+                        "stage": self.stage,
+                        "request_phase": phase,
+                        "request_attempt": attempt,
+                        "request_timing": timing,
+                    }
+                )
+            except Exception as exc:  # noqa: BLE001 - Observer failure cannot consume the request retry budget.
+                record_runtime_failure("uzi.request_progress", exc)
+
+    def _admit(self, attempt: int) -> None:
+        try:
+            check_uzi_request_control(self.cancellation, self.deadline)
+        except (UziRequestCancelled, UziRequestDeadline) as exc:
+            self._emit(
+                "cancelled" if isinstance(exc, UziRequestCancelled) else "stage_deadline", attempt
+            )
+            raise
+        self.failure = {}
+        self.execution = {}
+        queued = monotonic()
+        self._emit("queued", attempt)
+        try:
+            self.semaphore.acquire(self.cancellation, self.queue_deadline, owner=self.owner)
+        except UziRequestDeadline as exc:
+            self.queue_seconds += monotonic() - queued
+            self._emit("queue_timeout", attempt)
+            raise UziRequestDeadline("llm_queue_timeout") from exc
+        except UziRequestCancelled:
+            self.queue_seconds += monotonic() - queued
+            self._emit("cancelled", attempt)
+            raise
+        self.queue_seconds += monotonic() - queued
+
+    def _record_error(self, exc: Exception) -> str:
+        record_runtime_failure("uzi.model_request", exc)
+        kind = model_failure_kind(exc)
+        self.failure = {"failure_kind": kind}
+        if kind in {"llm_provider_unavailable", "llm_transport_timeout"}:
+            self.failure.update(_provider_error_metadata(exc))
+            self.failure["provider_retryable"] = _is_transient_upstream_failure(exc)
+        return kind
+
+    def _backoff(self, attempt: int, attempt_error: Exception) -> None:
+        delay = min(self.policy.retry_max, self.policy.retry_base * (2 ** (attempt - 1)))
+        jitter = min(delay * 0.25, 5.0) * random()
+        started = monotonic()
+        # Respect Retry-After even above the local cap, up to the shared deadline.
+        delay = max(delay + jitter, cast(float, self.failure.get("retry_after_seconds", 0)))
+        delay = min(delay, max(self.deadline - monotonic(), 0))
+        self._emit("backoff", attempt)
+        if self.cancellation is not None:
+            self.cancellation.wait(delay)
+        else:
+            sleep(delay)
+        self.backoff_seconds += monotonic() - started
+        try:
+            check_uzi_request_control(self.cancellation, self.deadline)
+        except (UziRequestCancelled, UziRequestDeadline) as exc:
+            self._emit(
+                "cancelled" if isinstance(exc, UziRequestCancelled) else "stage_deadline", attempt
+            )
+            raise exc from attempt_error
+        self.queue_deadline = min(self.deadline, monotonic() + self.policy.timeout)
+
+    def run(self) -> Any:
+        for attempt in range(1, self.policy.retries + 2):
+            self._admit(attempt)
+            started: float | None = None
+            phase = "failed"
+            try:
+                check_uzi_request_control(self.cancellation, self.deadline)
+                self._emit("requesting", attempt)
+                # Progress persistence may block. Exclude it from provider time and recheck the deadline.
+                check_uzi_request_control(self.cancellation, self.deadline)
+                if self.supports_timeout:
+                    self.options["timeout_seconds"] = min(
+                        self.policy.timeout, self.deadline - monotonic()
+                    )
+                started = monotonic()
+                result = self.parse(**self.options)
+                check_uzi_request_control(self.cancellation, self.deadline)
+            except (LLMProviderError, OSError, RuntimeError, ValueError, TypeError, LookupError) as exc:
+                error = exc
+                if self._record_error(exc) == "llm_cancelled":
+                    phase = "cancelled"
+                if attempt > self.policy.retries or not _is_transient_upstream_failure(exc):
+                    raise
+            else:
+                phase = "completed"
+                return result
+            finally:
+                if started is not None:
+                    self.http_seconds += monotonic() - started
+                    self.execution = _parse_execution_metadata(self.provider)
+                self.semaphore.release(owner=self.owner)
+                self._emit(phase, attempt)
+            self._backoff(attempt, error)
+        raise AssertionError("unreachable UZI request retry state")
+
+
 def parse_uzi_structured(
     provider: Any,
     *,
@@ -582,199 +856,10 @@ def parse_uzi_structured(
     # when supported so that this deadline actually reaches the live request.
     parse = getattr(provider, "parse_cancellable", None)
     parse = parse if callable(parse) else provider.parse
-    settings = getattr(provider, "settings", None)
-    timeout_seconds = resolve_uzi_llm_request_timeout(
-        provider,
-        research_profile=research_profile,
-        uzi_stage=uzi_stage,
-    )
-    max_concurrency = int(
-        getattr(settings, "uzi_llm_max_concurrency", DEFAULT_UZI_LLM_MAX_CONCURRENCY)
-    )
-    transient_retries = min(2, int(
-        getattr(
-            settings,
-            "uzi_llm_transient_retries",
-            DEFAULT_UZI_LLM_TRANSIENT_RETRIES,
-        )
-    ))
-    retry_base_seconds = float(
-        getattr(
-            settings,
-            "uzi_llm_retry_base_seconds",
-            DEFAULT_UZI_LLM_RETRY_BASE_SECONDS,
-        )
-    )
-    retry_max_seconds = float(
-        getattr(
-            settings,
-            "uzi_llm_retry_max_seconds",
-            DEFAULT_UZI_LLM_RETRY_MAX_SECONDS,
-        )
-    )
-    if max_concurrency <= 0:
-        raise ValueError("uzi_llm_max_concurrency must be positive")
-    if transient_retries < 0:
-        raise ValueError("uzi_llm_transient_retries must not be negative")
-    if retry_base_seconds <= 0 or retry_max_seconds < retry_base_seconds:
-        raise ValueError(
-            "UZI retry delays require 0 < base_seconds <= max_seconds"
-        )
-    parameters: tuple[inspect.Parameter, ...] = ()
-    try:
-        parameters = tuple(inspect.signature(parse).parameters.values())
-        supports_timeout = any(
-            parameter.name == "timeout_seconds"
-            or parameter.kind is inspect.Parameter.VAR_KEYWORD
-            for parameter in parameters
-        )
-    except (TypeError, ValueError):
-        supports_timeout = False
-
-    def supports(parameter_name: str) -> bool:
-        return any(
-            parameter.name == parameter_name
-            or parameter.kind is inspect.Parameter.VAR_KEYWORD
-            for parameter in parameters
-        )
-
-    if supports("cancellation"):
-        kwargs["cancellation"] = cancellation
-    if "reasoning_effort" in kwargs and not supports("reasoning_effort"):
-        kwargs.pop("reasoning_effort")
-    if "validation_context" in kwargs and not supports("validation_context"):
-        kwargs.pop("validation_context")
-    supports_max_retries = supports("max_retries")
-    if supports_max_retries:
-        # UZI owns recovery through suggested_fix → recompute → self-review.
-        # The Codex adapter performs one SDK turn; runtime stream reconnection
-        # remains Codex-managed and is bounded by our shared wall deadline.
-        kwargs["max_retries"] = 0
-    started = monotonic()
-    dispatch = _STAGE_DISPATCH.get()
-    stage_started = dispatch[0] if dispatch is not None else started
-    executor_wait_seconds = max(dispatch[1] - dispatch[0], 0) if dispatch is not None else 0.0
-    # One bounded budget covers queueing, every attempt and backoff. Root
-    # cancellation/deadline always takes precedence and retries never reset it.
-    stage_deadline = _earliest_deadline(deadline_at, stage_started + 2 * timeout_seconds)
-    # Charge executor wait to admission, not previous HTTP/validation work in
-    # an output repair. All of that work still consumes the stage deadline.
-    queue_deadline = min(stage_deadline, started + max(timeout_seconds - executor_wait_seconds, 0))
-    if supports("deadline_at"):
-        kwargs["deadline_at"] = stage_deadline
-    semaphore = uzi_request_semaphore(max_concurrency)
-    owner = provider._uzi_request_owner if isinstance(provider, _ControlledProvider) else None
-    local_request_id = uuid4().hex
-    queue_seconds = 0.0
-    http_seconds = 0.0
-    backoff_seconds = 0.0
-    failure_metadata: dict[str, Any] = {}
-    execution_metadata: dict[str, Any] = {}
-
-    def emit(phase: str, attempt: int) -> None:
-        timing = {"queue_seconds": round(queue_seconds, 3), "http_seconds": round(http_seconds, 3),
-                  "backoff_seconds": round(backoff_seconds, 3), "total_seconds": round(monotonic() - started, 3),
-                  "executor_wait_seconds": round(executor_wait_seconds, 3),
-                  "stage_elapsed_seconds": round(monotonic() - stage_started, 3),
-                  "local_request_id": local_request_id,
-                  "remaining_budget_seconds": round(max(stage_deadline - monotonic(), 0), 3),
-                  **failure_metadata, **execution_metadata}
-        _LOGGER.info("UZI model request: stage=%s phase=%s attempt=%s timing=%s", uzi_stage, phase, attempt, timing)
-        if callable(progress_callback):
-            try:
-                progress_callback({"stage": uzi_stage, "request_phase": phase, "request_attempt": attempt,
-                                   "request_timing": timing})
-            except Exception as exc:  # noqa: BLE001 - Observer failure cannot consume the request retry budget.
-                record_runtime_failure("uzi.request_progress", exc)
-
-    for attempt in range(transient_retries + 1):
-        try:
-            check_uzi_request_control(cancellation, stage_deadline)
-        except (UziRequestCancelled, UziRequestDeadline) as exc:
-            emit("cancelled" if isinstance(exc, UziRequestCancelled) else "stage_deadline", attempt + 1)
-            raise
-        failure_metadata = {}
-        execution_metadata = {}
-        queue_started = monotonic()
-        emit("queued", attempt + 1)
-        try:
-            semaphore.acquire(cancellation, queue_deadline, owner=owner)
-        except UziRequestDeadline as exc:
-            queue_seconds += monotonic() - queue_started
-            emit("queue_timeout", attempt + 1)
-            raise UziRequestDeadline("llm_queue_timeout") from exc
-        except UziRequestCancelled:
-            queue_seconds += monotonic() - queue_started
-            emit("cancelled", attempt + 1)
-            raise
-        queue_seconds += monotonic() - queue_started
-        request_started: float | None = None
-        request_phase = "failed"
-        attempt_error: Exception | None = None
-        try:
-            check_uzi_request_control(cancellation, stage_deadline)
-            emit("requesting", attempt + 1)
-            # Progress persistence can itself block. Recheck after the callback
-            # and keep its latency out of provider-call wall time.
-            check_uzi_request_control(cancellation, stage_deadline)
-            if supports_timeout:
-                kwargs["timeout_seconds"] = min(timeout_seconds, stage_deadline - monotonic())
-            request_started = monotonic()
-            result = parse(**kwargs)
-            check_uzi_request_control(cancellation, stage_deadline)
-            request_phase = "completed"
-            return result
-        except (LLMProviderError, OSError, RuntimeError, ValueError, TypeError, LookupError) as exc:  # The provider, deadline control and structured parser report these failure types.
-            record_runtime_failure("uzi.model_request", exc)
-            attempt_error = exc
-            kind = model_failure_kind(exc)
-            failure_metadata = {"failure_kind": kind}
-            if kind in {"llm_provider_unavailable", "llm_transport_timeout"}:
-                failure_metadata.update(_provider_error_metadata(exc))
-                failure_metadata["provider_retryable"] = _is_transient_upstream_failure(exc)
-            if kind == "llm_cancelled":
-                request_phase = "cancelled"
-            if (
-                attempt >= transient_retries
-                or not _is_transient_upstream_failure(exc)
-            ):
-                raise
-        finally:
-            if request_started is not None:
-                http_seconds += monotonic() - request_started
-                metadata = getattr(provider, "last_call_metadata", {})
-                if isinstance(metadata, dict):
-                    keys = ("provider", "model", "reasoning_effort", "sdk_version", "runtime_version", "transport_version",
-                            "adapter_source_hash", "isolation_hash", "thread_id", "turn_id", "status")
-                    execution_metadata = {f"sdk_{key}": metadata[key] for key in keys
-                        if isinstance(metadata.get(key), str)}
-                    if isinstance(metadata.get("frozen_read_audit"), dict):
-                        execution_metadata["frozen_read_audit"] = metadata["frozen_read_audit"]
-                    if isinstance(metadata.get("request_trace"), dict):
-                        execution_metadata["sdk_request_trace"] = metadata["request_trace"]
-            semaphore.release(owner=owner)
-            emit(request_phase, attempt + 1)
-        delay = min(retry_max_seconds, retry_base_seconds * (2**attempt))
-        jitter = min(delay * 0.25, 5.0) * random()
-        backoff_started = monotonic()
-        # A server's Retry-After is a lower bound, not subject to our local
-        # exponential-backoff cap. If it exceeds the shared budget, wait only
-        # to that deadline and exit; never send an early retry or reset time.
-        delay = max(delay + jitter, failure_metadata.get("retry_after_seconds", 0))
-        delay = min(delay, max(stage_deadline - monotonic(), 0))
-        emit("backoff", attempt + 1)
-        if cancellation is not None:
-            cancellation.wait(delay)
-        else:
-            sleep(delay)
-        backoff_seconds += monotonic() - backoff_started
-        try:
-            check_uzi_request_control(cancellation, stage_deadline)
-        except (UziRequestCancelled, UziRequestDeadline) as exc:
-            emit("cancelled" if isinstance(exc, UziRequestCancelled) else "stage_deadline", attempt + 1)
-            raise exc from attempt_error
-        queue_deadline = min(stage_deadline, monotonic() + timeout_seconds)
-    raise AssertionError("unreachable UZI request retry state")
+    policy = _parse_request_policy(provider, research_profile, uzi_stage)
+    return _StageRequest(
+        provider, policy, uzi_stage, cancellation, deadline_at, progress_callback, parse, kwargs
+    ).run()
 
 
 def _is_transient_upstream_failure(exc: Exception) -> bool:
@@ -784,10 +869,7 @@ def _is_transient_upstream_failure(exc: Exception) -> bool:
     if status_retryable is not None:
         return status_retryable
     detail = f"{exc.__class__.__name__}: {exc}".lower()
-    if any(
-        code in detail
-        for code in ("error code: 502", "error code: 503", "error code: 504")
-    ):
+    if any(code in detail for code in ("error code: 502", "error code: 503", "error code: 504")):
         return True
     if "timeout" in detail or "timed out" in detail:
         return False
