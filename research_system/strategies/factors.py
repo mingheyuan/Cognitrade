@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import date
-from typing import Any, Iterable
+from typing import Any, TypedDict
 
-from research_system.common.numbers import parse_non_boolean_float
+from research_system.common.numbers import first_float, parse_non_boolean_float
 from research_system.contracts.report_sources import HoldingReportSource
 from research_system.strategies.contracts import (
     REGISTERED_HOLDING_FACTORS,
@@ -12,6 +13,22 @@ from research_system.strategies.contracts import (
     UZI_SCHOOL_FACTOR_SPECS,
     StrategyDocumentV1,
 )
+
+
+class _ScoreRange(TypedDict):
+    score_lower_bound: float
+    score_upper_bound: float
+    coverage: float
+    confidence: float
+
+
+class ScorePayload(_ScoreRange):
+    values: dict[str, float | None]
+    missing: list[str]
+
+
+class CompositePayload(_ScoreRange):
+    modules: dict[str, ScorePayload]
 
 
 @dataclass(frozen=True)
@@ -23,7 +40,7 @@ class ScoreBounds:
     values: dict[str, float | None]
     missing: tuple[str, ...]
 
-    def payload(self) -> dict[str, Any]:
+    def payload(self) -> ScorePayload:
         return {
             "score_lower_bound": round(self.lower, 6),
             "score_upper_bound": round(self.upper, 6),
@@ -42,7 +59,7 @@ class CompositeScore:
     confidence: float
     modules: dict[str, ScoreBounds]
 
-    def payload(self) -> dict[str, Any]:
+    def payload(self) -> CompositePayload:
         return {
             "score_lower_bound": round(self.lower, 6),
             "score_upper_bound": round(self.upper, 6),
@@ -63,7 +80,7 @@ _BREAKPOINTS: dict[str, tuple[tuple[float, float], ...]] = {
 }
 
 
-def score_registered_factor(name: str, raw_value: Any) -> float | None:
+def score_registered_factor(name: str, raw_value: object) -> float | None:
     value = parse_non_boolean_float(raw_value)
     if value is None:
         return None
@@ -81,7 +98,10 @@ def score_registered_factor(name: str, raw_value: Any) -> float | None:
             "lookthrough_completeness",
             "unsupported_weight",
         }:
-            if name in {"count_coverage", "weight_coverage", "lookthrough_completeness"} and 0 <= value <= 1:
+            if (
+                name in {"count_coverage", "weight_coverage", "lookthrough_completeness"}
+                and 0 <= value <= 1
+            ):
                 value *= 100
             return _clamp(value)
         return None
@@ -89,8 +109,8 @@ def score_registered_factor(name: str, raw_value: Any) -> float | None:
 
 
 def weighted_bounds(
-    values: dict[str, float | None],
-    weights: dict[str, float],
+    values: Mapping[str, float | None],
+    weights: Mapping[str, float],
     *,
     confidence: float = 1.0,
 ) -> ScoreBounds:
@@ -99,12 +119,14 @@ def weighted_bounds(
     missing: list[str] = []
     normalized_values: dict[str, float | None] = {}
     for name, weight in weights.items():
-        value = values.get(name)
-        normalized_values[name] = None if value is None else _clamp(value)
-        if value is None:
+        raw = values.get(name)
+        if raw is None:
+            normalized_values[name] = None
             missing.append(name)
             continue
-        lower += _clamp(value) * weight
+        value = _clamp(raw)
+        normalized_values[name] = value
+        lower += value * weight
         observed_weight += weight
     upper = lower + max(0.0, 1.0 - observed_weight) * 100.0
     return ScoreBounds(
@@ -117,47 +139,47 @@ def weighted_bounds(
     )
 
 
-def extract_fund_factor_values(payload: dict[str, Any]) -> dict[str, float | None]:
+def extract_fund_factor_values(payload: Mapping[str, object]) -> dict[str, float | None]:
     direct = _record(payload.get("factor_values"))
     returns = _record(payload.get("returns_pct"))
     risk = _record(payload.get("risk"))
     benchmark = _record(payload.get("benchmark"))
     comparison = _record(payload.get("comparison"))
     values = {
-        "year_1_return": _first_number(
+        "year_1_return": first_float(
             direct.get("year_1_return"),
             returns.get("year_1"),
             payload.get("year_1_return_pct"),
         ),
-        "since_inception_annualized": _first_number(
+        "since_inception_annualized": first_float(
             direct.get("since_inception_annualized"),
             risk.get("since_inception_annualized_return_pct"),
             risk.get("annualized_return_pct"),
             payload.get("annualized_return_pct"),
         ),
-        "benchmark_excess_year_1": _first_number(
+        "benchmark_excess_year_1": first_float(
             direct.get("benchmark_excess_year_1"),
             benchmark.get("excess_return_year_1_pct"),
             comparison.get("benchmark_excess_year_1_pct"),
             payload.get("benchmark_excess_year_1_pct"),
         ),
-        "max_drawdown": _first_number(
+        "max_drawdown": first_float(
             direct.get("max_drawdown"),
             risk.get("max_drawdown_pct"),
             payload.get("max_drawdown_pct"),
         ),
-        "volatility": _first_number(
+        "volatility": first_float(
             direct.get("volatility"),
             risk.get("annualized_volatility_pct"),
             risk.get("volatility_pct"),
             payload.get("volatility_pct"),
         ),
-        "fee": _first_number(
+        "fee": first_float(
             direct.get("fee"),
             payload.get("fee_pct"),
             _record(payload.get("fees")).get("management_fee_pct"),
         ),
-        "return_consistency": _first_number(
+        "return_consistency": first_float(
             direct.get("return_consistency"),
             risk.get("positive_period_ratio"),
             risk.get("return_consistency_pct"),
@@ -167,162 +189,173 @@ def extract_fund_factor_values(payload: dict[str, Any]) -> dict[str, float | Non
     return {name: score_registered_factor(name, value) for name, value in values.items()}
 
 
-def fund_performance_score(payload: dict[str, Any], document: StrategyDocumentV1) -> ScoreBounds:
+def _report_confidence(row: Mapping[str, object]) -> float:
+    confidence = parse_non_boolean_float(row.get("confidence"))
+    return _unit(1.0 if confidence is None else confidence)
+
+
+def fund_performance_score(payload: Mapping[str, object], document: StrategyDocumentV1) -> ScoreBounds:
     return weighted_bounds(
         extract_fund_factor_values(payload),
         document.factor_weights.fund_performance_risk,
-        confidence=_unit(_first_number(payload.get("confidence"), 1.0) or 0.0),
+        confidence=_report_confidence(payload),
     )
 
 
+def _disclosed_weights(rows: list[dict[str, object]]) -> tuple[list[float], float] | None:
+    raw = [first_float(row.get("effective_weight_pct"), row.get("fund_weight_pct")) for row in rows]
+    weights = [value for value in raw if value is not None and value >= 0]
+    if len(weights) != len(rows):
+        return None
+    total = sum(weights)
+    return (weights, total) if total > 0 else None
+
+
+def _is_available(row: Mapping[str, object]) -> bool:
+    return str(row.get("status")) in {"completed", "available", "final"}
+
+
+class _HoldingFactors:
+    def __init__(self, weights: dict[str, float]) -> None:
+        self.weights = weights
+        self.legacy = set(weights) == {"uzi_overall_score"}
+        self.sums = dict.fromkeys(weights, 0.0)
+        self.observed = dict.fromkeys(weights, 0.0)
+
+    def add(self, row: dict[str, object], weight: float) -> float | None:
+        if self.legacy:
+            score = extract_uzi_score(row)
+            if score is not None:
+                self.sums["uzi_overall_score"] += score * weight
+                self.observed["uzi_overall_score"] += weight
+            return score
+
+        extracted = extract_uzi_stock_factors(row)["factor_values"]
+        row_score = 0.0
+        observed_weight = 0.0
+        for name, factor_weight in self.weights.items():
+            value = parse_non_boolean_float(extracted.get(name))
+            if value is None:
+                continue
+            clamped = _clamp(value)
+            row_score += clamped * float(factor_weight)
+            observed_weight += float(factor_weight)
+            self.sums[name] += clamped * weight
+            self.observed[name] += weight
+        return None if observed_weight <= 0 else row_score
+
+    def values(self) -> dict[str, float | None]:
+        return {
+            name: round(self.sums[name], 6) if observed > 0 else None
+            for name, observed in self.observed.items()
+        }
+
+
 def holding_stock_quality_score(
-    holdings: Iterable[dict[str, Any]],
+    holdings: Iterable[Mapping[str, object]],
     *,
     expected_count: int,
     factor_weights: dict[str, float] | None = None,
 ) -> ScoreBounds:
     rows = [dict(row) for row in holdings]
-    weights_map = dict(factor_weights or {"uzi_overall_score": 1.0})
+    weights = dict(factor_weights or {"uzi_overall_score": 1.0})
     if expected_count <= 0:
-        return ScoreBounds(
-            0,
-            100,
-            0,
-            0,
-            {key: None for key in weights_map},
-            tuple(weights_map.keys()),
-        )
+        return ScoreBounds(0, 100, 0, 0, dict.fromkeys(weights), tuple(weights))
 
-    raw_weights = [_first_number(row.get("effective_weight_pct"), row.get("fund_weight_pct")) for row in rows]
-    reliable_weights = all(value is not None and value >= 0 for value in raw_weights) and sum(
-        value or 0.0 for value in raw_weights
-    ) > 0
-    if reliable_weights:
-        expected_weight = sum(value or 0.0 for value in raw_weights)
-        # Missing top-N slots retain their score mass.  Re-normalising only the
-        # disclosed rows to 100% would silently amplify incomplete evidence.
-        disclosed_count_mass = min(1.0, len(rows) / expected_count)
-        normalized_weights = [
-            ((value or 0.0) / expected_weight) * disclosed_count_mass
-            for value in raw_weights
-        ]
+    disclosed = _disclosed_weights(rows)
+    if disclosed is None:
+        normalized = [1.0 / expected_count for _ in rows]
     else:
-        normalized_weights = [1.0 / expected_count for _ in rows]
+        # Missing top-N slots retain their mass even when the disclosed weights sum to 100%.
+        raw, total = disclosed
+        mass = min(1.0, len(rows) / expected_count)
+        normalized = [value / total * mass for value in raw]
 
-    is_legacy_single = set(weights_map) == {"uzi_overall_score"}
+    factors = _HoldingFactors(weights)
     lower = 0.0
     observed_weight = 0.0
-    observed_count = 0
     confidences: list[float] = []
-    factor_weighted_sums: dict[str, float] = {key: 0.0 for key in weights_map}
-    factor_observed_weights: dict[str, float] = {key: 0.0 for key in weights_map}
-
-    for row, weight in zip(rows, normalized_weights):
-        if str(row.get("status") or "") not in {"completed", "available", "final"}:
+    for row, weight in zip(rows, normalized, strict=True):
+        if not _is_available(row):
             continue
-        if is_legacy_single:
-            score = extract_uzi_score(row)
-            if score is None:
-                continue
-            lower += score * weight
-            factor_weighted_sums["uzi_overall_score"] += score * weight
-            factor_observed_weights["uzi_overall_score"] += weight
-        else:
-            extracted = extract_uzi_stock_factors(row)["factor_values"]
-            row_score = 0.0
-            row_obs_w = 0.0
-            for fkey, fweight in weights_map.items():
-                fval = parse_non_boolean_float(extracted.get(fkey))
-                if fval is None:
-                    continue
-                clamped = _clamp(fval)
-                row_score += clamped * float(fweight)
-                row_obs_w += float(fweight)
-                factor_weighted_sums[fkey] += clamped * weight
-                factor_observed_weights[fkey] += weight
-            if row_obs_w <= 0:
-                continue
-            lower += row_score * weight
+        score = factors.add(row, weight)
+        if score is None:
+            continue
+        lower += score * weight
         observed_weight += weight
-        observed_count += 1
-        confidences.append(_unit(_first_number(row.get("confidence"), 1.0) or 0.0))
+        confidences.append(_report_confidence(row))
 
-    count_coverage = min(1.0, observed_count / expected_count)
-    weight_coverage = min(1.0, observed_weight)
-    coverage = min(count_coverage, weight_coverage) if reliable_weights else count_coverage
+    observed_count = len(confidences)
+    coverage = min(1.0, observed_count / expected_count)
+    if disclosed is not None:
+        coverage = min(coverage, observed_weight)
     missing_weight = max(0.0, 1.0 - observed_weight)
-    confidence = min(confidences, default=0.0)
-    confidence = min(confidence, coverage)
-    values_out: dict[str, float | None] = {}
-    missing_out: list[str] = []
-    for fkey in weights_map:
-        if factor_observed_weights[fkey] > 0:
-            values_out[fkey] = round(factor_weighted_sums[fkey], 6)
-        else:
-            values_out[fkey] = None
-        if observed_count != expected_count or factor_observed_weights[fkey] <= 0:
-            missing_out.append(fkey)
+    missing = tuple(
+        name for name in weights if observed_count != expected_count or factors.observed[name] <= 0
+    )
     return ScoreBounds(
         lower=_clamp(lower),
         upper=_clamp(lower + missing_weight * 100.0),
         coverage=_unit(coverage),
-        confidence=_unit(confidence),
-        values=values_out,
-        missing=tuple(dict.fromkeys(missing_out)),
+        confidence=_unit(min(min(confidences, default=0.0), coverage)),
+        values=factors.values(),
+        missing=missing,
     )
 
 
 def holding_structure_score(
     *,
-    holdings: Iterable[dict[str, Any]],
+    holdings: Iterable[Mapping[str, object]],
     expected_count: int,
     disclosure_age_days: int | None,
     is_lookthrough: bool,
     document: StrategyDocumentV1,
 ) -> ScoreBounds:
     rows = [dict(row) for row in holdings]
-    completed = [row for row in rows if str(row.get("status") or "") in {"completed", "available", "final"}]
+    completed = [row for row in rows if _is_available(row)]
     count_coverage = len(completed) / expected_count if expected_count else 0.0
-    all_weights = [_first_number(row.get("effective_weight_pct"), row.get("fund_weight_pct")) for row in rows]
-    weight_available = all(value is not None and value >= 0 for value in all_weights) and sum(
-        value or 0.0 for value in all_weights
-    ) > 0
-    if weight_available:
-        total_weight = sum(value or 0.0 for value in all_weights)
-        completed_weight = sum(
-            (weight or 0.0)
-            for row, weight in zip(rows, all_weights)
-            if row in completed
-        )
-        weight_coverage = completed_weight / total_weight
-        unsupported_weight = sum(
-            (weight or 0.0)
-            for row, weight in zip(rows, all_weights)
-            if not bool(row.get("supported", True))
-        ) / total_weight
-    else:
+    disclosed = _disclosed_weights(rows)
+    if disclosed is None:
         weight_coverage = None
         unsupported_weight = None
-    concentration = max((value or 0.0 for value in all_weights), default=0.0) if weight_available else None
+        concentration = None
+    else:
+        weights, total = disclosed
+        pairs = list(zip(rows, weights, strict=True))
+        weight_coverage = sum(weight for row, weight in pairs if row in completed) / total
+        unsupported_weight = (
+            sum(weight for row, weight in pairs if not row.get("supported", True)) / total
+        )
+        concentration = max(weights)
     values = {
         "count_coverage": score_registered_factor("count_coverage", count_coverage),
         "weight_coverage": score_registered_factor("weight_coverage", weight_coverage),
-        "disclosure_freshness": _freshness_score(disclosure_age_days, document.quality_gates.max_holding_staleness_days),
-        "concentration_risk": None if concentration is None else _clamp(100.0 - max(0.0, concentration - 10.0) * 3.0),
-        "lookthrough_completeness": 100.0 if not is_lookthrough else score_registered_factor("lookthrough_completeness", weight_coverage),
-        "unsupported_weight": None if unsupported_weight is None else _clamp(100.0 - unsupported_weight * 100.0),
+        "disclosure_freshness": _freshness_score(
+            disclosure_age_days, document.quality_gates.max_holding_staleness_days
+        ),
+        "concentration_risk": None
+        if concentration is None
+        else _clamp(100.0 - max(0.0, concentration - 10.0) * 3.0),
+        "lookthrough_completeness": 100.0
+        if not is_lookthrough
+        else score_registered_factor("lookthrough_completeness", weight_coverage),
+        "unsupported_weight": None
+        if unsupported_weight is None
+        else _clamp(100.0 - unsupported_weight * 100.0),
     }
     return weighted_bounds(
         values,
         document.factor_weights.holding_structure_quality,
-        confidence=min(count_coverage, weight_coverage if weight_coverage is not None else count_coverage),
+        confidence=min(
+            count_coverage, weight_coverage if weight_coverage is not None else count_coverage
+        ),
     )
 
 
 def composite_fund_score(
     *,
-    fund_payload: dict[str, Any],
-    holdings: Iterable[dict[str, Any]],
+    fund_payload: Mapping[str, object],
+    holdings: Iterable[Mapping[str, object]],
     expected_count: int,
     disclosure_age_days: int | None,
     is_lookthrough: bool,
@@ -358,7 +391,7 @@ def composite_fund_score(
     )
 
 
-def parse_factor_source(payload: dict[str, object]) -> HoldingReportSource | None:
+def parse_factor_source(payload: Mapping[str, object]) -> HoldingReportSource | None:
     match payload.get("source"):
         case HoldingReportSource() as parsed:
             return parsed
@@ -369,8 +402,8 @@ def parse_factor_source(payload: dict[str, object]) -> HoldingReportSource | Non
             return HoldingReportSource.from_db(stored) if stored is not None else None
 
 
-def extract_uzi_score(payload: dict[str, Any]) -> float | None:
-    direct = _first_number(
+def extract_uzi_score(payload: Mapping[str, object]) -> float | None:
+    direct = first_float(
         payload.get("uzi_overall_score"),
         payload.get("overall_score"),
         _record(payload.get("synthesis")).get("overall_score"),
@@ -380,7 +413,7 @@ def extract_uzi_score(payload: dict[str, Any]) -> float | None:
     source = parse_factor_source(payload)
     if source is None:
         return None
-    direct = _first_number(
+    direct = first_float(
         source.uzi_overall_score,
         source.overall_score,
         source.synthesis.get("overall_score") if source.synthesis is not None else None,
@@ -389,7 +422,7 @@ def extract_uzi_score(payload: dict[str, Any]) -> float | None:
         return _clamp(direct)
     for result in source.results:
         if result.synthesis is not None:
-            score = _first_number(result.synthesis.get("overall_score"))
+            score = first_float(result.synthesis.get("overall_score"))
             if score is not None:
                 return _clamp(score)
     return None
@@ -407,6 +440,7 @@ def point_in_time_available(
         try:
             observed = date.fromisoformat(str(value)[:10])
         except ValueError:
+            # A malformed publication date leaves the first-seen date as the next PIT evidence.
             continue
         return observed <= as_of_date
     return False
@@ -436,14 +470,6 @@ def _interpolate(value: float, points: tuple[tuple[float, float], ...]) -> float
 
 def _record(value: Any) -> dict[str, Any]:
     return dict(value) if isinstance(value, dict) else {}
-
-
-def _first_number(*values: Any) -> float | None:
-    for value in values:
-        converted = parse_non_boolean_float(value)
-        if converted is not None:
-            return converted
-    return None
 
 
 def _clamp(value: float) -> float:
@@ -483,11 +509,11 @@ def extract_uzi_stock_factors(payload: dict[str, Any]) -> dict[str, Any]:
         )
 
     overall_score = extract_uzi_score(root)
-    fundamental_score = _first_number(
+    fundamental_score = first_float(
         synthesis.get("fundamental_score"),
         dims_outer.get("fundamental_score"),
     )
-    panel_consensus = _first_number(
+    panel_consensus = first_float(
         synthesis.get("panel_consensus"),
         panel.get("panel_consensus"),
     )
@@ -591,7 +617,7 @@ def summarize_uzi_factor_collection(
         sym = str(extracted.get("symbol") or row.get("symbol") or "").strip()
         if not sym:
             continue
-        weight = _first_number(row.get("weight"), row.get("effective_weight_pct"), row.get("fund_weight_pct"))
+        weight = first_float(row.get("weight"), row.get("effective_weight_pct"), row.get("fund_weight_pct"))
         weight_pct = round(weight * 100.0, 4) if (weight is not None and weight <= 1.0 and row.get("weight") is not None) else weight
         stocks.append(
             {
