@@ -3,9 +3,10 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import NotRequired, TypedDict, cast
 
 from sqlalchemy import select
 
@@ -13,8 +14,34 @@ from research_system.runtime.platform.settings import Settings
 from research_system.strategies.database import StrategyDatabase, resolve_database_url
 from research_system.strategies.models import ArtifactObjectRef
 
-
 MIGRATION_ID = "strategy_legacy_object_index_v1"
+
+
+class LegacyIndexReport(TypedDict):
+    migration_id: str
+    workspace_root: str
+    already_completed: bool
+    # Old or incomplete markers can lack the original scan totals.
+    scanned_files: NotRequired[int]
+    indexed_files: NotRequired[int]
+    existing_files: NotRequired[int]
+    missing_files: NotRequired[int]
+    bytes_indexed: NotRequired[int]
+    dry_run: NotRequired[bool]
+    completed_at: NotRequired[str]
+
+
+def _parse_completed_index(previous: Mapping[str, object], workspace: Path) -> LegacyIndexReport:
+    # Keep unknown keys on earlier markers and replace only the fields owned by this invocation.
+    return cast(
+        LegacyIndexReport,
+        {
+            **dict(previous),
+            "migration_id": MIGRATION_ID,
+            "workspace_root": str(workspace),
+            "already_completed": True,
+        },
+    )
 
 
 def index_legacy_objects(
@@ -24,7 +51,7 @@ def index_legacy_objects(
     object_store_root: Path | None = None,
     dry_run: bool = False,
     force: bool = False,
-) -> dict[str, Any]:
+) -> LegacyIndexReport:
     workspace = Path(workspace_root).resolve()
     marker = workspace / ".migrations" / f"{MIGRATION_ID}.json"
     if marker.exists() and not force and not dry_run:
@@ -32,12 +59,7 @@ def index_legacy_objects(
             previous = json.loads(marker.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             previous = {}
-        return {
-            **dict(previous),
-            "migration_id": MIGRATION_ID,
-            "workspace_root": str(workspace),
-            "already_completed": True,
-        }
+        return _parse_completed_index(previous,workspace)
 
     candidates = list(
         _candidate_files(
@@ -45,7 +67,7 @@ def index_legacy_objects(
             object_store_root=(Path(object_store_root).resolve() if object_store_root else None),
         )
     )
-    report: dict[str, Any] = {
+    report: LegacyIndexReport = {
         "migration_id": MIGRATION_ID,
         "workspace_root": str(workspace),
         "scanned_files": len(candidates),
@@ -105,7 +127,7 @@ def _candidate_files(
 ) -> Iterable[tuple[str, Path]]:
     seen: set[str] = set()
 
-    def emit(ref_type: str, paths: Iterable[Path]):
+    def emit(ref_type: str, paths: Iterable[Path]) -> Iterator[tuple[str, Path]]:
         for path in sorted(paths):
             if not path.is_file():
                 continue
@@ -180,4 +202,4 @@ if __name__ == "__main__":
     raise SystemExit(main())
 
 
-__all__ = ["MIGRATION_ID", "index_legacy_objects", "main"]
+__all__ = ["MIGRATION_ID", "LegacyIndexReport", "index_legacy_objects", "main"]

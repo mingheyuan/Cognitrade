@@ -1,19 +1,19 @@
 from __future__ import annotations
 
 import argparse
-from datetime import UTC, datetime
 import json
 import os
-from pathlib import Path
 import shutil
 import sqlite3
-from typing import Any, Sequence
+from collections.abc import Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Literal, NotRequired, TypedDict
 
 from sqlalchemy.engine import make_url
 
 from research_system.common.hashing import file_sha256
 from research_system.runtime.core.id_utils import generate_ulid
-
 
 _WORKSPACE_INDEX_NAMES = frozenset(
     {
@@ -30,11 +30,43 @@ _WORKSPACE_INDEX_NAMES = frozenset(
 )
 
 
+class _DatabaseBackup(TypedDict):
+    dialect: str
+    status: Literal["external_backup_required", "not_applicable", "source_missing", "backed_up"]
+    source: NotRequired[str]
+    detail: NotRequired[str]
+    path: NotRequired[str]
+    size_bytes: NotRequired[int]
+    sha256: NotRequired[str]
+
+
+class _IndexFile(TypedDict):
+    relative_path: str
+    size_bytes: int
+    sha256: str
+
+
+class _IndexBackup(TypedDict):
+    status: Literal["backed_up"]
+    file_count: int
+    files: list[_IndexFile]
+
+
+class MigrationBackupManifest(TypedDict):
+    backup_id: str
+    created_at: str
+    workspace_root: str
+    database: _DatabaseBackup
+    workspace_index: _IndexBackup
+    # Only the caller receives this location. It is absent from the file itself.
+    manifest_path: NotRequired[str]
+
+
 def backup_migration_state(
     workspace_root: Path,
     *,
     database_url: str | None = None,
-) -> dict[str, Any]:
+) -> MigrationBackupManifest:
     workspace = Path(workspace_root).resolve()
     configured_url = str(database_url or os.environ.get("COGNITRADE_DATABASE_URL") or "").strip()
     if not configured_url:
@@ -46,7 +78,7 @@ def backup_migration_state(
 
     database_result = _backup_database(configured_url, backup_root)
     index_result = _backup_workspace_indexes(workspace, backup_root)
-    manifest = {
+    manifest: MigrationBackupManifest = {
         "backup_id": backup_id,
         "created_at": datetime.now(UTC).isoformat(),
         "workspace_root": str(workspace),
@@ -62,7 +94,7 @@ def backup_migration_state(
     return manifest
 
 
-def _backup_database(database_url: str, backup_root: Path) -> dict[str, Any]:
+def _backup_database(database_url: str, backup_root: Path) -> _DatabaseBackup:
     url = make_url(database_url)
     if url.get_backend_name() != "sqlite":
         return {
@@ -96,7 +128,7 @@ def _backup_database(database_url: str, backup_root: Path) -> dict[str, Any]:
     }
 
 
-def _backup_workspace_indexes(workspace: Path, backup_root: Path) -> dict[str, Any]:
+def _backup_workspace_indexes(workspace: Path, backup_root: Path) -> _IndexBackup:
     candidates: set[Path] = set()
     runs_root = workspace / "runs"
     if runs_root.is_dir():
@@ -110,7 +142,7 @@ def _backup_workspace_indexes(workspace: Path, backup_root: Path) -> dict[str, A
         candidates.update(path for path in migrations_root.rglob("*") if path.is_file())
 
     destination_root = backup_root / "workspace_index"
-    copied: list[dict[str, Any]] = []
+    copied: list[_IndexFile] = []
     for source in sorted(candidates):
         relative = source.relative_to(workspace)
         destination = destination_root / relative
@@ -146,4 +178,4 @@ if __name__ == "__main__":
     raise SystemExit(main())
 
 
-__all__ = ["backup_migration_state"]
+__all__ = ["MigrationBackupManifest", "backup_migration_state"]
