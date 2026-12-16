@@ -7,7 +7,7 @@ import logging
 import re
 import socket
 import ssl
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextvars import ContextVar, copy_context
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -16,11 +16,12 @@ from math import isfinite
 from random import random
 from threading import Condition, Event, Lock
 from time import monotonic, sleep
-from typing import Any, NamedTuple, cast
+from typing import Any, NamedTuple, NotRequired, TypedDict, cast
 from uuid import uuid4
 
 import httpx
 from pydantic import ValidationError
+from pydantic_core import ErrorDetails
 
 from research_system.runtime.event_store import record_runtime_failure
 from research_system.runtime.providers.errors import (
@@ -66,7 +67,7 @@ _QUALITATIVE_GROUP_VALIDATION_FIELDS = {
 _FACTUAL_EVIDENCE_FIELDS = ("url", "retrieved_at", "finding")
 
 
-def _safe_factual_missing_fields(value: Any) -> tuple[str, ...]:
+def _safe_factual_missing_fields(value: object) -> tuple[str, ...]:
     if (
         type(value) is not tuple or not 1 <= len(value) <= len(_FACTUAL_EVIDENCE_FIELDS)
         or any(type(field) is not str or field not in _FACTUAL_EVIDENCE_FIELDS for field in value)
@@ -112,7 +113,7 @@ EXHAUSTED_MODEL_FAILURES = frozenset({
 class UziStageFailures(RuntimeError):
     """A request-local vector; never flatten unrelated concurrent causes."""
 
-    def __init__(self, failures: list[dict[str, Any]]) -> None:
+    def __init__(self, failures: Sequence[Mapping[str, object]]) -> None:
         self.failures = [dict(row) for row in failures]
         super().__init__("; ".join(f"{row.get('stage')}: {row.get('kind')}" for row in self.failures))
 
@@ -120,88 +121,130 @@ class UziStageFailures(RuntimeError):
 def collect_exception_chain(exc: Exception) -> list[Exception]:
     chain: list[Exception] = []
     seen: set[int] = set()
-    while isinstance(exc, Exception) and id(exc) not in seen:
-        chain.append(exc)
-        seen.add(id(exc))
-        exc = exc.__cause__ or exc.__context__
+    current: BaseException | None = exc
+    while isinstance(current, Exception) and id(current) not in seen:
+        chain.append(current)
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
     return chain
 
 
-_NON_TRANSIENT_PROVIDER_CODES = frozenset({
-    "insufficient_quota", "credit_balance_exhausted", "billing_hard_limit_reached",
-    "organization_spend_limit_exceeded", "project_spend_limit_exceeded",
-    "organization_usage_limit_exceeded", "invalid_api_key", "permission_denied",
-})
+_NON_TRANSIENT_PROVIDER_CODES = frozenset(
+    {
+        "insufficient_quota",
+        "credit_balance_exhausted",
+        "billing_hard_limit_reached",
+        "organization_spend_limit_exceeded",
+        "project_spend_limit_exceeded",
+        "organization_usage_limit_exceeded",
+        "invalid_api_key",
+        "permission_denied",
+    }
+)
 
 
-def _diagnostic_token(value: Any) -> str | None:
+def _diagnostic_token(value: object) -> str | None:
     """Only bounded identifiers, never response messages or arbitrary headers."""
     if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.:/-]{1,512}", value):
         return value
     return None
 
 
-def _retry_after_seconds(value: Any) -> float | None:
+def _retry_after_seconds(value: object) -> float | None:
     if not isinstance(value, (str, int, float)):
         return None
+    seconds: float | None
     try:
         seconds = float(value)
     except (TypeError, ValueError):
+        # Retry-After accepts an HTTP date as well as a numerical delay.
         try:
             date = parsedate_to_datetime(str(value))
             seconds = (date - datetime.now(timezone.utc)).total_seconds()
         except (TypeError, ValueError, OverflowError):
-            return None
-    return max(seconds, 0.0) if isfinite(seconds) else None
+            # A malformed or timezone-less header provides no usable delay.
+            seconds = None
+    return max(seconds, 0.0) if seconds is not None and isfinite(seconds) else None
 
 
-def _provider_error_metadata(exc: Exception) -> dict[str, Any]:
+class _ProviderMetadata(TypedDict, total=False):
+    provider_status_code: int
+    provider_error_chain: list[str]
+    provider_error_code: str
+    provider_error_type: str
+    provider_request_id: str
+    retry_after_seconds: float
+
+
+# Fixed type identities only: str(exc), request URLs, certificate details
+# and response bodies can contain credentials or user input. In particular
+# a connection error has no HTTP status to invent. Old text-only records
+# cannot establish an underlying transport cause retroactively.
+_TRANSPORT_CAUSES: dict[type[BaseException], str] = {
+    **{
+        kind: f"httpx.{kind.__name__}"
+        for kind in (
+            httpx.ConnectError,
+            httpx.ReadError,
+            httpx.WriteError,
+            httpx.CloseError,
+            httpx.ConnectTimeout,
+            httpx.ReadTimeout,
+            httpx.WriteTimeout,
+            httpx.PoolTimeout,
+            httpx.RemoteProtocolError,
+            httpx.LocalProtocolError,
+            httpx.ProxyError,
+        )
+    },
+    ssl.SSLCertVerificationError: "ssl.SSLCertVerificationError",
+    ssl.SSLError: "ssl.SSLError",
+    socket.gaierror: "socket.gaierror",
+    ConnectionResetError: "builtins.ConnectionResetError",
+    ConnectionRefusedError: "builtins.ConnectionRefusedError",
+    BrokenPipeError: "builtins.BrokenPipeError",
+}
+
+
+def _read_provider_error(error: Exception, metadata: _ProviderMetadata) -> None:
+    # External SDK exceptions expose different subsets of response metadata.
+    status = getattr(error, "status_code", None)
+    if isinstance(status, int) and not isinstance(status, bool) and 100 <= status <= 599:
+        metadata["provider_status_code"] = status
+    body = getattr(error, "body", None)
+    body = body.get("error", body) if isinstance(body, dict) else {}
+    for field in ("code", "type"):
+        value = body.get(field) if isinstance(body, dict) else None
+        token = _diagnostic_token(value or getattr(error, field, None))
+        if token:
+            if field == "code":
+                metadata["provider_error_code"] = token
+            else:
+                metadata["provider_error_type"] = token
+    headers = getattr(getattr(error, "response", None), "headers", {})
+    if not hasattr(headers, "get"):
+        headers = {}
+    request_id = _diagnostic_token(getattr(error, "request_id", None) or headers.get("x-request-id"))
+    if request_id:
+        metadata["provider_request_id"] = request_id
+    delay = _retry_after_seconds(headers.get("retry-after") or headers.get("Retry-After"))
+    if delay is not None:
+        metadata["retry_after_seconds"] = delay
+
+
+def _provider_error_metadata(exc: Exception) -> _ProviderMetadata:
     """Read the SDK cause retained by both provider parse paths.
 
     Old persisted errors only have text. Recognize their status/code without
     inventing response headers or a provider request ID that was never saved.
     """
-    metadata: dict[str, Any] = {}
-    # Fixed type identities only: str(exc), request URLs, certificate details
-    # and response bodies can contain credentials or user input. In particular
-    # a connection error has no HTTP status to invent. Old text-only records
-    # cannot establish an underlying transport cause retroactively.
-    known_types = {
-        **{kind: f"httpx.{kind.__name__}" for kind in (
-            httpx.ConnectError, httpx.ReadError, httpx.WriteError, httpx.CloseError,
-            httpx.ConnectTimeout, httpx.ReadTimeout, httpx.WriteTimeout, httpx.PoolTimeout,
-            httpx.RemoteProtocolError, httpx.LocalProtocolError, httpx.ProxyError,
-        )},
-        ssl.SSLCertVerificationError: "ssl.SSLCertVerificationError",
-        ssl.SSLError: "ssl.SSLError",
-        socket.gaierror: "socket.gaierror",
-        ConnectionResetError: "builtins.ConnectionResetError",
-        ConnectionRefusedError: "builtins.ConnectionRefusedError",
-        BrokenPipeError: "builtins.BrokenPipeError",
-    }
-    causes = [known_types[type(error)] for error in collect_exception_chain(exc)[:8] if type(error) in known_types]
+    metadata: _ProviderMetadata = {}
+    chain = collect_exception_chain(exc)
+    causes = [_TRANSPORT_CAUSES[type(error)] for error in chain[:8] if type(error) in _TRANSPORT_CAUSES]
     if causes:
         metadata["provider_error_chain"] = causes
-    for error in collect_exception_chain(exc):
-        status = getattr(error, "status_code", None)
-        if isinstance(status, int) and not isinstance(status, bool) and 100 <= status <= 599:
-            metadata["provider_status_code"] = status
-        body = getattr(error, "body", None)
-        body = body.get("error", body) if isinstance(body, dict) else {}
-        for field in ("code", "type"):
-            value = body.get(field) if isinstance(body, dict) else None
-            token = _diagnostic_token(value or getattr(error, field, None))
-            if token:
-                metadata[f"provider_error_{field}"] = token
-        headers = getattr(getattr(error, "response", None), "headers", {})
-        if not hasattr(headers, "get"):
-            headers = {}
-        request_id = _diagnostic_token(getattr(error, "request_id", None) or headers.get("x-request-id"))
-        if request_id:
-            metadata["provider_request_id"] = request_id
-        delay = _retry_after_seconds(headers.get("retry-after") or headers.get("Retry-After"))
-        if delay is not None:
-            metadata["retry_after_seconds"] = delay
+    for error in chain:
+        _read_provider_error(error, metadata)
     detail = str(exc)
     if "provider_status_code" not in metadata:
         match = re.search(r"Error code:\s*([45]\d\d)\b", detail, flags=re.IGNORECASE)
@@ -212,24 +255,36 @@ def _provider_error_metadata(exc: Exception) -> dict[str, Any]:
             match = re.search(rf"['\"]{field}['\"]\s*:\s*['\"]([a-zA-Z0-9_-]+)['\"]", detail)
             token = _diagnostic_token(match[1]) if match else None
             if token:
-                metadata.setdefault(f"provider_error_{field}", token)
+                if field == "code":
+                    metadata.setdefault("provider_error_code", token)
+                else:
+                    metadata.setdefault("provider_error_type", token)
     return metadata
 
 
-def _status_retryable(metadata: dict[str, Any]) -> bool | None:
-    code = str(metadata.get("provider_error_code", "")).lower()
-    error_type = str(metadata.get("provider_error_type", "")).lower()
+def _status_retryable(metadata: _ProviderMetadata) -> bool | None:
+    code = metadata.get("provider_error_code")
+    if code is not None:
+        code = str(code).lower()
+    error_type = metadata.get("provider_error_type")
+    if error_type is not None:
+        error_type = str(error_type).lower()
     status = metadata.get("provider_status_code")
     if code in _NON_TRANSIENT_PROVIDER_CODES or error_type == "insufficient_quota":
         return False
-    if code in {"httpconnectionfailed", "responsestreamconnectionfailed", "responsestreamdisconnected",
-                "serveroverloaded", "internalservererror"}:
+    if code in {
+        "httpconnectionfailed",
+        "responsestreamconnectionfailed",
+        "responsestreamdisconnected",
+        "serveroverloaded",
+        "internalservererror",
+    }:
         return True  # Codex protocol error, without inventing an HTTP status.
     if status == 429:
         return not code or error_type == "rate_limit_error" or code in {
             "gateway_concurrency_limit", "rate_limit_exceeded", "slow_down",
         }
-    if isinstance(status, int):
+    if status is not None:
         return status in {500, 502, 503, 504}
     return None
 
@@ -314,21 +369,27 @@ _VALIDATION_REASON_ALLOWLIST = {
 }
 
 
-def _safe_validation_reasons(errors: list[dict[str, Any]]) -> list[dict[str, Any]]:
+class _ValidationReason(TypedDict):
+    field: str
+    code: str
+    missing_fields: NotRequired[list[str]]
+
+
+def _safe_validation_reasons(errors: list[ErrorDetails]) -> dict[tuple[str, str], _ValidationReason]:
     """Translate only exact fixed validator messages; never echo arbitrary text.
 
     Prefix/substring matching would mislabel messages containing model output,
     provider details or secrets. Unknown errors keep only legacy field/type.
     """
-    reasons: dict[tuple[str, str], dict[str, Any]] = {}
+    reasons: dict[tuple[str, str], _ValidationReason] = {}
     for error in errors:
-        code = _VALIDATION_REASON_ALLOWLIST.get((error.get("type"), error.get("msg")))
+        code = _VALIDATION_REASON_ALLOWLIST.get((error["type"], error["msg"]))
         if not code:
             continue
         field = ".".join(str(value) for value in error["loc"])
         reason = reasons.setdefault((field, code), {"field": field, "code": code})
         context = error.get("ctx")
-        cause = context.get("error") if isinstance(context, dict) else None
+        cause = context.get("error") if context is not None else None
         # Pydantic retains our ValueError in ctx.error. Do not persist ctx or
         # infer details from arbitrary messages/duck-typed attributes. Recheck
         # the finite tuple before serialization in case attributes mutated.
@@ -338,33 +399,19 @@ def _safe_validation_reasons(errors: list[dict[str, Any]]) -> list[dict[str, Any
             and (fields := _safe_factual_missing_fields(getattr(cause, "missing_fields", None)))
         ):
             reason["missing_fields"] = list(fields)
-    return [reasons[key] for key in sorted(reasons)]
+    return reasons
 
 
-def model_failure_record(exc: Exception, *, stage: str) -> dict[str, Any]:
-    """Persist type, field paths and allowlisted reasons, never raw input/text."""
-    chain = collect_exception_chain(exc)
+def _validation_diagnostics(chain: list[Exception]) -> dict[str, object]:
     validation = next((error for error in chain if isinstance(error, ValidationError)), None)
-    record: dict[str, Any] = {
-        "stage": stage, "kind": model_failure_kind(exc), "error_type": type(exc).__name__,
-    }
-    provider_metadata = _provider_error_metadata(exc) if record["kind"] not in {"agent_content_invalid", "pipeline_failure"} else {}
-    if provider_metadata:
-        # A deadline/cancellation during Retry-After still has a real provider
-        # cause. Keep its trace, without changing the terminal failure kind.
-        record.update(provider_metadata)
-        retryable = _status_retryable(provider_metadata)
-        record["provider_retryable"] = (
-            retryable if retryable is not None else _is_transient_upstream_failure(exc)
-        )
-    elif record["kind"] == "llm_provider_unavailable":
-        record["provider_retryable"] = _is_transient_upstream_failure(exc)
+    fields: set[str] = set()
+    codes: set[str] = set()
+    reasons: dict[tuple[str, str], _ValidationReason] = {}
     if validation is not None:
         errors = validation.errors(include_input=False, include_context=True, include_url=False)
-        record["validation_fields"] = sorted({".".join(str(v) for v in error["loc"]) for error in errors})
-        record["validation_codes"] = sorted({str(error["type"]) for error in errors})
-        if reasons := _safe_validation_reasons(errors):
-            record["validation_reasons"] = reasons
+        fields = {".".join(str(v) for v in error["loc"]) for error in errors}
+        codes = {str(error["type"]) for error in errors}
+        reasons = _safe_validation_reasons(errors)
     # Only live typed rejections establish these causes. Do not infer them
     # from old ValueError strings or duck-typed exception attributes. Recheck
     # the finite pair allowlist here so mutated attributes cannot leak text.
@@ -375,21 +422,51 @@ def model_failure_record(exc: Exception, *, stage: str) -> dict[str, Any]:
         and type(error.field) is str and type(error.code) is str
         and error.field in _QUALITATIVE_GROUP_VALIDATION_FIELDS.get(error.code, ())
     }
-    if group_reasons:
-        record["validation_fields"] = sorted({*record.get("validation_fields", []), *(field for field, _ in group_reasons)})
-        record["validation_codes"] = sorted({*record.get("validation_codes", []), "value_error"})
-        reasons = {(row["field"], row["code"]): row for row in record.get("validation_reasons", [])}
-        for field, code in group_reasons:
-            reasons.setdefault((field, code), {"field": field, "code": code})
-        record["validation_reasons"] = [reasons[key] for key in sorted(reasons)]
+    if validation is None and not group_reasons:
+        return {}
+    for field, code in group_reasons:
+        fields.add(field)
+        codes.add("value_error")
+        reasons.setdefault((field, code), {"field": field, "code": code})
+    diagnostics: dict[str, object] = {
+        "validation_fields": sorted(fields), "validation_codes": sorted(codes)
+    }
+    if reasons:
+        diagnostics["validation_reasons"] = [reasons[key] for key in sorted(reasons)]
+    return diagnostics
+
+
+def model_failure_record(exc: Exception, *, stage: str) -> dict[str, object]:
+    """Persist type, field paths and allowlisted reasons, never raw input/text."""
+    chain = collect_exception_chain(exc)
+    record: dict[str, object] = {
+        "stage": stage, "kind": model_failure_kind(exc), "error_type": type(exc).__name__,
+    }
+    provider_metadata: _ProviderMetadata = _provider_error_metadata(exc) if record["kind"] not in {"agent_content_invalid", "pipeline_failure"} else {}
+    if provider_metadata:
+        # A deadline/cancellation during Retry-After still has a real provider
+        # cause. Keep its trace, without changing the terminal failure kind.
+        record.update(provider_metadata)
+        retryable = _status_retryable(provider_metadata)
+        record["provider_retryable"] = (
+            retryable if retryable is not None else _is_transient_upstream_failure(exc)
+        )
+    elif record["kind"] == "llm_provider_unavailable":
+        record["provider_retryable"] = _is_transient_upstream_failure(exc)
+    record.update(_validation_diagnostics(chain))
     return record
 
 
-def execution_failure_records(execution: dict[str, Any], *, stage: str) -> list[dict[str, Any]]:
+def execution_failure_records(execution: Mapping[str, object], *, stage: str) -> list[dict[str, object]]:
     records = execution.get("failure_records")
     if isinstance(records, list) and records:
         return [dict(row) for row in records if isinstance(row, dict)]
-    errors = [str(error) for error in [execution.get("error"), *(execution.get("errors") or [])] if error]
+    # Older executions stored one error or a list of text errors without a failure vector.
+    previous = execution.get("errors")
+    items = [execution.get("error")]
+    if previous:
+        items.extend(cast(Iterable[object], previous))
+    errors = [str(error) for error in items if error]
     causes = [error for error in errors if not error.startswith((
         "missing_dimensions:", "missing_investor_ids:", "cross_domain_associations_below_three:",
     ))]
