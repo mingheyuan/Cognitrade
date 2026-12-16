@@ -1,6 +1,7 @@
 """Run-local counts for parallel, validated UZI analysis stages."""
 from collections.abc import Callable, Mapping
 from threading import RLock
+from typing import Any
 
 from domain_packs.finance_ashare.subagents.uzi_llm_support import (
     EXHAUSTED_MODEL_FAILURES,
@@ -42,18 +43,18 @@ class WorkflowStageProgress:
     separate; an HTTP response alone cannot complete a research/roleplay stage.
     """
 
-    def __init__(self, callback, *, totals):
+    def __init__(self, callback: Callable[[dict[str, object]], object] | None, *, totals: dict[str, int]) -> None:
         self.callback = callback
         self.totals = totals
         self.completed = dict.fromkeys(totals, 0)
         self.lock = RLock()
 
     @property
-    def percent(self):
+    def percent(self) -> int:
         return 8 + round(sum(self.completed.values()) / max(sum(self.totals.values()), 1) * 82)
 
-    def phase(self, phase):
-        def notify(payload):
+    def phase(self, phase: str) -> Callable[[dict[str, object]], None]:
+        def notify(payload: Mapping[str, Any]) -> None:
             with self.lock:
                 if "completed_stages" in payload:
                     self.completed[phase] = max(self.completed[phase], min(
@@ -80,14 +81,14 @@ class AnalysisStageProgress:
     Each analysis invocation has its own ledger, including recovery cycles.
     """
 
-    def __init__(self, callback, *, total: int, cycle: int):
+    def __init__(self, callback: Callable[[dict[str, object]], object] | None, *, total: int, cycle: int) -> None:
         self.callback = callback
         self.total = total
         self.cycle = cycle
         self.completed: set[str] = set()
         self.lock = RLock()
 
-    def __call__(self, payload):
+    def __call__(self, payload: dict[str, object]) -> None:
         with self.lock:
             if callable(self.callback):
                 self.callback({
@@ -97,7 +98,7 @@ class AnalysisStageProgress:
                     "progress_percent": 8 + round(len(self.completed) / max(self.total, 1) * 70),
                 })
 
-    def complete(self, stage: str, *, ordinal: int, cache_hit: bool):
+    def complete(self, stage: str, *, ordinal: int, cache_hit: bool) -> None:
         with self.lock:
             if stage in self.completed:
                 return
