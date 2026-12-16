@@ -12,6 +12,8 @@ from domain_packs.finance_ashare.subagents.uzi_portfolio_contract import (
     ticker_identity,
 )
 from research_system.adapters.vendors.akshare_utils import coerce_numeric
+from research_system.common import records
+from research_system.common.records import iter_records
 from research_system.runtime.event_store import record_runtime_failure
 from research_system.runtime.execution.core.execution_context import (
     ExecutionNodeContext,
@@ -59,28 +61,15 @@ def context_tool(
     return tool
 
 
-def parse_mapping(value: object) -> dict[str, object]:
-    """Read optional JSON objects from historical evidence records."""
-    return value if isinstance(value, dict) else {}
-
-
-def parse_section(value: object) -> Mapping[str, object]:
-    """Absent optional feed sections contain no observations. Malformed sections still fail on access."""
-    return cast(Mapping[str, object], value) if value else {}
-
-
-def parse_values(value: object) -> list[object]:
-    """Materialize an optional collection in the same order as the source."""
-    return list(cast(Iterable[object], value)) if value else []
+parse_mapping = records.parse_mapping
+parse_section = records.parse_section
+parse_values = records.parse_values
+parse_records = records.parse_records
 
 
 def index_records(items: list[object]) -> dict[int, dict[str, object]]:
     """Keep original evidence positions even when a legacy row has no usable fields."""
-    return {i: item for i, item in enumerate(items) if isinstance(item, dict)}
-
-
-def parse_records(value: object) -> list[dict[str, object]]:
-    return [v for v in parse_values(value) if isinstance(v, dict)]
+    return dict(records.iter_record_items(enumerate(items)))
 
 
 def context_artifacts(context: PackContext, artifact_type: str) -> list[ArtifactRecord]:
@@ -152,9 +141,7 @@ def unique_strings(values: object) -> list[str]:
 def unique_source_refs(source_refs: Iterable[object]) -> list[dict[str, object]]:
     result: list[dict[str, object]] = []
     seen: set[str] = set()
-    for source_ref in source_refs:
-        if not isinstance(source_ref, dict):
-            continue
+    for source_ref in iter_records(source_refs):
         source_type = str(source_ref.get("type") or "")
         has_identity = any(source_ref.get(key) for key in ("id", "uri", "locator"))
         # One proof/URL can support several uses and findings. Only identical

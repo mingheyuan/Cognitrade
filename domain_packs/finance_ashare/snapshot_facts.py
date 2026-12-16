@@ -8,6 +8,7 @@ from copy import deepcopy
 from typing import Any
 
 from research_system.common.numbers import parse_finite_float_with_flags
+from research_system.common.records import parse_record, parse_values
 from research_system.contracts.dimensions import SNAPSHOT_TYPES
 
 UZI_FETCHER_BY_SNAPSHOT_TYPE = {
@@ -23,29 +24,20 @@ def missing_dimension_value(value: object) -> bool:
     positive metric (for example price or PE) apply that rule separately.
     """
 
-    if value is None:
-        return True
-    if isinstance(value, float) and not math.isfinite(value):
-        return True
-    if isinstance(value, str):
-        normalized = value.strip().lower()
-        return normalized in {
-            "",
-            "-",
-            "--",
-            "—",
-            "n/a",
-            "na",
-            "none",
-            "null",
-            "nan",
-            "暂无",
-            "暂无数据",
-            "无数据",
-        }
-    if isinstance(value, (list, tuple, set, frozenset, dict)):
-        return not value
-    return False
+    match value:
+        case None:
+            return True
+        case float() if not math.isfinite(value):
+            return True
+        case str():
+            return value.strip().lower() in {
+                "", "-", "--", "—", "n/a", "na", "none", "null", "nan",
+                "暂无", "暂无数据", "无数据",
+            }
+        case list() | tuple() | set() | frozenset() | dict():
+            return not value
+        case _:
+            return False
 
 
 def declared_ohlcv_adjustment(history: Mapping[str, object]) -> str | None:
@@ -95,7 +87,7 @@ def parse_historical_facts(
             )
         )
     ):
-        return project_native_aliases(snapshot_type, dict(preferred.get("data") or {}))
+        return project_native_aliases(snapshot_type, parse_record(preferred.get("data")))
 
     if snapshot_type == "market":
         return parse_market_facts(facts)
@@ -113,9 +105,9 @@ def parse_historical_facts(
 
 
 def parse_market_facts(facts: Mapping[str, Any]) -> dict[str, object]:
-    overview = dict(facts.get("market_overview") or {})
-    history = dict(facts.get("market_hist") or {})
-    latest = dict(history.get("latest_bar") or {})
+    overview = parse_record(facts.get("market_overview"))
+    history = parse_record(facts.get("market_hist"))
+    latest = parse_record(history.get("latest_bar"))
     return project_native_aliases(
         "market",
         {
@@ -181,7 +173,7 @@ def parse_kline_facts(facts: Mapping[str, Any]) -> dict[str, object]:
 
     history = dict(facts.get("history") or facts.get("market_hist") or {})
     bars = [
-        dict(row) for row in list(history.get("bars") or []) if isinstance(row, dict)
+        dict(row) for row in parse_values(history.get("bars")) if isinstance(row, dict)
     ]
     return project_native_aliases(
         "kline",
@@ -195,7 +187,7 @@ def parse_kline_facts(facts: Mapping[str, Any]) -> dict[str, object]:
 
 
 def parse_valuation_facts(facts: Mapping[str, Any]) -> dict[str, object]:
-    valuation = dict(facts.get("valuation") or {})
+    valuation = parse_record(facts.get("valuation"))
     history = list(
         valuation.get("history")
         or valuation.get("valuation_history")
@@ -218,7 +210,7 @@ def parse_valuation_facts(facts: Mapping[str, Any]) -> dict[str, object]:
 def parse_financial_facts(facts: Mapping[str, Any]) -> dict[str, object]:
     history = [
         dict(row)
-        for row in list(facts.get("financial_abstract_history") or [])
+        for row in parse_values(facts.get("financial_abstract_history"))
         if isinstance(row, dict)
     ]
     years: list[str] = []
@@ -268,7 +260,7 @@ def parse_financial_facts(facts: Mapping[str, Any]) -> dict[str, object]:
         "roe_history": roe,
         "financial_health": facts.get("financial_health") or {},
         "raw": facts.get("financial_abstract") or {},
-        **dict(facts.get("financial_data") or {}),
+        **parse_record(facts.get("financial_data")),
     }
 
 

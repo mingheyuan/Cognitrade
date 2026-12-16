@@ -423,13 +423,15 @@ def _inline_avatars(html: str) -> str:
 
 
 def escape_payload(value: Any) -> Any:
-    if isinstance(value, str):
-        return escape(value, quote=True)
-    if isinstance(value, dict):
-        return {key: escape_payload(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [escape_payload(item) for item in value]
-    return value
+    match value:
+        case str():
+            return escape(value, quote=True)
+        case dict():
+            return {key: escape_payload(item) for key, item in value.items()}
+        case list():
+            return [escape_payload(item) for item in value]
+        case _:
+            return value
 
 
 __all__ = [

@@ -9,6 +9,7 @@ from typing import Any, Literal, Protocol
 
 from research_system.adapters.vendors.provider_execution import failure_facts
 from research_system.adapters.vendors.provider_registry import VendorProviderRegistry
+from research_system.common.records import parse_record, parse_values
 from research_system.runtime.event_store import record_runtime_failure
 from research_system.runtime.platform.settings import Settings
 from research_system.schemas.snapshots import SnapshotSource, VerifiedSnapshot
@@ -122,7 +123,7 @@ class TextRequest:
         original: dict[str, object],
     ) -> dict[str, object]:
         meta = result.get("_source") or {}
-        trace = list(result.get("_source_trace") or [])
+        trace = parse_values(result.get("_source_trace"))
         if meta.get("source_id") not in {"tushare_proxy", "tushare"}:
             return {**original, "source_trace": trace}
         source = SnapshotSource(
@@ -140,14 +141,14 @@ class TextRequest:
             query=self.query,
             snapshot_date=(self.as_of_date or date.today()).isoformat(),
             facts={
-                **dict(result.get("data") or {}),
+                **parse_record(result.get("data")),
                 "availability": "available",
                 "_uzi_raw_result": result,
             },
             source=source,
             primary_source=source,
             source_trace=trace,
-            field_sources=dict(result.get("field_sources") or {}),
+            field_sources=parse_record(result.get("field_sources")),
             degraded=partial,
             degrade_reason="partial_source_coverage" if partial else None,
         ).model_dump(mode="json")
@@ -266,7 +267,7 @@ class NativeTextSnapshot:
 
     def _parse_news(self, news: Mapping[str, Any]) -> None:
         self.facts["news_multi_source"] = news.get("sources") or {}
-        self.trace.extend(list(news.get("source_trace") or []))
+        self.trace.extend(parse_values(news.get("source_trace")))
 
     def add_search(self, field_name: str, read: SourceReader) -> None:
         provider = f"ddgs_{self.kind}"

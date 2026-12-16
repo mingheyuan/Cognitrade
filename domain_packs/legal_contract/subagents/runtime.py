@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 
+from research_system.common.records import parse_values
 from research_system.schemas.artifacts import ArtifactDraft
 
 
@@ -64,8 +65,8 @@ def analyze_obligations(context):
 def compose_report(context):
     risks = context.require_artifact("risk_finding_set")
     obligations = context.require_artifact("obligation_set")
-    findings = list(risks.content.get("findings") or [])
-    duties = list(obligations.content.get("obligations") or [])
+    findings = parse_values(risks.content.get("findings"))
+    duties = parse_values(obligations.content.get("obligations"))
     source_refs = list({str(ref): ref for ref in [*risks.source_refs, *obligations.source_refs]}.values())
     return ArtifactDraft(
         artifact_type="legal_review_report",
@@ -89,8 +90,8 @@ def verify_citations(context):
     """Gate evaluator: every material finding must retain its clause identity."""
 
     report = context.require_artifact("legal_review_report")
-    findings = list(report.content.get("findings") or [])
-    obligations = list(report.content.get("obligations") or [])
+    findings = parse_values(report.content.get("findings"))
+    obligations = parse_values(report.content.get("obligations"))
     uncited_findings = [
         finding
         for finding in findings

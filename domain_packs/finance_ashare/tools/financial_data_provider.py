@@ -6,6 +6,7 @@ from domain_packs.finance_ashare.tools.snapshot_collector import (
     collect_snapshot_bundle,
     normalize_json_value,
 )
+from research_system.common.records import iter_records, parse_mapping, parse_values
 
 
 def _integer_or_default(value: object, default: int) -> int:
@@ -48,8 +49,8 @@ def invoke(arguments: dict[str, Any], context) -> dict[str, Any]:
     payload = normalize_json_value(
         collect_snapshot_bundle(
             query=str(arguments.get("query") or ""),
-            symbols=list(arguments.get("symbols") or []),
-            snapshot_types=list(arguments.get("snapshot_types") or []),
+            symbols=parse_values(arguments.get("symbols")),
+            snapshot_types=parse_values(arguments.get("snapshot_types")),
             intent=str(arguments.get("intent") or "stock_check"),
             sector=str(arguments.get("sector") or "").strip() or None,
             candidate_pool_size=_integer_or_default(arguments.get("candidate_pool_size"), 8),
@@ -65,10 +66,8 @@ def invoke(arguments: dict[str, Any], context) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise TypeError("financial data provider payload must normalize to an object")
     source_refs: list[dict[str, Any]] = []
-    for row in list(payload.get("snapshots") or []):
-        if not isinstance(row, dict):
-            continue
-        source = row.get("source") if isinstance(row.get("source"), dict) else {}
+    for row in iter_records(parse_values(payload.get("snapshots"))):
+        source = parse_mapping(row.get("source"))
         provider = str(
             source.get("provider_id")
             or source.get("source_id")

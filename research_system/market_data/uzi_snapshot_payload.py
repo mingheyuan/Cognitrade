@@ -6,9 +6,10 @@ from collections.abc import Callable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, cast
+from typing import Any
 
 from research_system.common.numbers import first_yi_float
+from research_system.contracts.native_fields import NativeFieldQuality
 from research_system.market_data.dimension_contracts import DimensionContract
 from research_system.market_data.native_field_contracts import native_field_quality
 
@@ -467,7 +468,7 @@ def _frozen_errors(contract: DimensionContract, payload: Mapping[str, Any]) -> l
 class SnapshotPayload:
     fields: dict[str, object]
     errors: list[str]
-    native_quality: dict[str, object] | None
+    native_quality: NativeFieldQuality | None
     unadjusted: bool
 
     @classmethod
@@ -490,7 +491,7 @@ class SnapshotPayload:
             payload.update(project(fields))
         if contract.field_contract_basis == "native_uzi":
             quality = native_field_quality(dimension, {"raw": raw})
-            missing = cast(list[str], quality["missing_required"])
+            missing = quality["missing_required"]
             errors = [f"native required field missing: {field}" for field in missing]
         else:
             quality = None

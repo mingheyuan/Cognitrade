@@ -8,6 +8,7 @@ from datetime import date
 from typing import Any
 
 from research_system.common.numbers import parse_finite_float_with_flags
+from research_system.common.records import parse_values
 
 from ..quality import missing_dimension_value
 from . import (
@@ -125,7 +126,7 @@ def _parse_market_history(
         or str(adjust).strip().lower() not in _HISTORICAL_UNADJUSTED_DECLARED
     ):
         return "market_hist_not_unadjusted"
-    bars = list(data.history.get("bars") or [])
+    bars = parse_values(data.history.get("bars"))
     reason = parse_bar_rejection("market_hist", bars, day)
     if reason is not None:
         return reason

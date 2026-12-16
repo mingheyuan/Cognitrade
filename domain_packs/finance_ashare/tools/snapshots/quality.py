@@ -14,6 +14,7 @@ from uuid import UUID
 
 from domain_packs.finance_ashare import snapshot_facts
 from research_system.common.numbers import parse_python_float
+from research_system.common.records import parse_record, parse_values
 
 from . import UZI_FETCHER_BY_SNAPSHOT_TYPE
 
@@ -38,27 +39,28 @@ def normalize_json_value(value: Any) -> Any:
     ``default=str`` persistence.
     """
 
-    if value is None or isinstance(value, (str, bool, int)):
-        return value
-    if isinstance(value, float):
-        return value if math.isfinite(value) else None
-    if isinstance(value, date):
-        return value.isoformat()
-    if isinstance(value, Decimal):
-        return float(value) if value.is_finite() else None
-    if isinstance(value, Enum):
-        return normalize_json_value(value.value)
-    if isinstance(value, (Path, UUID)):
-        return str(value)
-    if isinstance(value, dict):
-        return {
-            str(normalize_json_value(key)): normalize_json_value(item)
-            for key, item in value.items()
-        }
-    if isinstance(value, (list, tuple, set, frozenset)):
-        return [normalize_json_value(item) for item in value]
-
-    return _normalize_provider_scalar(value)
+    match value:
+        case None | str() | bool() | int():
+            return value
+        case float():
+            return value if math.isfinite(value) else None
+        case date():
+            return value.isoformat()
+        case Decimal():
+            return float(value) if value.is_finite() else None
+        case Enum():
+            return normalize_json_value(value.value)
+        case Path() | UUID():
+            return str(value)
+        case dict():
+            return {
+                str(normalize_json_value(key)): normalize_json_value(item)
+                for key, item in value.items()
+            }
+        case list() | tuple() | set() | frozenset():
+            return [normalize_json_value(item) for item in value]
+        case _:
+            return _normalize_provider_scalar(value)
 
 
 def _normalize_provider_scalar(value: Any) -> Any:
@@ -163,7 +165,7 @@ def _parse_source_failure(
     error = raw.get("error") or (pipeline.get("error") if quality in {None, "", "error"} else None)
     message = str(error).strip() if error else None
     failed = bool(message or raw.get("_timeout") or quality == "error")
-    return failed, message, list(pipeline.get("data_gaps") or []) if failed else []
+    return failed, message, parse_values(pipeline.get("data_gaps")) if failed else []
 
 
 def _parse_native_quality(
@@ -171,7 +173,7 @@ def _parse_native_quality(
 ) -> dict[str, Any]:
     from research_system.market_data.native_field_contracts import native_field_quality
 
-    facts = dict(snapshot.get("facts") or {})
+    facts = parse_record(snapshot.get("facts"))
     if dimension == "11_governance":
         facts = _parse_governance(facts)
     contract = native_field_quality(dimension, {"raw": _merge_facts(facts)})
@@ -186,7 +188,7 @@ def _parse_native_quality(
         quality = declared if transport_failure else "data_gap"
         native_quality = "error" if source_error or transport_failure else contract["quality"]
         gaps = pipeline_gaps if source_error else list(contract["data_gaps"])
-        reasons = list(snapshot.get("degrade_reasons") or [])
+        reasons = parse_values(snapshot.get("degrade_reasons"))
         if source_error:
             reasons = list(dict.fromkeys([*reasons, "uzi_pipeline_error"]))
         reason = error or snapshot.get("degrade_reason") or native_quality
@@ -232,7 +234,7 @@ def parse_pipeline_quality(
     from research_system.market_data.native_field_contracts import native_field_quality
 
     if error or str(pipeline_meta.get("quality") or "").lower() == "error":
-        return "data_gap", list(pipeline_meta.get("data_gaps") or []), ["uzi_pipeline_error"]
+        return "data_gap", parse_values(pipeline_meta.get("data_gaps")), ["uzi_pipeline_error"]
     dimension = UZI_FETCHER_BY_SNAPSHOT_TYPE.get(snapshot_type)
     if dimension is None:
         return None, [], []
@@ -251,11 +253,11 @@ def _parse_host_quality(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     facts = dict(supplied) if isinstance(supplied, dict) else {}
     normalized["facts"] = facts
     declared = parse_snapshot_quality(normalized)
-    reasons = list(normalized.get("degrade_reasons") or [])
+    reasons = parse_values(normalized.get("degrade_reasons"))
     if normalized.get("degrade_reason"):
         reasons.append(normalized["degrade_reason"])
     reasons.extend(facts.get("data_gap") or [])
-    missing = list(normalized.get("missing_fields") or [])
+    missing = parse_values(normalized.get("missing_fields"))
     raw = facts.get("_uzi_raw_result")
     if isinstance(raw, dict):
         metadata = raw.get("_pipeline")

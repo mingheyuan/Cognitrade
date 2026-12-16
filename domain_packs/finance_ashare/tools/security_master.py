@@ -1,15 +1,16 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 import re
 from threading import RLock
-from typing import Any
+from typing import Any, NotRequired, TypedDict, cast
 
 import akshare as ak
 
 from research_system.adapters.vendors.akshare_utils import call_with_retry, coerce_numeric, normalize_value
+from research_system.common.records import parse_record
 from research_system.common.symbols import SIX_DIGIT_CODE, parse_security_symbol
 from research_system.runtime.event_store import record_runtime_failure
 
@@ -42,10 +43,28 @@ _PRICE_KEYS = ("最新价", "price", "close")
 _CHANGE_KEYS = ("涨跌幅", "pct_change", "change_percent")
 
 
+class SecurityMatch(TypedDict):
+    symbol: str
+    name: NotRequired[str]
+    matched_text: str
+    source: str
+
+
+class SecurityRow(TypedDict):
+    symbol: str
+    name: str
+    source: str
+    amount: NotRequired[float | None]
+    market_cap: NotRequired[float | None]
+    latest_price: NotRequired[float | None]
+    pct_change: NotRequired[float | None]
+    raw: NotRequired[dict[str, object]]
+
+
 @dataclass(frozen=True)
 class SecurityResolution:
     symbols: list[str]
-    matches: list[dict[str, Any]]
+    matches: list[SecurityMatch]
     ambiguous_terms: list[str]
     source: str
 
@@ -53,7 +72,7 @@ class SecurityResolution:
 class AShareSecurityMaster:
     """Finance Pack-owned security-name resolution and candidate-universe access."""
 
-    _cached_rows: list[dict[str, Any]] | None = None
+    _cached_rows: list[SecurityRow] | None = None
     _cached_at: datetime | None = None
     _cache_lock = RLock()
     _cache_ttl = timedelta(minutes=10)
@@ -61,13 +80,13 @@ class AShareSecurityMaster:
     def __init__(
         self,
         *,
-        universe_loader: Callable[[], Iterable[dict[str, Any]]] | None = None,
+        universe_loader: Callable[[], Iterable[Mapping[str, object]]] | None = None,
         aliases: dict[str, str] | None = None,
     ) -> None:
         self.universe_loader = universe_loader
         self.aliases = {
             self._normalize_name(alias): parse_security_symbol(symbol)
-            for alias, symbol in {**_DEFAULT_ALIASES, **dict(aliases or {})}.items()
+            for alias, symbol in {**_DEFAULT_ALIASES, **parse_record(aliases)}.items()
         }
 
     def resolve(
@@ -78,7 +97,7 @@ class AShareSecurityMaster:
         allow_network: bool = True,
     ) -> SecurityResolution:
         symbols: list[str] = []
-        matches: list[dict[str, Any]] = []
+        matches: list[SecurityMatch] = []
         for value in supplied_symbols:
             symbol = parse_security_symbol(value)
             if symbol:
@@ -109,13 +128,13 @@ class AShareSecurityMaster:
                 self._append_symbol(symbols, symbol)
                 matches.append({"symbol": symbol, "name": alias, "matched_text": alias, "source": "pack_alias"})
 
-        provider_matches: list[dict[str, Any]] = []
+        provider_matches: list[SecurityMatch] = []
         ambiguous_terms: list[str] = []
         if allow_network and self._should_query_provider(query, symbols):
             rows = self.rows()
             provider_matches, ambiguous_terms = self._match_rows(query, rows)
-            for match in provider_matches:
-                self._append_symbol(symbols, str(match["symbol"]))
+            for matched in provider_matches:
+                self._append_symbol(symbols, str(matched["symbol"]))
             matches.extend(provider_matches)
 
         source = "provider_security_master" if provider_matches else "pack_alias_or_code"
@@ -131,7 +150,7 @@ class AShareSecurityMaster:
         *,
         limit: int,
         supplied_symbols: Iterable[object] = (),
-    ) -> list[dict[str, Any]]:
+    ) -> list[SecurityRow]:
         normalized_limit = max(int(limit), 1)
         supplied = [parse_security_symbol(value) for value in supplied_symbols]
         supplied = [symbol for symbol in supplied if symbol]
@@ -143,7 +162,10 @@ class AShareSecurityMaster:
         by_symbol = {str(row.get("symbol") or ""): row for row in rows}
         if supplied:
             return [
-                dict(by_symbol.get(symbol) or {"symbol": symbol, "name": symbol, "source": "structured_input"})
+                cast(
+                    SecurityRow,
+                    dict(by_symbol.get(symbol) or {"symbol": symbol, "name": symbol, "source": "structured_input"}),
+                )
                 for symbol in supplied[:normalized_limit]
             ]
         ranked = [row for row in rows if self._eligible_candidate(row)]
@@ -155,9 +177,9 @@ class AShareSecurityMaster:
             ),
             reverse=True,
         )
-        return [dict(row) for row in ranked[:normalized_limit]]
+        return [cast(SecurityRow, dict(row)) for row in ranked[:normalized_limit]]
 
-    def rows(self) -> list[dict[str, Any]]:
+    def rows(self) -> list[SecurityRow]:
         if self.universe_loader is not None:
             return [self._normalize_row(dict(row)) for row in self.universe_loader()]
         now = datetime.now(UTC)
@@ -167,14 +189,14 @@ class AShareSecurityMaster:
                 and self._cached_at is not None
                 and now - self._cached_at <= self._cache_ttl
             ):
-                return [dict(row) for row in self._cached_rows]
+                return [cast(SecurityRow, dict(row)) for row in self._cached_rows]
         rows = self._load_provider_rows()
         with self._cache_lock:
             type(self)._cached_rows = rows
             type(self)._cached_at = now
-        return [dict(row) for row in rows]
+        return [cast(SecurityRow, dict(row)) for row in rows]
 
-    def _load_provider_rows(self) -> list[dict[str, Any]]:
+    def _load_provider_rows(self) -> list[SecurityRow]:
         for loader in (
             lambda: call_with_retry(ak.stock_info_a_code_name, retries=2, delay_seconds=0.25),
             lambda: call_with_retry(ak.stock_zh_a_spot_em, retries=2, delay_seconds=0.25),
@@ -188,7 +210,7 @@ class AShareSecurityMaster:
                 record_runtime_failure("securities.catalog", exc)
         return []
 
-    def _load_market_rows(self) -> list[dict[str, Any]]:
+    def _load_market_rows(self) -> list[SecurityRow]:
         for loader in (
             lambda: call_with_retry(ak.stock_zh_a_spot_em, retries=2, delay_seconds=0.25),
             lambda: call_with_retry(ak.stock_zh_a_spot, retries=2, delay_seconds=0.25),
@@ -201,7 +223,7 @@ class AShareSecurityMaster:
                 record_runtime_failure("securities.market", exc)
         return []
 
-    def _normalize_row(self, row: dict[str, Any]) -> dict[str, Any]:
+    def _normalize_row(self, row: Mapping[Any, object]) -> SecurityRow:
         symbol = parse_security_symbol(self._first(row, _CODE_KEYS))
         name = str(self._first(row, _NAME_KEYS) or symbol).strip()
         return {
@@ -218,10 +240,10 @@ class AShareSecurityMaster:
     def _match_rows(
         self,
         query: str,
-        rows: list[dict[str, Any]],
-    ) -> tuple[list[dict[str, Any]], list[str]]:
+        rows: list[SecurityRow],
+    ) -> tuple[list[SecurityMatch], list[str]]:
         normalized_query = self._normalize_name(query)
-        candidates: dict[str, list[dict[str, Any]]] = {}
+        candidates: dict[str, list[SecurityRow]] = {}
         for row in rows:
             symbol = str(row.get("symbol") or "")
             name = str(row.get("name") or "").strip()
@@ -232,7 +254,7 @@ class AShareSecurityMaster:
             for alias in aliases:
                 if len(alias) >= 2 and alias in normalized_query:
                     candidates.setdefault(alias, []).append(row)
-        matches: list[dict[str, Any]] = []
+        matches: list[SecurityMatch] = []
         ambiguous: list[str] = []
         occupied: set[str] = set()
         for alias in sorted(candidates, key=len, reverse=True):
@@ -304,7 +326,7 @@ class AShareSecurityMaster:
         return len(residual) >= 2
 
     @staticmethod
-    def _eligible_candidate(row: dict[str, Any]) -> bool:
+    def _eligible_candidate(row: SecurityRow) -> bool:
         symbol = str(row.get("symbol") or "")
         name = str(row.get("name") or "")
         if len(symbol) != 6 or not symbol.isdigit():
@@ -326,7 +348,7 @@ class AShareSecurityMaster:
         return re.sub(r"[\s·•\-_/（）()]+", "", str(value or "").casefold())
 
     @staticmethod
-    def _first(row: dict[str, Any], keys: tuple[str, ...]) -> Any:
+    def _first(row: Mapping[Any, object], keys: tuple[str, ...]) -> object:
         for key in keys:
             if key in row and row[key] not in (None, ""):
                 return row[key]
@@ -338,8 +360,8 @@ class AShareSecurityMaster:
             values.append(symbol)
 
     @staticmethod
-    def _dedupe_matches(matches: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        result: list[dict[str, Any]] = []
+    def _dedupe_matches(matches: list[SecurityMatch]) -> list[SecurityMatch]:
+        result: list[SecurityMatch] = []
         seen: set[tuple[str, str]] = set()
         for match in matches:
             key = (str(match.get("symbol") or ""), str(match.get("matched_text") or ""))

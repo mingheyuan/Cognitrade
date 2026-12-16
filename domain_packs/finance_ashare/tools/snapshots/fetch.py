@@ -12,6 +12,7 @@ from research_system.adapters.vendors.provider_execution import (
     classify_provider_exception,
     failure_facts,
 )
+from research_system.common.records import parse_record, parse_values
 from research_system.runtime.platform.settings import Settings
 
 from . import UZI_FETCHER_BY_SNAPSHOT_TYPE
@@ -165,7 +166,7 @@ def _parse_source(
     from_cache: bool,
 ) -> tuple[dict[str, object], list[object], dict[str, object]]:
     payload = diagnostic or {}
-    actual = dict(payload.get("_source") or {})
+    actual = parse_record(payload.get("_source"))
     provider_id = actual.get("provider_id") or f"uzi_3_9_2.{fetcher_id}"
     source = {
         "skill": f"uzi_{snapshot_type}_snapshot_skill",
@@ -177,7 +178,7 @@ def _parse_source(
         "from_cache": from_cache,
         **actual,
     }
-    trace = list(payload.get("_source_trace") or [])
+    trace = parse_values(payload.get("_source_trace"))
     trace.append(
         {
             "source_id": outcome.source,
@@ -187,7 +188,7 @@ def _parse_source(
             **({"error_type": outcome.error.split(":", 1)[0]} if outcome.error else {}),
         }
     )
-    return source, trace, dict(payload.get("field_sources") or {})
+    return source, trace, parse_record(payload.get("field_sources"))
 
 
 def _add_native_fields(
@@ -353,16 +354,16 @@ def _parse_recovery_request(snapshot_type: str, data: Mapping[str, Any]) -> bool
     if snapshot_type == "valuation":
         return not valuation_has_core(data)
     if snapshot_type == "capital_flow":
-        return "main_fund_flow_20d" in data and not list(
-            data.get("main_fund_flow_20d") or []
+        return "main_fund_flow_20d" in data and not parse_values(
+            data.get("main_fund_flow_20d")
         )
     if snapshot_type == "governance":
         return ("pledge" in data or "insider_trades_1y" in data) and not isinstance(
             data.get("source_coverage"), dict
         )
     if snapshot_type == "lhb":
-        return data.get("lhb_count_30d") == 0 and not list(
-            data.get("lhb_records") or []
+        return data.get("lhb_count_30d") == 0 and not parse_values(
+            data.get("lhb_records")
         )
     return False
 

@@ -9,6 +9,7 @@ from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal
 
 from domain_packs.finance_ashare import snapshot_facts
+from research_system.common.records import iter_records, parse_record, parse_values
 
 from . import UZI_FETCHER_BY_SNAPSHOT_TYPE
 from .quality import (
@@ -144,7 +145,7 @@ def _parse_envelope(
         # Keep the public native envelope in step with compatibility aliases;
         # the original provider facts remain available beside this projection.
         native_data = project_native_aliases(
-            snapshot_type, dict(existing_envelope.get("data") or {})
+            snapshot_type, parse_record(existing_envelope.get("data"))
         )
         if snapshot_type == "market":
             for field in projected:
@@ -205,9 +206,7 @@ def _parse_source_trace(
     prepared: Mapping[str, Any], start: date, as_of_date: date, cutoff_at: datetime | None,
 ) -> list[dict[str, object]]:
     trace = []
-    for row in list(prepared.get("source_trace") or []):
-        if not isinstance(row, dict):
-            continue
+    for row in iter_records(parse_values(prepared.get("source_trace"))):
         trace.append(
             {
                 **row,
@@ -247,9 +246,9 @@ def parse_point_in_time_snapshot(
     from research_system.market_data.historical import capability_for_dimension
 
     prepared = dict(snapshot)
-    facts = dict(prepared.get("facts") or {})
+    facts = parse_record(prepared.get("facts"))
     projected = parse_historical_facts(snapshot_type, facts)
-    source = dict(prepared.get("source") or {})
+    source = parse_record(prepared.get("source"))
     provider_id = str(source.get("provider_id") or source.get("source_id") or snapshot_type)
     dimension = UZI_FETCHER_BY_SNAPSHOT_TYPE.get(snapshot_type, snapshot_type)
     capability = capability_for_dimension(dimension)
@@ -261,14 +260,14 @@ def parse_point_in_time_snapshot(
     elif not availability:
         availability = "data_gap"
     envelope = _parse_envelope(prepared, facts, projected, snapshot_type, provider_id, availability)
-    field_sources = dict(prepared.get("field_sources") or {})
-    native_sources = dict(envelope.get("field_sources") or {})
+    field_sources = parse_record(prepared.get("field_sources"))
+    native_sources = parse_record(envelope.get("field_sources"))
     _inherit_sources(snapshot_type, projected, provider_id, field_sources, native_sources)
     prepared["field_sources"] = field_sources
     facts["_uzi_raw_result"] = {**envelope, "field_sources": native_sources}
     facts["availability"] = availability
     trace = _parse_source_trace(prepared, start, as_of_date, cutoff_at)
-    missing_fields = list(prepared.get("missing_fields") or [])
+    missing_fields = parse_values(prepared.get("missing_fields"))
     partial = availability == "available" and bool(capability.current_only_fields)
     prepared.update(
         {

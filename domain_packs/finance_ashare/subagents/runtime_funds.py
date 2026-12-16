@@ -15,6 +15,7 @@ from domain_packs.finance_ashare.subagents.runtime_inputs import (
     unique_strings,
 )
 from research_system.adapters.vendors.akshare_utils import coerce_numeric
+from research_system.common.records import parse_record
 from research_system.runtime.execution.core.execution_context import (
     ExecutionNodeContext,
 )
@@ -58,8 +59,8 @@ def collect_fund_snapshot(context: PackContext) -> ArtifactDraft:
             governed_source_refs = list(tool_result.source_refs)
         else:
             # A standalone tool may return null output and references.
-            payload = dict(tool_result.output or {})
-            governed_source_refs = list(tool_result.source_refs or [])
+            payload = parse_record(tool_result.output)
+            governed_source_refs = parse_values(tool_result.source_refs)
     else:
         from domain_packs.finance_ashare.skills.fund_snapshot.skill import (
             FundSnapshotSkill,

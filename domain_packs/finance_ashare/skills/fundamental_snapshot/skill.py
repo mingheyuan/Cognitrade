@@ -26,6 +26,7 @@ from research_system.adapters.vendors.yfinance_fundamental_adapter import (
     YFinanceFundamentalAdapter,
 )
 from research_system.adapters.tushare.config import configured_tushare_adapters
+from research_system.common.records import parse_values
 from research_system.schemas.snapshots import SnapshotSource, VerifiedSnapshot
 
 
@@ -136,7 +137,7 @@ class FundamentalSnapshotSkill:
             or ([source] if execution.fallback_applied else []),
             field_sources=field_sources,
             fallback_applied=execution.fallback_applied,
-            missing_fields=list(execution.facts.get("data_gap") or []),
+            missing_fields=parse_values(execution.facts.get("data_gap")),
             source_confidence=self._confidence(selected),
             source_trace=execution.trace,
             degraded=execution.availability != "available",

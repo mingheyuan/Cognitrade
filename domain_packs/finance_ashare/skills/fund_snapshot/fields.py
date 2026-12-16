@@ -14,6 +14,7 @@ from research_system.adapters.vendors.akshare_utils import (
     coerce_numeric,
     normalize_value,
 )
+from research_system.common.records import iter_record_items, iter_records, parse_values
 from research_system.runtime.event_store import record_runtime_failure
 
 
@@ -219,7 +220,7 @@ class FundFields:
             ):
                 raw_rows.extend(
                     {**item, "period_group": label}
-                    for item in list(payload.get(group) or [])
+                    for item in parse_values(payload.get(group))
                     if isinstance(item, dict)
                 )
         else:
@@ -357,7 +358,7 @@ class FundFields:
         period: str | None = None
         if isinstance(payload, list) and payload and isinstance(payload[0], dict) and "rows" in payload[0]:
             period = str(payload[0].get("period") or "").strip() or None
-            raw_rows = list(payload[0].get("rows") or [])
+            raw_rows = parse_values(payload[0].get("rows"))
         else:
             raw_rows = cls._rows(payload)
             periods = [str(row.get("季度") or "").strip() for row in raw_rows if row.get("季度")]
@@ -455,9 +456,7 @@ class FundFields:
             data = dict(data["data"])
         period = cls._date_value(data.get("source") or data.get("source_mark"))
         allocation: list[dict[str, object]] = []
-        for raw in list(data.get("chart_list") or []):
-            if not isinstance(raw, dict):
-                continue
+        for raw in iter_records(parse_values(data.get("chart_list"))):
             asset_type = str(raw.get("type") or "").strip().casefold()
             label = str(raw.get("type_desc") or "").strip()
             weight = cls._percent_value(raw.get("percent"))
@@ -477,9 +476,7 @@ class FundFields:
             security_type: str,
         ) -> list[SecurityHolding]:
             output: list[SecurityHolding] = []
-            for index, raw in enumerate(list(cast(Iterable[object], rows)) if rows else (), start=1):
-                if not isinstance(raw, dict):
-                    continue
+            for index, raw in iter_record_items(enumerate(parse_values(rows), start=1)):
                 code = str(cls._first(raw, ("code", "股票代码", "债券代码")) or "").strip()
                 name = str(cls._first(raw, ("name", "股票名称", "债券名称")) or "").strip()
                 if not code or not name:
@@ -591,10 +588,11 @@ class FundFields:
         normalized = normalize_value(value)
         if normalized is None:
             return None
-        if isinstance(normalized, datetime):
-            return normalized.date()
-        if isinstance(normalized, date):
-            return normalized
+        match normalized:
+            case datetime():
+                return normalized.date()
+            case date():
+                return normalized
         text = str(normalized).strip()
         try:
             return date.fromisoformat(text[:10])

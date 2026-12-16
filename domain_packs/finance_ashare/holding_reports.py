@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from datetime import date, datetime, timezone
-from typing import Any
+from typing import TypedDict
 
 from research_system.common.numbers import parse_non_boolean_float
+from research_system.common.records import iter_record_items, parse_values
 
 _EQUITY_CODE = re.compile(r"^(?:SH|SZ|BJ)?(\d{6})(?:\.(?:SH|SZ|BJ))?$", re.IGNORECASE)
 _A_SHARE_PREFIXES = (
@@ -28,6 +29,19 @@ _A_SHARE_PREFIXES = (
 )
 
 
+class DisclosedHolding(TypedDict):
+    rank: int
+    symbol: str
+    name: str
+    market: str
+    supported: bool
+    status: str
+    fund_weight_pct: float | None
+    target_security_weight_pct: float | None
+    holding_source: str
+    disclosure_date: str | None
+
+
 class FundHoldingReportError(ValueError):
     """Base error for one immutable fund-holding report batch."""
 
@@ -45,19 +59,19 @@ class FundTypeUnsupportedError(FundHoldingReportError):
 
 
 class StaleHoldingsConfirmationRequired(FundHoldingReportError):
-    def __init__(self, frozen: dict[str, Any]) -> None:
+    def __init__(self, frozen: dict[str, object]) -> None:
         super().__init__("holdings older than 180 days require explicit confirmation")
         self.frozen = frozen
 
 
 def freeze_fund_holdings(
-    artifacts: Iterable[dict[str, Any]],
+    artifacts: Iterable[object],
     *,
     fund_code: str,
     source_artifact_id: str | None = None,
     now: datetime | date | None = None,
     top_n: int = 10,
-) -> dict[str, Any]:
+) -> dict[str, object]:
     """Freeze the displayed fund disclosure without doing another network read."""
 
     snapshot = _select_fund_snapshot(artifacts, source_artifact_id=source_artifact_id)
@@ -119,10 +133,10 @@ def freeze_fund_holdings(
 
 
 def _select_fund_snapshot(
-    artifacts: Iterable[dict[str, Any]],
+    artifacts: Iterable[object],
     *,
     source_artifact_id: str | None,
-) -> dict[str, Any]:
+) -> dict[str, object]:
     snapshots = [
         dict(row)
         for row in artifacts
@@ -139,15 +153,15 @@ def _select_fund_snapshot(
 
 
 def _select_fund_candidate(
-    content: dict[str, Any],
+    content: Mapping[str, object],
     *,
     fund_code: str,
-) -> dict[str, Any]:
+) -> dict[str, object]:
     normalized_code = _normalize_code(fund_code)
     candidate = next(
         (
-            _record(row)
-            for row in list(content.get("funds") or [])
+            dict(row)
+            for row in parse_values(content.get("funds"))
             if isinstance(row, dict)
             and _normalize_code(row.get("fund_code")) == normalized_code
         ),
@@ -159,35 +173,33 @@ def _select_fund_candidate(
 
 
 def _holding_disclosure(
-    candidate: dict[str, Any],
+    candidate: Mapping[str, object],
     *,
     is_fund_of_funds: bool,
-) -> tuple[list[Any], str | None, str]:
+) -> tuple[list[object], str | None, str]:
     if is_fund_of_funds:
         return (
-            list(candidate.get("lookthrough_holdings") or []),
+            parse_values(candidate.get("lookthrough_holdings")),
             _date_text(candidate.get("lookthrough_period")),
             "target_etf_lookthrough",
         )
     return (
-        list(candidate.get("top_holdings") or []),
+        parse_values(candidate.get("top_holdings")),
         _date_text(candidate.get("holdings_period")),
         "direct_equity_disclosure",
     )
 
 
 def _normalize_holdings(
-    raw_holdings: list[Any],
+    raw_holdings: list[object],
     *,
     is_fund_of_funds: bool,
     holding_source: str,
     disclosure_date: str | None,
-) -> list[dict[str, Any]]:
-    normalized: list[dict[str, Any]] = []
+) -> list[DisclosedHolding]:
+    normalized: list[DisclosedHolding] = []
     seen: set[str] = set()
-    for position, raw in enumerate(raw_holdings, start=1):
-        if not isinstance(raw, dict):
-            continue
+    for position, raw in iter_record_items(enumerate(raw_holdings, start=1)):
         code, market, supported = _security_identity(raw.get("code"))
         identity = code or str(raw.get("code") or "").strip()
         dedupe_key = f"{market}:{identity}"
@@ -230,8 +242,8 @@ def _stale_level(age_days: int | None) -> str:
 def _holding_data_gaps(
     *,
     disclosure_date: str | None,
-    holdings: list[dict[str, Any]],
-    raw_holdings: list[Any],
+    holdings: list[DisclosedHolding],
+    raw_holdings: list[object],
     is_fund_of_funds: bool,
 ) -> list[str]:
     gaps: list[str] = []
@@ -246,7 +258,7 @@ def _holding_data_gaps(
     return gaps
 
 
-def require_stale_confirmation(frozen: dict[str, Any], *, confirmed: bool) -> None:
+def require_stale_confirmation(frozen: dict[str, object], *, confirmed: bool) -> None:
     if (
         str(frozen.get("stale_level") or "") == "confirmation_required"
         and not confirmed
@@ -258,7 +270,7 @@ def _is_equity_fund(
     *,
     fund_name: str,
     fund_type: str | None,
-    candidate: dict[str, Any],
+    candidate: Mapping[str, object],
 ) -> bool:
     text = f"{fund_name} {fund_type or ''}".casefold()
     if any(token in text for token in ("债券", "货币", "商品", "黄金")):
@@ -346,7 +358,7 @@ def _age_days(value: str | None, *, now: datetime | date | None) -> int | None:
     return max(0, (current_date - date.fromisoformat(value)).days)
 
 
-def _record(value: object) -> dict[str, Any]:
+def _record(value: object) -> dict[str, object]:
     return dict(value) if isinstance(value, dict) else {}
 
 

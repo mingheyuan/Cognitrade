@@ -31,6 +31,7 @@ from domain_packs.finance_ashare.subagents.uzi_skill_completion import (
 from domain_packs.finance_ashare.vendor.uzi_3_9_2.runtime import (
     UZI_SOURCE_COMMIT,
 )
+from research_system.common.records import iter_record_items
 from research_system.runtime.event_store import record_runtime_failure
 
 
@@ -130,9 +131,7 @@ def profile_empty_dimension_issues(
     # Match native check_empty_dims: inspect every present dimension whose
     # numeric prefix is enabled. This intentionally includes 6_fund_holders
     # whenever numbered dimension 6 is active.
-    for key, dimension in sorted(dimensions.items()):
-        if not isinstance(dimension, dict):
-            continue
+    for key, dimension in iter_record_items(sorted(dimensions.items())):
         prefix = key.split("_", 1)[0]
         if prefix.isdigit() and int(prefix) not in enabled_numbers:
             continue

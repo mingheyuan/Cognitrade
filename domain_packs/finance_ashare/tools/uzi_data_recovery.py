@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import importlib
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from copy import deepcopy
 from pathlib import Path
-from typing import Any
+from typing import Any, NotRequired, TypedDict
 
 from research_system.adapters.vendors.mx_api_adapter import MxApiAdapter
 from research_system.adapters.vendors.uzi_browser_adapter import UziBrowserAdapter
@@ -14,6 +14,13 @@ from research_system.adapters.vendors.uzi_qualitative_fallback import (
     is_junk_fallback_text,
 )
 from research_system.adapters.vendors.uzi_web_search_adapter import UziWebSearchAdapter
+from research_system.common.records import (
+    iter_records,
+    parse_mapping,
+    parse_record,
+    parse_section,
+    parse_values,
+)
 from research_system.runtime.event_store import record_runtime_failure
 from research_system.runtime.platform.settings import Settings
 
@@ -188,12 +195,37 @@ _BROWSER_SOURCES_BY_DIM: dict[str, tuple[str, ...]] = {
 }
 
 
+class RecoveryTask(TypedDict):
+    dim: str | None
+    field: str | None
+    label: str | None
+    severity: str
+    suggested_actions: list[str]
+    status: str
+    canonical_field: NotRequired[str | None]
+    snapshot_type: NotRequired[str | None]
+
+
+class SymbolIntegrity(TypedDict):
+    symbol: str
+    ok: bool
+    critical_missing: bool
+    missing_critical: list[dict[str, str]]
+    missing_optional: list[dict[str, str]]
+    missing_enrichment: list[dict[str, str]]
+    fallback_dims: list[dict[str, str]]
+    coverage_pct: float
+    passed_checks: int
+    total_checks: int
+    recovery_tasks: NotRequired[list[RecoveryTask]]
+
+
 def assess_integrity(snapshots: list[dict[str, Any]], symbols: Iterable[str]) -> dict[str, Any]:
     from research_system.runtime.domain_packs.finance import finance
 
     build_features = finance.build_features
 
-    reports = []
+    reports: list[SymbolIntegrity] = []
     for symbol in dict.fromkeys(str(item).strip() for item in symbols if str(item).strip()):
         features = build_features(snapshots, symbol)
         missing_critical: list[dict[str, str]] = []
@@ -212,7 +244,7 @@ def assess_integrity(snapshots: list[dict[str, Any]], symbols: Iterable[str]) ->
             if not _snapshot_has_content(snapshot):
                 missing_enrichment.append({"dim": dimension, "snapshot_type": snapshot_type, "label": label})
         coverage = round(passed / len(INTEGRITY_CHECKS) * 100, 0) if INTEGRITY_CHECKS else 0
-        report = {
+        report: SymbolIntegrity = {
             "symbol": symbol,
             "ok": not missing_critical and len(missing_enrichment) < 7,
             "critical_missing": bool(missing_critical),
@@ -239,7 +271,9 @@ def assess_integrity(snapshots: list[dict[str, Any]], symbols: Iterable[str]) ->
     }
 
 
-def generate_recovery_tasks(report: dict[str, Any], features: dict[str, Any]) -> list[dict[str, Any]]:
+def generate_recovery_tasks(
+    report: Mapping[str, Any], features: Mapping[str, object],
+) -> list[RecoveryTask]:
     context = {
         "code": str(features.get("ticker") or features.get("symbol") or report.get("symbol") or ""),
         "name": str(features.get("name") or report.get("symbol") or ""),
@@ -253,9 +287,9 @@ def generate_recovery_tasks(report: dict[str, Any], features: dict[str, Any]) ->
         if context["code_raw"]
         else ""
     )
-    tasks: list[dict[str, Any]] = []
-    critical_rows = list(report.get("missing_critical") or [])
-    for row in [*critical_rows, *list(report.get("missing_optional") or [])]:
+    tasks: list[RecoveryTask] = []
+    critical_rows = parse_values(report.get("missing_critical"))
+    for row in [*critical_rows, *parse_values(report.get("missing_optional"))]:
         hints = _FIELD_RECOVERY_HINTS.get(
             (str(row.get("dim")), str(row.get("path"))),
             ("ws: '{name} " + str(row.get("label") or "") + "'",),
@@ -269,7 +303,7 @@ def generate_recovery_tasks(report: dict[str, Any], features: dict[str, Any]) ->
             "suggested_actions": [_render_hint(hint, context) for hint in hints],
             "status": "pending",
         })
-    for row in list(report.get("missing_enrichment") or []):
+    for row in parse_values(report.get("missing_enrichment")):
         hints = _ENRICHMENT_HINTS.get(str(row.get("dim")), ("ws: '{name} " + str(row.get("label") or "") + "'",))
         tasks.append({
             "dim": row.get("dim"),
@@ -324,15 +358,13 @@ def recover_suggested_fixes_until_exhausted(
         for target_severity in ("critical", "optional", "enrichment"):
             for report in current["symbols"]:
                 symbol = str(report.get("symbol") or "")
-                for task in list(report.get("recovery_tasks") or []):
-                    if not isinstance(task, dict):
-                        continue
+                for task in iter_records(parse_values(report.get("recovery_tasks"))):
                     if str(task.get("severity") or "") != target_severity:
                         continue
                     ordered_actions = sorted(
                         (
                             str(action)
-                            for action in list(task.get("suggested_actions") or [])
+                            for action in parse_values(task.get("suggested_actions"))
                             if str(action).strip()
                         ),
                         key=_recovery_action_priority,
@@ -381,7 +413,7 @@ def recover_suggested_fixes_until_exhausted(
             "status": "resolved" if resolved else str(outcome.get("status") or "exhausted"),
             "source_id": outcome.get("source_id"),
             "source_ids": outcome.get("source_ids"),
-            "source_trace": list(outcome.get("source_trace") or []),
+            "source_trace": parse_values(outcome.get("source_trace")),
             "exhausted_reason": None if resolved else outcome.get("exhausted_reason"),
         }
         attempts.append(attempt)
@@ -580,9 +612,9 @@ def _task_identities(report: dict[str, Any]) -> set[tuple[str, str, str]]:
             str(task.get("dim") or ""),
             str(task.get("field") or ""),
         )
-        for row in list(report.get("symbols") or [])
+        for row in parse_values(report.get("symbols"))
         if isinstance(row, dict)
-        for task in list(row.get("recovery_tasks") or [])
+        for task in parse_values(row.get("recovery_tasks"))
         if isinstance(task, dict)
     }
 
@@ -622,20 +654,20 @@ def _execute_recovery_action(
         result = UziBrowserAdapter(settings).collect_many(
             source_ids=tuple(sources), symbol=symbol, query=query or instruction,
         )
-        evidence = dict(result.get("evidence") or {})
+        evidence = parse_record(result.get("evidence"))
         projected = _project_browser_evidence(str(snapshot_type), evidence, _identity(snapshots, symbol))
         _apply_browser_recovery(
             snapshot,
             evidence,
             projected,
-            list(result.get("source_trace") or []),
+            parse_values(result.get("source_trace")),
             f"suggested_fix:{action}",
         )
         return {
             "stage": "playwright",
             "status": "available" if projected else "exhausted",
             "source_ids": list(sources),
-            "source_trace": list(result.get("source_trace") or []),
+            "source_trace": parse_values(result.get("source_trace")),
             "exhausted_reason": None if projected else "no_structured_real_field_returned",
         }
     if prefix == "mx":
@@ -660,7 +692,7 @@ def _execute_recovery_action(
     if prefix == "ws":
         try:
             payload = UziWebSearchAdapter().search(query=instruction, dimension=str(snapshot_type), max_results=3)
-            rows = [row for row in list(payload.get("results") or []) if isinstance(row, dict)]
+            rows = [row for row in parse_values(payload.get("results")) if isinstance(row, dict)]
             text = "；".join(
                 f"{str(row.get('title') or '').strip()} — {str(row.get('body') or '').strip()[:120]}".strip(" —")
                 for row in rows
@@ -670,7 +702,7 @@ def _execute_recovery_action(
             )
             return {
                 "stage": "official_web_ddgs", "status": "available" if applied else "exhausted", "source_id": "ddgs",
-                "source_trace": list(payload.get("source_trace") or []),
+                "source_trace": parse_values(payload.get("source_trace")),
                 "exhausted_reason": None if applied else "no_structured_real_field_returned",
             }
         except Exception as exc:  # noqa: BLE001 - Isolate a third-party web query from the next evidence source.
@@ -709,7 +741,7 @@ def apply_qualitative_action(
         "source_id": source_id,
         "text": text,
         "query": query,
-        "results": list(results or []),
+        "results": parse_values(results),
         "source_trace": [{"source_id": source_id, "status": "available", "transport": "search"}],
     }
     _apply_recovery(snapshot, snapshot_type, result)
@@ -719,9 +751,9 @@ def apply_qualitative_action(
         "query": query,
         "source_id": source_id,
         "disclosure": "基于公开信息推断，非一手数据",
-        "results": list(results or []),
+        "results": parse_values(results),
     }
-    rows = list(facts.get("recovery_evidence") or [])
+    rows = parse_values(facts.get("recovery_evidence"))
     rows.append(evidence)
     facts["recovery_evidence"] = rows
     return True
@@ -896,11 +928,11 @@ def _collect_qualitative_agent_group(
             )
             web_rows = [
                 deepcopy(row)
-                for row in list(web_payload.get("results") or [])
+                for row in parse_values(web_payload.get("results"))
                 if isinstance(row, dict) and str(row.get("url") or "").startswith(("http://", "https://"))
             ]
             evidence["web_search_results"] = web_rows
-            traces.extend(list(web_payload.get("source_trace") or []))
+            traces.extend(parse_values(web_payload.get("source_trace")))
         except Exception as exc:  # noqa: BLE001 - Record failures of the optional third-party citation search.
             record_runtime_failure("recovery.web_evidence", exc)
             traces.append({
@@ -916,13 +948,13 @@ def _collect_qualitative_agent_group(
             query=rendered_query,
         )
         evidence["browser_evidence"] = deepcopy(browser_payload.get("evidence") or {})
-        traces.extend(list(browser_payload.get("source_trace") or []))
+        traces.extend(parse_values(browser_payload.get("source_trace")))
 
         facts = snapshot.setdefault("facts", {})
-        existing = list(facts.get("agent_qualitative_evidence") or [])
+        existing = parse_values(facts.get("agent_qualitative_evidence"))
         existing.append(evidence)
         facts["agent_qualitative_evidence"] = existing
-        snapshot["source_trace"] = [*list(snapshot.get("source_trace") or []), *traces]
+        snapshot["source_trace"] = [*parse_values(snapshot.get("source_trace")), *traces]
         urls_after = _http_urls(snapshot)
         new_urls = sorted(set(urls_after).difference(urls_before))
         status = "available" if len(urls_after) >= 2 and new_urls else "data_gap"
@@ -992,8 +1024,8 @@ def _require_profile(profile: str | None) -> str:
 
 def _apply_recovery(snapshot: dict[str, Any], snapshot_type: str, result: dict[str, Any]) -> None:
     facts = snapshot.setdefault("facts", {})
-    trace = list(snapshot.get("source_trace") or [])
-    trace.extend(list(result.get("source_trace") or []))
+    trace = parse_values(snapshot.get("source_trace"))
+    trace.extend(parse_values(result.get("source_trace")))
     snapshot["source_trace"] = trace
     facts["_uzi_recovery"] = {
         "query": result.get("query"),
@@ -1001,7 +1033,7 @@ def _apply_recovery(snapshot: dict[str, Any], snapshot_type: str, result: dict[s
         "status": result.get("status"),
     }
     if result.get("status") != "available":
-        gaps = list(facts.get("data_gap") or [])
+        gaps = parse_values(facts.get("data_gap"))
         gap = f"{snapshot_type}_autofill_failed"
         facts["data_gap"] = list(dict.fromkeys([*gaps, gap]))
         has_primary_content = any(
@@ -1044,7 +1076,7 @@ def _apply_recovery(snapshot: dict[str, Any], snapshot_type: str, result: dict[s
     facts["availability"] = "degraded"
     facts["data_gap"] = [
         gap
-        for gap in list(facts.get("data_gap") or [])
+        for gap in parse_values(facts.get("data_gap"))
         if gap != f"{snapshot_type}_autofill_failed"
     ]
     snapshot["fallback_applied"] = True
@@ -1061,7 +1093,7 @@ def _apply_browser_recovery(
     reason: str,
 ) -> None:
     facts = snapshot.setdefault("facts", {})
-    snapshot["source_trace"] = [*list(snapshot.get("source_trace") or []), *trace]
+    snapshot["source_trace"] = [*parse_values(snapshot.get("source_trace")), *trace]
     facts["_uzi_playwright_recovery"] = {
         "status": "available" if projected else "data_gap",
         "trigger_reason": reason,
@@ -1071,7 +1103,7 @@ def _apply_browser_recovery(
     if not projected:
         return
     facts["browser_evidence"] = {
-        **dict(facts.get("browser_evidence") or {}),
+        **parse_record(facts.get("browser_evidence")),
         **deepcopy(evidence),
     }
     facts.update(deepcopy(projected))
@@ -1099,7 +1131,7 @@ def _project_browser_evidence(
     links = [
         link
         for item in items
-        for link in list(item.get("links") or [])
+        for link in parse_values(item.get("links"))
         if isinstance(link, dict)
     ]
     titles = list(dict.fromkeys(
@@ -1218,7 +1250,7 @@ def _snapshot_has_content(snapshot: dict[str, Any] | None) -> bool:
         return False
     if snapshot.get("degraded") and not snapshot.get("fallback_applied"):
         return False
-    facts = snapshot.get("facts") if isinstance(snapshot.get("facts"), dict) else {}
+    facts = parse_mapping(snapshot.get("facts"))
     status = str(facts.get("availability") or "").lower()
     if status in {"data_gap", "degraded", "no_data", "provider_unavailable", "rate_limited", "parse_failed"}:
         return False
@@ -1231,21 +1263,19 @@ def _snapshot_has_content(snapshot: dict[str, Any] | None) -> bool:
 
 def _fallback_dimensions(snapshots: list[dict[str, Any]], symbol: str) -> list[dict[str, str]]:
     result = []
-    for snapshot in snapshots:
-        if not isinstance(snapshot, dict):
-            continue
+    for snapshot in iter_records(snapshots):
         row_symbol = str(snapshot.get("symbol") or "")
         if row_symbol not in {"", symbol}:
             continue
         if snapshot.get("fallback_applied"):
-            facts = snapshot.get("facts") if isinstance(snapshot.get("facts"), dict) else {}
+            facts = parse_mapping(snapshot.get("facts"))
             result.append({
                 "dim": SNAPSHOT_TO_UZI_DIM.get(
                     str(snapshot.get("snapshot_type") or ""),
                     str(snapshot.get("snapshot_type") or ""),
                 ),
                 "snapshot_type": str(snapshot.get("snapshot_type") or ""),
-                "reason": str((facts.get("_uzi_recovery") or {}).get("source") or "provider_fallback"),
+                "reason": str(parse_section(facts.get("_uzi_recovery")).get("source") or "provider_fallback"),
             })
     return result
 
@@ -1256,8 +1286,8 @@ def _identity(snapshots: list[dict[str, Any]], symbol: str) -> dict[str, str]:
     for snapshot in snapshots:
         if str(snapshot.get("symbol") or "") != symbol:
             continue
-        facts = snapshot.get("facts") if isinstance(snapshot.get("facts"), dict) else {}
-        info = facts.get("info") if isinstance(facts.get("info"), dict) else {}
+        facts = parse_mapping(snapshot.get("facts"))
+        info = parse_mapping(facts.get("info"))
         name = str(info.get("股票简称") or info.get("名称") or info.get("name") or name)
         industry = str(
             facts.get("industry")
@@ -1270,7 +1300,7 @@ def _identity(snapshots: list[dict[str, Any]], symbol: str) -> dict[str, str]:
 
 
 def _qualitative_field_missing(snapshot: dict[str, Any], field: str) -> bool:
-    facts = snapshot.get("facts") if isinstance(snapshot.get("facts"), dict) else {}
+    facts = parse_mapping(snapshot.get("facts"))
     if facts.get("_uzi_recovery"):
         return False
     current: Any = facts
@@ -1287,7 +1317,7 @@ def _qualitative_field_missing(snapshot: dict[str, Any], field: str) -> bool:
 
 
 def _snapshot_needs_browser(snapshot: dict[str, Any]) -> tuple[bool, str]:
-    facts = snapshot.get("facts") if isinstance(snapshot.get("facts"), dict) else {}
+    facts = parse_mapping(snapshot.get("facts"))
     if snapshot.get("degraded"):
         return True, "snapshot_degraded"
     public = {

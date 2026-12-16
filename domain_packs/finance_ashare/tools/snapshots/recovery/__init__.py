@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import TYPE_CHECKING, Any, Literal, NotRequired, Protocol, TypedDict
 
+from research_system.common.records import parse_record, parse_values
 from research_system.common.timeutil import parse_digit_date, parse_optional_date
 
 from ..quality import missing_dimension_value
@@ -89,10 +90,11 @@ def parse_native_timeout(snapshot: Mapping[str, Any]) -> bool:
 
 
 def parse_recovery_date(value: object) -> date | None:
-    if isinstance(value, datetime):
-        return value.date()
-    if isinstance(value, date):
-        return value
+    match value:
+        case datetime():
+            return value.date()
+        case date():
+            return value
     text = str(value).strip()
     if len(text) >= 8 and text[:8].isdigit():
         return parse_digit_date(text[:8])
@@ -367,11 +369,11 @@ def merge_recovered_fields(
 
 
 def _parse_facts(snapshot: Mapping[str, Any]) -> dict[str, object]:
-    return dict(snapshot.get("facts") or {})
+    return parse_record(snapshot.get("facts"))
 
 
 def _parse_trace(snapshot: Mapping[str, Any]) -> list[object]:
-    return list(snapshot.get("source_trace") or [])
+    return parse_values(snapshot.get("source_trace"))
 
 
 def _parse_recovery_sources(
@@ -380,10 +382,10 @@ def _parse_recovery_sources(
     supplied = recovery.get("source")
     source = dict(supplied) if isinstance(supplied, dict) else {}
     provider_id = str(source.get("provider_id") or source.get("source_id") or "provider_recovery")
-    previous = list(snapshot.get("fallback_sources") or [])
+    previous = parse_values(snapshot.get("fallback_sources"))
     if source:
         previous.append(source)
-    fields = dict(snapshot.get("field_sources") or {})
+    fields = parse_record(snapshot.get("field_sources"))
     fields.update(dict.fromkeys(changed_fields, provider_id))
     return {
         "fallback_sources": previous,
@@ -454,7 +456,7 @@ def parse_recovery_summary(
     agent_evidence: Mapping[str, Any] | None = None,
     strict: Mapping[str, Any] | None = None,
 ) -> dict[str, object]:
-    strict_payload = dict(strict or {})
+    strict_payload = parse_record(strict)
     attempts = []
     for snapshot in snapshots:
         facts = parse_recovery_facts(snapshot)
@@ -500,11 +502,11 @@ def parse_recovery_summary(
         + sum(row.get("status") == "available" for row in attempts),
         "failed": int(strict_payload.get("failed") or 0)
         + sum(row.get("status") != "available" for row in attempts),
-        "attempts": [*list(strict_payload.get("attempts") or []), *attempts],
+        "attempts": [*parse_values(strict_payload.get("attempts")), *attempts],
         "strict_stage": strict_payload,
-        "qualitative_stage": dict(qualitative or {}),
-        "playwright_stage": dict(playwright or {}),
-        "qualitative_agent_evidence_stage": dict(agent_evidence or {}),
+        "qualitative_stage": parse_record(qualitative),
+        "playwright_stage": parse_record(playwright),
+        "qualitative_agent_evidence_stage": parse_record(agent_evidence),
     }
 
 

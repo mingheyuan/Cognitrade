@@ -19,6 +19,7 @@ from domain_packs.finance_ashare.skills.fund_snapshot.fields import (
     SecurityHolding,
     TargetFund,
 )
+from research_system.common.records import parse_values
 from research_system.runtime.event_store import record_runtime_failure
 
 # Keep transport, decoding and column errors specific to each fund and source.
@@ -515,7 +516,7 @@ class FundHoldings(FundDisclosures, ABC):
             groups = [
                 (
                     str(item.get("period") or "").strip(),
-                    [dict(row) for row in list(item.get("rows") or []) if isinstance(row, dict)],
+                    [dict(row) for row in parse_values(item.get("rows")) if isinstance(row, dict)],
                 )
                 for item in payload
             ]

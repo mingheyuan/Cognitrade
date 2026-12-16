@@ -16,6 +16,7 @@ from research_system.adapters.vendors.provider_registry import (
 from research_system.adapters.tushare.lhb import TuShareLHBAdapter
 from research_system.adapters.vendors.uzi_browser_adapter import UziBrowserAdapter
 from research_system.adapters.tushare.config import configured_tushare_adapters
+from research_system.common.records import parse_values
 from research_system.schemas.snapshots import SnapshotSource, VerifiedSnapshot
 
 
@@ -165,7 +166,7 @@ class LHBSnapshotSkill:
                 else execution.availability,
                 "data_gap": []
                 if browser_available
-                else list(execution.facts.get("data_gap") or []),
+                else parse_values(execution.facts.get("data_gap")),
             }
         profile_trace = []
         if fixed is not None:
@@ -210,7 +211,7 @@ class LHBSnapshotSkill:
             source_trace=[
                 *execution.trace,
                 *profile_trace,
-                *list(browser_result.get("source_trace") or []),
+                *parse_values(browser_result.get("source_trace")),
             ],
             degraded=not available,
             degrade_reason=None if available else execution.availability,

@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import NamedTuple, TypedDict, cast
 
+from research_system.common.records import parse_values
+
 
 class ScanVote(TypedDict):
     symbol: str
@@ -79,7 +81,7 @@ def parse_scan_risks(trap_data: dict[str, object], missing_dimensions: list[str]
         if isinstance(detail, dict):
             name = str(detail.get("name") or "").strip()
             evidence = "、".join(
-                str(item) for item in list(detail.get("evidence_kws") or []) if str(item).strip()
+                str(item) for item in parse_values(detail.get("evidence_kws")) if str(item).strip()
             )
             if name:
                 risks.append(f"{name}{f'（{evidence}）' if evidence else ''}")

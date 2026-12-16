@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from threading import RLock
-from typing import Any
+from typing import Any, TypedDict, cast
 
 import akshare as ak
 
@@ -13,6 +13,7 @@ from research_system.adapters.vendors.akshare_utils import (
     call_with_retry,
     normalize_value,
 )
+from research_system.common.records import iter_records
 from research_system.runtime.event_store import record_runtime_failure
 
 _FUND_CODE_PATTERN = re.compile(r"(?<!\d)(\d{6})(?!\d)")
@@ -21,10 +22,22 @@ _NAME_KEYS = ("基金简称", "基金名称", "名称", "fund_name", "name")
 _TYPE_KEYS = ("基金类型", "类型", "fund_type", "type")
 
 
+class FundRow(TypedDict):
+    fund_code: str
+    fund_name: str
+    fund_type: str | None
+    raw: dict[str, object]
+
+
+class FundMatch(FundRow):
+    matched_text: str
+    source: str
+
+
 @dataclass(frozen=True)
 class FundResolution:
     fund_codes: list[str]
-    matches: list[dict[str, Any]]
+    matches: list[FundMatch]
     ambiguous_terms: list[str]
     source: str
     provider_error: str | None = None
@@ -33,7 +46,7 @@ class FundResolution:
 class FundSecurityMaster:
     """Resolve Chinese public-fund codes and names from a real provider catalog."""
 
-    _cached_rows: list[dict[str, Any]] | None = None
+    _cached_rows: list[FundRow] | None = None
     _cached_at: datetime | None = None
     _cache_lock = RLock()
     _cache_ttl = timedelta(hours=6)
@@ -72,7 +85,7 @@ class FundSecurityMaster:
 
         by_code = {str(row["fund_code"]): row for row in rows if row.get("fund_code")}
         fund_codes: list[str] = []
-        matches: list[dict[str, Any]] = []
+        matches: list[FundMatch] = []
         for code in requested_codes:
             row = by_code.get(code)
             if row is None:
@@ -81,7 +94,7 @@ class FundSecurityMaster:
             matches.append({**row, "matched_text": code, "source": "akshare_fund_catalog"})
 
         normalized_query = self._normalize_name(query)
-        name_matches: dict[str, list[dict[str, Any]]] = {}
+        name_matches: dict[str, list[FundRow]] = {}
         for row in rows:
             normalized_name = self._normalize_name(row.get("fund_name"))
             if len(normalized_name) >= 2 and normalized_name in normalized_query:
@@ -111,7 +124,7 @@ class FundSecurityMaster:
             source="akshare_fund_catalog",
         )
 
-    def rows(self) -> list[dict[str, Any]]:
+    def rows(self) -> list[FundRow]:
         if self.catalog_loader is not None:
             return self._normalize_catalog(self.catalog_loader())
         now = datetime.now(UTC)
@@ -121,13 +134,13 @@ class FundSecurityMaster:
                 and self._cached_at is not None
                 and now - self._cached_at <= self._cache_ttl
             ):
-                return [dict(row) for row in self._cached_rows]
+                return [cast(FundRow, dict(row)) for row in self._cached_rows]
         frame = call_with_retry(ak.fund_name_em, retries=2, delay_seconds=0.25)
         rows = self._normalize_catalog(frame)
         with self._cache_lock:
             type(self)._cached_rows = rows
             type(self)._cached_at = now
-        return [dict(row) for row in rows]
+        return [cast(FundRow, dict(row)) for row in rows]
 
     @staticmethod
     def normalize_code(value: object) -> str:
@@ -137,7 +150,7 @@ class FundSecurityMaster:
         return text.zfill(6) if text.isdigit() and len(text) <= 6 else ""
 
     @classmethod
-    def _normalize_catalog(cls, payload: Any) -> list[dict[str, Any]]:
+    def _normalize_catalog(cls, payload: Any) -> list[FundRow]:
         if payload is None:
             return []
         # AKShare can return a pandas frame or an iterable of provider rows.
@@ -145,10 +158,8 @@ class FundSecurityMaster:
             raw_rows = payload.to_dict("records")
         else:
             raw_rows = list(payload)
-        rows: list[dict[str, Any]] = []
-        for raw in raw_rows:
-            if not isinstance(raw, dict):
-                continue
+        rows: list[FundRow] = []
+        for raw in iter_records(raw_rows):
             code = cls.normalize_code(cls._first(raw, _CODE_KEYS))
             name = str(cls._first(raw, _NAME_KEYS) or "").strip()
             if not code or not name:
@@ -164,7 +175,7 @@ class FundSecurityMaster:
         return rows
 
     @staticmethod
-    def _first(row: dict[str, Any], keys: tuple[str, ...]) -> Any:
+    def _first(row: Mapping[str, object], keys: tuple[str, ...]) -> object:
         for key in keys:
             if key in row and row[key] not in (None, ""):
                 return row[key]
@@ -184,8 +195,8 @@ class FundSecurityMaster:
         return result
 
     @staticmethod
-    def _dedupe_matches(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        result: list[dict[str, Any]] = []
+    def _dedupe_matches(rows: list[FundMatch]) -> list[FundMatch]:
+        result: list[FundMatch] = []
         seen: set[tuple[str, str]] = set()
         for row in rows:
             key = (str(row.get("fund_code") or ""), str(row.get("matched_text") or ""))

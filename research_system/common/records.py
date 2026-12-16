@@ -41,3 +41,30 @@ def parse_values(value: object) -> list[_T] | list[object]:
 def iter_mappings(rows: Iterable[object]) -> Iterator[Mapping[str, Any]]:
     """Skip non-object rows only in feeds whose readers accept partial records."""
     return (row for row in rows if isinstance(row, Mapping))
+
+
+def parse_mapping(value: object) -> dict[str, object]:
+    """Preserve the original dictionary where optional evidence requires a JSON object."""
+    return value if isinstance(value, dict) else {}
+
+
+def parse_section(value: object) -> Mapping[str, object]:
+    """A missing optional section has no fields. Invalid populated sections still fail on access."""
+    return cast(Mapping[str, object], value) if value else {}
+
+
+def iter_records(rows: Iterable[object]) -> Iterator[dict[str, object]]:
+    """Some legacy feeds only admit dictionaries, excluding other mapping types."""
+    return (row for row in rows if isinstance(row, dict))
+
+
+def iter_record_items(
+    rows: Iterable[tuple[_T, object]],
+) -> Iterator[tuple[_T, dict[str, object]]]:
+    """Keep source keys and ranks when an invalid record is skipped."""
+    return ((key, row) for key, row in rows if isinstance(row, dict))
+
+
+def parse_records(value: object) -> list[dict[str, object]]:
+    """Materialize before filtering to retain the input's original iteration semantics."""
+    return list(iter_records(parse_values(value)))

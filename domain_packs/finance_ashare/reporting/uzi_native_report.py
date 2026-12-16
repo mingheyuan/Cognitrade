@@ -22,6 +22,7 @@ from domain_packs.finance_ashare.subagents.uzi_portfolio_contract import (
     ticker_identity,
 )
 from domain_packs.finance_ashare.vendor.uzi_3_9_2.runtime import Uzi392FetcherRuntime
+from research_system.common.records import parse_values
 
 _PDF_RENDER_SLOTS = BoundedSemaphore(2)
 _PDF_CACHE_LOCK = RLock()
@@ -74,7 +75,7 @@ def _validated_segmental(
         command = _record(artifact.get("content"))
         if command.get("command_id") != "segmental-model":
             continue
-        for row in list(command.get("results") or []):
+        for row in parse_values(command.get("results")):
             result = _record(_record(row).get("result"))
             if result.get("phase") == "validated":
                 model = _record(result.get("filled_model"))
@@ -109,7 +110,7 @@ def render_uzi_native_html(
         matched = next(
             (
                 dict(row)
-                for row in list(native_content.get("results") or [])
+                for row in parse_values(native_content.get("results"))
                 if isinstance(row, dict)
                 and row.get("report_allowed") is True
                 and (
@@ -232,7 +233,7 @@ def _native_metrics(native_content: dict[str, Any]) -> list[dict[str, Any]]:
     _initialize_native_report_imports()
     extract_metrics = importlib.import_module("lib.versus_runner")._extract_metrics
     metrics: list[dict[str, Any]] = []
-    for result in list(native_content.get("results") or []):
+    for result in parse_values(native_content.get("results")):
         if not isinstance(result, dict) or result.get("report_allowed") is not True:
             continue
         raw = _record(result.get("raw"))
@@ -288,7 +289,7 @@ def _render_uzi_portfolio(
 ) -> RenderedUziReport:
     native_content = _record(native_artifact.get("content"))
     metrics = _native_metrics(native_content)
-    holdings = [dict(row) for row in list(report.get("portfolio_holdings") or []) if isinstance(row, dict)]
+    holdings = [dict(row) for row in parse_values(report.get("portfolio_holdings")) if isinstance(row, dict)]
     if not metrics:
         raise ReportArtifactMissingError("UZI --portfolio 至少需要一个可用成分")
     portfolio_runner = importlib.import_module("lib.portfolio_runner")
@@ -534,7 +535,7 @@ def render_uzi_native_one_liner(
     if report.get("delivery_type") != "uzi_native_3_9_4" or report.get("report_allowed") is not True:
         raise ReportArtifactMissingError("one-liner 仅适用于通过质量门的 UZI 单股报告")
     native = _record((_latest(rows, "uzi_native_analysis") or {}).get("content"))
-    results = [row for row in list(native.get("results") or []) if isinstance(row, dict)]
+    results = [row for row in parse_values(native.get("results")) if isinstance(row, dict)]
     if len(results) != 1 or results[0].get("report_allowed") is not True:
         raise ReportArtifactMissingError("one-liner 需要一个通过质量门的单股结果")
     result = results[0]

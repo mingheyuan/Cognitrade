@@ -11,6 +11,7 @@ from itertools import pairwise
 from typing import NamedTuple
 
 from research_system.common.numbers import parse_percentage_points
+from research_system.common.records import parse_values
 from research_system.common.timeutil import parse_digit_date
 
 
@@ -47,7 +48,7 @@ def _parse_bar(raw: Mapping[str, object]) -> _Bar | None:
 
 def _parse_bars(facts: dict[str, object]) -> list[_Bar]:
     history = facts.get("history") or facts.get("market_hist") or facts
-    rows = list(history.get("bars") or []) if isinstance(history, dict) else []
+    rows = parse_values(history.get("bars")) if isinstance(history, dict) else []
     bars = [bar for row in rows if isinstance(row, dict) and (bar := _parse_bar(row)) is not None]
     # Stable sorting keeps the source order for duplicate and undated bars.
     bars.sort(key=lambda bar: bar.day or date.min)

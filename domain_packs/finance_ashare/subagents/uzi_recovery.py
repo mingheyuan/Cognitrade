@@ -37,12 +37,14 @@ def stable_recovery_value(value: Any) -> Any:
     This is a recovery-only view. It never edits an Artifact/Manifest or changes
     its canonical content hash. Original review issues remain stored separately.
     """
-    if isinstance(value, dict):
-        return {key: item if key in _RECOVERY_FACT_CONTAINERS else stable_recovery_value(item)
-                for key, item in value.items() if key not in _RECOVERY_RUNTIME_FIELDS}
-    if isinstance(value, list):
-        return [stable_recovery_value(item) for item in value]
-    return value
+    match value:
+        case dict():
+            return {key: item if key in _RECOVERY_FACT_CONTAINERS else stable_recovery_value(item)
+                    for key, item in value.items() if key not in _RECOVERY_RUNTIME_FIELDS}
+        case list():
+            return [stable_recovery_value(item) for item in value]
+        case _:
+            return value
 
 
 def recovery_content_hash(value: Any) -> str:

@@ -13,7 +13,7 @@ from collections.abc import Callable, Mapping, Sized
 from datetime import date
 from functools import lru_cache
 from pathlib import Path
-from typing import cast
+from typing import TypedDict, cast
 
 _LOGGER = logging.getLogger(__name__)
 FieldRegistry = dict[str, dict[str, list[str]]]
@@ -68,26 +68,29 @@ def native_contract_data(
     raw = payload.get("raw")
     envelope = payload.get("_uzi_raw_result")
     envelope_data = envelope.get("data") if isinstance(envelope, Mapping) else None
-    if isinstance(raw, Mapping) and raw:
-        return "raw.", dict(raw)
-    if isinstance(envelope_data, Mapping):
-        return "_uzi_raw_result.data.", dict(envelope_data)
-    if isinstance(raw, Mapping):
-        return "raw.", dict(raw)
-    return "", dict(payload)
+    match raw, envelope_data:
+        case Mapping(), _ if raw:
+            return "raw.", dict(raw)
+        case _, Mapping():
+            return "_uzi_raw_result.data.", dict(envelope_data)
+        case Mapping(), _:
+            return "raw.", dict(raw)
+        case _:
+            return "", dict(payload)
 
 
 def native_empty_value(value: object) -> bool:
     """Native emptiness plus the user-requested insufficient-evidence label."""
-    if value is None:
-        return True
-    if isinstance(value, str):
-        return (
-            not value.strip()
-            or value.strip() == EVIDENCE_INSUFFICIENT
-            or value.strip() in native_field_contracts()[1]
-        )
-    return isinstance(value, (list, tuple, set, dict)) and len(value) == 0
+    match value:
+        case None:
+            return True
+        case str():
+            token = value.strip()
+            return not token or token == EVIDENCE_INSUFFICIENT or token in native_field_contracts()[1]
+        case list() | tuple() | set() | dict():
+            return len(value) == 0
+        case _:
+            return False
 
 
 def _window_days(coverage: Mapping[str, object]) -> int | None:
@@ -101,10 +104,9 @@ def _window_days(coverage: Mapping[str, object]) -> int | None:
     return (end - start).days
 
 
-def _parse_governance_proof(data: Mapping[str, object]) -> dict[str, str]:
-    coverage = data.get("insider_trades_coverage")
-    if not isinstance(coverage, Mapping):
-        return {}
+def _parse_governance_proof(
+    data: Mapping[str, object], coverage: Mapping[str, object]
+) -> dict[str, str]:
     if (
         coverage.get("policy") == "executive_holder_type_g_v1"
         and coverage.get("query_status") == "success"
@@ -117,10 +119,9 @@ def _parse_governance_proof(data: Mapping[str, object]) -> dict[str, str]:
     return {}
 
 
-def _parse_events_proof(data: Mapping[str, object]) -> dict[str, str]:
-    coverage = data.get("events_query_coverage")
-    if not isinstance(coverage, Mapping):
-        return {}
+def _parse_events_proof(
+    data: Mapping[str, object], coverage: Mapping[str, object]
+) -> dict[str, str]:
     days = _window_days(coverage)
     if days is None:
         return {}
@@ -148,10 +149,9 @@ def _parse_events_proof(data: Mapping[str, object]) -> dict[str, str]:
     return allowed
 
 
-def _parse_trap_proof(data: Mapping[str, object]) -> dict[str, str]:
-    coverage = data.get("trap_coverage")
-    if not isinstance(coverage, Mapping):
-        return {}
+def _parse_trap_proof(
+    data: Mapping[str, object], coverage: Mapping[str, object]
+) -> dict[str, str]:
     if (
         coverage.get("policy") == "trap-quant-and-search-guard-v1"
         and coverage.get("complete_assessment") is True
@@ -167,10 +167,9 @@ def _parse_trap_proof(data: Mapping[str, object]) -> dict[str, str]:
     return {}
 
 
-def _parse_lhb_proof(data: Mapping[str, object]) -> dict[str, str]:
-    coverage = data.get("lhb_query_coverage")
-    if not isinstance(coverage, Mapping):
-        return {}
+def _parse_lhb_proof(
+    data: Mapping[str, object], coverage: Mapping[str, object]
+) -> dict[str, str]:
     days = _window_days(coverage)
     if days is None:
         return {}
@@ -207,12 +206,21 @@ def _parse_lhb_proof(data: Mapping[str, object]) -> dict[str, str]:
     return allowed
 
 
-_PROOFS: dict[str, Callable[[Mapping[str, object]], dict[str, str]]] = {
-    "11_governance": _parse_governance_proof,
-    "15_events": _parse_events_proof,
-    "16_lhb": _parse_lhb_proof,
-    "18_trap": _parse_trap_proof,
+_ProofReader = Callable[[Mapping[str, object], Mapping[str, object]], dict[str, str]]
+_PROOFS: dict[str, tuple[str, _ProofReader]] = {
+    "11_governance": ("insider_trades_coverage", _parse_governance_proof),
+    "15_events": ("events_query_coverage", _parse_events_proof),
+    "16_lhb": ("lhb_query_coverage", _parse_lhb_proof),
+    "18_trap": ("trap_coverage", _parse_trap_proof),
 }
+
+
+def _parse_proof(
+    spec: tuple[str, _ProofReader], data: Mapping[str, object]
+) -> dict[str, str]:
+    key, read = spec
+    coverage = data.get(key)
+    return read(data, coverage) if isinstance(coverage, Mapping) else {}
 
 
 def native_allowed_empty_fields(
@@ -223,19 +231,34 @@ def native_allowed_empty_fields(
     if proof is None:
         return {}
     _, data = native_contract_data(payload)
-    return proof(data)
+    return _parse_proof(proof, data)
+
+
+class NativeFieldQuality(TypedDict):
+    quality: str
+    missing_required: list[str]
+    missing_optional: list[str]
+    data_gaps: list[str]
+    present_fields: list[str]
+    allowed_empty_fields: dict[str, str]
+    empty_value_policy: str
+    required_fields: list[str]
+    optional_fields: list[str]
+    field_contract_basis: str
+    native_contract_version: str
+    native_prefix: str
 
 
 def native_field_quality(
     dimension: str, payload: Mapping[str, object]
-) -> dict[str, object]:
+) -> NativeFieldQuality:
     """Pinned field rules plus the explicit, proved LHB no-event exception."""
     contracts, _, version = native_field_contracts()
     spec = contracts[dimension]
     prefix, data = native_contract_data(payload)
     required, optional = list(spec.get("required", ())), list(spec.get("optional", ()))
     proof = _PROOFS.get(dimension)
-    allowed = proof(data) if proof is not None else {}
+    allowed = _parse_proof(proof, data) if proof is not None else {}
     missing_required = [
         key
         for key in required

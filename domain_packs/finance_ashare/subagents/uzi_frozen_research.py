@@ -1,23 +1,34 @@
 """Adapt already-scoped UZI evidence to a read-only Agent document workspace."""
+from collections.abc import Iterable, Mapping
+from typing import Any
+
 from research_system.runtime.providers.frozen_documents import FrozenDocuments
 
 
-def research_documents(rows, context, documents, evidence):
-    entries = []
+def research_documents(
+    rows: Iterable[Mapping[str, object]],
+    context: Mapping[str, Any],
+    documents: Iterable[Mapping[str, Any]],
+    evidence: Mapping[str, object],
+) -> FrozenDocuments:
+    entries: list[tuple[str, object]] = []
 
-    def externalize(value, path):
+    def externalize(value: object, path: str) -> object:
         # Long strings are referenced, never clipped. Full text can be read
         # back exactly; identical text gets one body with all owner labels.
-        if isinstance(value, str) and len(value) > 4000:
-            from research_system.runtime.providers.frozen_documents import digest
-            key = digest(value)
-            entries.append((path, value))
-            return {"frozen_text_ref": key, "characters": len(value), "not_missing": True}
-        if isinstance(value, dict):
-            return {key: externalize(child, f"{path}.{key}") for key, child in value.items()}
-        if isinstance(value, list):
-            return [externalize(child, f"{path}[{index}]") for index, child in enumerate(value)]
-        return value
+        match value:
+            case str() if len(value) > 4000:
+                from research_system.runtime.providers.frozen_documents import digest
+
+                key = digest(value)
+                entries.append((path, value))
+                return {"frozen_text_ref": key, "characters": len(value), "not_missing": True}
+            case dict():
+                return {key: externalize(child, f"{path}.{key}") for key, child in value.items()}
+            case list():
+                return [externalize(child, f"{path}[{index}]") for index, child in enumerate(value)]
+            case _:
+                return value
 
     entries.append(("company_context", externalize(context, "company_context")))
     for index, row in enumerate(rows):

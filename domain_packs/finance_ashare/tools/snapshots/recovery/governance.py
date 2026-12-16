@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from research_system.common.records import parse_record
+
 from ..quality import missing_dimension_value, parse_raw_result
 from . import append_recovery_trace, merge_recovered_fields, parse_recovery_facts
 
@@ -36,7 +38,7 @@ def _parse_governance_fields(recovery_facts: Mapping[str, object]) -> dict[str, 
 def _parse_current_governance(
     snapshot: Mapping[str, Any],
 ) -> tuple[dict[str, object], dict[str, object]]:
-    facts = dict(snapshot.get("facts") or {})
+    facts = parse_record(snapshot.get("facts"))
     envelope = parse_raw_result(snapshot)
     data = envelope.get("data") if envelope is not None else None
     return facts, dict(data) if isinstance(data, dict) else {}

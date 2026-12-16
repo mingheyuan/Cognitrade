@@ -23,6 +23,7 @@ from domain_packs.finance_ashare.vendor.uzi_3_9_2.runtime import (
     UZI_SOURCE_COMMIT,
     Uzi392FetcherRuntime,
 )
+from research_system.common.records import iter_records
 from research_system.runtime.event_store import record_runtime_failure
 
 UZI_NATIVE_METHOD_IDS: tuple[str, ...] = (
@@ -313,9 +314,7 @@ def build_uzi_raw(snapshot_rows: Sequence[object], symbol: str) -> dict[str, obj
     router = cast(_MarketRouter, importlib.import_module("lib.market_router"))
     target = router.parse_ticker(symbol)
     assembly = _RawDimensions()
-    for row in snapshot_rows:
-        if not isinstance(row, dict):
-            continue
+    for row in iter_records(snapshot_rows):
         row_symbol = str(row.get("symbol") or "").strip()
         if not row_symbol:
             continue

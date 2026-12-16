@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from datetime import date
 from typing import Any
 
+from research_system.common.records import parse_record, parse_values
+
 from ..pit import calculate_kline_indicators, declared_ohlcv_adjustment
 from ..quality import missing_dimension_value
 from . import (
@@ -64,7 +66,7 @@ class _Series:
         ohlcv = list(raw) if isinstance(raw, list) else []
         archive = facts.get("history")
         history = dict(archive) if isinstance(archive, dict) else {}
-        history_bars = list(history.get("bars") or [])
+        history_bars = parse_values(history.get("bars"))
         uses_ohlcv = len(ohlcv) >= _MIN_BARS
         return cls(
             facts, ohlcv, history, ohlcv if uses_ohlcv else history_bars, uses_ohlcv
@@ -92,7 +94,7 @@ class _Series:
             return f"future_dated_field:{violations[0]}"
         for name, rows in (
             ("ohlcv", self.bars),
-            ("_unadjusted_ohlcv", list(unadjusted or [])),
+            ("_unadjusted_ohlcv", parse_values(unadjusted)),
         ):
             reason = parse_bar_rejection(name, rows, day)
             if reason is not None:
@@ -125,7 +127,7 @@ def _parse_dual_prices(
         unadjusted = [dict(row) for row in series.bars]
 
     envelope = facts.get("_uzi_raw_result")
-    indicators = dict(envelope.get("data") or {}) if isinstance(envelope, dict) else {}
+    indicators = parse_record(envelope.get("data")) if isinstance(envelope, dict) else {}
     for field in _INDICATORS:
         value = facts.get(field)
         if value is None:

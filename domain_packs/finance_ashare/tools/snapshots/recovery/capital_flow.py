@@ -6,6 +6,8 @@ from collections.abc import Mapping
 from datetime import date
 from typing import Any
 
+from research_system.common.records import parse_record
+
 from ..quality import missing_dimension_value
 from . import (
     RecoverySource,
@@ -56,7 +58,7 @@ _RECOVERED_FIELDS = (
 
 def _parse_source(recovery: Mapping[str, Any]) -> RecoverySource:
     # Capital-flow sources also accept legacy key/value pairs.
-    source = dict(recovery.get("source") or {})
+    source = parse_record(recovery.get("source"))
     provider = str(
         source.get("provider_id") or source.get("source_id") or "capital_flow_fallback"
     )
@@ -78,7 +80,7 @@ def _parse_field_sources(
     observations: Mapping[str, object],
     provider_id: str,
 ) -> dict[str, object]:
-    previous = dict(snapshot.get("field_sources") or {})
+    previous = parse_record(snapshot.get("field_sources"))
     supplied = recovery.get("field_sources") or {}
     return {
         **previous,
@@ -114,7 +116,7 @@ def _parse_capital_facts(
     source: RecoverySource,
     symbol: str,
 ) -> tuple[dict[str, object], bool]:
-    facts = dict(snapshot.get("facts") or {})
+    facts = parse_record(snapshot.get("facts"))
     facts.update(observations)
     facts["availability"] = "available"
     raw = facts.get("_uzi_raw_result")
