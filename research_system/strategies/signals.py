@@ -1,18 +1,23 @@
 from __future__ import annotations
 
+import math
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date
-from typing import Any
+from typing import TypedDict
 
 from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from research_system.common import hashing
+from research_system.common.numbers import parse_python_float
 from research_system.contracts.execution_plan import ExecutionPlan
 from research_system.contracts.report_sources import HoldingReportSource
 from research_system.strategies.contracts import (
     BacktestMode,
     SignalState,
     StrategyDocumentV1,
+    StrategyDocumentV2,
     is_report_conditions,
     parse_strategy_document,
     strategy_content_hash,
@@ -20,6 +25,8 @@ from research_system.strategies.contracts import (
 from research_system.strategies.database import StrategyDatabase
 from research_system.strategies.errors import StrategyConflict, StrategyDomainError
 from research_system.strategies.factors import (
+    CompositePayload,
+    WeightedStockFactors,
     composite_fund_score,
     extract_uzi_score,
     summarize_uzi_factor_collection,
@@ -34,7 +41,11 @@ from research_system.strategies.models import (
     StrategyVersion,
     TradeSignal,
 )
-from research_system.strategies.report_conditions import report_condition_calculation
+from research_system.strategies.report_conditions import (
+    HoldingSignalValues,
+    SignalValues,
+    report_condition_calculation,
+)
 from research_system.strategies.repository import StrategyRepository
 from research_system.strategies.service import OwnerScope
 from research_system.strategies.trading_calendar import (
@@ -61,6 +72,104 @@ class _PreviewVersion:
     content_hash: str
 
 
+class _ScoredHolding(HoldingSignalValues):
+    source_node_id: str
+    source_artifact_id: str | None
+    report_set_id: str
+
+
+class _ReportCalculation(TypedDict):
+    fund_signal: None
+    composite: None
+    stock_signals: list[HoldingSignalValues]
+
+
+class _FundCalculation(TypedDict):
+    composite: CompositePayload
+    holding_factors: list[WeightedStockFactors]
+    fund_signal: SignalValues
+    stock_signals: list[_ScoredHolding]
+
+
+@dataclass(frozen=True)
+class _SignalWriter:
+    session: Session
+    scope: OwnerScope
+    assignment: StrategyAssignment
+    version: StrategyVersion
+    report_set: DailyReportSet
+    valid_days: int
+
+    def persist_stocks(self, stocks: Iterable[HoldingSignalValues]) -> list[TradeSignal]:
+        return [self.persist("holding_stock", stock["subject_code"], stock, None) for stock in stocks]
+
+    def persist(
+        self, kind: str, subject_code: str, calculation: SignalValues, factor_snapshot_id: str | None
+    ) -> TradeSignal:
+        session, scope, assignment = self.session, self.scope, self.assignment
+        report_set, version = self.report_set, self.version
+        content = {
+            "tenant_id": scope.tenant_id,
+            "user_id": scope.user_id,
+            "kind": kind,
+            "subject_code": subject_code,
+            "strategy_version_id": version.id,
+            "strategy_content_hash": version.content_hash,
+            "assignment_id": assignment.id,
+            "report_set_id": report_set.id,
+            "report_revision": report_set.revision,
+            "as_of_date": report_set.as_of_date.isoformat(),
+            "calculation": calculation,
+        }
+        content_hash = hashing.content_hash(content)
+        existing = session.scalar(select(TradeSignal).where(TradeSignal.content_hash == content_hash))
+        if existing is not None:
+            return existing
+        same_revision = session.scalar(
+            select(TradeSignal).where(
+                TradeSignal.tenant_id == scope.tenant_id,
+                TradeSignal.user_id == scope.user_id,
+                TradeSignal.assignment_id == assignment.id,
+                TradeSignal.kind == kind,
+                TradeSignal.subject_code == subject_code,
+                TradeSignal.strategy_version_id == version.id,
+                TradeSignal.as_of_date == report_set.as_of_date,
+                TradeSignal.revision == report_set.revision,
+            )
+        )
+        if same_revision is not None:
+            raise StrategyConflict(
+                "immutable_signal_revision_conflict",
+                "同一日报修订版已生成不同信号；必须创建新的日报 revision",
+            )
+        plan = ExecutionPlan.parse_optional(calculation.get("execution_plan"))
+        row = TradeSignal(
+            tenant_id=scope.tenant_id,
+            user_id=scope.user_id,
+            kind=kind,
+            subject_code=subject_code,
+            strategy_version_id=version.id,
+            assignment_id=assignment.id,
+            as_of_date=report_set.as_of_date,
+            revision=report_set.revision,
+            state=str(calculation["state"]),
+            execution_plan_json=plan.to_db() if plan is not None else None,
+            score_lower_bound=float(calculation["score_lower_bound"]),
+            score_upper_bound=float(calculation["score_upper_bound"]),
+            confidence=float(calculation["confidence"]),
+            coverage=float(calculation["coverage"]),
+            reasons_json=list(calculation["reasons"]),
+            factor_snapshot_id=factor_snapshot_id,
+            source_report_set_id=report_set.id,
+            effective_from=report_set.effective_date,
+            expires_after=add_trading_days(report_set.effective_date, self.valid_days),
+            content_hash=content_hash,
+        )
+        session.add(row)
+        session.flush()
+        return row
+
+
 class SignalEngineService:
     def __init__(self, database: StrategyDatabase) -> None:
         self.database = database
@@ -73,28 +182,9 @@ class SignalEngineService:
         assignment_id: str,
         report_set_id: str,
         strategy_version_id: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, object]:
         with self.database.session() as session:
-            assignment = self.repository.get_assignment(
-                session,
-                assignment_id,
-                tenant_id=scope.tenant_id,
-                user_id=scope.user_id,
-            )
-            if assignment is None:
-                raise StrategyDomainError("assignment_not_found", "未找到 Assignment", status_code=404)
-            report_set = self.repository.get_report_set(
-                session,
-                report_set_id,
-                tenant_id=scope.tenant_id,
-                user_id=scope.user_id,
-            )
-            if report_set is None:
-                raise StrategyDomainError("daily_report_set_not_found", "未找到日报版本", status_code=404)
-            if report_set.fund_code != assignment.fund_code:
-                raise StrategyConflict("assignment_report_fund_mismatch", "日报基金与 Assignment 不一致")
-            if report_set.status not in {"final", "final_partial", "blocked"}:
-                raise StrategyConflict("daily_report_not_final", "只有已结算日报可以生成交易信号")
+            assignment, report_set = self._settled_report(session, scope, assignment_id, report_set_id)
             if strategy_version_id is None:
                 self._activate_pending(assignment, report_set.effective_date)
             version = self._version_for_assignment(
@@ -104,78 +194,107 @@ class SignalEngineService:
             )
             document = parse_strategy_document(version.document_json)
             nodes = self.repository.list_report_nodes(session, report_set.id)
-            result = self._calculate(
-                report_set=report_set,
-                nodes=nodes,
-                document=document,
-                strategy_version=version,
-                assignment=assignment,
-            )
-            if is_report_conditions(document):
-                stocks = [self._persist_signal(
-                    session, scope=scope, assignment=assignment, version=version,
-                    report_set=report_set, kind="holding_stock", subject_code=stock["subject_code"],
-                    calculation=stock, factor_snapshot_id=None,
-                ) for stock in result["stock_signals"]]
+            identity = self._identity(assignment, version, report_set)
+            if isinstance(document, StrategyDocumentV2):
+                stocks = self._report_signals(report_set, nodes, document)
+                writer = _SignalWriter(
+                    session,
+                    scope,
+                    assignment,
+                    version,
+                    report_set,
+                    document.report_signal.entry_valid_trading_days - 1,
+                )
+                saved = writer.persist_stocks(stocks)
                 session.flush()
                 return {
-                    "assignment_id": assignment.id,
-                    "strategy_version_id": version.id,
-                    "strategy_content_hash": version.content_hash,
-                    "report_set_id": report_set.id,
+                    **identity,
                     "signal_model": document.report_signal.model,
                     "fund_signal": None,
                     "factor_snapshot": None,
-                    "holding_signals": [self._signal_payload(stock) for stock in stocks],
+                    "holding_signals": [self._signal_payload(stock) for stock in saved],
                 }
+
+            result = self._calculate_fund(report_set, nodes, document)
             factor_snapshot = self._factor_snapshot(
-                session,
-                report_set=report_set,
-                document=document,
-                result=result,
+                session, report_set=report_set, document=document, result=result
             )
-            fund_signal = self._persist_signal(
+            writer = _SignalWriter(
                 session,
-                scope=scope,
-                assignment=assignment,
-                version=version,
-                report_set=report_set,
-                kind="fund",
-                subject_code=report_set.fund_code,
-                calculation=result["fund_signal"],
-                factor_snapshot_id=factor_snapshot.id,
+                scope,
+                assignment,
+                version,
+                report_set,
+                document.signal_thresholds.missing_report_carry_days,
             )
+            fund_signal = writer.persist(
+                "fund", report_set.fund_code, result["fund_signal"], factor_snapshot.id
+            )
+            inputs = document.report_inputs
+            saved = []
             if (
-                document.report_inputs.independent_holding_signals_enabled
-                or BacktestMode.HOLDINGS_PORTFOLIO
-                in document.report_inputs.enabled_backtest_modes
+                inputs.independent_holding_signals_enabled
+                or BacktestMode.HOLDINGS_PORTFOLIO in inputs.enabled_backtest_modes
             ):
-                stock_signals = [
-                    self._persist_signal(
-                        session,
-                        scope=scope,
-                        assignment=assignment,
-                        version=version,
-                        report_set=report_set,
-                        kind="holding_stock",
-                        subject_code=str(stock["subject_code"]),
-                        calculation=stock,
-                        factor_snapshot_id=None,
-                    )
-                    for stock in result["stock_signals"]
-                ]
-            else:
-                stock_signals = []
+                saved = writer.persist_stocks(result["stock_signals"])
             session.flush()
             return {
-                "assignment_id": assignment.id,
-                "strategy_version_id": version.id,
-                "strategy_content_hash": version.content_hash,
-                "report_set_id": report_set.id,
+                **identity,
                 "fund_signal": self._signal_payload(fund_signal),
-                "holding_signals": [self._signal_payload(signal) for signal in stock_signals],
+                "holding_signals": [self._signal_payload(signal) for signal in saved],
                 "factor_snapshot": self._factor_payload(factor_snapshot),
             }
+
+    @staticmethod
+    def _identity(
+        assignment: StrategyAssignment,
+        version: StrategyVersion | _PreviewVersion,
+        report_set: DailyReportSet,
+    ) -> dict[str, str]:
+        return {
+            "assignment_id": assignment.id,
+            "strategy_version_id": version.id,
+            "strategy_content_hash": version.content_hash,
+            "report_set_id": report_set.id,
+        }
+
+    def _require_assignment(
+        self,
+        session: Session,
+        scope: OwnerScope,
+        assignment_id: str,
+    ) -> StrategyAssignment:
+        assignment = self.repository.get_assignment(
+            session,
+            assignment_id,
+            tenant_id=scope.tenant_id,
+            user_id=scope.user_id,
+        )
+        if assignment is None:
+            raise StrategyDomainError("assignment_not_found", "未找到 Assignment", status_code=404)
+        return assignment
+
+    def _settled_report(
+        self,
+        session: Session,
+        scope: OwnerScope,
+        assignment_id: str,
+        report_set_id: str,
+    ) -> tuple[StrategyAssignment, DailyReportSet]:
+        assignment = self._require_assignment(session, scope, assignment_id)
+        report_set = self.repository.get_report_set(
+            session,
+            report_set_id,
+            tenant_id=scope.tenant_id,
+            user_id=scope.user_id,
+        )
+        if report_set is None:
+            raise StrategyDomainError("daily_report_set_not_found", "未找到日报版本", status_code=404)
+        if report_set.fund_code != assignment.fund_code:
+            raise StrategyConflict("assignment_report_fund_mismatch", "日报基金与 Assignment 不一致")
+        if report_set.status not in {"final", "final_partial", "blocked"}:
+            raise StrategyConflict("daily_report_not_final", "只有已结算日报可以生成交易信号")
+        return assignment, report_set
 
     def preview(
         self,
@@ -184,7 +303,7 @@ class SignalEngineService:
         assignment_id: str,
         report_set_id: str,
         draft_strategy_id: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, object]:
         with self.database.session() as session:
             assignment = self.repository.get_assignment(
                 session,
@@ -199,11 +318,17 @@ class SignalEngineService:
                 user_id=scope.user_id,
             )
             if assignment is None or report_set is None:
-                raise StrategyDomainError("signal_preview_source_not_found", "预演所需 Assignment 或日报不存在", status_code=404)
+                raise StrategyDomainError(
+                    "signal_preview_source_not_found",
+                    "预演所需 Assignment 或日报不存在",
+                    status_code=404,
+                )
             version = session.get(StrategyVersion, assignment.active_version_id)
             if version is None:
-                raise StrategyDomainError("strategy_version_not_found", "策略版本不存在", status_code=409)
-            preview_version = version
+                raise StrategyDomainError(
+                    "strategy_version_not_found", "策略版本不存在", status_code=409
+                )
+            preview_version: StrategyVersion | _PreviewVersion = version
             if draft_strategy_id is not None:
                 strategy = session.scalar(
                     select(Strategy).where(
@@ -216,7 +341,9 @@ class SignalEngineService:
                 if strategy is None:
                     raise StrategyDomainError("strategy_not_found", "未找到待预演策略", status_code=404)
                 if assignment.strategy_id != strategy.id:
-                    raise StrategyConflict("assignment_strategy_mismatch", "Assignment 与待预演策略不一致")
+                    raise StrategyConflict(
+                        "assignment_strategy_mismatch", "Assignment 与待预演策略不一致"
+                    )
                 draft = session.get(StrategyDraft, strategy.id)
                 if draft is None:
                     raise StrategyConflict("strategy_draft_missing", "策略当前没有可预演草稿")
@@ -227,19 +354,19 @@ class SignalEngineService:
                 )
             else:
                 document = parse_strategy_document(version.document_json)
-            result = self._calculate(
-                report_set=report_set,
-                nodes=self.repository.list_report_nodes(session, report_set.id),
-                document=document,
-                strategy_version=preview_version,
-                assignment=assignment,
-            )
+            nodes = self.repository.list_report_nodes(session, report_set.id)
+            result: _ReportCalculation | _FundCalculation
+            if isinstance(document, StrategyDocumentV2):
+                result = {
+                    "fund_signal": None,
+                    "composite": None,
+                    "stock_signals": self._report_signals(report_set, nodes, document),
+                }
+            else:
+                result = self._calculate_fund(report_set, nodes, document)
             return {
                 "persisted": False,
-                "assignment_id": assignment.id,
-                "strategy_version_id": preview_version.id,
-                "strategy_content_hash": preview_version.content_hash,
-                "report_set_id": report_set.id,
+                **self._identity(assignment, preview_version, report_set),
                 **result,
             }
 
@@ -251,7 +378,7 @@ class SignalEngineService:
         subject_code: str | None = None,
         start_date: date | None = None,
         end_date: date | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, object]:
         with self.database.session() as session:
             rows = self.repository.list_signals(
                 session,
@@ -264,7 +391,7 @@ class SignalEngineService:
             )
             return {"signals": [self._signal_payload(row) for row in rows]}
 
-    def get_signal(self, scope: OwnerScope, signal_id: str) -> dict[str, Any]:
+    def get_signal(self, scope: OwnerScope, signal_id: str) -> dict[str, object]:
         with self.database.session() as session:
             row = session.scalar(
                 select(TradeSignal).where(
@@ -284,16 +411,9 @@ class SignalEngineService:
         assignment_id: str,
         as_of_date: date,
         strategy_version_id: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, object]:
         with self.database.session() as session:
-            assignment = self.repository.get_assignment(
-                session,
-                assignment_id,
-                tenant_id=scope.tenant_id,
-                user_id=scope.user_id,
-            )
-            if assignment is None:
-                raise StrategyDomainError("assignment_not_found", "未找到 Assignment", status_code=404)
+            assignment = self._require_assignment(session, scope, assignment_id)
             version = self._version_for_assignment(
                 session,
                 assignment,
@@ -305,33 +425,16 @@ class SignalEngineService:
                     "report_conditions_immutable_validity",
                     "原生报告条件按冻结有效期自然回放，缺日报不会创建新信号或延长入场许可",
                 )
-            previous = session.scalar(
-                select(TradeSignal)
-                .where(
-                    TradeSignal.assignment_id == assignment.id,
-                    TradeSignal.kind == "fund",
-                    TradeSignal.subject_code == assignment.fund_code,
-                    TradeSignal.as_of_date < as_of_date,
-                )
-                .order_by(TradeSignal.as_of_date.desc())
-                .limit(1)
-            )
-            if previous is None:
-                raise StrategyConflict("carry_source_missing", "没有可沿用的历史信号")
-            root = previous
-            visited: set[str] = set()
-            while root.carried_from_signal_id and root.id not in visited:
-                visited.add(root.id)
-                parent = session.get(TradeSignal, root.carried_from_signal_id)
-                if parent is None:
-                    break
-                root = parent
-            age = _weekday_distance(root.as_of_date, as_of_date)
-            allowed = age <= document.signal_thresholds.missing_report_carry_days
+            previous, root = self._carry_sources(session, assignment, as_of_date)
+            age = trading_day_distance(root.as_of_date, as_of_date)
+            carry_days = document.signal_thresholds.missing_report_carry_days
+            allowed = age <= carry_days
             state = root.state if allowed else SignalState.BLOCKED.value
-            reasons = [
-                f"missing_daily_report_carry:{age}/{document.signal_thresholds.missing_report_carry_days}"
-            ] if allowed else ["missing_daily_report_carry_expired"]
+            reasons = (
+                [f"missing_daily_report_carry:{age}/{carry_days}"]
+                if allowed
+                else ["missing_daily_report_carry_expired"]
+            )
             payload = {
                 "tenant_id": scope.tenant_id,
                 "user_id": scope.user_id,
@@ -343,7 +446,9 @@ class SignalEngineService:
                 "reasons": reasons,
             }
             content_hash = hashing.content_hash(payload)
-            existing = session.scalar(select(TradeSignal).where(TradeSignal.content_hash == content_hash))
+            existing = session.scalar(
+                select(TradeSignal).where(TradeSignal.content_hash == content_hash)
+            )
             if existing is not None:
                 return self._signal_payload(existing)
             signal = TradeSignal(
@@ -363,14 +468,8 @@ class SignalEngineService:
                 reasons_json=reasons,
                 factor_snapshot_id=root.factor_snapshot_id,
                 source_report_set_id=root.source_report_set_id,
-                effective_from=_add_weekdays(as_of_date, 1),
-                expires_after=(
-                    root.expires_after
-                    or _add_weekdays(
-                        root.effective_from,
-                        document.signal_thresholds.missing_report_carry_days,
-                    )
-                )
+                effective_from=add_trading_days(as_of_date, 1),
+                expires_after=(root.expires_after or add_trading_days(root.effective_from, carry_days))
                 if allowed
                 else None,
                 carried_from_signal_id=previous.id,
@@ -380,35 +479,63 @@ class SignalEngineService:
             session.flush()
             return self._signal_payload(signal)
 
-    def _calculate(
+    @staticmethod
+    def _carry_sources(
+        session: Session, assignment: StrategyAssignment, as_of_date: date
+    ) -> tuple[TradeSignal, TradeSignal]:
+        previous = session.scalar(
+            select(TradeSignal)
+            .where(
+                TradeSignal.assignment_id == assignment.id,
+                TradeSignal.kind == "fund",
+                TradeSignal.subject_code == assignment.fund_code,
+                TradeSignal.as_of_date < as_of_date,
+            )
+            .order_by(TradeSignal.as_of_date.desc())
+            .limit(1)
+        )
+        if previous is None:
+            raise StrategyConflict("carry_source_missing", "没有可沿用的历史信号")
+        root = previous
+        visited: set[str] = set()
+        while root.carried_from_signal_id and root.id not in visited:
+            visited.add(root.id)
+            parent = session.get(TradeSignal, root.carried_from_signal_id)
+            if parent is None:
+                break
+            root = parent
+        return previous, root
+
+    @staticmethod
+    def _report_signals(
+        report_set: DailyReportSet,
+        nodes: list[DailyReportNode],
+        document: StrategyDocumentV2,
+    ) -> list[HoldingSignalValues]:
+        return [
+            report_condition_calculation(node, report_set, document)
+            for node in nodes
+            if node.node_type == "holding_uzi"
+        ]
+
+    def _calculate_fund(
         self,
-        *,
-        report_set,
+        report_set: DailyReportSet,
         nodes: list[DailyReportNode],
         document: StrategyDocumentV1,
-        strategy_version: StrategyVersion | _PreviewVersion,
-        assignment: StrategyAssignment,
-    ) -> dict[str, Any]:
-        if is_report_conditions(document):
-            return {
-                "strategy_version_id": strategy_version.id,
-                "strategy_content_hash": strategy_version.content_hash,
-                "assignment_id": assignment.id,
-                "report_set_id": report_set.id,
-                "fund_signal": None,
-                "composite": None,
-                "stock_signals": [report_condition_calculation(node, report_set, document)
-                                  for node in nodes if node.node_type == "holding_uzi"],
-            }
+    ) -> _FundCalculation:
         fund_node = next((node for node in nodes if node.node_type == "fund_report"), None)
         holding_nodes = [
             (node, HoldingReportSource.from_db(node.source_json))
-            for node in nodes if node.node_type == "holding_uzi"
+            for node in nodes
+            if node.node_type == "holding_uzi"
         ]
         fund = HoldingReportSource.from_db(fund_node.source_json) if fund_node is not None else None
         holdings = [self._holding_input(node, source) for node, source in holding_nodes]
         expected_count = max(1, int(report_set.max_top_n))
-        disclosure_age_days = _integer(fund.disclosure_age_days) if fund is not None else None
+        disclosure_age_days = (
+            _parse_report_count(fund.disclosure_age_days) if fund is not None else None
+        )
         is_lookthrough = fund is not None and bool(
             fund.is_fund_of_funds or fund.holding_source == "target_etf_lookthrough"
         )
@@ -444,10 +571,6 @@ class SignalEngineService:
         ]
         holding_factor_summary = summarize_uzi_factor_collection(holdings[: document.report_inputs.top_n])
         return {
-            "strategy_version_id": strategy_version.id,
-            "strategy_content_hash": strategy_version.content_hash,
-            "assignment_id": assignment.id,
-            "report_set_id": report_set.id,
             "composite": composite.payload(),
             "holding_factors": holding_factor_summary["stocks"],
             "fund_signal": {
@@ -465,15 +588,16 @@ class SignalEngineService:
     def _hard_reasons(
         report_set: DailyReportSet, fund_node: DailyReportNode | None, fund: HoldingReportSource | None,
     ) -> list[str]:
-        gaps = {str(value) for value in (report_set.data_gaps_json or [])}
+        groups = [report_set.data_gaps_json]
+        if fund_node is not None:
+            groups.append(fund_node.data_gaps_json)
+        gaps = {str(value) for group in groups if group for value in group}
         if fund_node is None:
             gaps.add("fund_report_missing")
-        else:
-            gaps.update(str(value) for value in (fund_node.data_gaps_json or []))
         if fund is not None:
             if fund.report_allowed is False:
                 gaps.add("report_not_allowed")
-            critical = _integer(fund.critical_count)
+            critical = _parse_report_count(fund.critical_count)
             if critical is not None and critical > 0:
                 gaps.add("critical_issues_present")
         if report_set.status == "blocked":
@@ -481,7 +605,7 @@ class SignalEngineService:
         return sorted(gap for gap in gaps if gap in _HARD_GAPS or gap == "daily_report_blocked")
 
     @staticmethod
-    def _holding_input(node: DailyReportNode, source: HoldingReportSource) -> dict[str, Any]:
+    def _holding_input(node: DailyReportNode, source: HoldingReportSource) -> dict[str, object]:
         return {
             **source.public_payload(),
             "subject_code": node.subject_code,
@@ -502,7 +626,7 @@ class SignalEngineService:
         report_set: DailyReportSet,
         disclosure_age_days: int | None,
         parent_hard_reasons: list[str],
-    ) -> dict[str, Any]:
+    ) -> _ScoredHolding:
         score = extract_uzi_score({"source": source})
         hard: list[str] = []
         if node.status not in {"completed", "available", "final"}:
@@ -511,13 +635,15 @@ class SignalEngineService:
             hard.append("uzi_overall_score_missing")
         if source.report_allowed is False:
             hard.append("report_not_allowed")
-        critical = _integer(source.critical_count)
+        critical = _parse_report_count(source.critical_count)
         if critical is not None and critical > 0:
             hard.append("critical_issues_present")
+        lower = score if score is not None else 0.0
+        coverage = 1.0 if score is not None and not hard else 0.0
         confidence = min(float(node.confidence or 0.0), 1.0 if score is not None else 0.0)
         state, reasons = decide_signal_state(
-            lower=float(score or 0.0),
-            coverage=1.0 if score is not None and not hard else 0.0,
+            lower=lower,
+            coverage=coverage,
             confidence=confidence,
             disclosure_age_days=disclosure_age_days,
             hard_reasons=[*parent_hard_reasons, *hard],
@@ -526,9 +652,9 @@ class SignalEngineService:
         return {
             "subject_code": node.subject_code,
             "state": state.value,
-            "score_lower_bound": float(score or 0.0),
+            "score_lower_bound": lower,
             "score_upper_bound": float(score if score is not None else 100.0),
-            "coverage": 1.0 if score is not None and not hard else 0.0,
+            "coverage": coverage,
             "confidence": confidence,
             "reasons": reasons,
             "source_node_id": node.id,
@@ -536,7 +662,10 @@ class SignalEngineService:
             "report_set_id": report_set.id,
         }
 
-    def _factor_snapshot(self, session, *, report_set, document, result: dict[str, Any]) -> FactorSnapshot:
+    def _factor_snapshot(
+        self, session: Session, *, report_set: DailyReportSet,
+        document: StrategyDocumentV1, result: _FundCalculation,
+    ) -> FactorSnapshot:
         source_payload = {
             "report_source_hash": report_set.source_hash,
             "report_set_id": report_set.id,
@@ -556,13 +685,14 @@ class SignalEngineService:
         )
         if existing is not None:
             return existing
-        composite = dict(result["composite"])
-        if result.get("holding_factors"):
+        scores = result["composite"]
+        composite: dict[str, object] = dict(scores)
+        if result["holding_factors"]:
             composite["holding_factors"] = [
                 {
                     "symbol": item["symbol"],
-                    "name": item.get("name"),
-                    "weight_pct": item.get("weight_pct"),
+                    "name": item["name"],
+                    "weight_pct": item["weight_pct"],
                     "factor_values": item["factor_values"],
                 }
                 for item in result["holding_factors"]
@@ -570,8 +700,8 @@ class SignalEngineService:
         missing = sorted(
             {
                 factor
-                for module in composite["modules"].values()
-                for factor in module.get("missing", [])
+                for module in scores["modules"].values()
+                for factor in module["missing"]
             }
         )
         row = FactorSnapshot(
@@ -582,89 +712,10 @@ class SignalEngineService:
             extractor_version=document.pins.factor_extractor_version,
             factors_json=composite,
             missing_factors_json=missing,
-            score_lower_bound=float(composite["score_lower_bound"]),
-            score_upper_bound=float(composite["score_upper_bound"]),
-            confidence=float(composite["confidence"]),
+            score_lower_bound=scores["score_lower_bound"],
+            score_upper_bound=scores["score_upper_bound"],
+            confidence=scores["confidence"],
             source_hash=source_hash,
-        )
-        session.add(row)
-        session.flush()
-        return row
-
-    @staticmethod
-    def _persist_signal(
-        session,
-        *,
-        scope: OwnerScope,
-        assignment: StrategyAssignment,
-        version: StrategyVersion,
-        report_set,
-        kind: str,
-        subject_code: str,
-        calculation: dict[str, Any],
-        factor_snapshot_id: str | None,
-    ) -> TradeSignal:
-        content = {
-            "tenant_id": scope.tenant_id,
-            "user_id": scope.user_id,
-            "kind": kind,
-            "subject_code": subject_code,
-            "strategy_version_id": version.id,
-            "strategy_content_hash": version.content_hash,
-            "assignment_id": assignment.id,
-            "report_set_id": report_set.id,
-            "report_revision": report_set.revision,
-            "as_of_date": report_set.as_of_date.isoformat(),
-            "calculation": calculation,
-        }
-        content_hash = hashing.content_hash(content)
-        existing = session.scalar(select(TradeSignal).where(TradeSignal.content_hash == content_hash))
-        if existing is not None:
-            return existing
-        same_revision = session.scalar(
-            select(TradeSignal).where(
-                TradeSignal.tenant_id == scope.tenant_id,
-                TradeSignal.user_id == scope.user_id,
-                TradeSignal.assignment_id == assignment.id,
-                TradeSignal.kind == kind,
-                TradeSignal.subject_code == subject_code,
-                TradeSignal.strategy_version_id == version.id,
-                TradeSignal.as_of_date == report_set.as_of_date,
-                TradeSignal.revision == report_set.revision,
-            )
-        )
-        if same_revision is not None:
-            raise StrategyConflict(
-                "immutable_signal_revision_conflict",
-                "同一日报修订版已生成不同信号；必须创建新的日报 revision",
-            )
-        document = parse_strategy_document(version.document_json)
-        plan = ExecutionPlan.parse_optional(calculation.get("execution_plan"))
-        row = TradeSignal(
-            tenant_id=scope.tenant_id,
-            user_id=scope.user_id,
-            kind=kind,
-            subject_code=subject_code,
-            strategy_version_id=version.id,
-            assignment_id=assignment.id,
-            as_of_date=report_set.as_of_date,
-            revision=report_set.revision,
-            state=str(calculation["state"]),
-            execution_plan_json=plan.to_db() if plan is not None else None,
-            score_lower_bound=float(calculation["score_lower_bound"]),
-            score_upper_bound=float(calculation["score_upper_bound"]),
-            confidence=float(calculation["confidence"]),
-            coverage=float(calculation["coverage"]),
-            reasons_json=list(calculation.get("reasons") or []),
-            factor_snapshot_id=factor_snapshot_id,
-            source_report_set_id=report_set.id,
-            effective_from=report_set.effective_date,
-            expires_after=_add_weekdays(
-                report_set.effective_date,
-                document.report_signal.entry_valid_trading_days - 1
-                if is_report_conditions(document) else document.signal_thresholds.missing_report_carry_days,
-            ),
-            content_hash=content_hash,
         )
         session.add(row)
         session.flush()
@@ -678,7 +729,7 @@ class SignalEngineService:
 
     @staticmethod
     def _version_for_assignment(
-        session,
+        session: Session,
         assignment: StrategyAssignment,
         version_id: str | None,
     ) -> StrategyVersion:
@@ -697,7 +748,7 @@ class SignalEngineService:
         return version
 
     @staticmethod
-    def _signal_payload(row: TradeSignal) -> dict[str, Any]:
+    def _signal_payload(row: TradeSignal) -> dict[str, object]:
         plan = ExecutionPlan.parse_optional(row.execution_plan_json)
         return {
             "id": row.id,
@@ -729,7 +780,7 @@ class SignalEngineService:
         report_set_id: str,
         *,
         symbol: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, object]:
         with self.database.session() as session:
             report_set = self.repository.get_report_set(
                 session,
@@ -749,8 +800,8 @@ class SignalEngineService:
             target = symbol.strip().upper()
             holding_nodes = [
                 row for row in holding_nodes
-                if str(row.get("subject_code") or "").upper() in {target, target.split(".")[0]}
-                or str(row.get("subject_code") or "").upper().startswith(f"{target.split('.')[0]}.")
+                if str(row["subject_code"]).upper() in {target, target.split(".")[0]}
+                or str(row["subject_code"]).upper().startswith(f"{target.split('.')[0]}.")
             ]
         summary = summarize_uzi_factor_collection(holding_nodes)
         return {
@@ -766,7 +817,7 @@ class SignalEngineService:
         }
 
     @staticmethod
-    def _factor_payload(row: FactorSnapshot) -> dict[str, Any]:
+    def _factor_payload(row: FactorSnapshot) -> dict[str, object]:
         return {
             "id": row.id,
             "report_set_id": row.report_set_id,
@@ -826,21 +877,9 @@ def decide_signal_state(
     return state, reasons
 
 
-def _add_weekdays(value: date, days: int) -> date:
-    return add_trading_days(value, days)
-
-
-def _weekday_distance(start: date, end: date) -> int:
-    return trading_day_distance(start, end)
-
-
-def _integer(value: Any, *, default: int | None = None) -> int | None:
-    if value is None or value == "":
-        return default
-    try:
-        return int(float(value))
-    except (TypeError, ValueError):
-        return default
+def _parse_report_count(value: float | str | None) -> int | None:
+    number = parse_python_float(value)
+    return None if number is None or math.isnan(number) else int(number)
 
 
 __all__ = ["SignalEngineService", "decide_signal_state"]

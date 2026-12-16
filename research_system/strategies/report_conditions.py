@@ -318,9 +318,23 @@ def _entry_decision(report: _NativeReport, policy: FactorEntryPolicy | None) -> 
     return _EntryDecision(False, policy.entry_price_mode, "factor_entry_rules_not_met", evaluation)
 
 
+class SignalValues(TypedDict):
+    state: str
+    score_lower_bound: float
+    score_upper_bound: float
+    confidence: float
+    coverage: float
+    reasons: list[str]
+    execution_plan: NotRequired[dict[str, object]]
+
+
+class HoldingSignalValues(SignalValues):
+    subject_code: str
+
+
 def report_condition_calculation(
     node: DailyReportNode, report_set: DailyReportSet, document: StrategyDocumentV2
-) -> dict[str, object]:
+) -> HoldingSignalValues:
     report, errors = _parse_native_report(node, report_set)
     price_fields, price_errors = _parse_price_fields(report, node.subject_code, report_set.as_of_date)
     errors.extend(price_errors)
