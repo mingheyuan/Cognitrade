@@ -5,7 +5,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import date
 from importlib import import_module
-from typing import Protocol, TypeAlias, cast
+from typing import Literal, Protocol, TypeAlias, cast
 
 from research_system.common.numbers import first_float
 from research_system.common.timeutil import parse_optional_date
@@ -375,36 +375,20 @@ class MarketDataGateway:
             ("fund_etf_hist_em", getattr(ak, "fund_etf_hist_em", None)),
             ("fund_lof_hist_em", getattr(ak, "fund_lof_hist_em", None)),
         )
-        diagnostics: list[str] = []
-        for endpoint, operation in endpoints:
-            if not callable(operation):
-                continue
-            try:
-                frame = operation(
-                    symbol=instrument.code,
-                    period="daily",
-                    start_date=start_date.strftime("%Y%m%d"),
-                    end_date=end_date.strftime("%Y%m%d"),
-                    adjust="",
-                )
-                rows = frame.to_dict("records") if frame is not None else []
-                if rows:
-                    break
-            except Exception as exc:  # noqa: BLE001 - ETF and LOF endpoints expose independent histories.
-                record_runtime_failure("backtest.fund_history", exc)
-                diagnostics.append(f"{endpoint}:{exc.__class__.__name__}")
-        else:
-            raise StrategyDomainError(
-                "fund_market_history_unavailable",
-                f"{instrument.name} 没有可用的 ETF/LOF 历史行情",
-                status_code=409,
-                details={"provider_attempts": diagnostics},
-            )
-        return list(_parse_provider_rows(rows)), {
-            "provider": "eastmoney_via_akshare",
-            "endpoint": endpoint,
-            "adjustment": "raw",
+        params = {
+            "symbol": instrument.code,
+            "period": "daily",
+            "start_date": start_date.strftime("%Y%m%d"),
+            "end_date": end_date.strftime("%Y%m%d"),
+            "adjust": "",
         }
+        return _request_history(
+            ((name, operation, params) for name, operation in endpoints),
+            provider="eastmoney_via_akshare",
+            failure_event="backtest.fund_history",
+            error_code="fund_market_history_unavailable",
+            error_message=f"{instrument.name} 没有可用的 ETF/LOF 历史行情",
+        )
 
     @staticmethod
     def _kline_rows(payload: Mapping[str, object]) -> list[dict[str, object]]:
@@ -453,30 +437,44 @@ class MarketDataGateway:
                 },
             ),
         )
-        diagnostics: list[str] = []
-        for endpoint, operation, kwargs in operations:
-            if not callable(operation):
-                continue
-            try:
-                frame = operation(**kwargs)
-                rows = frame.to_dict("records") if frame is not None else []
-                if rows:
-                    break
-            except Exception as exc:  # noqa: BLE001 - Benchmark sources can fail independently.
-                record_runtime_failure("backtest.index_history", exc)
-                diagnostics.append(f"{endpoint}:{exc.__class__.__name__}")
-        else:
-            raise StrategyDomainError(
-                "benchmark_history_unavailable",
-                f"基准 {instrument.name} 没有可用历史行情",
-                status_code=409,
-                details={"provider_attempts": diagnostics},
-            )
-        return list(_parse_provider_rows(rows)), {
-            "provider": "akshare",
-            "endpoint": endpoint,
-            "adjustment": "raw",
-        }
+        return _request_history(
+            operations,
+            provider="akshare",
+            failure_event="backtest.index_history",
+            error_code="benchmark_history_unavailable",
+            error_message=f"基准 {instrument.name} 没有可用历史行情",
+        )
+
+
+def _request_history(
+    operations: Iterable[tuple[str, object, dict[str, str]]],
+    *,
+    provider: str,
+    failure_event: Literal["backtest.index_history", "backtest.fund_history"],
+    error_code: str,
+    error_message: str,
+) -> tuple[list[dict[str, object]], dict[str, object]]:
+    diagnostics: list[str] = []
+    for endpoint, operation, kwargs in operations:
+        if not callable(operation):
+            continue
+        try:
+            frame = operation(**kwargs)
+            rows = frame.to_dict("records") if frame is not None else []
+            if rows:
+                break
+        except Exception as exc:  # noqa: BLE001 - AKShare endpoints can fail independently during I/O or frame conversion.
+            record_runtime_failure(failure_event, exc)
+            diagnostics.append(f"{endpoint}:{exc.__class__.__name__}")
+    else:
+        raise StrategyDomainError(
+            error_code, error_message, status_code=409, details={"provider_attempts": diagnostics}
+        )
+    return list(_parse_provider_rows(rows)), {
+        "provider": provider,
+        "endpoint": endpoint,
+        "adjustment": "raw",
+    }
 
 
 def _finite_positive(*values: object) -> float | None:
