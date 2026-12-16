@@ -32,7 +32,6 @@ max-statements = 60
 "domain_packs/finance_ashare/skills/sector_snapshot/skill.py" = ["I001"]
 "domain_packs/finance_ashare/skills/sentiment_snapshot/__init__.py" = ["I001"]
 "domain_packs/finance_ashare/skills/uzi_source_snapshot/skill.py" = ["RUF022"]
-"domain_packs/finance_ashare/subagents/runtime.py" = ["C901", "PLR0912", "PLR0915"]
 "domain_packs/finance_ashare/subagents/task_intake.py" = ["C901"]
 "domain_packs/finance_ashare/subagents/uzi_392_analysis.py" = ["C420", "C901", "F841", "I001", "PIE810", "PLR0912", "PLR0915", "SIM102", "TRY300", "UP017"]
 "domain_packs/finance_ashare/subagents/uzi_agent_roleplay.py" = ["TRY300", "UP037"]
