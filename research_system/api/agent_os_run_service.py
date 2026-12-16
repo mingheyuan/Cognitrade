@@ -4,14 +4,15 @@ import contextlib
 import json
 import os
 from abc import ABC, abstractmethod
-from collections import Counter, OrderedDict
+from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from threading import RLock
 from typing import Any, Protocol, TypedDict, cast
 
-from research_system.api.run_access import BatchViews, RunAccess
+from research_system.api.run_access import BatchViews
+from research_system.api.run_history import RunHistory
 from research_system.market_data import ReportInputService
 from research_system.runtime import (
     AgentOS,
@@ -54,26 +55,11 @@ class _ResumableBatch(TypedDict):
     holdings: list[Mapping[str, object]]
 
 
-class AgentOSRunService(RunAccess):
+class AgentOSRunService(RunHistory):
     """Versioned API adapter backed exclusively by canonical Agent OS state."""
 
     identity_scoped = True
     _LEASE_FILE = "agent_os_worker_lease.json"
-    _REPLAY_CACHE_MAX = 16
-    _REPLAY_WATCHED_FILES = (
-        "execution_snapshot.json",
-        "turn_state.json",
-        "task_state.json",
-        "main_agent_state.json",
-        "artifact_board.jsonl",
-        "events.jsonl",
-        "execution_events.jsonl",
-        "agent_os_request.json",
-        "request.json",
-        "run_state.json",
-        "agent_os_pending.json",
-    )
-
     def __init__(self, agent_os: AgentOS) -> None:
         self.agent_os = agent_os
         # Embedded runtimes can omit either of the two scheduling limits.
@@ -84,8 +70,7 @@ class AgentOSRunService(RunAccess):
         self._background_executor = ThreadPoolExecutor(max_workers=max(1, int(workers)))
         self._background_futures: dict[str, Future] = {}
         self._background_lock = RLock()
-        self._replay_cache: OrderedDict[str, tuple[tuple[Any, ...], dict[str, Any]]] = OrderedDict()
-        self._replay_cache_lock = RLock()
+        super().__init__()
         self._worker_id = f"api-worker:{generate_ulid()}"
         self._chat_completion_callback: _ChatCompletion | None = None
         self._fund_holding_reports: BatchViews | None = None
@@ -397,58 +382,6 @@ class AgentOSRunService(RunAccess):
         if isinstance(lease, dict) and lease.get("worker_id") == self._worker_id:
             lease_path.unlink(missing_ok=True)
 
-    def _decorate_history_row(
-        self,
-        run_id: str,
-        detail: dict[str, Any],
-        row: dict[str, Any],
-    ) -> dict[str, Any]:
-        message = self._history_message(run_id, detail)
-        status = str(row.get("status") or "unknown")
-        return {
-            **row,
-            "turn_id": (detail.get("turn") or {}).get("turn_id"),
-            "task_type": (detail.get("turn") or {}).get("task_type") or (detail.get("task") or {}).get("task_type"),
-            "execution_mode": (detail.get("turn") or {}).get("execution_mode") or (detail.get("task") or {}).get("execution_mode"),
-            "task_selection": (detail.get("turn") or {}).get("task_selection") or {},
-            "child_turn_ids": [
-                item.get("child_turn_id")
-                for item in list((detail.get("turn") or {}).get("child_turns") or [])
-                if isinstance(item, dict) and item.get("child_turn_id")
-            ],
-            "message": message,
-            "display_summary": f"{status}: {message}" if message else f"{status}: Agent OS run",
-        }
-
-    def _history_message(self, run_id: str, detail: dict[str, Any]) -> str:
-        state = detail.get("snapshot") or {}
-        if detail.get("mode") == "core":
-            message = str(state.get("assistant_message") or "").strip()
-            if message:
-                return message
-        if detail.get("mode") == "pending":
-            message = str(state.get("clarification_question") or "").strip()
-            if message:
-                return message
-        for artifact in reversed(detail.get("artifacts") or []):
-            if not isinstance(artifact, dict):
-                continue
-            content = artifact.get("content")
-            if not isinstance(content, dict):
-                continue
-            artifact_type = str(artifact.get("artifact_type") or "")
-            if artifact_type == "assistant_message" and content.get("message"):
-                return str(content["message"]).strip()
-            if artifact_type == "research_report":
-                report_message = content.get("conclusion") or content.get("summary")
-                if report_message:
-                    return str(report_message).strip()
-        response = read_json(self.agent_os.run_store.load_run_paths(run_id).root / "response.json")
-        if isinstance(response, dict) and response.get("message"):
-            return str(response["message"]).strip()
-        request = detail.get("request") or {}
-        return str(request.get("user_query") or "").strip()
-
     def _mark_background_failed(self, run_id: str, *, request_id: str, error: str) -> None:
         try:
             root = self.agent_os.run_store.load_run_paths(run_id).root
@@ -481,163 +414,6 @@ class AgentOSRunService(RunAccess):
                 errors=[public_error],
             ).model_dump(mode="json"),
         )
-
-    def history(
-        self,
-        *,
-        user_id: str | None = None,
-        tenant_id: str | None = None,
-    ) -> list[dict[str, Any]]:
-        rows: list[dict[str, Any]] = []
-        for row in self.agent_os.run_store.list_runs():
-            run_id = str(row.get("run_id") or "").strip()
-            if not run_id:
-                continue
-            if not self._run_matches_scope(run_id, user_id=user_id, tenant_id=tenant_id):
-                continue
-            holding_reports = self._fund_holding_reports
-            if holding_reports is not None and holding_reports.is_hidden_child(run_id):
-                continue
-            if holding_reports is not None and holding_reports.is_batch(run_id):
-                rows.append(holding_reports.history_row(run_id))
-                continue
-            try:
-                detail = self.agent_os.inspect_run(run_id)
-            except (FileNotFoundError, KeyError, ValueError):
-                continue
-            if detail.get("mode") == "pending":
-                state = dict(detail.get("snapshot") or {})
-                rows.append(self._decorate_history_row(run_id, detail,
-                    {
-                        "run_id": run_id,
-                        "request_id": state.get("request_id"),
-                        "intent": state.get("intent") or "agent_os.pending",
-                        "domain_id": None,
-                        "mode": "pending",
-                        "status": state.get("status", "received"),
-                        "graph_id": None,
-                        "graph_revision": None,
-                        "updated_at": state.get("updated_at"),
-                    }
-                ))
-                continue
-            if detail.get("mode") == "core":
-                state = MainAgentState.model_validate(detail["snapshot"])
-                rows.append(self._decorate_history_row(run_id, detail,
-                    {
-                        "run_id": run_id,
-                        "request_id": state.request_id,
-                        "intent": state.intent or "core.conversation.answer",
-                        "domain_id": None,
-                        "mode": "core",
-                        "status": state.status,
-                        "graph_id": None,
-                        "graph_revision": None,
-                        "updated_at": state.updated_at,
-                    }
-                ))
-                continue
-            snapshot = ExecutionRunSnapshot.model_validate(detail["snapshot"])
-            rows.append(self._decorate_history_row(run_id, detail,
-                {
-                    "run_id": run_id,
-                    "request_id": snapshot.request_id,
-                    "intent": self._intent(snapshot),
-                    "domain_id": snapshot.graph.domain_id,
-                    "mode": "graph",
-                    "status": snapshot.status,
-                    "graph_id": snapshot.graph.graph_id,
-                    "graph_revision": snapshot.graph.revision,
-                    "updated_at": snapshot.updated_at,
-                }
-            ))
-        return rows
-
-    def _run_stat_fingerprint(self, run_id: str) -> tuple[Any, ...] | None:
-        try:
-            root = self.agent_os.run_store.load_run_paths(run_id).root
-        except OSError as exc:
-            # Bypass the replay cache so the authoritative read decides run availability.
-            record_runtime_failure("runs.stat_replay", exc)
-            return None
-        parts: list[Any] = []
-        for name in self._REPLAY_WATCHED_FILES:
-            path = root / name
-            try:
-                st = path.stat()
-                parts.append((st.st_ino, st.st_size, st.st_mtime_ns))
-            except OSError:
-                parts.append(None)
-        return tuple(parts)
-
-    def replay(
-        self,
-        run_id: str,
-        *,
-        user_id: str | None = None,
-        tenant_id: str | None = None,
-    ) -> dict[str, Any]:
-        self._assert_run_scope(run_id, user_id=user_id, tenant_id=tenant_id)
-        holding_reports = self._fund_holding_reports
-        if holding_reports is not None and holding_reports.is_batch(run_id):
-            detail = holding_reports.run_detail(
-                run_id,
-                user_id=user_id,
-                tenant_id=tenant_id,
-            )
-            return {**detail, "run_id": run_id, "events": self._execution_events(run_id)}
-        self._require_fund_child_lineage(
-            run_id,
-            user_id=user_id,
-            tenant_id=tenant_id,
-        )
-        fingerprint = self._run_stat_fingerprint(run_id)
-        if fingerprint is not None:
-            with self._replay_cache_lock:
-                cached = self._replay_cache.get(run_id)
-                if cached is not None and cached[0] == fingerprint:
-                    self._replay_cache.move_to_end(run_id)
-                    return dict(cached[1])
-        detail = self.agent_os.inspect_run(run_id)
-        if detail.get("mode") == "pending":
-            payload = {
-                "run_id": run_id,
-                "mode": "pending",
-                "request": detail.get("request"),
-                "snapshot": detail.get("snapshot"),
-                "artifacts": [],
-                "task": detail.get("task"),
-                "events": self._execution_events(run_id),
-            }
-        elif detail.get("mode") == "core":
-            payload = {
-                "run_id": run_id,
-                "mode": "core",
-                "request": detail.get("request"),
-                "snapshot": detail.get("snapshot"),
-                "artifacts": detail.get("artifacts") or [],
-                "turn": detail.get("turn"),
-                "task": detail.get("task"),
-                "events": self._execution_events(run_id),
-            }
-        else:
-            snapshot = self.agent_os.replay(run_id)
-            payload = {
-                "run_id": run_id,
-                "request": detail.get("request"),
-                "snapshot": snapshot.model_dump(mode="json"),
-                "turn": detail.get("turn"),
-                "task": detail.get("task"),
-                "artifacts": detail.get("artifacts") or [],
-                "events": self._execution_events(run_id),
-            }
-        if fingerprint is not None:
-            with self._replay_cache_lock:
-                self._replay_cache[run_id] = (fingerprint, payload)
-                self._replay_cache.move_to_end(run_id)
-                while len(self._replay_cache) > self._REPLAY_CACHE_MAX:
-                    self._replay_cache.popitem(last=False)
-        return dict(payload)
 
     def detail(
         self,
