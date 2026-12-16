@@ -1,14 +1,19 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import date, datetime
-from typing import Any
+from typing import Any, Literal, TypedDict, cast
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
 from research_system.contracts.report_sources import HoldingReportSource
-from research_system.strategies.backtesting.instruments import AssetType, InstrumentResolver
+from research_system.strategies.backtesting.instruments import (
+    AssetType,
+    InstrumentResolver,
+)
 from research_system.strategies.contracts import (
     BacktestMode,
     GovernanceState,
@@ -34,6 +39,26 @@ from research_system.strategies.models import (
 from research_system.strategies.repository import StrategyRepository
 from research_system.strategies.service import OwnerScope
 from research_system.strategies.trading_calendar import is_trading_day
+
+
+@dataclass(frozen=True)
+class _OrderContext:
+    binding: PaperStrategyBinding
+    version: StrategyVersion
+    strategy: Strategy
+    assignment: StrategyAssignment
+    signal: TradeSignal
+    document: StrategyDocumentV1
+
+
+class _Authorization(TypedDict):
+    binding: PaperStrategyBinding
+    version: StrategyVersion
+    signal: TradeSignal
+    asset_type: Literal["stock", "otc_fund", "exchange_fund"]
+    order_type: str | None
+    target_weight: float
+    execution_profile:dict[str,object]
 
 
 class StrategyPaperExecutionService:
@@ -244,7 +269,7 @@ class StrategyPaperExecutionService:
 
     def _authorize(
         self,
-        session,
+        session: Session,
         scope: OwnerScope,
         *,
         binding_id: str,
@@ -252,222 +277,63 @@ class StrategyPaperExecutionService:
         side: str,
         technical_reason: str,
         trading_date: date,
-    ) -> dict[str, Any]:
-        binding = session.scalar(
-            select(PaperStrategyBinding).where(
-                PaperStrategyBinding.id == binding_id,
-                PaperStrategyBinding.tenant_id == scope.tenant_id,
-                PaperStrategyBinding.user_id == scope.user_id,
-            )
+    ) -> _Authorization:
+        binding, version, strategy = _require_promotion(session, scope, binding_id)
+        signal, assignment = _require_latest_signal(
+            session, scope, binding, version, signal_id, trading_date
         )
-        if binding is None:
-            raise StrategyDomainError("paper_strategy_binding_not_found", "Promoted 模拟盘绑定不存在", status_code=404)
-        version = session.get(StrategyVersion, binding.strategy_version_id)
-        if version is None or version.governance_state != GovernanceState.PROMOTED.value:
-            raise StrategyConflict(
-                "strategy_version_not_promoted",
-                "只有当前绑定的 Promoted 版本可以提交策略模拟委托",
-            )
-        strategy = session.get(Strategy, version.strategy_id)
-        if (
-            strategy is None
-            or strategy.tenant_id != scope.tenant_id
-            or strategy.user_id != scope.user_id
-        ):
-            raise StrategyDomainError("strategy_version_not_found", "策略版本不存在", status_code=404)
-        confirmed = session.scalar(
-            select(StrategyVerification.id).where(
-                StrategyVerification.tenant_id == scope.tenant_id,
-                StrategyVerification.user_id == scope.user_id,
-                StrategyVerification.strategy_version_id == version.id,
-                StrategyVerification.status == GovernanceState.VERIFIED.value,
-                StrategyVerification.machine_passed.is_(True),
-                StrategyVerification.confirmed_at.is_not(None),
-            )
+        context = _OrderContext(
+            binding, version, strategy, assignment, signal, _paper_document(version)
         )
-        if confirmed is None:
-            raise StrategyConflict("strategy_version_not_verified", "Promoted 版本缺少有效人工确认记录")
-        if binding.mode not in {
-            BacktestMode.HOLDINGS_PORTFOLIO.value,
-            BacktestMode.FUND_ONLY.value,
-        }:
-            raise StrategyConflict(
-                "paper_mode_not_supported",
-                "当前模拟盘执行适配器仅支持 fund_only 或 holdings_portfolio 模式",
-            )
-        signal = session.scalar(
-            select(TradeSignal).where(
-                TradeSignal.id == signal_id,
-                TradeSignal.tenant_id == scope.tenant_id,
-                TradeSignal.user_id == scope.user_id,
-                TradeSignal.strategy_version_id == version.id,
-            )
-        )
-        if signal is None:
-            raise StrategyDomainError("trade_signal_not_found", "交易信号不存在", status_code=404)
-        assignment = session.scalar(
-            select(StrategyAssignment).where(
-                StrategyAssignment.id == signal.assignment_id,
-                StrategyAssignment.tenant_id == scope.tenant_id,
-                StrategyAssignment.user_id == scope.user_id,
-                StrategyAssignment.strategy_id == version.strategy_id,
-                StrategyAssignment.fund_code == binding.fund_code,
-                StrategyAssignment.mode == binding.mode,
-            )
-        )
-        expected_kind = "fund" if binding.mode == BacktestMode.FUND_ONLY.value else "holding_stock"
-        if assignment is None or signal.kind != expected_kind:
-            raise StrategyConflict("paper_signal_binding_mismatch", "信号不属于当前 Promoted 策略绑定")
-        latest_signal = session.scalar(
-            select(TradeSignal)
-            .where(
-                TradeSignal.assignment_id == assignment.id,
-                TradeSignal.strategy_version_id == version.id,
-                TradeSignal.kind == signal.kind,
-                TradeSignal.subject_code == signal.subject_code,
-                TradeSignal.effective_from <= trading_date,
-            )
-            .order_by(
-                TradeSignal.effective_from.desc(),
-                TradeSignal.as_of_date.desc(),
-                TradeSignal.revision.desc(),
-                TradeSignal.created_at.desc(),
-            )
-        )
-        if latest_signal is None or latest_signal.id != signal.id:
-            raise StrategyConflict("paper_signal_superseded", "只能使用交易日当时最新生效的个股信号")
-        if signal.effective_from > trading_date or (
-            signal.expires_after is not None and signal.expires_after < trading_date
-        ):
-            raise StrategyConflict("paper_signal_not_effective", "信号在委托交易日尚未生效或已经过期")
-        report = session.get(DailyReportSet, signal.source_report_set_id)
-        if (
-            report is None
-            or report.as_of_date >= trading_date
-            or report.effective_date > trading_date
-            or report.status not in {"final", "final_partial"}
-        ):
-            raise StrategyConflict("paper_signal_point_in_time_invalid", "信号来源日报不满足 point-in-time 交易边界")
-        document = parse_strategy_document(version.document_json)
-        if is_report_conditions(document):
-            raise StrategyConflict(
-                "report_condition_paper_execution_unsupported",
-                "原生报告条件当前仅支持冻结回测；模拟委托不能使用旧均线和基金门禁执行该版本",
-            )
+        self._authorize_side(session, context, side, technical_reason, trading_date)
+        if binding.mode == BacktestMode.FUND_ONLY.value:
+            return _fund_authorization(session, context, side)
+        return _stock_authorization(session, context)
+
+    def _authorize_side(
+        self,
+        session: Session,
+        context: _OrderContext,
+        side: str,
+        technical_reason: str,
+        trading_date: date,
+    ) -> None:
         if side == "buy":
-            if strategy.lifecycle == StrategyLifecycle.ARCHIVED.value or assignment.paused or not assignment.enabled:
-                raise StrategyConflict("paper_strategy_paused", "归档、暂停或禁用的策略绑定不能新增买入")
-            if not _is_technical_entry(technical_reason, document=document):
+            if (
+                context.strategy.lifecycle == StrategyLifecycle.ARCHIVED.value
+                or context.assignment.paused
+                or not context.assignment.enabled
+            ):
+                raise StrategyConflict(
+                    "paper_strategy_paused", "归档、暂停或禁用的策略绑定不能新增买入"
+                )
+            if not _is_technical_entry(technical_reason, document=context.document):
                 raise StrategyConflict(
                     "paper_buy_reason_invalid",
                     "买入必须由已登记的技术入场或再平衡事件触发",
                 )
-            if signal.state != SignalState.ALLOW_BUY.value:
+            if context.signal.state != SignalState.ALLOW_BUY.value:
                 raise StrategyConflict("paper_buy_not_allowed", "个股信号未授予新增买入许可")
             fund_gate = self._latest_fund_gate(
                 session,
-                assignment_id=assignment.id,
-                strategy_version_id=version.id,
+                assignment_id=context.assignment.id,
+                strategy_version_id=context.version.id,
                 trading_date=trading_date,
             )
             if fund_gate is None or fund_gate.state != SignalState.ALLOW_BUY.value:
                 raise StrategyConflict("paper_fund_gate_not_allowed", "基金总门禁未授予新增买入许可")
-        elif not _is_technical_exit(technical_reason, document=document):
-            raise StrategyConflict("paper_sell_reason_invalid", "卖出必须由已登记的技术、风险或报告退出事件触发")
-        elif signal.state != SignalState.AVOID.value and technical_reason == "report_gate_avoid":
+        elif not _is_technical_exit(technical_reason, document=context.document):
+            raise StrategyConflict(
+                "paper_sell_reason_invalid", "卖出必须由已登记的技术、风险或报告退出事件触发"
+            )
+        elif (
+            context.signal.state != SignalState.AVOID.value and technical_reason == "report_gate_avoid"
+        ):
             raise StrategyConflict("paper_sell_reason_invalid", "非 AVOID 信号不能使用报告门禁退出原因")
-        if binding.mode == BacktestMode.FUND_ONLY.value:
-            fund_node = session.scalar(
-                select(DailyReportNode).where(
-                    DailyReportNode.report_set_id == signal.source_report_set_id,
-                    DailyReportNode.node_type == "fund_report",
-                )
-            )
-            fund_payload = (
-                HoldingReportSource.from_db(fund_node.source_json).public_payload() if fund_node is not None else {}
-            )
-            instrument = InstrumentResolver.resolve_fund(
-                fund_payload,
-                code=binding.fund_code,
-                name=assignment.fund_name or binding.fund_code,
-            )
-            if instrument.asset_type == AssetType.EXCHANGE_FUND:
-                return {
-                    "binding": binding,
-                    "version": version,
-                    "signal": signal,
-                    "asset_type": "exchange_fund",
-                    "order_type": None,
-                    "target_weight": 1.0,
-                    "execution_profile": {
-                        "model_id": f"strategy-etf:{version.id}",
-                        "asset_type": "exchange_fund",
-                        "board_lot": document.asset_execution.exchange_fund.board_lot,
-                        "commission_rate": document.asset_execution.exchange_fund.commission_rate,
-                        "minimum_commission": document.asset_execution.exchange_fund.minimum_commission,
-                        "transfer_fee_rate": 0.0,
-                        "stamp_duty_rate": 0.0,
-                        "settlement": document.asset_execution.exchange_fund.settlement,
-                    },
-                }
-            otc_rules = document.asset_execution.otc_fund
-            return {
-                "binding": binding,
-                "version": version,
-                "signal": signal,
-                "asset_type": "otc_fund",
-                "order_type": "nav_subscribe" if side == "buy" else "nav_redeem",
-                "target_weight": float(otc_rules.max_position_pct) / 100.0,
-                "execution_profile": {
-                    "model_id": f"strategy-otc:{version.id}",
-                    "asset_type": "otc_fund",
-                    "board_lot": 1,
-                    "commission_rate": otc_rules.subscription_fee_rate_fallback,
-                    "redemption_fee_rate": otc_rules.redemption_fee_rate_fallback,
-                    "minimum_commission": 0.0,
-                    "transfer_fee_rate": 0.0,
-                    "stamp_duty_rate": 0.0,
-                    "subscription_confirmation_days": otc_rules.subscription_confirmation_days,
-                    "redemption_confirmation_days": otc_rules.redemption_confirmation_days,
-                    "settlement": "NAV",
-                },
-            }
-
-        node = session.scalar(
-            select(DailyReportNode).where(
-                DailyReportNode.report_set_id == signal.source_report_set_id,
-                DailyReportNode.node_type == "holding_uzi",
-                DailyReportNode.subject_code == signal.subject_code,
-            )
-        )
-        if node is None:
-            raise StrategyConflict("paper_holding_weight_missing", "信号来源日报缺少对应持仓权重")
-        disclosed = max(0.0, float(node.effective_weight_pct or node.disclosed_weight_pct or 0.0)) / 100.0
-        target_weight = min(disclosed, document.execution.max_single_stock_pct / 100.0)
-        if target_weight <= 0:
-            raise StrategyConflict("paper_holding_weight_missing", "对应持仓没有可执行目标权重")
-        return {
-            "binding": binding,
-            "version": version,
-            "signal": signal,
-            "asset_type": "stock",
-            "order_type": None,
-            "target_weight": target_weight,
-            "execution_profile": {
-                "model_id": f"strategy-stock:{version.id}",
-                "asset_type": "stock",
-                "board_lot": document.asset_execution.stock.board_lot,
-                "commission_rate": document.asset_execution.stock.commission_rate,
-                "minimum_commission": document.asset_execution.stock.minimum_commission,
-                "transfer_fee_rate": document.asset_execution.stock.transfer_fee_rate,
-                "stamp_duty_rate": document.asset_execution.stock.stamp_duty_rate,
-                "settlement": document.asset_execution.stock.settlement,
-            },
-        }
 
     @staticmethod
     def _latest_fund_gate(
-        session,
+        session: Session,
         *,
         assignment_id: str,
         strategy_version_id: str,
@@ -582,8 +448,226 @@ class StrategyPaperExecutionService:
         }
 
 
+def _require_promotion(
+    session: Session, scope: OwnerScope, binding_id: str
+) -> tuple[PaperStrategyBinding, StrategyVersion, Strategy]:
+    binding = session.scalar(
+        select(PaperStrategyBinding).where(
+            PaperStrategyBinding.id == binding_id,
+            PaperStrategyBinding.tenant_id == scope.tenant_id,
+            PaperStrategyBinding.user_id == scope.user_id,
+        )
+    )
+    if binding is None:
+        raise StrategyDomainError(
+            "paper_strategy_binding_not_found", "Promoted 模拟盘绑定不存在", status_code=404
+        )
+    version = session.get(StrategyVersion, binding.strategy_version_id)
+    if version is None or version.governance_state != GovernanceState.PROMOTED.value:
+        raise StrategyConflict(
+            "strategy_version_not_promoted",
+            "只有当前绑定的 Promoted 版本可以提交策略模拟委托",
+        )
+    strategy = session.get(Strategy, version.strategy_id)
+    if strategy is None or strategy.tenant_id != scope.tenant_id or strategy.user_id != scope.user_id:
+        raise StrategyDomainError("strategy_version_not_found", "策略版本不存在", status_code=404)
+    confirmed = session.scalar(
+        select(StrategyVerification.id).where(
+            StrategyVerification.tenant_id == scope.tenant_id,
+            StrategyVerification.user_id == scope.user_id,
+            StrategyVerification.strategy_version_id == version.id,
+            StrategyVerification.status == GovernanceState.VERIFIED.value,
+            StrategyVerification.machine_passed.is_(True),
+            StrategyVerification.confirmed_at.is_not(None),
+        )
+    )
+    if confirmed is None:
+        raise StrategyConflict("strategy_version_not_verified", "Promoted 版本缺少有效人工确认记录")
+    if binding.mode not in {
+        BacktestMode.HOLDINGS_PORTFOLIO.value,
+        BacktestMode.FUND_ONLY.value,
+    }:
+        raise StrategyConflict(
+            "paper_mode_not_supported",
+            "当前模拟盘执行适配器仅支持 fund_only 或 holdings_portfolio 模式",
+        )
+    return binding, version, strategy
+
+
+def _require_latest_signal(
+    session: Session,
+    scope: OwnerScope,
+    binding: PaperStrategyBinding,
+    version: StrategyVersion,
+    signal_id: str,
+    trading_date: date,
+) -> tuple[TradeSignal, StrategyAssignment]:
+    signal = session.scalar(
+        select(TradeSignal).where(
+            TradeSignal.id == signal_id,
+            TradeSignal.tenant_id == scope.tenant_id,
+            TradeSignal.user_id == scope.user_id,
+            TradeSignal.strategy_version_id == version.id,
+        )
+    )
+    if signal is None:
+        raise StrategyDomainError("trade_signal_not_found", "交易信号不存在", status_code=404)
+    assignment = session.scalar(
+        select(StrategyAssignment).where(
+            StrategyAssignment.id == signal.assignment_id,
+            StrategyAssignment.tenant_id == scope.tenant_id,
+            StrategyAssignment.user_id == scope.user_id,
+            StrategyAssignment.strategy_id == version.strategy_id,
+            StrategyAssignment.fund_code == binding.fund_code,
+            StrategyAssignment.mode == binding.mode,
+        )
+    )
+    expected_kind = "fund" if binding.mode == BacktestMode.FUND_ONLY.value else "holding_stock"
+    if assignment is None or signal.kind != expected_kind:
+        raise StrategyConflict("paper_signal_binding_mismatch", "信号不属于当前 Promoted 策略绑定")
+    latest_signal = session.scalar(
+        select(TradeSignal)
+        .where(
+            TradeSignal.assignment_id == assignment.id,
+            TradeSignal.strategy_version_id == version.id,
+            TradeSignal.kind == signal.kind,
+            TradeSignal.subject_code == signal.subject_code,
+            TradeSignal.effective_from <= trading_date,
+        )
+        .order_by(
+            TradeSignal.effective_from.desc(),
+            TradeSignal.as_of_date.desc(),
+            TradeSignal.revision.desc(),
+            TradeSignal.created_at.desc(),
+        )
+    )
+    if latest_signal is None or latest_signal.id != signal.id:
+        raise StrategyConflict("paper_signal_superseded", "只能使用交易日当时最新生效的个股信号")
+    if signal.effective_from > trading_date or (
+        signal.expires_after is not None and signal.expires_after < trading_date
+    ):
+        raise StrategyConflict("paper_signal_not_effective", "信号在委托交易日尚未生效或已经过期")
+    report = session.get(DailyReportSet, signal.source_report_set_id)
+    if (
+        report is None
+        or report.as_of_date >= trading_date
+        or report.effective_date > trading_date
+        or report.status not in {"final", "final_partial"}
+    ):
+        raise StrategyConflict(
+            "paper_signal_point_in_time_invalid", "信号来源日报不满足 point-in-time 交易边界"
+        )
+    return signal, assignment
+
+
+def _paper_document(version: StrategyVersion) -> StrategyDocumentV1:
+    document = parse_strategy_document(version.document_json)
+    if is_report_conditions(document):
+        raise StrategyConflict(
+            "report_condition_paper_execution_unsupported",
+            "原生报告条件当前仅支持冻结回测；模拟委托不能使用旧均线和基金门禁执行该版本",
+        )
+    return cast(StrategyDocumentV1, document)
+
+
+def _fund_authorization(session: Session, context: _OrderContext, side: str) -> _Authorization:
+    fund_node = session.scalar(
+        select(DailyReportNode).where(
+            DailyReportNode.report_set_id == context.signal.source_report_set_id,
+            DailyReportNode.node_type == "fund_report",
+        )
+    )
+    fund_payload = (
+        HoldingReportSource.from_db(fund_node.source_json).public_payload()
+        if fund_node is not None
+        else {}
+    )
+    instrument = InstrumentResolver.resolve_fund(
+        fund_payload,
+        code=context.binding.fund_code,
+        name=context.assignment.fund_name or context.binding.fund_code,
+    )
+    if instrument.asset_type == AssetType.EXCHANGE_FUND:
+        rules = context.document.asset_execution.exchange_fund
+        return {
+            "binding": context.binding,
+            "version": context.version,
+            "signal": context.signal,
+            "asset_type": "exchange_fund",
+            "order_type": None,
+            "target_weight": 1.0,
+            "execution_profile": {
+                "model_id": f"strategy-etf:{context.version.id}",
+                "asset_type": "exchange_fund",
+                "board_lot": rules.board_lot,
+                "commission_rate": rules.commission_rate,
+                "minimum_commission": rules.minimum_commission,
+                "transfer_fee_rate": 0.0,
+                "stamp_duty_rate": 0.0,
+                "settlement": rules.settlement,
+            },
+        }
+    otc_rules = context.document.asset_execution.otc_fund
+    return {
+        "binding": context.binding,
+        "version": context.version,
+        "signal": context.signal,
+        "asset_type": "otc_fund",
+        "order_type": "nav_subscribe" if side == "buy" else "nav_redeem",
+        "target_weight": float(otc_rules.max_position_pct) / 100.0,
+        "execution_profile": {
+            "model_id": f"strategy-otc:{context.version.id}",
+            "asset_type": "otc_fund",
+            "board_lot": 1,
+            "commission_rate": otc_rules.subscription_fee_rate_fallback,
+            "redemption_fee_rate": otc_rules.redemption_fee_rate_fallback,
+            "minimum_commission": 0.0,
+            "transfer_fee_rate": 0.0,
+            "stamp_duty_rate": 0.0,
+            "subscription_confirmation_days": otc_rules.subscription_confirmation_days,
+            "redemption_confirmation_days": otc_rules.redemption_confirmation_days,
+            "settlement": "NAV",
+        },
+    }
+
+
+def _stock_authorization(session: Session, context: _OrderContext) -> _Authorization:
+    node = session.scalar(
+        select(DailyReportNode).where(
+            DailyReportNode.report_set_id == context.signal.source_report_set_id,
+            DailyReportNode.node_type == "holding_uzi",
+            DailyReportNode.subject_code == context.signal.subject_code,
+        )
+    )
+    if node is None:
+        raise StrategyConflict("paper_holding_weight_missing", "信号来源日报缺少对应持仓权重")
+    disclosed = max(0.0, float(node.effective_weight_pct or node.disclosed_weight_pct or 0.0)) / 100.0
+    target_weight = min(disclosed, context.document.execution.max_single_stock_pct / 100.0)
+    if target_weight <= 0:
+        raise StrategyConflict("paper_holding_weight_missing", "对应持仓没有可执行目标权重")
+    rules = context.document.asset_execution.stock
+    return {
+        "binding": context.binding,
+        "version": context.version,
+        "signal": context.signal,
+        "asset_type": "stock",
+        "order_type": None,
+        "target_weight": target_weight,
+        "execution_profile": {
+            "model_id": f"strategy-stock:{context.version.id}",
+            "asset_type": "stock",
+            "board_lot": rules.board_lot,
+            "commission_rate": rules.commission_rate,
+            "minimum_commission": rules.minimum_commission,
+            "transfer_fee_rate": rules.transfer_fee_rate,
+            "stamp_duty_rate": rules.stamp_duty_rate,
+            "settlement": rules.settlement,
+        },
+    }
+
+
 def _is_technical_entry(reason: str, *, document: StrategyDocumentV1) -> bool:
-    normalized = str(reason or "").strip().lower()
+    normalized = reason.strip().lower()
     expected = f"ma{document.execution.fast_period}_cross_above_ma{document.execution.slow_period}"
     return (
         normalized == expected
@@ -596,7 +680,7 @@ def _is_technical_entry(reason: str, *, document: StrategyDocumentV1) -> bool:
 
 
 def _is_technical_exit(reason: str, *, document: StrategyDocumentV1) -> bool:
-    normalized = str(reason or "").strip().lower()
+    normalized = reason.strip().lower()
     expected = f"ma{document.execution.fast_period}_cross_below_ma{document.execution.slow_period}"
     return (
         normalized == expected
