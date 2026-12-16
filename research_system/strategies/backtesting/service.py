@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import builtins
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -11,10 +12,10 @@ from typing import Any, TypedDict
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
-from research_system.contracts.execution_plan import ExecutionPlan
 from research_system.contracts.report_sources import HoldingReportSource
 from research_system.runtime.core.id_utils import generate_ulid
 from research_system.runtime.event_store import record_runtime_failure
+from research_system.strategies.backtesting import lineage
 from research_system.strategies.backtesting.adapters import (
     ExchangeExecutionAdapter,
     OTCExecutionAdapter,
@@ -30,6 +31,14 @@ from research_system.strategies.backtesting.instruments import (
     AssetType,
     InstrumentResolver,
 )
+from research_system.strategies.backtesting.lineage import (
+    FINAL_REPORT_STATUSES,
+    LineageLink,
+    enrich_trade_lineage,
+    lineage_links,
+    select_backtest_signals,
+    signal_payload,
+)
 from research_system.strategies.backtesting.market_data_gateway import (
     MarketDataGateway,
     MarketSeries,
@@ -44,7 +53,6 @@ from research_system.strategies.backtesting.report_condition_ledger import (
 )
 from research_system.strategies.backtesting.report_condition_ledger import (
     run_report_conditions,
-    select_signal,
 )
 from research_system.strategies.backtesting.result_store import (
     ContentAddressedResultStore,
@@ -77,7 +85,8 @@ from research_system.strategies.repository import StrategyRepository
 from research_system.strategies.service import OwnerScope
 from research_system.strategies.trading_calendar import trading_dates
 
-_FINAL_REPORT_STATUSES = ("final", "final_partial")
+native_plan_readiness = lineage.native_plan_readiness
+prune_dominated_signals = lineage.prune_dominated_signals
 
 
 class _BacktestControlRequested(RuntimeError):
@@ -175,7 +184,7 @@ class StrategyBacktestService:
                 mode=mode,
             )
             native_conditions = is_report_conditions(document)
-            candidates = _backtest_signals(
+            candidates = select_backtest_signals(
                 session, assignment=assignment, version=version, start_date=start_date,
                 end_date=end_date, native_conditions=native_conditions, preflight=True,
             )
@@ -186,7 +195,7 @@ class StrategyBacktestService:
                 DailyReportSet.fund_code == fund_code,
                 DailyReportSet.as_of_date >= start_date,
                 DailyReportSet.as_of_date <= end_date,
-                DailyReportSet.status.in_(_FINAL_REPORT_STATUSES),
+                DailyReportSet.status.in_(FINAL_REPORT_STATUSES),
             )
             if native_conditions:
                 reports = reports.where(
@@ -222,7 +231,7 @@ class StrategyBacktestService:
                 for row in signals
             )]
             plan_readiness = native_plan_readiness(
-                [_signal_payload(row) for row in signals], expected,
+                [signal_payload(row) for row in signals], expected,
             )
             market_errors = self._native_market_preflight(
                 scope, symbols=native_symbols, start_date=start_date, end_date=end_date,
@@ -580,7 +589,7 @@ class StrategyBacktestService:
         request: dict[str, Any],
         *,
         control: Callable[[], None] = lambda: None,
-    ) -> tuple[dict[str, Any], str, list[dict[str, Any]]]:
+    ) -> tuple[dict[str, Any], str, builtins.list[LineageLink]]:
         control()
         inputs = self._load_inputs(scope, request)
         start_date = inputs.start_date
@@ -591,7 +600,7 @@ class StrategyBacktestService:
         assignment = inputs.assignment
         signals = inputs.signals
         reports = inputs.reports
-        signal_payloads = [_signal_payload(row) for row in signals]
+        signal_payloads = [signal_payload(row) for row in signals]
         control()
         fund_signals = [row for row in signal_payloads if row["kind"] == "fund"]
         native_conditions = is_report_conditions(inputs.document)
@@ -631,7 +640,7 @@ class StrategyBacktestService:
                 end_date=end_date,
                 market_hashes=market_hashes,
             )
-        _enrich_trade_lineage(
+        traced_trades = enrich_trade_lineage(
             mode_result.ledger["trades"],
             strategy=strategy,
             version=version,
@@ -662,7 +671,7 @@ class StrategyBacktestService:
             "benchmarks": mode_result.benchmarks,
             **mode_result.ledger,
         }
-        links = _lineage_links(result["trades"], allowed_signal_ids={row.id for row in signals})
+        links = lineage_links(traced_trades)
         input_hash = json_content_hash(
             {
                 "request": {key: value for key, value in request.items() if key != "market_data_manifest_hash"},
@@ -1023,7 +1032,7 @@ class StrategyBacktestService:
                 mode=mode,
             )
             native_conditions = is_report_conditions(document)
-            candidates = _backtest_signals(
+            candidates = select_backtest_signals(
                 session, assignment=assignment, version=version, start_date=start_date,
                 end_date=end_date, native_conditions=native_conditions,
             )
@@ -1036,7 +1045,7 @@ class StrategyBacktestService:
             reports = list(
                 session.scalars(
                     select(DailyReportSet)
-                    .where(DailyReportSet.id.in_(report_ids), DailyReportSet.status.in_(_FINAL_REPORT_STATUSES))
+                    .where(DailyReportSet.id.in_(report_ids), DailyReportSet.status.in_(FINAL_REPORT_STATUSES))
                     .order_by(
                         DailyReportSet.effective_date.asc(),
                         DailyReportSet.revision.asc(),
@@ -1260,114 +1269,6 @@ class StrategyBacktestService:
         }
 
 
-def prune_dominated_signals(signals: list[TradeSignal]) -> list[TradeSignal]:
-    groups: dict[tuple[str, date], list[TradeSignal]] = {}
-    for row in signals:
-        groups.setdefault((row.subject_code, row.as_of_date), []).append(row)
-    return [
-        row for row in signals
-        if not any(
-            other.revision > row.revision and other.effective_from <= row.effective_from
-            for other in groups[(row.subject_code, row.as_of_date)]
-        )
-    ]
-
-
-def _backtest_signals(
-    session, *, assignment: StrategyAssignment, version: StrategyVersion,
-    start_date: date, end_date: date, native_conditions: bool, preflight: bool = False,
-) -> list[TradeSignal]:
-    # Coverage and NAV include reports through the last day, even when they take effect later.
-    query = (
-        select(TradeSignal)
-        .join(DailyReportSet, DailyReportSet.id == TradeSignal.source_report_set_id)
-        .where(
-            TradeSignal.tenant_id == assignment.tenant_id,
-            TradeSignal.user_id == assignment.user_id,
-            TradeSignal.assignment_id == assignment.id,
-            TradeSignal.strategy_version_id == version.id,
-            TradeSignal.as_of_date <= end_date,
-            DailyReportSet.status.in_(_FINAL_REPORT_STATUSES),
-        )
-        .order_by(TradeSignal.effective_from, TradeSignal.revision)
-    )
-    if native_conditions:
-        query = query.where(TradeSignal.kind == "holding_stock", TradeSignal.expires_after >= start_date)
-    elif preflight:
-        query = query.where(TradeSignal.kind == "fund")
-    return prune_dominated_signals(list(session.scalars(query)))
-
-
-def _signal_payload(row: TradeSignal) -> dict[str, Any]:
-    return {
-        "id": row.id,
-        "kind": row.kind,
-        "subject_code": row.subject_code,
-        "state": row.state,
-        "as_of_date": row.as_of_date.isoformat(),
-        "revision": row.revision,
-        "effective_from": row.effective_from.isoformat(),
-        "expires_after": row.expires_after.isoformat() if row.expires_after else None,
-        "source_report_set_id": row.source_report_set_id,
-        "execution_plan": ExecutionPlan.parse_optional(row.execution_plan_json),
-    }
-
-
-def native_plan_readiness(signals: list[dict[str, Any]], expected: list[date]) -> dict[str, Any]:
-    """Executable WATCH plans are valid inputs; BLOCKED plans are not cash signals.
-
-    This projection never removes blocked stocks from the market-data universe.
-    Coverage follows the latest report per stock/day, like the replay ledger,
-    so an older executable plan cannot hide its blocked replacement.
-    """
-    blockers = []
-    executable_ids = set()
-    by_symbol: dict[str, list[dict[str, Any]]] = {}
-    for signal in signals:
-        by_symbol.setdefault(signal["subject_code"], []).append(signal)
-        plan = ExecutionPlan.parse_optional(signal.get("execution_plan"))
-        if plan is None or not plan.model_fields_set:
-            reasons = [
-                "native_execution_plan_missing",
-                "report_plan_not_executable",
-                "report_reference_price_unverified",
-            ]
-        else:
-            reasons = list(plan.errors)
-            if plan.executable is not True:
-                reasons.append("report_plan_not_executable")
-            if plan.price_basis_verified is not True:
-                reasons.append("report_reference_price_unverified")
-        if signal.get("state") == "BLOCKED":
-            reasons.append("report_signal_blocked")
-        if reasons:
-            blockers.append({
-                "symbol": signal["subject_code"], "signal_id": signal["id"],
-                "source_report_set_id": signal.get("source_report_set_id"),
-                "reasons": list(dict.fromkeys(reasons)),
-                "suggested_collection": plan.suggested_collection if plan is not None else None,
-            })
-        else:
-            executable_ids.add(signal["id"])
-    covered_dates = []
-    for day in expected:
-        day_text = day.isoformat()
-        latest = [select_signal(rows, day_text) for rows in by_symbol.values()]
-        if any(
-            row and row["id"] in executable_ids and day_text <= str(row.get("expires_after") or "")
-            for row in latest
-        ):
-            covered_dates.append(day)
-    return {
-        "executable_plan_count": len(executable_ids),
-        "blocked_plan_count": len(blockers),
-        "executable_plan_coverage": len(covered_dates) / max(1, len(expected)),
-        "executable_plan_covered_dates": covered_dates,
-        "executable_plan_uncovered_dates": [day for day in expected if day not in covered_dates],
-        "report_plan_blockers": blockers,
-    }
-
-
 def _report_schedule(
     reports: list[DailyReportSet],
     nodes_by_report: dict[str, list[DailyReportNode]],
@@ -1399,107 +1300,6 @@ def _holding_name(symbol: str, nodes_by_report: dict[str, list[DailyReportNode]]
             if node.subject_code == symbol and node.subject_name:
                 return node.subject_name
     return symbol
-
-
-def _enrich_trade_lineage(
-    trades: list[dict[str, Any]],
-    *,
-    strategy: Strategy,
-    version: StrategyVersion,
-    assignment: StrategyAssignment,
-    signals: list[TradeSignal],
-    report_ids: set[str],
-) -> None:
-    signal_index = {row.id: row for row in signals}
-    for trade in trades:
-        signal_ids = list(
-            dict.fromkeys(
-                str(value)
-                for value in trade.get("signal_ids") or ([trade.get("signal_id")] if trade.get("signal_id") else [])
-                if value
-            )
-        )
-        if not signal_ids:
-            raise StrategyDomainError(
-                "backtest_trade_lineage_missing",
-                "存在无法追溯到交易信号的成交",
-                status_code=500,
-            )
-        unknown = [signal_id for signal_id in signal_ids if signal_id not in signal_index]
-        if unknown:
-            raise StrategyDomainError(
-                "backtest_trade_signal_unknown",
-                "成交引用了本次回测输入之外的交易信号",
-                status_code=500,
-                details={"signal_ids": unknown},
-            )
-        lineage = [
-            {
-                "signal_id": signal_id,
-                "strategy_version_id": signal_index[signal_id].strategy_version_id,
-                "source_report_set_id": signal_index[signal_id].source_report_set_id,
-                "kind": signal_index[signal_id].kind,
-                "subject_code": signal_index[signal_id].subject_code,
-            }
-            for signal_id in signal_ids
-        ]
-        signal_report_ids = [str(row["source_report_set_id"]) for row in lineage]
-        execution_report_id = str(trade.get("source_report_set_id") or "") or None
-        if execution_report_id and execution_report_id not in report_ids:
-            raise StrategyDomainError(
-                "backtest_trade_report_unknown",
-                "成交引用了本次回测输入之外的日报",
-                status_code=500,
-                details={"report_set_id": execution_report_id},
-            )
-        source_report_ids = list(
-            dict.fromkeys(
-                value for value in [execution_report_id, *signal_report_ids] if value
-            )
-        )
-        trade.update(
-            {
-                "strategy_id": strategy.id,
-                "strategy_version_id": version.id,
-                "strategy_content_hash": version.content_hash,
-                "assignment_id": assignment.id,
-                "signal_id": signal_ids[0],
-                "signal_ids": signal_ids,
-                "signal_lineage": lineage,
-                "source_report_set_id": source_report_ids[0],
-                "source_report_set_ids": source_report_ids,
-            }
-        )
-
-
-def _lineage_links(
-    trades: list[dict[str, Any]],
-    *,
-    allowed_signal_ids: set[str],
-) -> list[dict[str, Any]]:
-    links: dict[tuple[str, str], dict[str, Any]] = {}
-    for trade in trades:
-        signal_ids = list(trade.get("signal_ids") or [])
-        if not signal_ids:
-            raise StrategyDomainError(
-                "backtest_trade_lineage_missing",
-                "存在无法追溯到交易信号的成交",
-                status_code=500,
-            )
-        for signal_id in signal_ids:
-            if str(signal_id) not in allowed_signal_ids:
-                raise StrategyDomainError(
-                    "backtest_trade_signal_unknown",
-                    "成交引用了本次回测输入之外的交易信号",
-                    status_code=500,
-                )
-            key = (str(signal_id), str(trade["date"]))
-            links[key] = {
-                "signal_id": str(signal_id),
-                "trading_date": date.fromisoformat(str(trade["date"])),
-                "usage_reason": str(trade.get("technical_reason") or "strategy_execution")[:128],
-            }
-    return list(links.values())
 
 
 def _trading_dates(start: date, end: date) -> list[date]:
