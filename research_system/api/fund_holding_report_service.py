@@ -10,9 +10,10 @@ from datetime import date, datetime
 from io import BytesIO
 from pathlib import Path
 from threading import RLock
-from typing import Any
+from typing import Any, Protocol, cast
 from zoneinfo import ZoneInfo
 
+from research_system.api.agent_os_run_service import AgentOSRunService
 from research_system.api.holding_report_recovery import (
     detail_status,
     recovery_decision,
@@ -26,13 +27,17 @@ from research_system.api.holding_report_recovery import (
 from research_system.common import utc_now_iso
 from research_system.contracts import FundInputs, HoldingReportInputs
 from research_system.market_data import (
+    DatabaseReportInputGateway,
     ReportInputError,
+    ReportInputService,
     bundle_hashes_for_symbols,
     normalize_manifest,
     slots_for_manifest,
 )
 from research_system.runtime import (
+    AgentOS,
     ArtifactBoard,
+    Settings,
     append_jsonl,
     finance,
     generate_ulid,
@@ -72,25 +77,50 @@ class FundHoldingReportsUnavailable(ValueError):
     pass
 
 
+class _ReferenceValidator(Protocol):
+    def __call__(
+        self, manifest: dict[str, object], *, fund_code: str, expected_symbols: list[str],
+        user_id: str | None, tenant_id: str | None,
+    ) -> object: ...
+
+
+def _validates_fund_references(gateway: object) -> bool:
+    # Embedded gateways may only load full manifests.
+    return type(gateway) is DatabaseReportInputGateway or callable(
+        getattr(gateway, "validate_fund_report_manifest_reference", None)
+    )
+
+
+def _reference_validator(service: object) -> _ReferenceValidator | None:
+    if type(service) is ReportInputService:
+        return service.validate_fund_report_manifest_reference if _validates_fund_references(service.gateway) else None
+    # Both the injected service and its gateway must support reference validation.
+    validator = getattr(service, "validate_fund_report_manifest_reference", None)
+    supports_references = _validates_fund_references(getattr(service, "gateway", None))
+    return cast(_ReferenceValidator, validator) if callable(validator) and supports_references else None
+
+
 class FundHoldingReportService(HoldingReportInputs):
     """Persist and supervise one fund-to-stock-report fan-out outside Pack logic."""
 
-    def __init__(self, *, settings, agent_os, run_service) -> None:
+    def __init__(
+        self, *, settings: Settings, agent_os: AgentOS, run_service: AgentOSRunService,
+    ) -> None:
         self.settings = settings
         self.agent_os = agent_os
         self.run_service = run_service
-        self.max_concurrency = max(
-            1,
-            min(int(getattr(settings, "fund_holding_report_concurrency", 2)), 5),
+        # Embedded settings may omit limits; keep the same conversion order.
+        local = type(settings) is Settings
+        workers = settings.fund_holding_report_concurrency if local else getattr(
+            settings, "fund_holding_report_concurrency", 2,
         )
-        self.llm_max_concurrency = max(
-            1,
-            int(getattr(settings, "uzi_llm_max_concurrency", 2)),
+        self.max_concurrency = max(1, min(int(workers), 5))
+        llm_workers = settings.uzi_llm_max_concurrency if local else getattr(settings, "uzi_llm_max_concurrency", 2)
+        self.llm_max_concurrency = max(1, int(llm_workers))
+        retries = settings.fund_holding_report_max_auto_retries if local else getattr(
+            settings, "fund_holding_report_max_auto_retries", 3,
         )
-        self.max_auto_retries = max(
-            0,
-            int(getattr(settings, "fund_holding_report_max_auto_retries", 3)),
-        )
+        self.max_auto_retries = max(0, int(retries))
         self._lock = RLock()
         self._manifest_cache: OrderedDict[tuple, dict[str, Any]] = OrderedDict()
         self._batch_read_cache: OrderedDict[tuple, dict[str, Any]] = OrderedDict()
@@ -100,8 +130,10 @@ class FundHoldingReportService(HoldingReportInputs):
         )
         self._futures: dict[str, Future] = {}
         self._closed = False
-        binder = getattr(run_service, "bind_fund_holding_reports", None)
-        if callable(binder):
+        # A run-only plugin can omit the batch binding.
+        if type(run_service) is AgentOSRunService:
+            run_service.bind_fund_holding_reports(self)
+        elif callable(binder := getattr(run_service, "bind_fund_holding_reports", None)):
             binder(self)
         self._recover_batches()
 
@@ -115,21 +147,23 @@ class FundHoldingReportService(HoldingReportInputs):
         self._recover_batches()
 
     @property
-    def report_input_service(self):
+    def report_input_service(self) -> ReportInputService | None:
         """Resolve the optional DB-backed Bundle boundary lazily.
 
         The API lifespan binds it after the shared database is constructed, so
         the holding coordinator must not snapshot the value in ``__init__``.
         """
 
-        return getattr(self.run_service, "report_input_service", None)
+        if type(self.run_service) is AgentOSRunService:
+            return cast(ReportInputService | None, self.run_service.report_input_service)
+        return cast(ReportInputService | None, getattr(self.run_service, "report_input_service", None))
 
     def _has_fund_report_lineage(self) -> bool:
         service = self.report_input_service
-        return bool(
-            service is not None
-            and getattr(service, "has_fund_report_lineage", False)
-        )
+        if type(service) is ReportInputService:
+            return service.has_fund_report_lineage
+        # Run-only services can lack the fund lineage hook.
+        return bool(service is not None and getattr(service, "has_fund_report_lineage", False))
 
     def resolve_fund_input(
         self,
@@ -147,9 +181,16 @@ class FundHoldingReportService(HoldingReportInputs):
         explicit input error, never a reason to fall back to a stale run.
         """
 
-        resolver = getattr(self.report_input_service, "resolve_fund_report_parent", None)
-        if not self._has_fund_report_lineage() or not callable(resolver):
-            return None
+        service = self.report_input_service
+        if type(service) is ReportInputService:
+            if not self._has_fund_report_lineage():
+                return None
+            resolver = service.resolve_fund_report_parent
+        else:
+            candidate = getattr(service, "resolve_fund_report_parent", None)
+            if not self._has_fund_report_lineage() or not callable(candidate):
+                return None
+            resolver = candidate
         resolved = resolver(
             fund_code=fund_code,
             as_of_date=as_of_date,
@@ -215,16 +256,18 @@ class FundHoldingReportService(HoldingReportInputs):
         tenant_id: str | None,
     ) -> dict[str, Any]:
         service = self.report_input_service
-        loader = getattr(service, "load_fund_report_manifest", None)
-        if callable(loader):
-            return loader(
-                manifest,
-                fund_code=fund_code,
-                expected_symbols=symbols,
-                user_id=user_id,
-                tenant_id=tenant_id,
-            )
-        return normalize_manifest(manifest, expected_symbols=list(symbols))
+        if type(service) is ReportInputService:
+            loader = service.load_fund_report_manifest
+        else:
+            # A legacy external gateway may accept only the inline manifest.
+            candidate = getattr(service, "load_fund_report_manifest", None)
+            if not callable(candidate):
+                return normalize_manifest(manifest, expected_symbols=list(symbols))
+            loader = candidate
+        return loader(
+            manifest, fund_code=fund_code, expected_symbols=symbols,
+            user_id=user_id, tenant_id=tenant_id,
+        )
 
     @staticmethod
     def _supported_symbols(state: dict[str, Any]) -> list[str]:
@@ -303,7 +346,8 @@ class FundHoldingReportService(HoldingReportInputs):
                 raise ReportInputError("published_workflow_changed", f"已发布策略 {key} 与当前运行版本不同，请使用对应运行环境或发布新版本")
         workflow_pins = {**runtime_pins, "strategy_pin_set_hash": pin_set_hash, "research_profile": profile}
         fund_code = str(resolved_context.get("fund_code") or "").strip()
-        if fund_code and callable(getattr(service, "freeze_fund_holdings", None)):
+        # An injected stock-only provider cannot freeze the parent fund.
+        if fund_code and (type(service) is ReportInputService or callable(getattr(service, "freeze_fund_holdings", None))):
             return service.freeze_fund_holdings(
                 fund_code=fund_code,
                 expected_symbols=symbols,
@@ -364,7 +408,9 @@ class FundHoldingReportService(HoldingReportInputs):
     def load_revised_report_inputs(self, reference: dict[str, Any], *, fund_code: str,
                                    symbols: list[str], user_id: str | None = None,
                                    tenant_id: str | None = None) -> dict[str, Any]:
-        manifest = self.report_input_service.load_manifest_reference(
+        # A persisted revision is resolved only by the bound report input service.
+        service = cast(ReportInputService, self.report_input_service)
+        manifest = service.load_manifest_reference(
             manifest_id=reference["manifest_id"], manifest_hash=reference["manifest_hash"],
             tenant_id=tenant_id, user_id=user_id,
         )
@@ -1302,9 +1348,13 @@ class FundHoldingReportService(HoldingReportInputs):
                     self._write_batch(state, event_type="fund_holding_child_auto_retry")
         except Exception as exc:  # noqa: BLE001 - Each holding worker owns its terminal batch item.
             record_runtime_failure("holdings.execute_child", exc)
-            failure_reason_code = (
-                "timeout" if isinstance(exc, TimeoutError) else getattr(exc, "code", None) or type(exc).__name__
-            )
+            if isinstance(exc, TimeoutError):
+                failure_reason_code = "timeout"
+            elif isinstance(exc, ReportInputError):
+                failure_reason_code = exc.code or type(exc).__name__
+            else:
+                # External execution providers can attach their own retry reason.
+                failure_reason_code = getattr(exc, "code", None) or type(exc).__name__
             if failure_reason_code == "report_workflow_version_mismatch":
                 content_hash = finance.report_recovery.content_hash
 
@@ -1756,9 +1806,8 @@ class FundHoldingReportService(HoldingReportInputs):
         )
         try:
             service = self.report_input_service
-            validator = getattr(service, "validate_fund_report_manifest_reference", None)
-            gateway_validator = getattr(getattr(service, "gateway", None), "validate_fund_report_manifest_reference", None)
-            if callable(validator) and callable(gateway_validator):
+            validator = _reference_validator(service)
+            if validator is not None:
                 validator(
                     {"manifest_id": state.get("report_manifest_id"), "manifest_hash": state.get("report_manifest_hash")},
                     fund_code=str(state.get("fund_code") or ""),
