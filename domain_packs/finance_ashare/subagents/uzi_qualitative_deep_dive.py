@@ -10,13 +10,14 @@ from __future__ import annotations
 
 import json
 import logging
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
 from threading import Event, get_ident
 from time import monotonic
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple, Protocol, TypedDict, cast
 
 from pydantic import (
     BaseModel,
@@ -171,8 +172,8 @@ class QualitativeDimension(BaseModel):
 
 class QualitativeGroupResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    _frozen_read_audit: dict = PrivateAttr(default_factory=dict)
-    _citation_binding_audit: list = PrivateAttr(default_factory=list)
+    _frozen_read_audit: dict[str, object] = PrivateAttr(default_factory=dict)
+    _citation_binding_audit: list[dict[str, object]] = PrivateAttr(default_factory=list)
 
     agent_reviewed: Literal[True]
     group_label: str = Field(min_length=1)
@@ -223,17 +224,40 @@ def _log_qualitative_cache_telemetry(
     )
 
 
+_Progress = Callable[[dict[str, object]], object]
+_Profile = Literal["lite", "medium", "deep"]
+
+
+class _GroupRequest(NamedTuple):
+    label: str
+    dimensions: tuple[str, str]
+    user_prompt: str
+    cache_path: Path | None
+
+
+class _DetailedRejection(Protocol):
+    detail: object
+
+
+class _DimensionReport(TypedDict):
+    dimension_id: str
+    conclusion: str
+    evidence: list[dict[str, str | None]]
+    disclosures: list[dict[str, str | None]]
+    associations: list[dict[str, str]]
+
+
 def apply_qualitative_deep_dive(
     deep_analysis: dict[str, Any],
     *,
     snapshot_rows: list[dict[str, Any]],
     llm_provider: Any | None,
     cancellation: Event | None = None,
-    progress_callback=None,
+    progress_callback: _Progress | None = None,
     analysis_cycle: int | None = None,
     repair_feedback: list[str] | None = None,
     research_profile: Literal["lite", "medium", "deep"] = "deep",
-    previous_failures: list[dict[str, Any]] | None = None,
+    previous_failures: Sequence[Mapping[str, object]] | None = None,
 ) -> dict[str, Any]:
     result = deepcopy(deep_analysis)
     provider_available = llm_provider is not None and bool(getattr(llm_provider, "available", True))
@@ -251,13 +275,10 @@ def apply_qualitative_deep_dive(
     if use_reader:
         from .uzi_frozen_research import READER_INSTRUCTIONS, research_documents
         corpus = research_documents(scoped_rows, company_context, stock_documents, evidence_bundle)
+    wave = _QualitativeWave(llm_provider, evidence_bundle, progress_callback, analysis_cycle)
     if not provider_available:
-        return _qualitative_gap(
-            result,
-            status="required_but_unavailable",
-            errors=["agent_os_llm_provider_unavailable"],
-            evidence_bundle=evidence_bundle,
-        )
+        wave.errors.append("agent_os_llm_provider_unavailable")
+        return wave.gap(result, "required_but_unavailable", {}, [])
     system_prompt = prompts.TEMPLATES["research_system"].format(
         attribution=QUALITATIVE_SOURCE_ATTRIBUTION_RULES,
         commit=LATEST_UZI_SOURCE_COMMIT,
@@ -288,41 +309,94 @@ def apply_qualitative_deep_dive(
             ),
         ),
     )
-    completed: list[QualitativeGroupResult] = []
-    read_audits = {}
-    binding_audits = {}
-    pending_evidence = []
-    errors: list[str] = []
-    failure_records: list[dict[str, Any]] = []
-    pending_groups: list[tuple[str, tuple[str, str], str, Path | None]] = []
-    telemetry_symbol = company_context.get("symbol") or deep_analysis.get("symbol") or deep_analysis.get("ticker")
-    telemetry_as_of = company_context.get("as_of_date") or deep_analysis.get("as_of_date")
-    telemetry_sys_hash = _telemetry_digest(system_prompt)
-    telemetry_ctx_hash = _telemetry_digest(company_context)
-    telemetry_dim_hashes = {
-        dim: _telemetry_digest(evidence_bundle.get(dim))
-        for dim in ("3_macro", "13_policy", "7_industry", "15_events", "8_materials", "9_futures")
-    }
-    for label, dimensions in QUALITATIVE_GROUPS:
-        prior = [row for row in previous_failures or [] if row.get("stage") == f"qualitative_{label}"]
+    pending = wave.prepare(
+        system_prompt, company_context, deep_analysis, repair_feedback,
+        previous_failures if previous_failures is not None else (),
+    )
+    wave.evaluate(pending, system_prompt, research_profile, corpus, validation_context, cancellation)
+    return wave.publish(result, deep_analysis)
+
+
+def _parse_analysis_labels(analysis: dict[str, Any], field: Literal["data_gap", "risk_flags"]) -> list[str]:
+    values = analysis.get(field)
+    return list(values) if values else []
+
+
+class _QualitativeWave:
+    """One cycle of group requests sharing the same frozen evidence and progress."""
+
+    def __init__(
+        self, llm_provider: object, evidence_bundle: dict[str, dict[str, object]],
+        progress_callback: _Progress | None, analysis_cycle: int | None,
+    ) -> None:
+        self.llm_provider = llm_provider
+        self.evidence_bundle = evidence_bundle
+        self.progress_callback = progress_callback
+        self.analysis_cycle = analysis_cycle
+        self.completed: list[QualitativeGroupResult] = []
+        self.read_audits: dict[str, dict[str, object]] = {}
+        self.binding_audits: dict[str, list[dict[str, object]]] = {}
+        self.pending_evidence: list[dict[str, str]] = []
+        self.errors: list[str] = []
+        self.failure_records: list[dict[str, object]] = []
+
+    def prepare(
+        self, system_prompt: str, company_context: dict[str, object], deep_analysis: dict[str, object],
+        repair_feedback: list[str] | None, previous_failures: Sequence[Mapping[str, object]],
+    ) -> list[_GroupRequest]:
+        pending: list[_GroupRequest] = []
+        telemetry_symbol = company_context.get("symbol") or deep_analysis.get("symbol") or deep_analysis.get("ticker")
+        telemetry_as_of = company_context.get("as_of_date") or deep_analysis.get("as_of_date")
+        telemetry_sys_hash = _telemetry_digest(system_prompt)
+        telemetry_ctx_hash = _telemetry_digest(company_context)
+        telemetry_dim_hashes = {
+            dim: _telemetry_digest(self.evidence_bundle[dim])
+            for dim in _DIMENSION_TYPES
+        }
+        for label, dimensions in QUALITATIVE_GROUPS:
+            if self._blocked(label, previous_failures):
+                continue
+            request, canonical = self._plan_request(label, dimensions, system_prompt, repair_feedback)
+            cached = self._read_group(request)
+            _log_qualitative_cache_telemetry(
+                symbol=telemetry_symbol, as_of_date=telemetry_as_of, group_label=label,
+                cache_hit=cached is not None, cache_path=request.cache_path,
+                system_prompt=system_prompt, user_prompt=canonical,
+                system_prompt_hash=telemetry_sys_hash, company_context_hash=telemetry_ctx_hash,
+                dim_hashes=telemetry_dim_hashes,
+            )
+            if cached is None:
+                pending.append(request)
+            else:
+                self._restore(label, cached)
+        return pending
+
+    def _blocked(self, label: str, previous_failures: Sequence[Mapping[str, object]]) -> bool:
+        prior = [row for row in previous_failures if row.get("stage") == f"qualitative_{label}"]
         blocked = next((row for row in prior if row.get("kind") in {*EXHAUSTED_MODEL_FAILURES, "source_gap"}), None)
         if blocked:
             # Preserve the original model failure alongside the input cause.
             # The first attempt is never skipped: this requires prior failure.
-            failure_records.extend(dict(row) for row in prior)
+            self.failure_records.extend(dict(row) for row in prior)
             reason = "collect_data:new_manifest_required" if blocked["kind"] == "source_gap" else "stage_budget_already_exhausted"
-            errors.append(f"{label}:{blocked['kind']}:{reason}")
-            continue
+            self.errors.append(f"{label}:{blocked['kind']}:{reason}")
+            return True
+        return False
+
+    def _plan_request(
+        self, label: str, dimensions: tuple[str, str], system_prompt: str,
+        repair_feedback: list[str] | None,
+    ) -> tuple[_GroupRequest, str]:
         canonical_user_prompt = build_group_user_prompt(
             group_label=label,
             dimensions=dimensions,
-            evidence_bundle=evidence_bundle,
+            evidence_bundle=self.evidence_bundle,
             shared_evidence=True,
         )
         user_prompt = build_group_user_prompt(
             group_label=label,
             dimensions=dimensions,
-            evidence_bundle=evidence_bundle,
+            evidence_bundle=self.evidence_bundle,
             repair_feedback=_group_repair_feedback(label, repair_feedback),
             shared_evidence=True,
         )
@@ -331,252 +405,252 @@ def apply_qualitative_deep_dive(
         check_qualitative_prompt_budget(system_prompt, canonical_user_prompt)
         check_qualitative_prompt_budget(system_prompt, user_prompt)
         cache_path = _qualitative_stage_cache_path(
-            llm_provider,
+            self.llm_provider,
             group_label=label,
             system_prompt=system_prompt,
             user_prompt=canonical_user_prompt,
         )
-        cached = _load_qualitative_stage_cache(cache_path)
+        return _GroupRequest(label, dimensions, user_prompt, cache_path), canonical_user_prompt
+
+    def _read_group(self, request: _GroupRequest) -> QualitativeGroupResult | None:
+        cached = _load_qualitative_stage_cache(request.cache_path)
         if cached is None:
-            _log_qualitative_cache_telemetry(
-                symbol=telemetry_symbol,
-                as_of_date=telemetry_as_of,
-                group_label=label,
-                cache_hit=False,
-                cache_path=cache_path,
-                system_prompt=system_prompt,
-                user_prompt=canonical_user_prompt,
-                system_prompt_hash=telemetry_sys_hash,
-                company_context_hash=telemetry_ctx_hash,
-                dim_hashes=telemetry_dim_hashes,
-            )
-            pending_groups.append((
-                label,
-                dimensions,
-                user_prompt,
-                cache_path,
-            ))
-            continue
+            return None
         try:
-            validate_group(cached, dimensions, evidence_bundle)
+            validate_group(cached, request.dimensions, self.evidence_bundle)
             if not _group_citations_complete(cached):
                 raise ValueError("cached qualitative output has incomplete citations")
-        except ValueError as exc:  # A cached group must pass membership and citation validation before reuse.
-            _discard_qualitative_stage_cache(cache_path, exc)
-            _log_qualitative_cache_telemetry(
-                symbol=telemetry_symbol,
-                as_of_date=telemetry_as_of,
-                group_label=label,
-                cache_hit=False,
-                cache_path=cache_path,
-                system_prompt=system_prompt,
-                user_prompt=canonical_user_prompt,
-                system_prompt_hash=telemetry_sys_hash,
-                company_context_hash=telemetry_ctx_hash,
-                dim_hashes=telemetry_dim_hashes,
-            )
-            pending_groups.append((
-                label,
-                dimensions,
-                user_prompt,
-                cache_path,
-            ))
-            continue
-        _log_qualitative_cache_telemetry(
-            symbol=telemetry_symbol,
-            as_of_date=telemetry_as_of,
-            group_label=label,
-            cache_hit=True,
-            cache_path=cache_path,
-            system_prompt=system_prompt,
-            user_prompt=canonical_user_prompt,
-            system_prompt_hash=telemetry_sys_hash,
-            company_context_hash=telemetry_ctx_hash,
-            dim_hashes=telemetry_dim_hashes,
-        )
-        completed.append(cached)
-        binding_audits[label] = cached._citation_binding_audit
+        except ValueError as exc:
+            _discard_qualitative_stage_cache(request.cache_path, exc)
+            cached = None
+        return cached
+
+    def _restore(self, label: str, cached: QualitativeGroupResult) -> None:
+        self.completed.append(cached)
+        self.binding_audits[label] = cached._citation_binding_audit
         if cached._frozen_read_audit:
-            read_audits[label] = {**cached._frozen_read_audit, "cache_hit": True}
+            self.read_audits[label] = {**cached._frozen_read_audit, "cache_hit": True}
         _LOGGER.info("UZI qualitative stage cache hit: group=%s", label)
         _notify_qualitative_progress(
-            progress_callback,
-            analysis_cycle=analysis_cycle,
-            completed=len(completed),
+            self.progress_callback,
+            analysis_cycle=self.analysis_cycle,
+            completed=len(self.completed),
             group_label=label,
             cache_hit=True,
         )
-    with ThreadPoolExecutor(
-        max_workers=resolve_uzi_llm_worker_count(
-            llm_provider,
-            len(pending_groups),
-            ceiling=3,
-        ),
-        thread_name_prefix="uzi-qualitative",
-    ) as pool:
-        futures = {
-            submit_uzi_stage(pool,
-                _evaluate_group,
-                llm_provider,
-                system_prompt=system_prompt,
-                group_label=label,
-                dimensions=dimensions,
-                evidence_bundle=evidence_bundle,
-                user_prompt=user_prompt,
-                research_profile=research_profile,
-                frozen_corpus=corpus,
-                validation_context=validation_context,
-            ): (label, dimensions, cache_path)
-            for label, dimensions, user_prompt, cache_path in pending_groups
+
+    def evaluate(
+        self, pending_groups: list[_GroupRequest], system_prompt: str, research_profile: _Profile,
+        corpus: FrozenDocuments | None, validation_context: dict[str, object],
+        cancellation: Event | None,
+    ) -> None:
+        with ThreadPoolExecutor(
+            max_workers=resolve_uzi_llm_worker_count(
+                self.llm_provider,
+                len(pending_groups),
+                ceiling=3,
+            ),
+            thread_name_prefix="uzi-qualitative",
+        ) as pool:
+            futures: dict[Future[QualitativeGroupResult], _GroupRequest] = {
+                submit_uzi_stage(pool,
+                    _evaluate_group,
+                    self.llm_provider,
+                    system_prompt=system_prompt,
+                    group_label=request.label,
+                    dimensions=request.dimensions,
+                    evidence_bundle=self.evidence_bundle,
+                    user_prompt=request.user_prompt,
+                    research_profile=research_profile,
+                    frozen_corpus=corpus,
+                    validation_context=validation_context,
+                ): request
+                for request in pending_groups
+            }
+            for future in as_completed(futures):
+                if cancellation is not None and cancellation.is_set():
+                    for pending in futures:
+                        pending.cancel()
+                    raise RuntimeError("qualitative_deep_dive_cancelled")
+                request = futures[future]
+                try:
+                    self._accept(future.result(), request)
+                except Exception as exc:  # noqa: BLE001 - A single group has its own retry and evidence record.
+                    record_runtime_failure("uzi.qualitative_group", exc)
+                    self._reject(request.label, exc)
+
+    def _accept(
+        self, group: QualitativeGroupResult, request: _GroupRequest,
+    ) -> None:
+        label, expected_dimensions, _, cache_path = request
+        if group._frozen_read_audit:
+            self.read_audits[label] = group._frozen_read_audit
+        from research_system.market_data.research_requests import (
+            pending_source_requests,
+        )
+        self.pending_evidence.extend(pending_source_requests(group, self.evidence_bundle))
+        validate_group(group, expected_dimensions, self.evidence_bundle)
+        self.completed.append(group)
+        self.binding_audits[label] = group._citation_binding_audit
+        # Honest unknowns are valid partial output, not a successful
+        # research cache entry. Otherwise a repair only rereads the
+        # same incomplete response without ever calling the Agent.
+        if _group_citations_complete(group):
+            _write_qualitative_stage_cache(cache_path, group)
+        _notify_qualitative_progress(
+            self.progress_callback,
+            analysis_cycle=self.analysis_cycle,
+            completed=len(self.completed),
+            group_label=label,
+            cache_hit=False,
+        )
+
+    def _reject(self, label: str, exc: Exception) -> None:
+        # Group rejections can also originate in the external reader or provider.
+        if audit := getattr(exc, "frozen_read_audit", None):
+            self.read_audits[label] = audit
+        failure = model_failure_record(exc, stage=f"qualitative_{label}")
+        self.failure_records.append(failure)
+        detail_suffix = (
+            f" detail={cast(_DetailedRejection, exc).detail}"
+            if getattr(exc, "detail", None)
+            else ""
+        )
+        error = (
+            f"{label}:{failure['error_type']}:{failure['kind']} "
+            f"fields={failure.get('validation_fields', [])} "
+            f"reasons={failure.get('validation_reasons', [])}"
+            f"{detail_suffix}"
+        )
+        self.errors.append(error)
+        _LOGGER.warning(
+            "UZI qualitative group rejected: group=%s completed_groups=%d error=%s",
+            label,
+            len(self.completed),
+            error,
+        )
+        _notify_qualitative_rejection(
+            self.progress_callback,
+            analysis_cycle=self.analysis_cycle,
+            completed=len(self.completed),
+            group_label=label,
+            failure=failure,
+        )
+
+    def _project_dimensions(self) -> dict[str, _DimensionReport]:
+        # Binding IDs belong to the execution audit only.
+        dimensions: dict[str, _DimensionReport] = {
+            dimension.dimension_id: cast(_DimensionReport, dimension.model_dump(
+                mode="json", exclude={"evidence": {"__all__": {"evidence_id"}}},
+            ))
+            for group in self.completed
+            for dimension in group.dimensions
         }
-        for future in as_completed(futures):
-            if cancellation is not None and cancellation.is_set():
-                for pending in futures:
-                    pending.cancel()
-                raise RuntimeError("qualitative_deep_dive_cancelled")
-            label, expected_dimensions, cache_path = futures[future]
-            try:
-                group = future.result()
-                if group._frozen_read_audit:
-                    read_audits[label] = group._frozen_read_audit
-                from research_system.market_data.research_requests import pending_source_requests
-                pending_evidence.extend(pending_source_requests(group, evidence_bundle))
-                validate_group(group, expected_dimensions, evidence_bundle)
-                completed.append(group)
-                binding_audits[label] = group._citation_binding_audit
-                # Honest unknowns are valid partial output, not a successful
-                # research cache entry. Otherwise a repair only rereads the
-                # same incomplete response without ever calling the Agent.
-                if _group_citations_complete(group):
-                    _write_qualitative_stage_cache(cache_path, group)
-                _notify_qualitative_progress(
-                    progress_callback,
-                    analysis_cycle=analysis_cycle,
-                    completed=len(completed),
-                    group_label=label,
-                    cache_hit=False,
-                )
-            except Exception as exc:  # noqa: BLE001 - A single group has its own retry and evidence record.
-                record_runtime_failure("uzi.qualitative_group", exc)
-                if audit := getattr(exc, "frozen_read_audit", None):
-                    read_audits[label] = audit
-                failure = model_failure_record(exc, stage=f"qualitative_{label}")
-                failure_records.append(failure)
-                detail_suffix = (
-                    f" detail={exc.detail}"
-                    if getattr(exc, "detail", None)
-                    else ""
-                )
-                error = (
-                    f"{label}:{failure['error_type']}:{failure['kind']} "
-                    f"fields={failure.get('validation_fields', [])} "
-                    f"reasons={failure.get('validation_reasons', [])}"
-                    f"{detail_suffix}"
-                )
-                errors.append(error)
-                _LOGGER.warning(
-                    "UZI qualitative group rejected: group=%s completed_groups=%d error=%s",
-                    label,
-                    len(completed),
-                    error,
-                )
-                _notify_qualitative_rejection(
-                    progress_callback,
-                    analysis_cycle=analysis_cycle,
-                    completed=len(completed),
-                    group_label=label,
-                    failure=failure,
-                )
+        for dimension, row in dimensions.items():
+            # This is an output check, after the Agent has attempted the task.
+            # Native evidence entries each require a URL. Keep honest URL-less
+            # unknowns separately; they cannot pad the two-citation requirement.
+            # The same frozen URL can support different findings, including one
+            # that discloses an unknown source/field in that actual document.
+            row["disclosures"] = [evidence for evidence in row["evidence"] if not evidence.get("url")]
+            row["evidence"] = [evidence for evidence in row["evidence"] if evidence.get("url")]
+            grounded_count = len(row["evidence"])
+            if grounded_count == 0:
+                self.errors.append(f"{dimension}:no_grounded_citation_after_analysis")
+            elif grounded_count < 2:
+                self.errors.append(f"{dimension}:grounded_citations_below_two_after_analysis:{grounded_count}")
+            if grounded_count < 2 and self.evidence_bundle[dimension]["allowed_urls"]:
+                label = next(label for label, members in QUALITATIVE_GROUPS if dimension in members)
+                self.failure_records.append({
+                    "stage": f"qualitative_{label}",
+                    "kind": "agent_content_invalid",
+                    "error_type": "QualitativeCitationIncomplete",
+                    "validation_fields": [f"{dimension}.evidence"],
+                    "validation_reasons": [{"field": f"{dimension}.evidence", "code": "qualitative_citations_incomplete"}],
+                })
+        return dimensions
 
-    dimensions = {
-        # evidence_id is an optional host transport hint, not a native report
-        # field or delivery requirement. Keep its provenance in execution audit.
-        dimension.dimension_id: dimension.model_dump(
-            mode="json", exclude={"evidence": {"__all__": {"evidence_id"}}},
-        )
-        for group in completed
-        for dimension in group.dimensions
-    }
-    expected = set(_DIMENSION_TYPES)
-    association_count = sum(len(row["associations"]) for row in dimensions.values())
-    for dimension, row in dimensions.items():
-        # This is an output check, after the Agent has attempted the task.
-        # Native evidence entries each require a URL. Keep honest URL-less
-        # unknowns separately; they cannot pad the two-citation requirement.
-        # The same frozen URL can support different findings, including one
-        # that discloses an unknown source/field in that actual document.
-        row["disclosures"] = [evidence for evidence in row["evidence"] if not evidence.get("url")]
-        row["evidence"] = [evidence for evidence in row["evidence"] if evidence.get("url")]
-        grounded_count = len(row["evidence"])
-        if grounded_count == 0:
-            errors.append(f"{dimension}:no_grounded_citation_after_analysis")
-        elif grounded_count < 2:
-            errors.append(f"{dimension}:grounded_citations_below_two_after_analysis:{grounded_count}")
-        if grounded_count < 2 and evidence_bundle[dimension]["allowed_urls"]:
-            label = next(label for label, members in QUALITATIVE_GROUPS if dimension in members)
-            failure_records.append({
-                "stage": f"qualitative_{label}",
-                "kind": "agent_content_invalid",
-                "error_type": "QualitativeCitationIncomplete",
-                "validation_fields": [f"{dimension}.evidence"],
-                "validation_reasons": [{"field": f"{dimension}.evidence", "code": "qualitative_citations_incomplete"}],
-            })
-    if errors or set(dimensions) != expected or association_count < 3:
-        missing = sorted(expected - set(dimensions))
-        if missing:
-            errors.append("missing_dimensions:" + ",".join(missing))
-        if association_count < 3:
-            errors.append(f"cross_domain_associations_below_three:{association_count}")
-        return _qualitative_gap(
-            result,
-            status="incomplete",
-            errors=errors,
-            evidence_bundle=evidence_bundle,
-            completed_group_count=len(completed),
-            partial_dimensions=dimensions,
-            failure_records=_with_frozen_input_failures(failure_records, evidence_bundle),
-            read_audits=read_audits,
-            binding_audits=binding_audits,
-            pending_evidence=pending_evidence,
-        )
+    def publish(self, result: dict[str, Any], deep_analysis: dict[str, object]) -> dict[str, Any]:
+        dimensions = self._project_dimensions()
+        expected = set(_DIMENSION_TYPES)
+        association_count = sum(len(row["associations"]) for row in dimensions.values())
+        if self.errors or set(dimensions) != expected or association_count < 3:
+            missing = sorted(expected - set(dimensions))
+            if missing:
+                self.errors.append("missing_dimensions:" + ",".join(missing))
+            if association_count < 3:
+                self.errors.append(f"cross_domain_associations_below_three:{association_count}")
+            failures = _with_frozen_input_failures(self.failure_records, self.evidence_bundle)
+            return self.gap(result, "incomplete", dimensions, failures)
 
-    result["agent_reviewed"] = True
-    result["qualitative_deep_dive"] = dimensions
-    result["qualitative_agent_execution"] = {
-        "required": True,
-        "status": "completed",
-        "agent_reviewed": True,
-        "source_commit": LATEST_UZI_SOURCE_COMMIT,
-        "group_count": 3,
-        "completed_group_count": 3,
-        "evidence_count": sum(len(row["evidence"]) for row in dimensions.values()),
-        "association_count": association_count,
-        "input_gaps": _input_evidence_gaps(evidence_bundle),
-        "unknown_evidence_count": sum(
-            str(evidence.get("source") or "").strip().lower() == "unknown"
-            for row in dimensions.values() for evidence in [*row["evidence"], *row["disclosures"]]
-        ),
-        "errors": [],
-        "frozen_read_audits": read_audits,
-        "citation_binding_audits": binding_audits,
-    }
-    remaining_gaps = [
-        gap
-        for gap in list(result.get("data_gap") or [])
-        if gap != "qualitative_deep_dive_required"
-    ]
-    base_status = str(deep_analysis.get("quality_status") or deep_analysis.get("status") or "").strip()
-    if base_status == "data_gap":
+        result["agent_reviewed"] = True
+        result["qualitative_deep_dive"] = dimensions
+        result["qualitative_agent_execution"] = {
+            "required": True,
+            "status": "completed",
+            "agent_reviewed": True,
+            "source_commit": LATEST_UZI_SOURCE_COMMIT,
+            "group_count": 3,
+            "completed_group_count": 3,
+            "evidence_count": sum(len(row["evidence"]) for row in dimensions.values()),
+            "association_count": association_count,
+            "input_gaps": _input_evidence_gaps(self.evidence_bundle),
+            "unknown_evidence_count": sum(
+                str(evidence["source"]).strip().lower() == "unknown"
+                for row in dimensions.values() for evidence in [*row["evidence"], *row["disclosures"]]
+            ),
+            "errors": [],
+            "frozen_read_audits": self.read_audits,
+            "citation_binding_audits": self.binding_audits,
+        }
+        remaining_gaps = [
+            gap
+            for gap in _parse_analysis_labels(result, "data_gap")
+            if gap != "qualitative_deep_dive_required"
+        ]
+        base_status = str(deep_analysis.get("quality_status") or deep_analysis.get("status") or "").strip()
+        if base_status == "data_gap":
+            result["quality_status"] = "data_gap"
+        elif base_status == "assumption_only" and not remaining_gaps:
+            result["quality_status"] = "assumption_only"
+        elif base_status == "degraded" or remaining_gaps or result["qualitative_agent_execution"]["unknown_evidence_count"]:
+            result["quality_status"] = "degraded"
+        else:
+            result["quality_status"] = "available"
+        result["data_gap"] = remaining_gaps
+        result["risk_flags"] = [flag for flag in _parse_analysis_labels(result, "risk_flags") if flag != "qualitative_deep_dive_incomplete"]
+        return result
+
+    def gap(
+        self, result: dict[str, Any], status: str, partial_dimensions: dict[str, _DimensionReport],
+        failures: list[dict[str, object]],
+    ) -> dict[str, Any]:
+        gaps = _parse_analysis_labels(result, "data_gap")
+        if "qualitative_deep_dive_required" not in gaps:
+            gaps.append("qualitative_deep_dive_required")
+        result["agent_reviewed"] = False
         result["quality_status"] = "data_gap"
-    elif base_status == "assumption_only" and not remaining_gaps:
-        result["quality_status"] = "assumption_only"
-    elif base_status == "degraded" or remaining_gaps or result["qualitative_agent_execution"]["unknown_evidence_count"]:
-        result["quality_status"] = "degraded"
-    else:
-        result["quality_status"] = "available"
-    result["data_gap"] = remaining_gaps
-    result["risk_flags"] = [flag for flag in list(result.get("risk_flags") or []) if flag != "qualitative_deep_dive_incomplete"]
-    return result
+        result["data_gap"] = gaps
+        result["qualitative_deep_dive"] = dict(partial_dimensions)
+        result["qualitative_agent_execution"] = {
+            "required": True,
+            "status": status,
+            "agent_reviewed": False,
+            "source_commit": LATEST_UZI_SOURCE_COMMIT,
+            "group_count": 3,
+            "completed_group_count": len(self.completed),
+            "evidence_count": sum(len(row["evidence"]) for row in partial_dimensions.values()),
+            "input_source_count": sum(len(cast(list[str], context["allowed_urls"])) for context in self.evidence_bundle.values()),
+            "association_count": sum(len(row["associations"]) for row in partial_dimensions.values()),
+            "input_gaps": _input_evidence_gaps(self.evidence_bundle),
+            "errors": self.errors,
+            "failure_records": list(failures),
+            "frozen_read_audits": self.read_audits,
+            "citation_binding_audits": self.binding_audits,
+            "pending_evidence": self.pending_evidence,
+        }
+        result["risk_flags"] = list(dict.fromkeys([*_parse_analysis_labels(result, "risk_flags"), "qualitative_deep_dive_incomplete"]))
+        return result
 
 
 def check_qualitative_prompt_budget(system_prompt: str, user_prompt: str) -> None:
@@ -828,7 +902,7 @@ def _write_qualitative_stage_cache(
 
 
 def _notify_qualitative_progress(
-    progress_callback,
+    progress_callback: _Progress | None,
     *,
     analysis_cycle: int | None,
     completed: int,
@@ -859,7 +933,7 @@ def _notify_qualitative_progress(
 
 
 def _notify_qualitative_rejection(
-    progress_callback,
+    progress_callback: _Progress | None,
     *,
     analysis_cycle: int | None,
     completed: int,
@@ -1347,7 +1421,7 @@ def _input_evidence_gaps(evidence_bundle: dict[str, dict[str, Any]]) -> list[str
 
 
 def _with_frozen_input_failures(
-    failures: list[dict[str, Any]], evidence_bundle: dict[str, dict[str, Any]],
+    failures: list[dict[str, object]], evidence_bundle: dict[str, dict[str, Any]],
 ) -> list[dict[str, Any]]:
     """Diagnose failed execution after the Agent call; never relax URL checks."""
     records = [dict(row) for row in failures]
@@ -1358,47 +1432,6 @@ def _with_frozen_input_failures(
         ):
             records.append({"stage": stage, "kind": "source_gap", "error_type": "FrozenEvidenceUnavailable"})
     return records
-
-
-def _qualitative_gap(
-    result: dict[str, Any],
-    *,
-    status: str,
-    errors: list[str],
-    evidence_bundle: dict[str, dict[str, Any]],
-    completed_group_count: int = 0,
-    partial_dimensions: dict[str, Any] | None = None,
-    failure_records: list[dict[str, Any]] | None = None,
-    read_audits: dict | None = None,
-    binding_audits: dict | None = None,
-    pending_evidence: list | None = None,
-) -> dict[str, Any]:
-    gaps = list(result.get("data_gap") or [])
-    if "qualitative_deep_dive_required" not in gaps:
-        gaps.append("qualitative_deep_dive_required")
-    result["agent_reviewed"] = False
-    result["quality_status"] = "data_gap"
-    result["data_gap"] = gaps
-    result["qualitative_deep_dive"] = dict(partial_dimensions or {})
-    result["qualitative_agent_execution"] = {
-        "required": True,
-        "status": status,
-        "agent_reviewed": False,
-        "source_commit": LATEST_UZI_SOURCE_COMMIT,
-        "group_count": 3,
-        "completed_group_count": completed_group_count,
-        "evidence_count": sum(len(row.get("evidence") or []) for row in (partial_dimensions or {}).values()),
-        "input_source_count": sum(len(context["allowed_urls"]) for context in evidence_bundle.values()),
-        "association_count": sum(len(row.get("associations") or []) for row in (partial_dimensions or {}).values()),
-        "input_gaps": _input_evidence_gaps(evidence_bundle),
-        "errors": errors,
-        "failure_records": list(failure_records or []),
-        "frozen_read_audits": read_audits or {},
-        "citation_binding_audits": binding_audits or {},
-        "pending_evidence": pending_evidence or [],
-    }
-    result["risk_flags"] = list(dict.fromkeys([*list(result.get("risk_flags") or []), "qualitative_deep_dive_incomplete"]))
-    return result
 
 
 __all__ = [
