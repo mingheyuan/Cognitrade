@@ -1,16 +1,19 @@
 from __future__ import annotations
 
-import contextlib
-import json
-import os
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Mapping
-from concurrent.futures import Future, ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+from concurrent.futures import ThreadPoolExecutor
 from threading import RLock
 from typing import Any, Protocol, TypedDict, cast
 
 from research_system.api.run_access import BatchViews
+from research_system.api.run_background import (
+    BackgroundRuns,
+    ChatCompletion,
+    parse_failed_request_id,
+    parse_pending_owner,
+    parse_pending_request,
+)
 from research_system.api.run_diagnostics import RunDiagnostics
 from research_system.api.run_history import RunHistory
 from research_system.market_data import ReportInputService
@@ -18,16 +21,12 @@ from research_system.runtime import (
     AgentOS,
     Settings,
     generate_ulid,
-    localize_runtime_error,
-    parse_utc_datetime,
     read_json,
     record_runtime_failure,
     runtime_status_message,
-    write_json,
 )
 from research_system.schemas import (
     ExecutionRunResult,
-    ExecutionRunSnapshot,
     MainAgentState,
     ProgressState,
     RequestEnvelope,
@@ -46,20 +45,16 @@ class _ReportFreezer(Protocol):
     def freeze_request(self, request: RequestEnvelope) -> RequestEnvelope: ...
 
 
-class _ChatCompletion(Protocol):
-    def __call__(self, *, thread_id: str, response: ResponseEnvelope) -> object: ...
-
-
 class _ResumableBatch(TypedDict):
     status: str
     holdings: list[Mapping[str, object]]
 
 
-class AgentOSRunService(RunHistory, RunDiagnostics):
+class AgentOSRunService(RunHistory, RunDiagnostics, BackgroundRuns):
     """Versioned API adapter backed exclusively by canonical Agent OS state."""
 
     identity_scoped = True
-    _LEASE_FILE = "agent_os_worker_lease.json"
+
     def __init__(self, agent_os: AgentOS) -> None:
         self.agent_os = agent_os
         # Embedded runtimes can omit either of the two scheduling limits.
@@ -68,11 +63,11 @@ class AgentOSRunService(RunHistory, RunDiagnostics):
             settings, "max_child_threads_per_turn", 4,
         )
         self._background_executor = ThreadPoolExecutor(max_workers=max(1, int(workers)))
-        self._background_futures: dict[str, Future] = {}
+        self._background_futures = {}
         self._background_lock = RLock()
         super().__init__()
         self._worker_id = f"api-worker:{generate_ulid()}"
-        self._chat_completion_callback: _ChatCompletion | None = None
+        self._chat_completion_callback: ChatCompletion | None = None
         self._fund_holding_reports: BatchViews | None = None
         self._report_inputs: _ReportFreezer | None = None
         self._deferred_report_recovery = False
@@ -83,7 +78,7 @@ class AgentOSRunService(RunHistory, RunDiagnostics):
         self._lease_seconds = max(float(timeout) * 2.0, 60.0)
         self._recover_pending_runs()
 
-    def bind_chat_completion(self, callback: _ChatCompletion | None) -> None:
+    def bind_chat_completion(self, callback: ChatCompletion | None) -> None:
         """Bind an optional transport callback for completed background runs."""
         self._chat_completion_callback = callback
 
@@ -130,7 +125,7 @@ class AgentOSRunService(RunHistory, RunDiagnostics):
         return self._report_inputs
 
     def run(self, request: RequestEnvelope, *, run_id: str | None = None) -> ResponseEnvelope:
-        if bool((request.constraints or {}).get("background")):
+        if bool(request.constraints.get("background")):
             return self.submit_background(request)
         request = self._freeze_report_inputs(request)
         return self.agent_os.handle_request(request, run_id=run_id)
@@ -195,25 +190,6 @@ class AgentOSRunService(RunHistory, RunDiagnostics):
             return request
         return service.freeze_request(request)
 
-    def close(self) -> None:
-        # A worker may have completed the Turn state transition but still be
-        # releasing its lease in ``finally``. Wait here so callers can safely
-        # dispose the RunStore (notably on Windows, where an open lease file
-        # prevents directory cleanup).
-        self._background_executor.shutdown(wait=True, cancel_futures=False)
-
-    def _forget_background(self, run_id: str) -> None:
-        with self._background_lock:
-            self._background_futures.pop(run_id, None)
-
-    def _submit_background_worker(self, run_id: str, request: RequestEnvelope) -> None:
-        if not self._claim_background_lease(run_id):
-            return
-        future = self._background_executor.submit(self._run_background, run_id, request)
-        with self._background_lock:
-            self._background_futures[run_id] = future
-        future.add_done_callback(lambda _future, key=run_id: self._forget_background(key))
-
     def _recover_pending_runs(self) -> None:
         runs_root = self.agent_os.settings.runs_root
         if not runs_root.exists():
@@ -223,197 +199,26 @@ class AgentOSRunService(RunHistory, RunDiagnostics):
                 continue
             if read_json(run_root / "agent_os_pending.json") is None:
                 continue
-            request_payload = read_json(run_root / "request.json") or {}
-            constraints = request_payload.get("constraints") if isinstance(request_payload, dict) else None
-            if isinstance(constraints, dict) and constraints.get("fund_holding_report_child") is True:
-                # The dedicated holding-report coordinator owns recovery and its
-                # independent concurrency limit for these child Runs.
+            owner = parse_pending_owner(read_json(run_root / "request.json"))
+            if owner == "holdings":
                 continue
-            slots = request_payload.get("slots") if isinstance(request_payload, dict) else None
-            if self._report_inputs is None and (
-                (isinstance(slots, dict) and slots.get("report_data_manifest"))
-                or (
-                    isinstance(constraints, dict)
-                    and (
-                        constraints.get("data_source_mode") == "bundle_only"
-                        or bool(constraints.get("report_manifest_id"))
-                    )
-                )
-            ):
-                # API construction precedes the report-input binding. Do not
-                # race cached report execution against its safety boundary.
+            if self._report_inputs is None and owner == "report":
+                # API construction precedes binding of the report preflight.
                 self._deferred_report_recovery = True
                 continue
-            request_payload: dict[str, Any] = {}
+            request_payload: object = None
             try:
                 request_payload = read_json(run_root / "request.json")
-                request = RequestEnvelope.model_validate(request_payload or {})
-                # If request.json was compacted for a pinned DB manifest before
-                # the worker started, clear bundle_only so handle_request's
-                # preflight cleanly reloads the exact pinned manifest from DB.
-                req_constraints = dict(request.constraints or {})
-                req_slots = dict(request.slots or {})
-                if (
-                    str(req_constraints.get("data_source_mode") or "") == "bundle_only"
-                    and not req_slots.get("snapshots")
-                    and req_constraints.get("report_manifest_id")
-                    and req_constraints.get("report_manifest_hash")
-                ):
-                    req_constraints.pop("data_source_mode", None)
-                    request = request.model_copy(
-                        update={"constraints": req_constraints},
-                        deep=False,
-                    )
+                request = parse_pending_request(request_payload)
                 self.agent_os.adopt_prepared_run(run_root.name)
                 self._submit_background_worker(run_root.name, request)
             except Exception as exc:  # noqa: BLE001 - Recovery of one pending run must not stop the scan.
                 record_runtime_failure("runs.recover", exc)
                 self._mark_background_failed(
                     run_root.name,
-                    request_id=str((request_payload or {}).get("request_id") or "unknown"),
+                    request_id=parse_failed_request_id(request_payload),
                     error="后台运行预留记录无法恢复",
                 )
-
-    def _run_background(self, run_id: str, request: RequestEnvelope):
-        try:
-            detail = self.agent_os.inspect_run(run_id, include_artifacts=False)
-            if detail.get("mode") == "pending":
-                response = self.agent_os.handle_request(request, run_id=run_id)
-                self._persist_background_response(response)
-                return response
-            if detail.get("mode") == "core":
-                state = MainAgentState.model_validate(detail["snapshot"])
-                if state.status in {"completed", "completed_partial", "failed", "cancelled", "timed_out"}:
-                    return None
-                core_request, decision = self.agent_os._load_core_request(run_id)
-                result, response = self.agent_os._resume_core_task(
-                    request=core_request,
-                    decision=decision,
-                    state=state,
-                )
-                self._persist_background_response(response)
-                return response
-            snapshot = ExecutionRunSnapshot.model_validate(detail["snapshot"])
-            if snapshot.status in {"completed", "completed_partial", "failed", "cancelled", "timed_out", "gated"}:
-                return None
-            result = self.agent_os.resume(run_id)
-            request = self._request_envelope(run_id)
-            response = self._response(request, result)
-            self._persist_background_response(response)
-            return response
-        except Exception as exc:  # noqa: BLE001 - A background worker owns the terminal failure record.
-            record_runtime_failure("runs.background", exc)
-            self._mark_background_failed(
-                run_id,
-                request_id=request.request_id,
-                error=f"{exc.__class__.__name__}: {exc}",
-            )
-            return None
-        finally:
-            self._release_background_lease(run_id)
-
-    def _persist_background_response(self, response: ResponseEnvelope) -> None:
-        # TurnRunner.finalize owns canonical response persistence.  This
-        # adapter only publishes the completion to Chat/background observers.
-        callback = self._chat_completion_callback
-        if callback is None or response.status == "running":
-            return
-        try:
-            root = self.agent_os.run_store.load_run_paths(str(response.run_id)).root
-            request_payload = read_json(root / "request.json")
-            if not isinstance(request_payload, dict):
-                return
-            constraints = request_payload.get("constraints")
-            if not isinstance(constraints, dict) or not constraints.get("background"):
-                return
-            slots = request_payload.get("slots")
-            slots = slots if isinstance(slots, dict) else {}
-            thread_id = str(
-                request_payload.get("thread_id")
-                or slots.get("chat_thread_id")
-                or ""
-            ).strip()
-            if thread_id:
-                callback(thread_id=thread_id, response=response)
-        except Exception as exc:  # noqa: BLE001 - Chat transport cannot invalidate a committed response.
-            record_runtime_failure("runs.notify_chat", exc)
-
-    def _claim_background_lease(self, run_id: str) -> bool:
-        try:
-            root = self.agent_os.run_store.load_run_paths(run_id).root
-        except FileNotFoundError:
-            return False
-        lease_path = root / self._LEASE_FILE
-        now = datetime.now(timezone.utc)
-        existing = read_json(lease_path)
-        if isinstance(existing, dict):
-            expires_at = parse_utc_datetime(existing.get("expires_at"))
-            if expires_at is not None and expires_at > now:
-                return False
-            with contextlib.suppress(FileNotFoundError):
-                lease_path.unlink()
-        payload = {
-            "worker_id": self._worker_id,
-            "claimed_at": now.isoformat(),
-            "expires_at": (now + timedelta(seconds=self._lease_seconds)).isoformat(),
-        }
-        try:
-            descriptor = os.open(
-                lease_path,
-                os.O_CREAT | os.O_EXCL | os.O_WRONLY,
-            )
-        except FileExistsError:
-            return False
-        with contextlib.ExitStack() as rollback:
-            rollback.callback(lease_path.unlink, missing_ok=True)
-            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-                json.dump(payload, handle, ensure_ascii=True, indent=2)
-                handle.write("\n")
-            rollback.pop_all()
-        return True
-
-    def _release_background_lease(self, run_id: str) -> None:
-        try:
-            root = self.agent_os.run_store.load_run_paths(run_id).root
-        except FileNotFoundError:
-            return
-        lease_path = root / self._LEASE_FILE
-        lease = read_json(lease_path)
-        if isinstance(lease, dict) and lease.get("worker_id") == self._worker_id:
-            lease_path.unlink(missing_ok=True)
-
-    def _mark_background_failed(self, run_id: str, *, request_id: str, error: str) -> None:
-        try:
-            root = self.agent_os.run_store.load_run_paths(run_id).root
-        except FileNotFoundError:
-            return
-        public_error = localize_runtime_error(error, fallback="Agent OS 后台运行未能完成。")
-        write_json(
-            root / "run_state.json",
-            {
-                "run_id": run_id,
-                "request_id": request_id,
-                "status": "failed",
-                "error": error,
-            },
-        )
-        write_json(
-            root / "response.json",
-            ResponseEnvelope(
-                request_id=request_id,
-                run_id=run_id,
-                status="failed",
-                message="Agent OS 后台运行未能完成。",
-                progress=ProgressState(
-                    current_phase="background_recovery",
-                    active_agent="main_agent",
-                    latest_event="background_failed",
-                    status_message=public_error,
-                    percent=100,
-                ),
-                errors=[public_error],
-            ).model_dump(mode="json"),
-        )
 
     def detail(
         self,

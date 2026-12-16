@@ -82,7 +82,6 @@ max-statements = 60
 "research_system/api/__init__.py" = ["F822"]
 "research_system/api/agent_os_admin_service.py" = ["TRY203"]
 "research_system/api/agent_os_dashboard_service.py" = ["TRY004", "UP017"]
-"research_system/api/agent_os_run_service.py" = ["TRY300", "UP017"]
 "research_system/api/app.py" = ["UP012"]
 "research_system/api/config.py" = ["TRY004", "UP037"]
 "research_system/api/dependencies.py" = ["RUF022"]
