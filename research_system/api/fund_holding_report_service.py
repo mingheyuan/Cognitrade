@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import zipfile
-from collections import Counter
 from collections.abc import Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import date, datetime
@@ -19,19 +18,9 @@ from research_system.api.holding_batch_store import (
     parse_batch_owner,
 )
 from research_system.api.holding_report_delivery import (
-    HoldingReportDelivery,
     invalidate_delivery,
 )
-from research_system.api.holding_report_inputs import FundReportInputReader
-from research_system.api.holding_report_recovery import (
-    detail_status,
-    recovery_decision,
-    recovery_fingerprint,
-    report_state,
-)
-from research_system.api.holding_report_recovery import (
-    failure_reason_code as derive_failure_code,
-)
+from research_system.api.holding_report_execution import HoldingReportExecution
 from research_system.common import utc_now_iso
 from research_system.market_data import (
     DatabaseReportInputGateway,
@@ -46,7 +35,6 @@ from research_system.runtime import (
     finance,
     generate_ulid,
     localize_public_error_fields,
-    localize_runtime_error,
     read_json,
     record_runtime_failure,
 )
@@ -63,9 +51,7 @@ render_uzi_native_pdf = _renderer.render_uzi_native_pdf
 _TERMINAL_ITEM_STATUSES = {
     "completed", "completed_partial", "failed", "cancelled", "unsupported"
 }
-_DELIVERABLE_ITEM_STATUSES = {"completed"}
 _RECOVERABLE_BATCH_STATUSES = {"running"}
-_RECOVERABLE_RUN_STATUSES = {"running", "paused", "waiting_approval", "gated", "timed_out", "failed", "cancelled"}
 
 
 class FundHoldingBatchConflict(ValueError):
@@ -99,7 +85,7 @@ def _reference_validator(service: object) -> _ReferenceValidator | None:
     return cast(_ReferenceValidator, validator) if callable(validator) and supports_references else None
 
 
-class FundHoldingReportService(HoldingReportDelivery, FundReportInputReader, HoldingBatchRecovery):
+class FundHoldingReportService(HoldingReportExecution, HoldingBatchRecovery):
     """Persist and supervise one fund-to-stock-report fan-out outside Pack logic."""
 
     def __init__(
@@ -627,243 +613,7 @@ class FundHoldingReportService(HoldingReportDelivery, FundReportInputReader, Hol
             return
         future = self._executor.submit(self._execute_item, batch_id, symbol, child_run_id)
         self._futures[key] = future
-        future.add_done_callback(lambda _future, current=key: self._forget_future(current))
-
-    def _execute_item(self, batch_id: str, symbol: str, child_run_id: str) -> None:
-        with self._lock:
-            try:
-                state = self._load_batch(batch_id)
-            except FundHoldingBatchNotFound:
-                return
-            item = self._item(state, symbol=symbol, child_run_id=child_run_id)
-            if item is None or item["status"] not in {"queued", "running"}:
-                return
-            if (
-                self._has_manifest(state)
-                and self.report_input_service is None
-            ):
-                # API construction binds the strategy database after this
-                # coordinator. Leave the persisted child pending until
-                # AgentOSRunService.bind_report_inputs explicitly resumes it.
-                return
-            if state.get("cancel_requested") and item["status"] in {"queued", "running"}:
-                item["status"] = "cancelled"
-                item["completed_at"] = utc_now_iso()
-                self._refresh_parent_status(state)
-                self._write_batch(state, event_type="fund_holding_child_cancelled")
-                return
-            try:
-                preflight = self._holding_input_preflight(state, symbol)
-            except ReportInputError as exc:
-                item.update({
-                    "status": "failed", "report_available": False, "completed_at": utc_now_iso(),
-                    "error": str(exc), "data_gap": [exc.code], "failure_reason_code": exc.code,
-                    "recovery": {"schema_version": "uzi-recovery-v1", "kind": "input_integrity",
-                                 "action": "restore_frozen_input", "retryable": False, "manual_retryable": False,
-                                 "dimensions": [], "stages": ["report_input"],
-                                 "input_hash": state.get("_report_data_manifest_content_hash") or "",
-                                 "reason_codes": [exc.code]},
-                })
-                self._refresh_parent_status(state)
-                self._write_batch(state, event_type="fund_holding_input_integrity_failed")
-                return
-            if preflight is not None:
-                # Keep diagnostics visible, including old recorded hard-gate
-                # decisions, without mutating the frozen input artifact.
-                item["input_preflight"] = preflight
-                if not preflight["can_start_analysis"]:
-                    content_hash = finance.report_recovery.content_hash
-
-                    blockers = preflight["input_blockers"]
-                    reasons = [str(row.get("reason_code") or "frozen_input_invalid") for row in blockers]
-                    dimensions = sorted({str(row.get("dimension") or row.get("dim") or "") for row in blockers} - {""})
-                    item.update({
-                        "status": "failed", "report_available": False, "completed_at": utc_now_iso(),
-                        "data_gap": ["input_preflight_blocked", *dimensions],
-                        "failure_reason_code": reasons[0] if reasons else "input_preflight_blocked",
-                        "error": "冻结报告输入不可安全读取，请修复输入引用：" + "、".join(reasons),
-                        "input_preflight": preflight,
-                        "recovery": {"schema_version": "uzi-recovery-v1", "kind": "input_integrity", "action": "restore_frozen_input",
-                                     "retryable": False, "manual_retryable": False, "dimensions": dimensions,
-                                     "stages": ["report_input"], "input_hash": content_hash(preflight),
-                                     "reason_codes": ["input_preflight_blocked"]},
-                    })
-                    self._refresh_parent_status(state)
-                    self._write_batch(state, event_type="fund_holding_input_preflight_blocked")
-                    return
-            item["status"] = "running"
-            item["started_at"] = item.get("started_at") or utc_now_iso()
-            retry_count = max(0, int(item.get("retry_count") or 0))
-            max_auto_retries = max(
-                0,
-                int(state.get("max_auto_retries", self.max_auto_retries)),
-            )
-            self._refresh_parent_status(state)
-            self._write_batch(state, event_type="fund_holding_child_started")
-
-        final_status = "failed"
-        report_available = False
-        data_gap: list[str] = []
-        error: str | None = None
-        failure_reason_code: str | None = None
-        terminal_detail: dict[str, Any] = {}
-        recovery_override: dict[str, Any] | None = None
-        try:
-            self._assert_deployed_manifest_pins(state)
-            request_payload = read_json(self.agent_os.run_store.load_run_paths(child_run_id).root / "request.json")
-            request = RequestEnvelope.model_validate(request_payload or {})
-            report_inputs = self.report_input_service
-            if report_inputs is not None:
-                # Re-cross the DB trust boundary immediately before every
-                # first execution or resumed attempt.  Parent-fund revocation
-                # therefore blocks the child even if its request file was
-                # prepared while the manifest was still valid.
-                request = report_inputs.freeze_request(request)
-            seen_recovery_states: set[tuple[Any, ...]] = set()
-            while True:
-                detail = self.agent_os.inspect_run(child_run_id)
-                mode = str(detail.get("mode") or "")
-                current = detail_status(detail)
-                retry_budget_exhausted = retry_count >= max_auto_retries and (
-                    current in _RECOVERABLE_RUN_STATUSES
-                    or (mode == "pending" and retry_count > 0)
-                )
-                if retry_budget_exhausted:
-                    terminal_detail = detail
-                    report_available, data_gap = self._report_state(detail)
-                    final_status = "failed"
-                    data_gap = list(
-                        dict.fromkeys(
-                            [*data_gap, "holding_stock_report_retry_exhausted"]
-                        )
-                    )
-                    error = (
-                        "持仓股票报告自动恢复已达到上限"
-                        f"（{max_auto_retries} 次），请检查数据缺口后手动重试。"
-                    )
-                    break
-                if mode == "pending":
-                    self.agent_os.handle_request(request, run_id=child_run_id)
-                elif current in _RECOVERABLE_RUN_STATUSES:
-                    recovery = self._recovery_decision(detail)
-                    if not recovery["retryable"]:
-                        terminal_detail = detail
-                        final_status = current
-                        report_available, data_gap = self._report_state(detail)
-                        break
-                    self.agent_os.resume(child_run_id)
-                elif current != "completed":
-                    break
-                detail = self.agent_os.inspect_run(child_run_id)
-                terminal_detail = detail
-                final_status = detail_status(detail) or "failed"
-                report_available, data_gap = self._report_state(detail)
-                if report_available and final_status in {"completed", "completed_partial"}:
-                    break
-                if final_status not in _RECOVERABLE_RUN_STATUSES:
-                    break
-                recovery = self._recovery_decision(detail)
-                if not recovery["retryable"]:
-                    break
-                if retry_count >= max_auto_retries:
-                    final_status = "failed"
-                    data_gap = list(
-                        dict.fromkeys(
-                            [*data_gap, "holding_stock_report_retry_exhausted"]
-                        )
-                    )
-                    error = (
-                        "持仓股票报告自动恢复已达到上限"
-                        f"（{max_auto_retries} 次），请检查数据缺口后手动重试。"
-                    )
-                    break
-                recovery_state = self._recovery_fingerprint(detail)
-                if recovery_state in seen_recovery_states:
-                    break
-                seen_recovery_states.add(recovery_state)
-                retry_count += 1
-                with self._lock:
-                    state = self._load_batch(batch_id)
-                    item = self._item(state, symbol=symbol, child_run_id=child_run_id)
-                    if item is None or state.get("cancel_requested"):
-                        break
-                    item["retry_count"] = retry_count
-                    item.setdefault("retry_history", []).append({
-                        "child_run_id": child_run_id, "retry_count": retry_count,
-                        "failure_reason_code": derive_failure_code(detail, recovery),
-                    })
-                    self._write_batch(state, event_type="fund_holding_child_auto_retry")
-        except Exception as exc:  # noqa: BLE001 - Each holding worker owns its terminal batch item.
-            record_runtime_failure("holdings.execute_child", exc)
-            if isinstance(exc, TimeoutError):
-                failure_reason_code = "timeout"
-            elif isinstance(exc, ReportInputError):
-                failure_reason_code = exc.code or type(exc).__name__
-            else:
-                # External execution providers can attach their own retry reason.
-                failure_reason_code = getattr(exc, "code", None) or type(exc).__name__
-            if failure_reason_code == "report_workflow_version_mismatch":
-                content_hash = finance.report_recovery.content_hash
-
-                recovery_override = {
-                    "schema_version": "uzi-recovery-v1", "kind": "version_mismatch", "action": "restore_pinned_environment",
-                    "retryable": False, "manual_retryable": False, "dimensions": [], "stages": ["report_input"],
-                    "input_hash": content_hash((self._manifest_for_state(state) or {}).get("workflow_pins")),
-                    "reason_codes": ["report_workflow_version_mismatch"],
-                }
-            # The graph may have committed both delivery artifacts before a
-            # response/synthesis post-processing step failed.  Reconcile from
-            # the durable ArtifactBoard so a usable stock report is not
-            # discarded merely because the outer response could not finalize.
-            final_status = "failed"
-            if not isinstance(exc, ReportInputError):
-                try:
-                    terminal_detail = self.agent_os.inspect_run(child_run_id)
-                    complete, gaps = self._report_state(terminal_detail)
-                    snapshot = terminal_detail.get("snapshot")
-                    graph_complete = snapshot is not None and snapshot.get("status") == "completed"
-                    if complete and (graph_complete or detail_status(terminal_detail) == "completed"):
-                        final_status = "completed"
-                        report_available = True
-                        data_gap = gaps
-                        error = None
-                except (OSError, KeyError, ValueError) as read_error:
-                    # Missing or unreadable committed state cannot supersede the worker failure.
-                    record_runtime_failure("holdings.reconcile_child", read_error)
-            if final_status == "failed":
-                error = localize_runtime_error(exc, fallback="持仓股票报告执行失败，请稍后重试。")
-                data_gap = ["holding_stock_report_execution_failed"]
-
-        if not report_available and error is None:
-            error = self._terminal_report_error(terminal_detail, final_status)
-
-        with self._lock:
-            try:
-                state = self._load_batch(batch_id)
-            except FundHoldingBatchNotFound:
-                return
-            item = self._item(state, symbol=symbol, child_run_id=child_run_id)
-            if item is None:
-                return
-            item["retry_count"] = retry_count
-            item["recovery"] = recovery_override or self._recovery_decision(terminal_detail)
-            item["report_available"] = report_available
-            item["data_gap"] = list(dict.fromkeys(data_gap))
-            item["error"] = error
-            if report_available and final_status in {"completed", "completed_partial"}:
-                item["status"] = "completed"
-                item["error"] = None
-            elif final_status == "cancelled" or (state.get("cancel_requested") and not report_available):
-                item["status"] = "cancelled"
-            else:
-                item["status"] = "failed"
-                item["failure_reason_code"] = failure_reason_code or derive_failure_code(
-                    terminal_detail, item["recovery"]
-                )
-                item["error"] = item["error"] or f"子运行以 {final_status} 状态结束，未生成完整报告"
-            item["completed_at"] = utc_now_iso()
-            self._refresh_parent_status(state)
-            self._write_batch(state, event_type="fund_holding_child_finished")
+        future.add_done_callback(lambda _future: self._forget_future(key))
 
     def _recover_batches(self) -> None:
         for root in self._batch_roots():
@@ -903,61 +653,6 @@ class FundHoldingReportService(HoldingReportDelivery, FundReportInputReader, Hol
                             str(item["child_run_id"]),
                         )
 
-    def _refresh_parent_status(self, state: dict[str, Any]) -> None:
-        items = list(state.get("holdings") or [])
-        status_counts = Counter(str(item.get("status") or "") for item in items)
-        deliverable = sum(
-            1
-            for item in items
-            if item.get("report_available") and item.get("status") in _DELIVERABLE_ITEM_STATUSES
-        )
-        supported = sum(1 for item in items if item.get("supported"))
-        counts = {
-            "total": len(items),
-            "supported": supported,
-            "queued": status_counts.get("queued", 0),
-            "running": status_counts.get("running", 0),
-            "deliverable": deliverable,
-            "failed": status_counts.get("failed", 0),
-            "cancelled": status_counts.get("cancelled", 0),
-            "unsupported": status_counts.get("unsupported", 0),
-        }
-        state["counts"] = counts
-        gaps = list(state.get("source_data_gap") or [])
-        if counts["unsupported"]:
-            gaps.append("unsupported_holding_market")
-        if any(item.get("status") == "completed_partial" for item in items):
-            gaps.append("holding_child_report_data_gap")
-        active = counts["queued"] + counts["running"]
-        if active:
-            state["status"] = "running"
-            state["completed_at"] = None
-        elif state.get("cancel_requested") and counts["cancelled"]:
-            state["status"] = "completed_partial"
-            gaps.append("holding_batch_cancelled")
-        elif supported == 0:
-            state["status"] = "completed_partial"
-        elif deliverable == supported and not gaps and all(item.get("status") == "completed" for item in items if item.get("supported")):
-            state["status"] = "completed"
-        elif deliverable > 0:
-            state["status"] = "completed_partial"
-            gaps.append("holding_child_reports_incomplete")
-        elif counts["failed"] == supported:
-            state["status"] = "failed"
-            gaps.append("all_holding_stock_reports_failed")
-        else:
-            state["status"] = "completed_partial"
-            gaps.append("holding_child_reports_incomplete")
-        if state["status"] != "running":
-            state["completed_at"] = state.get("completed_at") or utc_now_iso()
-        state["data_gap"] = list(dict.fromkeys(gaps))
-
-    def _report_state(self, detail: dict[str, Any]) -> tuple[bool, list[str]]:
-        return report_state(detail)
-
-    _recovery_decision = staticmethod(recovery_decision)
-    _recovery_fingerprint = staticmethod(recovery_fingerprint)
-
     def _find_existing(self, *, user_id: str | None, tenant_id: str | None, **criteria: object) -> dict[str, Any] | None:
         for root in self._batch_roots():
             if not self._matches_scope(root, user_id=user_id, tenant_id=tenant_id):
@@ -968,18 +663,6 @@ class FundHoldingReportService(HoldingReportDelivery, FundReportInputReader, Hol
             if all(str(state.get(key) or "") == str(value or "") for key, value in criteria.items()):
                 return self._public(state)
         return None
-
-    @staticmethod
-    def _item(state: dict[str, Any], *, symbol: str, child_run_id: str) -> dict[str, Any] | None:
-        return next(
-            (
-                item
-                for item in state.get("holdings") or []
-                if str(item.get("symbol") or "") == symbol
-                and str(item.get("child_run_id") or "") == child_run_id
-            ),
-            None,
-        )
 
     @staticmethod
     def _profile(value: str) -> str:
