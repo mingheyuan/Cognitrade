@@ -9,6 +9,7 @@ from typing import Any, NotRequired, Protocol, TypedDict
 
 from sqlalchemy import select
 
+from research_system.common.records import parse_values
 from research_system.contracts.instruments import SecurityIdentity
 from research_system.market_data.fund_collection_jobs import FUND_HOLDING_JOB_TYPE
 from research_system.market_data.fund_holding_collection import (
@@ -105,7 +106,7 @@ class CollectionTargets:
                 status_code=422,
             )
         requested_dimensions = request.get("dimensions", "all")
-        if requested_dimensions != "all" and list(requested_dimensions or []) != [
+        if requested_dimensions != "all" and parse_values(requested_dimensions) != [
             "fund_top_holdings"
         ]:
             raise MarketDataServiceError(

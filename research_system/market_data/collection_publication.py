@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy.orm import Session
 
+from research_system.common.records import parse_record, parse_values
 from research_system.common.timeutil import timestamp_utc
 from research_system.market_data.bundles import (
     BundleIntegrityError,
@@ -81,11 +82,11 @@ class FreezeWindow:
 
     @classmethod
     def from_db(cls, baseline: Mapping[str, Any] | None, completed_at: datetime | None) -> FreezeWindow:
-        saved = dict(baseline or {})
+        saved = parse_record(baseline)
         evaluated_at = parse_freeze_time(saved.get("evaluated_at"), fallback=completed_at)
         cutoffs = {
             (str(item.get("symbol")), str(item.get("as_of_date"))): item.get("cutoff_at")
-            for item in list(saved.get("bundles") or [])
+            for item in parse_values(saved.get("bundles"))
             if isinstance(item, Mapping)
         }
         return cls(evaluated_at, cutoffs)
@@ -160,8 +161,8 @@ class CollectionPublication:
             job = lock_equity_job(session, job_id)
             if job is None:
                 return None
-            checkpoint = dict(job.checkpoint_json or {})
-            if dict(checkpoint.get("publication") or {}).get("status") == "published":
+            checkpoint = parse_record(job.checkpoint_json)
+            if parse_record(checkpoint.get("publication")).get("status") == "published":
                 saved = checkpoint.get("publication_candidate")
                 return cast(FreezeReference, dict(saved)) if isinstance(saved, Mapping) else None
             try:
@@ -217,8 +218,8 @@ class CollectionPublication:
             job = lock_equity_job(session, job_id)
             if job is None:
                 raise CollectionJobError("collection_job_not_found", "未找到采集任务", status_code=404)
-            checkpoint = dict(job.checkpoint_json or {})
-            publication = dict(checkpoint.get("publication") or {})
+            checkpoint = parse_record(job.checkpoint_json)
+            publication = parse_record(checkpoint.get("publication"))
             if publication.get("status") == "published":
                 if str(proposal_hash) != str(publication.get("proposal_hash") or ""):
                     raise CollectionJobError(
@@ -227,7 +228,7 @@ class CollectionPublication:
                         status_code=409,
                     )
                 return publication
-            if dict(checkpoint.get("agent_recovery") or {}).get("status") in {"queued", "running", "cancelling"}:
+            if parse_record(checkpoint.get("agent_recovery")).get("status") in {"queued", "running", "cancelling"}:
                 raise CollectionJobError(
                     "collection_freeze_recovery_running", "Agent 补采尚未结束，不能确认冻结", status_code=409,
                 )

@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from types import SimpleNamespace
 from typing import Any
 
+from research_system.common.records import parse_record, parse_values
 from research_system.market_data.native_projection import PROJECTION_VERSION
 from research_system.market_data.report_execution_dependencies import (
     report_execution_dependencies,
@@ -32,7 +33,7 @@ def report_start_preflight(recorded: Mapping[str, Any]) -> dict[str, Any]:
     validation still run in the report-input gateway/materializer.
     """
     result = dict(recorded)
-    blockers = list(result.get("input_blockers") or [])
+    blockers = parse_values(result.get("input_blockers"))
     version = result.get("policy_version")
     if version not in {None, PREFLIGHT_POLICY_VERSION}:
         blockers.append({"reason_code": "report_preflight_policy_unsupported"})
@@ -65,14 +66,14 @@ def report_input_readiness(
     required = QUALITATIVE_DIMENSIONS if full or profile != "lite" else ()
     stocks = []
     for item in items:
-        snapshots = list(item.get("snapshots") or [])
+        snapshots = parse_values(item.get("snapshots"))
         by_dim = {
             str(row.get("dimension_id") or row.get("dimension")): row
             for row in snapshots
         }
         native_snapshots = {}
         for dimension, row in by_dim.items():
-            facts = dict(row.get("facts") or {})
+            facts = parse_record(row.get("facts"))
             native_snapshots[dimension] = SimpleNamespace(
                 dimension=dimension,
                 market=row.get("market") or item.get("market"),
@@ -114,7 +115,7 @@ def report_input_readiness(
                 {
                     "symbol": item.get("symbol"),
                     "data_check_passed": data["gate_passed"],
-                    "data_issues": list(data.get("issues") or []),
+                    "data_issues": parse_values(data.get("issues")),
                     "evidence_check_passed": not gaps,
                     "evidence_gaps": gaps,
                     "input_blockers": blockers,
@@ -144,7 +145,7 @@ def report_input_readiness(
 
 def research_cited_urls(snapshot: Mapping[str, Any]) -> set[str]:
     """Historical raw links are discovery hints, not frozen document evidence."""
-    manifest = dict(snapshot.get("query_manifest") or {})
+    manifest = parse_record(snapshot.get("query_manifest"))
     if manifest.get("pit_mode") == "historical_reconstruction":
         return {
             str(ref["url"])

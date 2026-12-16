@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from research_system.common.records import parse_record, parse_values
 from research_system.common.timeutil import as_aware_utc
 from research_system.market_data.bundles import native_transport_facts
 from research_system.market_data.contracts import (
@@ -117,7 +118,7 @@ def recover_collection_job_draft(
             "succeeded": historical_persisted + research_summary["succeeded"],
             "failed": max(0, historical_attempted - historical_persisted) + research_summary["failed"],
             "persisted_snapshot_count": historical_persisted + research_summary["persisted_snapshot_count"],
-            "persisted_snapshots": [*list(provider_recovery.get("persisted_snapshots") or []), *research_summary["persisted_snapshots"]],
+            "persisted_snapshots": [*parse_values(provider_recovery.get("persisted_snapshots")), *research_summary["persisted_snapshots"]],
             "skipped_historical_scopes": prepared["skipped_historical_scopes"],
             "historical_only": True,
             "disclosure": (
@@ -253,7 +254,7 @@ def _recover_research_pipeline(
         "succeeded": int(archived.get("succeeded") or 0) + len(revisions),
         "failed": int(archived.get("failed") or 0) + refused,
         "persisted_snapshot_count": int(archived.get("persisted_snapshot_count") or 0) + len(revisions),
-        "persisted_snapshots": [*list(archived.get("persisted_snapshots") or []), *revisions],
+        "persisted_snapshots": [*parse_values(archived.get("persisted_snapshots")), *revisions],
     }
     return stages, summary
 
@@ -442,7 +443,7 @@ def _provider_gap_scopes(
                 )
                 uzi_issue_dimensions = {
                     str(issue.get("dimension") or "")
-                    for issue in list(coverage.uzi_integrity.get("issues") or [])
+                    for issue in parse_values(coverage.uzi_integrity.get("issues"))
                     if isinstance(issue, dict)
                     and str(issue.get("dimension") or "") != "overall"
                 }
@@ -614,7 +615,7 @@ def project_native_snapshot(
             },
             "source_trace": [],
         }
-    payload = deepcopy(dict(row.payload_json or {}))
+    payload = deepcopy(parse_record(row.payload_json))
     native_result = project_native_result(row)
     facts = deepcopy(native_result.get("data") or {})
     facts["_uzi_raw_result"] = native_result
@@ -631,7 +632,7 @@ def project_native_snapshot(
     facts["availability"] = (
         "available" if row.status == "available" else "data_gap"
     )
-    query_manifest = dict(row.query_manifest_json or {})
+    query_manifest = parse_record(row.query_manifest_json)
     return {
         "snapshot_type": snapshot_type,
         "symbol": symbol,
@@ -644,9 +645,9 @@ def project_native_snapshot(
             "provider_id": query_manifest.get("provider") or "uzi:draft",
             "chain_position": max(int(row.source_priority) - 10, 0),
         },
-        "source_trace": list(query_manifest.get("source_trace") or []),
-        "degrade_reasons": list(query_manifest.get("degrade_reasons") or []),
-        "missing_fields": list(query_manifest.get("missing_fields") or []),
+        "source_trace": parse_values(query_manifest.get("source_trace")),
+        "degrade_reasons": parse_values(query_manifest.get("degrade_reasons")),
+        "missing_fields": parse_values(query_manifest.get("missing_fields")),
     }
 
 
@@ -804,7 +805,7 @@ def snapshot_identity(snapshot: dict[str, Any]) -> tuple[str, str, str]:
 
 
 def _compact_stage(value: Any) -> dict[str, Any]:
-    stage = dict(value or {}) if isinstance(value, dict) else {}
+    stage = parse_record(value) if isinstance(value, dict) else {}
     return {
         key: stage.get(key)
         for key in (

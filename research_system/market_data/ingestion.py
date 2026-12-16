@@ -10,6 +10,7 @@ from typing import Any
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
+from research_system.common.records import iter_mappings, parse_record, parse_values
 from research_system.market_data.contracts import (
     EvidenceGrade,
     EvidenceInput,
@@ -915,9 +916,9 @@ def validate_persisted_snapshot_contract(
     errors.extend(
         validate_snapshot_contract_payload(
             status=snapshot.status,
-            payload=dict(snapshot.payload_json or {}),
-            query_manifest=dict(snapshot.query_manifest_json or {}),
-            field_sources=dict(snapshot.field_sources_json or {}),
+            payload=parse_record(snapshot.payload_json),
+            query_manifest=parse_record(snapshot.query_manifest_json),
+            field_sources=parse_record(snapshot.field_sources_json),
             contract=contract,
         )
     )
@@ -928,7 +929,7 @@ def parse_collector_gaps(ingest: SnapshotIngestInput) -> list[str]:
     # Scoped retries need to distinguish missing evidence from a provider outage.
     errors = [
         str(item).strip()
-        for item in list(ingest.validation.get("semantic_errors") or [])
+        for item in parse_values(ingest.validation.get("semantic_errors"))
         if str(item).strip()
     ]
     native_quality = str(
@@ -938,15 +939,15 @@ def parse_collector_gaps(ingest: SnapshotIngestInput) -> list[str]:
         errors.append(f"native quality status: {native_quality}")
     errors.extend(
         f"collector degradation: {str(item).strip()}"
-        for item in list(
-            ingest.query_manifest.get("degrade_reasons") or []
+        for item in parse_values(
+            ingest.query_manifest.get("degrade_reasons")
         )
         if str(item).strip()
     )
     missing_fields = [
         str(item).strip()
-        for item in list(
-            ingest.query_manifest.get("missing_fields") or []
+        for item in parse_values(
+            ingest.query_manifest.get("missing_fields")
         )
         if str(item).strip()
     ]
@@ -1405,9 +1406,7 @@ def _is_observed_current_day_availability(
         return False
     target = str(availability_at)
     matched = False
-    for item in lineage:
-        if not isinstance(item, Mapping):
-            continue
+    for item in iter_mappings(lineage):
         if str(item.get("published_at") or "") == target:
             if item.get("publication_time_basis") != "observed_at_current_day":
                 return False

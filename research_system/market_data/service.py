@@ -12,6 +12,7 @@ from typing import Any
 
 from sqlalchemy.exc import OperationalError
 
+from research_system.common.records import parse_values
 from research_system.market_data import service_collection, service_inputs
 from research_system.market_data.bundles import (
     BundleIntegrityError,
@@ -363,7 +364,7 @@ class MarketDataCenterService(MarketDataQueries):
                     MarketDataRepository(session), registry=registry
                 ).ingest(ingest)
                 if row.status != ingest.status.value:
-                    errors = list((row.validation_json or {}).get("errors") or [])
+                    errors = parse_values((row.validation_json or {}).get("errors"))
                     raise SnapshotIngestionError(
                         "; ".join(str(item) for item in errors)
                         or "manual snapshot failed strict validation"

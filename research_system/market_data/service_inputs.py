@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Any
 
+from research_system.common.records import parse_record, parse_values
 from research_system.common.symbols import normalize_code
 from research_system.common.timeutil import parse_date
 from research_system.contracts.instruments import AssetType
@@ -138,7 +139,7 @@ class ManualSnapshotInput:
                 "证据发布时间晚于所选 cutoff，不能写入该历史时点",
                 status_code=409,
             )
-        raw_evidence = list(request.get("evidence") or [])
+        raw_evidence = parse_values(request.get("evidence"))
         evidence: list[dict[str, object]] = []
         for item in raw_evidence:
             if not isinstance(item, Mapping):
@@ -160,7 +161,7 @@ class ManualSnapshotInput:
                     status_code=409,
                 )
             row["published_at"] = evidence_published_at
-            metadata = dict(row.get("metadata") or {})
+            metadata = parse_record(row.get("metadata"))
             metadata.update(
                 {
                     "manual_reason": str(request.get("reason") or ""),
@@ -189,7 +190,7 @@ class ManualSnapshotInput:
                 "contract_version": contract_version,
                 "as_of_date": parse_market_date(request.get("as_of_date")),
                 "status": str(request.get("status") or ""),
-                "payload": dict(request.get("payload") or {}),
+                "payload": parse_record(request.get("payload")),
                 "effective_at": parse_market_timestamp(
                     request.get("effective_at"), "effective_at"
                 )
@@ -201,7 +202,7 @@ class ManualSnapshotInput:
                 "source_version": "manual-v1",
                 "source_priority": 50,
                 "origin": "manual",
-                "query_manifest": dict(request.get("query_manifest") or {}),
+                "query_manifest": parse_record(request.get("query_manifest")),
                 "validation": {
                     "manual_reason": str(request.get("reason") or ""),
                     "entered_by": actor_id,

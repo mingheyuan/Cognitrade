@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from research_system.common.records import parse_record
 from research_system.common.timeutil import timestamp_iso
 from research_system.market_data import collection_resume, collection_store
 from research_system.market_data.collection_jobs import (
@@ -84,14 +85,14 @@ def requeue_failed_tasks(
     requested_symbols: set[str],
     requested_dimensions: set[str],
 ) -> None:
-    checkpoint = dict(job.checkpoint_json or {})
-    if dict(checkpoint.get("publication") or {}).get("status") == "published":
+    checkpoint = parse_record(job.checkpoint_json)
+    if parse_record(checkpoint.get("publication")).get("status") == "published":
         raise CollectionJobError(
             "collection_retry_bundle_frozen",
             "Bundle 已冻结；补采需要创建新的采集任务与 Bundle 修订版",
             status_code=409,
         )
-    previous_recovery = dict(checkpoint.get("agent_recovery") or {})
+    previous_recovery = parse_record(checkpoint.get("agent_recovery"))
     if previous_recovery.get("status") in {
         "queued",
         "running",
@@ -144,8 +145,8 @@ def requeue_failed_tasks(
 
 def request_cancellation(session: Session, job: MarketDataCollectionJob) -> bool:
     """Return whether the coordinator must signal a worker after commit."""
-    checkpoint = dict(job.checkpoint_json or {})
-    recovery = dict(checkpoint.get("agent_recovery") or {})
+    checkpoint = parse_record(job.checkpoint_json)
+    recovery = parse_record(checkpoint.get("agent_recovery"))
     if recovery.get("status") in {"queued", "running"}:
         now = datetime.now(UTC)
         recovery.update(
@@ -194,14 +195,14 @@ def queue_agent_recovery(
             "独立 Agent 完整性补采只适用于 22 维完整任务；单维任务请使用失败重试",
             status_code=409,
         )
-    checkpoint = dict(job.checkpoint_json or {})
-    if dict(checkpoint.get("publication") or {}).get("status") == "published":
+    checkpoint = parse_record(job.checkpoint_json)
+    if parse_record(checkpoint.get("publication")).get("status") == "published":
         raise CollectionJobError(
             "agent_recovery_bundle_frozen",
             "Bundle 已冻结；如需补采请创建新的采集任务与 Bundle 修订版",
             status_code=409,
         )
-    recovery = dict(checkpoint.get("agent_recovery") or {})
+    recovery = parse_record(checkpoint.get("agent_recovery"))
     if recovery.get("status") not in {"queued", "running", "cancelling"}:
         now = datetime.now(UTC)
         checkpoint.pop("publication_candidate", None)

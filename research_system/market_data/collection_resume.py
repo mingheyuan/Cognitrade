@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from research_system.common.records import parse_record
 from research_system.common.timeutil import timestamp_iso
 from research_system.market_data import collection_leases, collection_store
 from research_system.market_data.collection_jobs import EQUITY_COLLECTION_JOB_TYPES
@@ -265,8 +266,8 @@ def prepare_resume(
 
 
 def parse_recovery_checkpoint(job: MarketDataCollectionJob, *, now: datetime) -> bool:
-    checkpoint = dict(job.checkpoint_json or {})
-    recovery = dict(checkpoint.get("agent_recovery") or {})
+    checkpoint = parse_record(job.checkpoint_json)
+    recovery = parse_record(checkpoint.get("agent_recovery"))
     status = str(recovery.get("status") or "")
     if job.cancel_requested or status == "cancelling":
         checkpoint.pop("publication_candidate", None)
@@ -291,7 +292,7 @@ def parse_recovery_checkpoint(job: MarketDataCollectionJob, *, now: datetime) ->
         return False
     if (
         status not in {"queued", "running"}
-        or dict(checkpoint.get("publication") or {}).get("status")
+        or parse_record(checkpoint.get("publication")).get("status")
         == "published"
     ):
         return False

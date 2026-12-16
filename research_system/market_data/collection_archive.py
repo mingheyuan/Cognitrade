@@ -13,6 +13,7 @@ from pydantic import JsonValue
 from sqlalchemy.orm import Session
 
 from research_system.common.failures import record_runtime_failure
+from research_system.common.records import parse_record, parse_values
 from research_system.common.timeutil import timestamp_iso
 from research_system.configuration.settings import Settings
 from research_system.contracts.collection_jobs import (
@@ -91,7 +92,7 @@ class CollectionArchive:
             if not (recovery or request.include_research_archive):
                 return {}
             targeted_documents = bool(request.research_document_requests)
-            symbol_count = len(list(job.symbols_json or [])) or 1
+            symbol_count = len(parse_values(job.symbols_json)) or 1
 
         started_at = timestamp_iso(datetime.now(UTC))
         deadline = deadline_at if deadline_at is not None else monotonic() + self.budget_seconds(symbol_count)
@@ -154,7 +155,7 @@ class ArchiveRun:
             if status != "running":
                 stage["completed_at"] = timestamp_iso(now)
             self.results[stage_name] = stage
-            job.checkpoint_json = {**dict(job.checkpoint_json or {}), stage_name: stage}
+            job.checkpoint_json = {**parse_record(job.checkpoint_json), stage_name: stage}
             durable = CollectionJobProgress.from_db(job.progress_json)
             durable.record_stage(stage_name, stage)
             job.progress_json = durable.to_db()

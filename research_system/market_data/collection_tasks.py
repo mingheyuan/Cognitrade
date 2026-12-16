@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Protocol, TypedDict, cast
 
 from pydantic import ValidationError
 
+from research_system.common.records import parse_record, parse_values
 from research_system.market_data.collection_reuse import (
     can_reuse_existing,
     profile_dependencies_pending,
@@ -493,15 +494,15 @@ class CollectionDay:
         self, source: NativeInput, ingest: SnapshotIngestInput, persisted: MarketDataSnapshot
     ) -> MarketDataCollectionTaskResult:
         task = self.attempt.task
-        query = dict(persisted.query_manifest_json or {})
+        query = parse_record(persisted.query_manifest_json)
         validation = persisted.validation_json or {}
         complete = persisted.status in {SnapshotStatus.AVAILABLE.value, SnapshotStatus.VERIFIED_EMPTY.value}
         outcome = str(query.get("collection_outcome") or "").strip() or (
             "available" if complete else "unavailable"
         )
         safe = is_safe_degradation_manifest(persisted.query_manifest_json)
-        errors = list(validation.get("errors") or [])
-        audit = list(validation.get("audit_errors") or [])
+        errors = parse_values(validation.get("errors"))
+        audit = parse_values(validation.get("audit_errors"))
         quality = str(source.snapshot.get("quality_status") or "")
         status, provider_status = COLLECTION_OUTCOMES.get(outcome, ("data_gap", quality or persisted.status))
         disclosure = (

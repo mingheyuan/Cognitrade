@@ -7,6 +7,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from research_system.common.records import iter_mappings, parse_record, parse_values
 from research_system.market_data.historical import (
     capability_for_dimension,
     historical_provider_revision,
@@ -290,9 +291,7 @@ def _parse_candidate(checkpoint: Mapping[str, Any]) -> _FundCandidate:
     parsed = _FundCandidate(
         "bundles" in candidate or "missing_dimensions" in candidate, set(), {}, {},
     )
-    for proposal in list(candidate.get("bundles") or candidate.get("scopes") or []):
-        if not isinstance(proposal, Mapping):
-            continue
+    for proposal in iter_mappings(list(candidate.get("bundles") or candidate.get("scopes") or [])):
         role = proposal.get("asset_role")
         symbol = str(proposal.get("symbol") or "").strip().upper()
         # Legacy item selection compares the original role, disclosure folds case.
@@ -310,7 +309,7 @@ def _parse_candidate(checkpoint: Mapping[str, Any]) -> _FundCandidate:
             dimensions = _parse_proposal_gaps(proposal, items)
             if dimensions:
                 parsed.gaps[symbol] = dimensions
-    for raw_slot in list(candidate.get("missing_dimensions") or []):
+    for raw_slot in parse_values(candidate.get("missing_dimensions")):
         slot = str(raw_slot or "").strip()
         if ":" in slot:
             symbol, dimension = slot.rsplit(":", 1)
@@ -347,7 +346,7 @@ def _parse_checkpoint_gaps(checkpoint: Mapping[str, Any], candidate: _FundCandid
         return missing or retry_scope
     return {
         str(holding.get("symbol") or "").strip().upper(): _parse_dimensions(holding["missing_dimensions"])
-        for holding in list(checkpoint.get("holdings") or [])
+        for holding in parse_values(checkpoint.get("holdings"))
         if isinstance(holding, Mapping)
         and str(holding.get("symbol") or "").strip()
         and holding.get("missing_dimensions")
@@ -357,14 +356,12 @@ def _parse_checkpoint_gaps(checkpoint: Mapping[str, Any], candidate: _FundCandid
 def _parse_child_order(checkpoint: Mapping[str, Any]) -> dict[str, int]:
     child_ids = [
         str(child_id)
-        for child_id in list(checkpoint.get("child_job_ids") or [])
+        for child_id in parse_values(checkpoint.get("child_job_ids"))
         if str(child_id).strip()
     ]
-    for run in list(checkpoint.get("last_child_runs") or []) + list(
-        checkpoint.get("child_runs") or []
+    for run in iter_mappings(
+        parse_values(checkpoint.get("last_child_runs")) + parse_values(checkpoint.get("child_runs"))
     ):
-        if not isinstance(run, Mapping):
-            continue
         child_id = str(run.get("job_id") or "").strip()
         if child_id and child_id not in child_ids:
             child_ids.append(child_id)
@@ -421,7 +418,7 @@ def _parse_fund_evidence(checkpoint: Mapping[str, Any], tasks: Iterable[object])
         ):
             gaps.setdefault(symbol, []).append(dimension)
     # A usable value produced against an obsolete profile is still stale.
-    profiles = dict(checkpoint.get("profile_dependency_gaps") or {})
+    profiles = parse_record(checkpoint.get("profile_dependency_gaps"))
     for symbol, dimensions in profiles.items():
         gaps.setdefault(symbol, []).extend(dimensions)
     missing = {
@@ -547,7 +544,7 @@ def _parse_slot_result(task: object, results: Mapping[str, object]) -> _SlotResu
     result = results.get(str(_value(task, "id", _value(task, "task_id", ""))))
     if result is not None and _attempt(result) != _attempt(task):
         result = None  # A previous attempt cannot settle the new one.
-    metrics = dict(_value(result, "metrics_json", {}) or {})
+    metrics = parse_record(_value(result, "metrics_json", {}))
     outcome = str(metrics.get("collection_outcome") or "")
     degraded = (
         bool(metrics.get("degraded"))
@@ -634,9 +631,9 @@ class _PortfolioSlots:
 
 
 def _parse_wave(checkpoint: Mapping[str, Any]) -> tuple[int, list[str]]:
-    child_runs = list(checkpoint.get("child_runs") or [])
+    child_runs = parse_values(checkpoint.get("child_runs"))
     active = [run for run in child_runs if _status(run) in _ACTIVE_STATUSES]
-    runs = active or list(checkpoint.get("last_child_runs") or [])
+    runs = active or parse_values(checkpoint.get("last_child_runs"))
     records = [run for run in runs if isinstance(run, Mapping)]
     child_ids = {str(run.get("job_id") or "") for run in records}
     child_ids.discard("")
@@ -645,7 +642,7 @@ def _parse_wave(checkpoint: Mapping[str, Any]) -> tuple[int, list[str]]:
 
 
 def _parse_holding_symbols(checkpoint: Mapping[str, Any], top_n: int) -> tuple[int, list[str]]:
-    holdings = list(checkpoint.get("holdings") or [])
+    holdings = parse_values(checkpoint.get("holdings"))
     total = max(top_n, int(checkpoint.get("child_total_count") or 0), len(holdings))
     symbols = dict.fromkeys(
         str(holding.get("symbol") or "").strip().upper()

@@ -8,6 +8,7 @@ from typing import Any, cast
 from zoneinfo import ZoneInfo
 
 from research_system.common.failures import record_runtime_failure
+from research_system.common.records import parse_record, parse_values
 from research_system.market_data.contracts import (
     EvidenceGrade,
     EvidenceInput,
@@ -130,8 +131,8 @@ def _apply_price_from_provider(raw: dict[str, object], evidence: Mapping[str, An
             raw[field] = deepcopy(evidence[field])
     base = cast(Mapping[str, object] | None, raw.get("field_queries"))
     raw["field_queries"] = {
-        **dict(base or {}),
-        **deepcopy(dict(evidence.get("field_queries") or {})),
+        **parse_record(base),
+        **deepcopy(parse_record(evidence.get("field_queries"))),
     }
 
 
@@ -209,9 +210,9 @@ class _Observation:
             "snapshot_type": contract.snapshot_type,
             "provider": provider,
             "native_quality_status": quality.status,
-            "degrade_reasons": list(snapshot.get("degrade_reasons") or []),
-            "missing_fields": list(snapshot.get("missing_fields") or []),
-            "field_coverage": dict(snapshot.get("field_coverage") or {}),
+            "degrade_reasons": parse_values(snapshot.get("degrade_reasons")),
+            "missing_fields": parse_values(snapshot.get("missing_fields")),
+            "field_coverage": parse_record(snapshot.get("field_coverage")),
             "source_trace": source_trace,
         }
         if projection.native_quality is not None:

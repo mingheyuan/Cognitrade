@@ -16,6 +16,7 @@ from pydantic import (
 )
 
 from research_system.common.failures import record_runtime_failure
+from research_system.common.records import parse_record, parse_values
 from research_system.common.timeutil import as_aware_utc, parse_calendar_date
 from research_system.market_data.contracts import (
     EvidenceGrade,
@@ -441,7 +442,7 @@ def validate_persisted_fund_top_holdings(
 
 def _parse_stored_payload(payload: Any) -> FundTopHoldingsPayload:
     try:
-        return validate_fund_top_holdings_payload(dict(payload or {}))
+        return validate_fund_top_holdings_payload(parse_record(payload))
     except (TypeError, ValueError) as exc:
         raise FundHoldingsSemanticError((str(exc),)) from exc
 
@@ -514,13 +515,13 @@ def _parse_manifest(
     if _datetime_value(selection.get("cutoff_at")) != resolved.cutoff_at:
         errors.append("query manifest selection cutoff does not match payload")
     selected_ids = {
-        str(value).strip() for value in list(selection.get("selected_source_ids") or [])
+        str(value).strip() for value in parse_values(selection.get("selected_source_ids"))
     }
     if selected_ids != {item.source_id for item in resolved.lineage}:
         errors.append("query manifest selected sources do not match payload lineage")
     return {
         source_id: dict(ref)
-        for ref in list(manifest.get("native_source_refs") or [])
+        for ref in parse_values(manifest.get("native_source_refs"))
         if isinstance(ref, Mapping) and (source_id := fund_source_id(ref))
     }
 
@@ -555,7 +556,7 @@ def _eligible_evidence(
     resolved: FundTopHoldingsPayload,
     native_ref: Mapping[str, Any] | None,
 ) -> bool:
-    paths = {str(path) for path in list(metadata.get("field_paths") or [])}
+    paths = {str(path) for path in parse_values(metadata.get("field_paths"))}
     if isinstance(proof, (EvidenceInput, MarketDataEvidence)):
         grade = proof.grade
         immutable = proof.immutable_proof

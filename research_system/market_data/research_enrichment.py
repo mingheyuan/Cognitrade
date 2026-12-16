@@ -45,6 +45,7 @@ from pydantic import (
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from research_system.common.records import parse_record, parse_values
 from research_system.common.timeutil import as_aware_utc
 from research_system.contracts.collection_jobs import CollectionJobProgress
 from research_system.market_data.bundles import native_transport_facts
@@ -374,7 +375,7 @@ def _validate_fact(
 
 def _verify_previous_fact_from_db(snapshot: MarketDataSnapshot, proposal: FactProposal) -> None:
     # Earlier snapshots can omit raw. An absent field must still differ from a stored null.
-    raw = dict(snapshot.payload_json.get("raw") or {})
+    raw = parse_record(snapshot.payload_json.get("raw"))
     if proposal.old_exists != (proposal.field in raw):
         raise FactRefusal("old_value_mismatch")
     previous = canonical_json(raw.get(proposal.field))
@@ -761,7 +762,7 @@ def _admit_whole_documents_within_budget(*, context, profile_scope, dimensions, 
     # Round-robin across dimensions favoring newest published/observed docs first.
     per_dim_queues = []
     for dim in dimensions:
-        docs = list((context.get(dim) or {}).get("documents") or [])
+        docs = parse_values((context.get(dim) or {}).get("documents"))
         ranked = sorted(
             enumerate(docs),
             key=lambda pair: (
@@ -783,8 +784,8 @@ def _admit_whole_documents_within_budget(*, context, profile_scope, dimensions, 
     def _subset_context(indices_map):
         subset = {}
         for dim in dimensions:
-            row = dict(context.get(dim) or {})
-            docs = list(row.get("documents") or [])
+            row = parse_record(context.get(dim))
+            docs = parse_values(row.get("documents"))
             kept = [doc for idx, doc in enumerate(docs) if idx in indices_map[dim]]
             row["documents"] = kept
             row["allowed_urls"] = list(dict.fromkeys(d["url"] for d in kept if d.get("url")))
@@ -1305,7 +1306,7 @@ class _ResearchRun:
             job = session.get(MarketDataCollectionJob, self.job_id)
             if job is None:
                 raise ValueError("collection job not found")
-            job.checkpoint_json = {**dict(job.checkpoint_json or {}), "research_enrichment": deepcopy(self.report)}
+            job.checkpoint_json = {**parse_record(job.checkpoint_json), "research_enrichment": deepcopy(self.report)}
             progress = CollectionJobProgress.from_db(job.progress_json)
             progress.research_enrichment = cast(dict[str, JsonValue], deepcopy(self.report))
             job.progress_json = progress.to_db()

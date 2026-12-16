@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy.exc import SQLAlchemyError
 
 from research_system.common.failures import record_runtime_failure
+from research_system.common.records import parse_record, parse_values
 from research_system.market_data.bundles import BundlePublisher, IncompleteBundleError
 from research_system.market_data.contracts import SnapshotIngestInput, SnapshotStatus
 from research_system.market_data.dimension_contracts import DimensionRegistry
@@ -83,7 +84,7 @@ class FundSnapshot:
     def parse_holdings(self) -> list[Mapping[str, Any]]:
         payload = self.audited_payload
         if payload is None:
-            payload = validate_fund_top_holdings_payload(dict(self.snapshot.payload_json or {}))
+            payload = validate_fund_top_holdings_payload(parse_record(self.snapshot.payload_json))
         return [item.model_dump(mode="json", exclude_none=False) for item in payload.holdings]
 
 
@@ -107,10 +108,10 @@ def parse_contract_failure(
     claimed: FundClaim,
     local_today: Callable[[], date],
 ) -> FundExpansionFailure:
-    validation = dict(snapshot.validation_json or {})
+    validation = parse_record(snapshot.validation_json)
     errors = list(validation.get("semantic_errors") or validation.get("errors") or [])
-    provider_errors = list(validation.get("provider_errors") or [])
-    reconstruction = dict(validation.get("historical_reconstruction") or {})
+    provider_errors = parse_values(validation.get("provider_errors"))
+    reconstruction = parse_record(validation.get("historical_reconstruction"))
     historical_retryable = bool(reconstruction.get("retryable"))
     return FundExpansionFailure(
         "fund_top_holdings_contract_gap",

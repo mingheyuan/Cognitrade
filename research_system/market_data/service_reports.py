@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import date
 from typing import Any
 
+from research_system.common.records import parse_record
 from research_system.common.timeutil import to_iso
 from research_system.market_data.bundles import BundleIntegrityError, BundleMaterializer
 from research_system.market_data.dimension_contracts import DimensionRegistry
@@ -44,8 +45,8 @@ class ReportManifestInput:
         report_kind = str(request.get("report_kind") or "single_stock").strip()
         context: dict[str, object] = {
             "report_kind": report_kind,
-            "markets": dict(request.get("market_by_symbol") or {}),
-            "weights": dict(request.get("weights") or {}),
+            "markets": parse_record(request.get("market_by_symbol")),
+            "weights": parse_record(request.get("weights")),
             "requested_by": actor_id,
             "requested_evaluation_at": (
                 to_iso(
@@ -86,7 +87,7 @@ class ReportManifestInput:
             )
             context.update(fund_context)
         return cls(
-            symbols, as_of_date, dict(request.get("workflow_pins") or {}), context
+            symbols, as_of_date, parse_record(request.get("workflow_pins")), context
         )
 
 

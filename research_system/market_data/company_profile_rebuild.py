@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
 
+from research_system.common.records import parse_record
 from research_system.market_data.company_profile_dependencies import (
     DEPENDENCY_RECEIPT_VERSION,
     check_company_profile_dependencies,
@@ -449,7 +450,7 @@ def _persist(repository, *, registry, job, scope, requested, packet, rows, cance
                               if retryable and attempt < task.max_attempts else None)
         task.lease_owner, task.lease_until = None, None
         task.last_error_code, task.last_error_message = error_code, error_message
-        task.checkpoint_json = {**dict(task.checkpoint_json or {}), "company_profile_dependency_rebuild": {
+        task.checkpoint_json = {**parse_record(task.checkpoint_json), "company_profile_dependency_rebuild": {
             "snapshot_id": snapshot.id, "snapshot_hash": snapshot.content_hash, "attempt": attempt}}
         revisions.append({"dimension": dimension, "snapshot_id": snapshot.id, "snapshot_hash": snapshot.content_hash,
             "task_id": task.id, "attempt": attempt, "status": status, "document_status": document_status,

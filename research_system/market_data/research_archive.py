@@ -32,6 +32,7 @@ from research_system.adapters.vendors.uzi_web_search_adapter import (
     TRUSTED_DOMAINS_BY_DIM,
 )
 from research_system.common import timeutil
+from research_system.common.records import parse_record
 from research_system.market_data.contracts import EvidenceGrade, EvidenceInput
 from research_system.market_data.models import MarketDataEvidence
 from research_system.market_data.research_archive_text import (
@@ -1252,7 +1253,7 @@ class ResearchArchiveCollector:
             source_ids=strategies, symbol=symbol, query=subject
         )
         candidates = []
-        for item in dict(output.get("evidence") or {}).values():
+        for item in parse_record(output.get("evidence")).values():
             for link in item.get("links") or []:
                 url = str(link.get("url") or "")
                 try:

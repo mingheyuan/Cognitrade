@@ -10,6 +10,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from research_system.common.records import parse_record, parse_values
 from research_system.common.timeutil import timestamp_iso
 from research_system.contracts.collection_jobs import CollectionJobProgress
 from research_system.market_data.contracts import CollectionStatus
@@ -37,9 +38,9 @@ def parse_publication_fields(
     job: MarketDataCollectionJob,
     checkpoint: Mapping[str, Any],
 ) -> dict[str, object]:
-    publication = dict(checkpoint.get("publication") or {})
+    publication = parse_record(checkpoint.get("publication"))
     candidate = checkpoint.get("publication_candidate")
-    recovery = dict(checkpoint.get("agent_recovery") or {})
+    recovery = parse_record(checkpoint.get("agent_recovery"))
     if publication.get("status") == "published":
         return {
             "publication_status": "published",
@@ -122,7 +123,7 @@ def parse_task_failure(
 ) -> dict[str, object]:
     diagnostic_message = task.last_error_message
     if snapshot is not None:
-        raw_payload = dict(snapshot.payload_json or {}).get("raw")
+        raw_payload = parse_record(snapshot.payload_json).get("raw")
         metrics = {**metrics, "raw_data_present": bool(raw_payload)}
     if not task.last_error_code and not task.last_error_message:
         return {
@@ -132,8 +133,8 @@ def parse_task_failure(
             "raw_data_present": bool(metrics.get("raw_data_present")),
         }
     if snapshot is not None:
-        validation = dict(snapshot.validation_json or {})
-        detailed_errors = list(validation.get("semantic_errors") or [])
+        validation = parse_record(snapshot.validation_json)
+        detailed_errors = parse_values(validation.get("semantic_errors"))
         if detailed_errors and diagnostic_message in {
             None,
             "",
@@ -161,10 +162,10 @@ def parse_result_metadata(
         "collection_outcome": metrics.get("collection_outcome"),
         "reason_code": metrics.get("reason_code"),
         "result_message": metrics.get("message"),
-        "field_coverage": dict(metrics.get("field_coverage") or {}),
+        "field_coverage": parse_record(metrics.get("field_coverage")),
         "source_trace": [
             dict(row)
-            for row in list(metrics.get("source_trace") or [])
+            for row in parse_values(metrics.get("source_trace"))
             if isinstance(row, Mapping)
         ],
         "provider_status": result.provider_status if result else None,
@@ -191,7 +192,7 @@ def parse_task_payload(
     snapshots: Mapping[str, MarketDataSnapshot],
 ) -> dict[str, object]:
     result = results[-1] if results else None
-    metrics = dict(result.metrics_json or {}) if result is not None else {}
+    metrics = parse_record(result.metrics_json) if result is not None else {}
     snapshot = (
         snapshots.get(result.snapshot_id)
         if result is not None and result.snapshot_id
@@ -237,7 +238,7 @@ def summarize_results(
 
 
 def parse_job_fields(job: MarketDataCollectionJob) -> dict[str, object]:
-    checkpoint = dict(job.checkpoint_json or {})
+    checkpoint = parse_record(job.checkpoint_json)
     return {
         "id": job.id,
         "job_id": job.id,
@@ -247,8 +248,8 @@ def parse_job_fields(job: MarketDataCollectionJob) -> dict[str, object]:
         "parent_job_id": job.parent_job_id,
         "mode": job.mode,
         "status": job.status,
-        "symbols": list(job.symbols_json or []),
-        "dimensions": list(job.dimensions_json or []),
+        "symbols": parse_values(job.symbols_json),
+        "dimensions": parse_values(job.dimensions_json),
         "start_date": job.start_date.isoformat(),
         "end_date": job.end_date.isoformat(),
         "max_concurrency": max(

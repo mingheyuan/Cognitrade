@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any
 
+from research_system.common.records import parse_record
 from research_system.common.symbols import SIX_DIGIT_CODE, normalize_code
 from research_system.common.timeutil import as_aware_utc, parse_report_date
 from research_system.market_data.commodity_pit import (
@@ -83,7 +84,7 @@ def normalize_manifest(
 ) -> dict[str, Any]:
     """Normalise the gateway result without weakening its strict contract."""
 
-    manifest = dict(payload or {})
+    manifest = parse_record(payload)
     manifest_id = str(manifest.get("manifest_id") or manifest.get("id") or "").strip()
     manifest_hash = str(manifest.get("manifest_hash") or "").strip().lower()
     contract_version = str(manifest.get("contract_version") or "").strip()
@@ -140,7 +141,7 @@ def parse_manifest_items(items: list[dict[str, Any]], contract_version: str) -> 
         key = report_symbol_key(symbol)
         if key in by_symbol:
             raise ReportInputError("report_manifest_symbol_duplicate", f"报告输入 manifest 重复标的：{symbol}")
-        bundle = dict(item.get("bundle") or {})
+        bundle = parse_record(item.get("bundle"))
         bundle.setdefault("bundle_id", item.get("bundle_id"))
         bundle.setdefault("symbol", symbol)
         item["bundle"] = bundle
@@ -183,7 +184,7 @@ def slots_for_manifest(
             ],
         ]
     )
-    bundles = [dict(item.get("bundle") or {}) for item in items]
+    bundles = [parse_record(item.get("bundle")) for item in items]
     bundle_slot: dict[str, Any]
     if len(bundles) == 1:
         bundle_slot = bundles[0]

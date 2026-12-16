@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Literal
 
+from research_system.common.records import parse_record, parse_values
+
 HistoricalStrategy = Literal[
     "current_only",
     "dated_series",
@@ -278,7 +280,7 @@ def reconstruct_historical_snapshot(
     if failure is not None:
         return failure
     prepared = deepcopy(dict(snapshot))
-    facts = dict(prepared.get("facts") or {})
+    facts = parse_record(prepared.get("facts"))
     envelope = facts.get("_uzi_raw_result")
     if isinstance(envelope, Mapping) and isinstance(envelope.get("data"), Mapping):
         raw = dict(envelope["data"])
@@ -347,7 +349,7 @@ def historical_failure_snapshot(
         return None
     prepared = deepcopy(dict(snapshot))
     capability = capability_for_dimension(dimension)
-    trace = list(prepared.get("source_trace") or [])
+    trace = parse_values(prepared.get("source_trace"))
     failures = {"provider_unavailable", "rate_limited", "timeout", "parse_failed"}
     if not any(row.get("status") in failures for row in trace):
         trace.append({
@@ -584,10 +586,10 @@ def _record_date(value: Any) -> date | None:
 
 
 def _institutional_history_rows(value: Mapping[str, Any]) -> list[dict[str, Any]]:
-    quarters = list(value.get("quarters") or [])
+    quarters = parse_values(value.get("quarters"))
     series = {
-        "fund": list(value.get("fund") or []),
-        "qfii": list(value.get("qfii") or []),
+        "fund": parse_values(value.get("fund")),
+        "qfii": parse_values(value.get("qfii")),
         "social_security": list(
             value.get("social_security") or value.get("shehui") or []
         ),

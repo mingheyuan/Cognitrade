@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any
 
+from research_system.common.records import parse_record
 from research_system.common.timeutil import as_aware_utc
 from research_system.market_data.bundles import BundleMaterializer
 from research_system.market_data.contracts import (
@@ -182,7 +183,7 @@ def read_stored_bundles(repository: MarketDataRepository, manifest: ReportDataMa
                     "bundle_id": bundle.id,
                     "bundle_manifest_hash": bundle.manifest_hash,
                     "weight": item.weight,
-                    "context": dict(item.context_json or {}),
+                    "context": parse_record(item.context_json),
                 },
             )
         )
@@ -193,7 +194,7 @@ def read_stored_bundles(repository: MarketDataRepository, manifest: ReportDataMa
 def parse_bundle_summary(
     bundle: MarketDataBundle, bundle_items: Sequence[MarketDataBundleItem]
 ) -> Mapping[str, Any]:
-    bundle_coverage = dict(bundle.coverage_json or {})
+    bundle_coverage = parse_record(bundle.coverage_json)
     return {
         "bundle_id": bundle.id,
         "symbol": bundle.symbol,
@@ -206,8 +207,8 @@ def parse_bundle_summary(
         "report_generatable": bool(bundle_coverage.get("report_generatable")),
         "quality": bundle_coverage.get("quality") or "strict",
         "gate_policy": bundle_coverage.get("gate_policy"),
-        "uzi_integrity": dict(bundle_coverage.get("uzi_integrity") or {}),
-        "uzi_integrity_by_profile": dict(bundle_coverage.get("uzi_integrity_by_profile") or {}),
+        "uzi_integrity": parse_record(bundle_coverage.get("uzi_integrity")),
+        "uzi_integrity_by_profile": parse_record(bundle_coverage.get("uzi_integrity_by_profile")),
         "audit_ready": bool(bundle_coverage.get("audit_ready")),
         "degraded_dimension_count": int(bundle_coverage.get("degraded_dimension_count") or 0),
         "expected_dimension_count": bundle.expected_dimension_count,
@@ -282,7 +283,7 @@ def load_frozen_manifest(
         manifest.report_kind,
         manifest.as_of_date,
         as_aware_utc(manifest.evaluation_at),
-        dict(manifest.workflow_pins_json or {}),
+        parse_record(manifest.workflow_pins_json),
     )
     if identity.content_hash(manifest_items, frozen_dependencies) != manifest.manifest_hash:
         raise ReportInputError(

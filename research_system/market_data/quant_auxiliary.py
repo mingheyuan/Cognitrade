@@ -23,6 +23,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 
+from research_system.common.records import parse_record
 from research_system.common.timeutil import timestamp_utc, utc_now
 from research_system.contracts.collection_jobs import CollectionJobRequest
 from research_system.market_data.contracts import (
@@ -872,7 +873,7 @@ def raw_quant_inputs(
                 {"projection_version": projection_version} if projection_version else {}
             ),
         )
-        spill = dict(transported.get("_uzi_top_level_fields") or {}).get(
+        spill = parse_record(transported.get("_uzi_top_level_fields")).get(
             "fund_managers"
         )
         if isinstance(spill, dict) and spill.get("present") is True:

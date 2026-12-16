@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy.orm import Session
 
 from research_system.common.failures import record_runtime_failure
+from research_system.common.records import parse_record, parse_values
 from research_system.common.timeutil import timestamp_iso
 from research_system.contracts.collection_jobs import (
     CollectionJobProgress,
@@ -85,7 +86,7 @@ class PortfolioState:
 def parse_saved_children(recovery: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     return [
         dict(item)
-        for item in list(recovery.get("children") or [])
+        for item in parse_values(recovery.get("children"))
         if isinstance(item, Mapping) and str(item.get("job_id") or "").strip()
     ]
 
@@ -126,7 +127,7 @@ def parse_child_summary(
     child_id: str,
     child: Mapping[str, Any],
 ) -> dict[str, object]:
-    recovery = dict(child.get("agent_recovery") or {})
+    recovery = parse_record(child.get("agent_recovery"))
     return {
         "job_id": child_id,
         "symbol": next(iter(child.get("symbols") or []), None),
@@ -308,7 +309,7 @@ def record_failed_wave(lease: FundRecoveryLease, exc: Exception) -> None:
 
 
 def parse_holdings(checkpoint: Mapping[str, Any]) -> list[Mapping[str, Any]]:
-    return list(checkpoint.get("holdings") or [])
+    return parse_values(checkpoint.get("holdings"))
 
 
 @dataclass

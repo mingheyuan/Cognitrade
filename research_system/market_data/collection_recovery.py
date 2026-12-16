@@ -10,6 +10,7 @@ from typing import Any, TypedDict, cast
 
 from sqlalchemy import select
 
+from research_system.common.records import parse_record, parse_values
 from research_system.common.timeutil import timestamp_iso
 from research_system.market_data.collection_leases import (
     COLLECTION_LEASE_DURATION,
@@ -42,8 +43,8 @@ class RecoveryCheckpoint:
 
     @classmethod
     def from_db(cls, job: MarketDataCollectionJob) -> RecoveryCheckpoint:
-        checkpoint = dict(job.checkpoint_json or {})
-        previous = cast(RecoveryState, dict(checkpoint.get("agent_recovery") or {}))
+        checkpoint = parse_record(job.checkpoint_json)
+        previous = cast(RecoveryState, parse_record(checkpoint.get("agent_recovery")))
         return cls(checkpoint, previous)
 
     def cancel(self, now: datetime) -> None:
@@ -83,10 +84,10 @@ class RecoveryCheckpoint:
     def parse_recovery_result(
         self, result: Mapping[str, Any], *, started_at: datetime, completed_at: datetime,
     ) -> None:
-        provider = dict(result.get("provider_recovery") or {})
+        provider = parse_record(result.get("provider_recovery"))
         attempted = int(provider.get("attempted_dimensions") or 0)
         persisted = int(provider.get("persisted_snapshot_count") or 0)
-        failures = len(list(provider.get("failures") or []))
+        failures = len(parse_values(provider.get("failures")))
         historical = bool(result.get("historical_only"))
         self.values["agent_recovery"] = {
             "status": "succeeded",
@@ -101,8 +102,8 @@ class RecoveryCheckpoint:
             "succeeded": int(result.get("succeeded") or 0) + persisted,
             "failed": int(result.get("failed") or 0) + failures,
             "persisted_snapshot_count": int(result.get("persisted_snapshot_count") or 0) + persisted,
-            "coverage": list(result.get("coverage") or []),
-            "stages": dict(result.get("stages") or {}),
+            "coverage": parse_values(result.get("coverage")),
+            "stages": parse_record(result.get("stages")),
             "provider_recovery": {
                 "attempted_dimensions": attempted,
                 "persisted_snapshot_count": persisted,

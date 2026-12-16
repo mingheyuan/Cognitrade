@@ -6,6 +6,7 @@ bound provider receipt can add structured inputs even when no archive exists.
 from copy import deepcopy
 from datetime import datetime, timezone
 
+from research_system.common.records import parse_values
 from research_system.market_data.contracts import canonical_hash, cutoff_at_for_date
 from research_system.runtime.event_store import record_runtime_failure
 
@@ -105,7 +106,7 @@ def merge_preferred_archive_ingest(archive, *, packet, task, as_of_date, registr
     if receipt["dimension"] != task.dimension:
         raise ValueError("preferred_archive_dimension_mismatch")
     if not receipt.get("result"):
-        archive.query_manifest["source_trace"] = receipt["trace"] + list(archive.query_manifest.get("source_trace") or [])
+        archive.query_manifest["source_trace"] = receipt["trace"] + parse_values(archive.query_manifest.get("source_trace"))
         archive.query_manifest["preferred_source_receipt"] = receipt
         if receipt.get("native_search"):
             archive.query_manifest["native_search"] = deepcopy(receipt["native_search"])

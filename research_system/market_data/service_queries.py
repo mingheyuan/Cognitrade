@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from research_system.common.records import parse_record, parse_values
 from research_system.common.timeutil import to_iso, utc_now_iso
 from research_system.market_data.bundles import BundleIntegrityError, BundleMaterializer
 from research_system.market_data.company_profile_dependencies import (
@@ -109,7 +110,7 @@ def _parse_evidence_rows(session: Session, snapshot_id: str) -> list[dict[str, o
                 "observed_at": to_iso(evidence.observed_at),
                 "field_paths": [association.field_path],
                 "purpose": association.purpose,
-                "metadata": dict(evidence.metadata_json or {}),
+                "metadata": parse_record(evidence.metadata_json),
                 **research_publication_projection(evidence),
             }
         )
@@ -423,10 +424,10 @@ class MarketDataQueries:
             payload.update(
                 {
                     "contract_version": row.contract_version,
-                    "payload": dict(row.payload_json or {}),
-                    "validation": dict(row.validation_json or {}),
-                    "query_manifest": dict(row.query_manifest_json or {}),
-                    "field_provenance": dict(row.field_sources_json or {}),
+                    "payload": parse_record(row.payload_json),
+                    "validation": parse_record(row.validation_json),
+                    "query_manifest": parse_record(row.query_manifest_json),
+                    "field_provenance": parse_record(row.field_sources_json),
                     "evidence": evidence_rows,
                     "conflicts": conflicts,
                 }
@@ -471,7 +472,7 @@ class MarketDataQueries:
             "invalidated_at": to_iso(row.invalidated_at),
             "invalidation_reason": row.invalidation_reason,
             "report_reference_count": report_references,
-            **dict(row.coverage_json or {}),
+            **parse_record(row.coverage_json),
         }
         if include_items:
             items = list(
@@ -497,7 +498,7 @@ class MarketDataQueries:
 
     @staticmethod
     def _conflict_payload(row: MarketDataConflict) -> dict[str, object]:
-        resolution = dict(row.resolution_json or {})
+        resolution = parse_record(row.resolution_json)
         return {
             "id": row.id,
             "conflict_id": row.id,
@@ -509,8 +510,8 @@ class MarketDataQueries:
             "cutoff_at": to_iso(row.cutoff_at),
             "field_path": row.field_path,
             "status": row.status,
-            "candidates": list(row.candidate_values_json or []),
-            "candidate_evidence": list(row.candidate_evidence_json or []),
+            "candidates": parse_values(row.candidate_values_json),
+            "candidate_evidence": parse_values(row.candidate_evidence_json),
             "resolution": resolution,
             "resolved_candidate_id": resolution.get("selected_snapshot_id"),
             "resolution_reason": resolution.get("reason"),

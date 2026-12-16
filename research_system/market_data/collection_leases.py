@@ -13,6 +13,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from research_system.common.failures import record_runtime_failure
+from research_system.common.records import parse_record
 from research_system.common.timeutil import timestamp_iso, timestamp_utc
 from research_system.market_data import collection_store
 from research_system.market_data.collection_jobs import EQUITY_COLLECTION_JOB_TYPES
@@ -143,7 +144,7 @@ class CollectionLeases:
                 return False
             if not recovery:
                 return bool(job.cancel_requested or job.status == "cancelled")
-            stage = dict(dict(job.checkpoint_json or {}).get("agent_recovery") or {})
+            stage = parse_record(parse_record(job.checkpoint_json).get("agent_recovery"))
             return bool(
                 job.cancel_requested
                 or stage.get("status") in {"cancelling", "cancelled"}
@@ -186,8 +187,8 @@ class CollectionLeases:
             job = collection_store.lock_equity_job(session, job_id)
             if job is None:
                 return False
-            checkpoint = dict(job.checkpoint_json or {})
-            recovery = dict(checkpoint.get("agent_recovery") or {})
+            checkpoint = parse_record(job.checkpoint_json)
+            recovery = parse_record(checkpoint.get("agent_recovery"))
             if (
                 recovery.get("status") != "running"
                 or recovery.get("lease_owner") != worker_id
@@ -235,7 +236,7 @@ class CollectionLeases:
         job = collection_store.lock_equity_job(session, job_id)
         if job is None:
             return False
-        recovery = dict(dict(job.checkpoint_json or {}).get("agent_recovery") or {})
+        recovery = parse_record(parse_record(job.checkpoint_json).get("agent_recovery"))
         return (
             recovery.get("lease_owner") == worker_id
             and recovery.get("status") in {"running", "cancelling"}

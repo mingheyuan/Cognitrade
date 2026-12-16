@@ -6,6 +6,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from research_system.common.records import parse_record
 from research_system.market_data.native_projection import (
     PROJECTION_VERSION,
     native_payload,
@@ -44,7 +45,7 @@ def _native_integrity_module():
 
 
 def native_snapshot_usable(snapshot: Any) -> bool:
-    validation = dict(getattr(snapshot, "validation_json", None) or {})
+    validation = parse_record(getattr(snapshot, "validation_json", None))
     quality = native_quality(snapshot)
     if validation.get("native_available") is False:
         return False

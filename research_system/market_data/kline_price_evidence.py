@@ -14,6 +14,7 @@ from typing import Any, cast
 from zoneinfo import ZoneInfo
 
 from research_system.adapters.vendors.baostock_socket_safety import baostock_session
+from research_system.common.records import parse_record
 from research_system.common.symbols import parse_price_evidence_code
 from research_system.contracts import KlineSnapshot
 from research_system.market_data.dimension_contracts import get_dimension_contract
@@ -27,8 +28,8 @@ PROVIDER_VERSION = "baostock-price-evidence-v1"
 def has_complete_price_evidence(snapshot: Any, as_of_date: date) -> bool:
     if snapshot is None:
         return False
-    payload = dict(snapshot.payload_json or {})
-    manifest = dict(snapshot.query_manifest_json or {})
+    payload = parse_record(snapshot.payload_json)
+    manifest = parse_record(snapshot.query_manifest_json)
     prices = cast(KlineSnapshot, get_dimension_contract("2_kline").read(payload))
     coverage = manifest.get("coverage")
     basis = coverage.get("ohlcv_adjustment") if coverage else None
@@ -208,11 +209,11 @@ def enrich_kline_snapshot(
         start_date=as_of_date - timedelta(days=550),
         end_date=as_of_date,
     )
-    facts = dict(result.get("facts") or {})
+    facts = parse_record(result.get("facts"))
     facts["price_evidence"] = evidence
     result["facts"] = facts
     result["field_sources"] = {
-        **dict(result.get("field_sources") or {}),
+        **parse_record(result.get("field_sources")),
         **evidence["field_sources"],
     }
     return result

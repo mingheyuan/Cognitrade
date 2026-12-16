@@ -10,6 +10,7 @@ from pydantic import ValidationError
 
 from research_system.common.failures import record_runtime_failure
 from research_system.common.numbers import parse_non_boolean_float
+from research_system.common.records import iter_mappings, parse_record, parse_values
 from research_system.common.timeutil import parse_calendar_date
 from research_system.contracts.instruments import SecurityIdentity
 from research_system.market_data.contracts import (
@@ -271,7 +272,7 @@ class FundTopHoldingsSnapshotAdapter:
     ) -> list[FundTopHolding]:
         rows: list[FundTopHolding] = []
         seen: set[str] = set()
-        for raw in list(frozen.get("holdings") or []):
+        for raw in parse_values(frozen.get("holdings")):
             if not isinstance(raw, Mapping) or raw.get("supported") is not True:
                 continue
             identity = self._parse_stock(raw)
@@ -527,16 +528,14 @@ class FundTopHoldingsSnapshotAdapter:
             "artifact_type": "fund_snapshot",
             "content": raw,
             "content_hash": content_hash,
-            "source_refs": list(raw.get("source_refs") or []),
+            "source_refs": parse_values(raw.get("source_refs")),
             "created_at": raw.get("retrieved_at"),
         }
         return envelope, raw
 
     @staticmethod
     def _candidate(content: Mapping[str, Any], fund_code: str) -> Mapping[str, Any]:
-        for row in list(content.get("funds") or []):
-            if not isinstance(row, Mapping):
-                continue
+        for row in iter_mappings(parse_values(content.get("funds"))):
             code = str(row.get("fund_code") or "").strip().split(".", 1)[0].zfill(6)
             if code == fund_code:
                 return dict(row)
@@ -549,12 +548,10 @@ class FundTopHoldingsSnapshotAdapter:
     ) -> list[Mapping[str, Any]]:
         rows: list[Mapping[str, Any]] = []
         seen: set[tuple[str, str]] = set()
-        for value in [
-            *list(envelope.get("source_refs") or []),
-            *list(content.get("source_refs") or []),
-        ]:
-            if not isinstance(value, Mapping):
-                continue
+        for value in iter_mappings([
+            *parse_values(envelope.get("source_refs")),
+            *parse_values(content.get("source_refs")),
+        ]):
             row = dict(value)
             key = (
                 str(row.get("type") or ""),
@@ -688,7 +685,7 @@ def _bind_evidence(
 
 
 def _parse_target(candidate: Mapping[str, Any]) -> Mapping[str, Any] | None:
-    rows = list(candidate.get("target_fund_holdings") or [])
+    rows = parse_values(candidate.get("target_fund_holdings"))
     return rows[0] if rows and isinstance(rows[0], Mapping) else None
 
 
@@ -758,15 +755,15 @@ def _parse_ingest(
             "pit_safe": status == SnapshotStatus.AVAILABLE,
             "visibility_mode": provenance.visibility,
             "fund_identity": document.identity.model_dump(mode="json"),
-            "historical_reconstruction": dict(content.get("historical_reconstruction") or {}),
-            "provider_errors": list(content.get("provider_errors") or []),
+            "historical_reconstruction": parse_record(content.get("historical_reconstruction")),
+            "provider_errors": parse_values(content.get("provider_errors")),
         },
         field_sources={"$": "fund_snapshot_skill"},
         evidence=evidence,
         observation_metadata={
             "source_artifact_id": disclosure.artifact_id,
             "native_quality_status": content.get("quality_status"),
-            "native_data_gap": list(content.get("data_gap") or []),
+            "native_data_gap": parse_values(content.get("data_gap")),
         },
         collection_task_id=collection_task_id,
         provider_attempt_id=provider_attempt_id,

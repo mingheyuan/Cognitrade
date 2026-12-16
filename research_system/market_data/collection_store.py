@@ -9,6 +9,7 @@ from sqlalchemy import CursorResult, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from research_system.common.records import parse_record
 from research_system.contracts.collection_jobs import (
     ArchiveProgress,
     CollectionJobProgress,
@@ -172,7 +173,7 @@ def set_job_progress(
     progress = CollectionJobProgress.from_db(job.progress_json)
     settled = progress.equity_settlement(completed=len(finished), total=len(tasks), by_status=dict(counts))
     job.progress_json = settled.to_db()
-    checkpoint = dict(job.checkpoint_json or {})
+    checkpoint = parse_record(job.checkpoint_json)
     checkpoint["finished_task_ids"] = finished
     job.checkpoint_json = checkpoint
     return settled.research_archive

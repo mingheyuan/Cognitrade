@@ -10,6 +10,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from research_system.common.records import parse_values
 from research_system.common.timeutil import timestamp_iso
 from research_system.market_data.collection_jobs import (
     EQUITY_COLLECTION_JOB_TYPES,
@@ -76,7 +77,7 @@ def validate_retry(job: MarketDataCollectionJob, checkpoint: Mapping[str, object
 def parse_retry_symbols(checkpoint: Mapping[str, Any], requested_symbols: set[str]) -> set[str]:
     holdings = {
         str(holding.get("symbol") or "").upper()
-        for holding in list(checkpoint.get("holdings") or [])
+        for holding in parse_values(checkpoint.get("holdings"))
         if str(holding.get("symbol") or "").strip()
     }
     selected_symbols = requested_symbols or holdings

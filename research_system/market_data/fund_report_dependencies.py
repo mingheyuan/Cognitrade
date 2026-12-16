@@ -6,6 +6,7 @@ from collections.abc import Mapping, MutableMapping, Sequence
 from datetime import date, datetime
 from typing import TYPE_CHECKING, Any
 
+from research_system.common.records import parse_record
 from research_system.common.timeutil import as_aware_utc
 from research_system.market_data.report_manifests import (
     ReportInputError,
@@ -35,7 +36,7 @@ def dependency_hash_row(item: Mapping[str, Any]) -> dict[str, Any]:
         "bundle_manifest_hash": str(item["bundle_manifest_hash"]),
         "snapshot_id": str(item["snapshot_id"]),
         "snapshot_content_hash": str(item["snapshot_content_hash"]),
-        "context": dict(item.get("context") or {}),
+        "context": parse_record(item.get("context")),
     }
 
 
@@ -64,7 +65,7 @@ def validate_fund_report_manifest(
             "基金持仓报告必须钉住一个父基金 PIT Bundle",
         )
     dependency = dependencies[0]
-    context = dict(dependency.get("context") or {})
+    context = parse_record(dependency.get("context"))
     expected_code = report_symbol_key(fund_code)
     if (
         str(dependency.get("market") or "").upper() != "CN_FUND"
@@ -180,7 +181,7 @@ def materialize_fund_dependency(
             "基金持仓 Bundle 槽位不正确",
         )
     try:
-        payload = validate_fund_top_holdings_payload(dict(snapshot_payload.get("facts") or {}))
+        payload = validate_fund_top_holdings_payload(parse_record(snapshot_payload.get("facts")))
     except (TypeError, ValueError) as exc:
         raise ReportInputError(
             "fund_holding_payload_invalid",
@@ -221,7 +222,7 @@ def _bind_fund_holdings_to_stock_items(
                 f"{holding.symbol} 的报告权重与基金披露不一致",
             )
         item["weight"] = float(holding.fund_weight_pct)
-        item_context = dict(item.get("context") or {})
+        item_context = parse_record(item.get("context"))
         item_context.update(
             {
                 "fund_rank": holding.rank,
@@ -377,7 +378,7 @@ def load_manifest_dependencies(
             "fund_holding_dependency_drift",
             "冻结的父基金持仓依赖与 Bundle 不一致",
         )
-    stored_context = dict(dependency.context_json or {})
+    stored_context = parse_record(dependency.context_json)
     if reference_only:
         from research_system.market_data.reference_validation import (
             validate_bundle_reference,

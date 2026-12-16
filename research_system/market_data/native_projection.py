@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from copy import deepcopy
 from typing import Any
 
+from research_system.common.records import parse_record, parse_values
 from research_system.market_data.contracts import canonical_hash
 
 LEGACY_PROJECTION_VERSION = "legacy-v1"
@@ -43,8 +44,8 @@ UNAVAILABLE_QUALITIES = frozenset(
 
 
 def native_quality(snapshot: Any) -> str:
-    manifest = dict(getattr(snapshot, "query_manifest_json", None) or {})
-    validation = dict(getattr(snapshot, "validation_json", None) or {})
+    manifest = parse_record(getattr(snapshot, "query_manifest_json", None))
+    validation = parse_record(getattr(snapshot, "validation_json", None))
     return (
         str(
             manifest.get("native_quality_status")
@@ -77,8 +78,8 @@ def native_payload(
         return _native_payload_v4(snapshot)
     # Frozen v1/v2 manifests must retain their exact old projection, including
     # its strict-outcome clearing and original raw/envelope precedence.
-    payload = dict(getattr(snapshot, "payload_json", None) or {})
-    manifest = dict(getattr(snapshot, "query_manifest_json", None) or {})
+    payload = parse_record(getattr(snapshot, "payload_json", None))
+    manifest = parse_record(getattr(snapshot, "query_manifest_json", None))
     outcome = str(manifest.get("collection_outcome") or "").strip().lower()
     if outcome == "verified_empty":
         observation = manifest.get("native_empty_observation")
@@ -141,8 +142,8 @@ def _historical_availability_payload(snapshot: Any) -> dict[str, Any]:
     response, zero-result query, or historical observation. No market fields,
     error or timeout are invented. Unknown/failed/unsafe inputs stay unchanged.
     """
-    payload = dict(getattr(snapshot, "payload_json", None) or {})
-    manifest = dict(getattr(snapshot, "query_manifest_json", None) or {})
+    payload = parse_record(getattr(snapshot, "payload_json", None))
+    manifest = parse_record(getattr(snapshot, "query_manifest_json", None))
     degradation = manifest.get("degradation")
     if (
         getattr(snapshot, "source_version", None) != "cognitrade-historical-disclosure-v1"
@@ -188,8 +189,8 @@ def stored_native_payload(snapshot: Any, *, version: str = PROJECTION_VERSION) -
     snapshot hash). Old manifests still use their original v1–v6 projection;
     missing historical bytes cannot be recovered from a zero-count marker.
     """
-    stored = dict(getattr(snapshot, "payload_json", None) or {})
-    manifest = dict(getattr(snapshot, "query_manifest_json", None) or {})
+    stored = parse_record(getattr(snapshot, "payload_json", None))
+    manifest = parse_record(getattr(snapshot, "query_manifest_json", None))
     marker = manifest.get("native_empty_input")
     if version not in {V7_PROJECTION_VERSION, PROJECTION_VERSION} or stored or marker is None:
         return stored
@@ -202,8 +203,8 @@ def stored_native_payload(snapshot: Any, *, version: str = PROJECTION_VERSION) -
 
 
 def _native_payload_v3(snapshot: Any, *, payload=None, promote_verified_empty=True) -> dict[str, Any]:
-    payload = dict(getattr(snapshot, "payload_json", None) or {}) if payload is None else payload
-    manifest = dict(getattr(snapshot, "query_manifest_json", None) or {})
+    payload = parse_record(getattr(snapshot, "payload_json", None)) if payload is None else payload
+    manifest = parse_record(getattr(snapshot, "query_manifest_json", None))
     if _pit_rejected(manifest):
         return {}
     envelope = payload.get("_uzi_raw_result")
@@ -236,8 +237,8 @@ def _native_payload_v3(snapshot: Any, *, payload=None, promote_verified_empty=Tr
 
 
 def _gap_disclosure(snapshot: Any) -> dict[str, Any]:
-    manifest = dict(getattr(snapshot, "query_manifest_json", None) or {})
-    payload = dict(getattr(snapshot, "payload_json", None) or {})
+    manifest = parse_record(getattr(snapshot, "query_manifest_json", None))
+    payload = parse_record(getattr(snapshot, "payload_json", None))
     if _pit_rejected(manifest):
         return {
             "reason_code": "point_in_time_input_rejected",
@@ -283,7 +284,7 @@ def _native_payload_v4(snapshot: Any, *, payload=None, promote_verified_empty=Tr
     envelope. If upstream itself returned that key, it remains native data.
     Persisted payloads and v1/v2/v3 manifests are never rewritten.
     """
-    payload = dict(getattr(snapshot, "payload_json", None) or {}) if payload is None else payload
+    payload = parse_record(getattr(snapshot, "payload_json", None)) if payload is None else payload
     data = _native_payload_v3(snapshot, payload=payload, promote_verified_empty=promote_verified_empty)
     envelope = payload.get("_uzi_raw_result")
     original = envelope.get("data") if isinstance(envelope, Mapping) else None
@@ -352,7 +353,7 @@ def project_native_result(
     envelope = stored.get("_uzi_raw_result")
     result = deepcopy(dict(envelope)) if isinstance(envelope, Mapping) else {}
     quality = native_quality(snapshot)
-    manifest = dict(getattr(snapshot, "query_manifest_json", None) or {})
+    manifest = parse_record(getattr(snapshot, "query_manifest_json", None))
     result["data"] = native_payload(snapshot, version=version)
     result.setdefault(
         "source", str(getattr(snapshot, "source_version", None) or "database")
@@ -378,7 +379,7 @@ def project_native_result(
                 if quality in UNAVAILABLE_QUALITIES
                 else "full"
             ),
-            "data_gaps": list(manifest.get("missing_fields") or []),
+            "data_gaps": parse_values(manifest.get("missing_fields")),
             "error": None,
         },
     )

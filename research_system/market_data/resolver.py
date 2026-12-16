@@ -5,6 +5,7 @@ from datetime import date, datetime, timezone
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo
 
+from research_system.common.records import parse_record
 from research_system.common.timeutil import as_aware_utc
 from research_system.market_data.commodity_pit import (
     commodity_empty_query_errors,
@@ -83,7 +84,7 @@ class SnapshotObservation(TimedObservation, Protocol):
 
 
 def parse_visibility_payload(snapshot: SnapshotObservation) -> Mapping[str, Any]:
-    return dict(snapshot.payload_json or {})
+    return parse_record(snapshot.payload_json)
 
 
 def _safe_non_data_disclosure(snapshot: SnapshotObservation, payload: Mapping[str, Any]) -> bool:
@@ -132,7 +133,7 @@ def snapshot_pit_visibility_errors(
     """
 
     cutoff = require_aware_utc(cutoff_at, field_name="cutoff_at")
-    manifest = dict(snapshot.query_manifest_json or {})
+    manifest = parse_record(snapshot.query_manifest_json)
     payload = parse_visibility_payload(snapshot)
     price_errors = commodity_fact_date_errors(
         payload, dimension=snapshot.dimension,
@@ -529,7 +530,7 @@ class SnapshotResolver:
                 current_day
                 and (now - observed_at).total_seconds() > contract.freshness_seconds
             )
-            validation = dict(snapshot.validation_json or {})
+            validation = parse_record(snapshot.validation_json)
             persisted_audit_errors = [
                 str(item).strip()
                 for item in list(
@@ -552,8 +553,8 @@ class SnapshotResolver:
                 )
             quality = native_quality(snapshot)
             usable = native_snapshot_usable(snapshot)
-            degradation = dict(
-                (snapshot.query_manifest_json or {}).get("degradation") or {}
+            degradation = parse_record(
+                (snapshot.query_manifest_json or {}).get("degradation")
             )
             safe_degradation = bool(
                 snapshot.status == SnapshotStatus.DATA_GAP.value

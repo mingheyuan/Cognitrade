@@ -20,6 +20,7 @@ from threading import RLock
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 from zoneinfo import ZoneInfo
 
+from research_system.common.records import iter_mappings, parse_record, parse_values
 from research_system.common.symbols import SIX_DIGIT_CODE
 from research_system.common.timeutil import as_aware_utc, parse_report_date
 from research_system.market_data.commodity_pit import (
@@ -211,7 +212,7 @@ class DatabaseReportInputGateway(ManifestGateway):
             )
             holding_rows = [item.model_dump(mode="json") for item in payload.holdings]
             symbols = [str(item["symbol"]) for item in holding_rows]
-            fund_context = dict(context or {})
+            fund_context = parse_record(context)
             fund_context.update(
                 {
                     "report_kind": "fund_top_holdings",
@@ -733,7 +734,7 @@ class ManifestWriter:
                 evaluation_times.append(as_aware_utc(bundle.cutoff_at))
         frozen_dependencies = freeze_manifest_dependencies(
             repository=self.repository,
-            requested=list(self.context.get("bundle_dependencies") or []),
+            requested=parse_values(self.context.get("bundle_dependencies")),
             as_of_date=self.as_of_date,
             requested_evaluation_at=self.requested_evaluation_at,
             current_time=self.current_time,
@@ -881,13 +882,13 @@ class ReportInputService:
         may be selected and no saved request or historical report is rewritten.
         Initial consumption remains responsible for full DB/hash validation.
         """
-        slots = request.slots or {}
+        slots = request.slots
         manifest = slots.get("report_data_manifest")
         if not isinstance(manifest, Mapping):
-            if (request.constraints or {}).get("data_source_mode") == "bundle_only":
+            if request.constraints.get("data_source_mode") == "bundle_only":
                 raise ReportInputError("report_manifest_missing", "恢复报告缺少固定 Manifest，不能继续执行")
             return
-        pins = dict(manifest.get("workflow_pins") or {})
+        pins = parse_record(manifest.get("workflow_pins"))
         if all(pins.get(key) for key in ("workflow_commit", "model_id", "prompt_hash")):
             from research_system.market_data.runtime_pins import deployed_workflow_pins
 
@@ -905,9 +906,7 @@ class ReportInputService:
                 )
 
         def validate_rows(rows, as_of):
-            for row in rows:
-                if not isinstance(row, Mapping):
-                    continue
+            for row in iter_mappings(rows):
                 errors = commodity_fact_date_errors(
                     row.get("facts") or {},
                     dimension=str(row.get("dimension_id") or row.get("dimension") or row.get("snapshot_type") or ""),
@@ -961,7 +960,7 @@ class ReportInputService:
             request
         ):
             return False
-        constraints = dict(request.constraints or {})
+        constraints = dict(request.constraints)
         if str(constraints.get("data_source_mode") or "") == "bundle_only":
             return False
         pinned_manifest_id = str(constraints.get("report_manifest_id") or "").strip()
@@ -1026,7 +1025,7 @@ class ReportInputService:
     def _reload_supplied_manifest(self, request: RequestEnvelope) -> RequestEnvelope:
         symbols = self.request_symbols(request)
         validate_bundle_only_input(
-            snapshots=list(request.slots.get("snapshots") or []),
+            snapshots=parse_values(request.slots.get("snapshots")),
             manifest=request.slots.get("report_data_manifest"),
             bundle=request.slots.get("market_data_bundle"),
             symbols=symbols,
@@ -1099,7 +1098,7 @@ class ReportInputService:
                 "report_kind": "single_stock" if len(symbols) == 1 else "portfolio",
                 "market": slots.get("market") or constraints.get("market"),
                 "markets": slots.get("markets") or constraints.get("markets") or {},
-                "holdings": list(slots.get("portfolio_holdings") or []),
+                "holdings": parse_values(slots.get("portfolio_holdings")),
             },
         )
         slots.update(slots_for_manifest(manifest))
@@ -1132,8 +1131,8 @@ class ReportInputService:
             as_of_date=resolved_date,
             tenant_id=tenant_id,
             user_id=user_id,
-            workflow_pins=dict(workflow_pins or {}),
-            context=dict(context or {}),
+            workflow_pins=parse_record(workflow_pins),
+            context=parse_record(context),
         )
         manifest = normalize_manifest(payload, expected_symbols=normalized_symbols)
         slots = slots_for_manifest(manifest)
@@ -1185,8 +1184,8 @@ class ReportInputService:
             as_of_date=parse_report_date(as_of_date),
             tenant_id=tenant_id,
             user_id=user_id,
-            workflow_pins=dict(workflow_pins or {}),
-            context=dict(context or {}),
+            workflow_pins=parse_record(workflow_pins),
+            context=parse_record(context),
             fund_bundle_id=fund_bundle_id,
         )
         manifest = normalize_manifest(payload, expected_symbols=expected)
@@ -1246,7 +1245,7 @@ class ReportInputService:
         intent = str(request.intent or "").strip()
         if intent in FORMAL_REPORT_INTENTS:
             return True
-        constraints = dict(request.constraints or {})
+        constraints = dict(request.constraints)
         return bool(
             constraints.get("formal_report")
             or constraints.get("report_requires_bundle")
@@ -1256,7 +1255,7 @@ class ReportInputService:
 
     @staticmethod
     def request_symbols(request: RequestEnvelope) -> list[str]:
-        slots = dict(request.slots or {})
+        slots = dict(request.slots)
         symbols: list[str] = [str(value) for value in slots.get("symbols") or []]
         for holding in slots.get("portfolio_holdings") or []:
             if isinstance(holding, Mapping):
@@ -1272,8 +1271,8 @@ def _request_as_of_date(
     exchange_timezone: str = "Asia/Shanghai",
 ) -> date:
     value = (
-        (request.constraints or {}).get("analysis_as_of_date")
-        or (request.slots or {}).get("as_of_date")
+        request.constraints.get("analysis_as_of_date")
+        or request.slots.get("as_of_date")
         or datetime.now(ZoneInfo(exchange_timezone)).date()
     )
     return parse_report_date(value)
@@ -1359,14 +1358,14 @@ def _item_context(symbol: str, context: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _research_profile(request: RequestEnvelope) -> str | None:
-    value = (request.constraints or {}).get("research_profile") or (request.slots or {}).get(
+    value = request.constraints.get("research_profile") or request.slots.get(
         "research_profile"
     )
     return str(value).strip() or None if value is not None else None
 
 
 def _workflow_pins(request: RequestEnvelope) -> dict[str, Any]:
-    constraints = dict(request.constraints or {})
+    constraints = dict(request.constraints)
     return {
         key: constraints[key]
         for key in (

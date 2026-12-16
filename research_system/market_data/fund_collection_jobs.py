@@ -11,6 +11,7 @@ from sqlalchemy import CursorResult, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from research_system.common.records import parse_record, parse_values
 from research_system.contracts.collection_jobs import CollectionJobRequest
 from research_system.market_data.collection_jobs import (
     EQUITY_COLLECTION_JOB_TYPES,
@@ -91,7 +92,7 @@ class FundChildRun(TypedDict):
 def parse_fund_retry_scope(checkpoint: Mapping[str, Any]) -> dict[str, list[str]]:
     return {
         str(symbol): [str(dimension) for dimension in dimensions]
-        for symbol, dimensions in dict(checkpoint.get("retry_scope_by_symbol") or {}).items()
+        for symbol, dimensions in parse_record(checkpoint.get("retry_scope_by_symbol")).items()
     }
 
 
@@ -424,24 +425,24 @@ def cancel_linked_active_children(
 
 
 def parse_job_scope(job: MarketDataCollectionJob) -> tuple[list[str], list[str]]:
-    return list(job.symbols_json or []), list(job.dimensions_json or [])
+    return parse_values(job.symbols_json), parse_values(job.dimensions_json)
 
 
 def parse_fund_checkpoint(job: MarketDataCollectionJob) -> dict[str, object]:
-    return dict(job.checkpoint_json or {})
+    return parse_record(job.checkpoint_json)
 
 
 def parse_agent_recovery(checkpoint: Mapping[str, Any]) -> dict[str, object]:
-    return dict(checkpoint.get("agent_recovery") or {})
+    return parse_record(checkpoint.get("agent_recovery"))
 
 
 def parse_recovery_children(checkpoint: Mapping[str, Any]) -> list[str]:
     return [
         str(child_id)
-        for child_id in list(checkpoint.get("child_job_ids") or [])
+        for child_id in parse_values(checkpoint.get("child_job_ids"))
         if str(child_id).strip()
     ]
 
 
 def parse_publication_status(checkpoint: Mapping[str, Any]) -> object:
-    return dict(checkpoint.get("publication") or {}).get("status")
+    return parse_record(checkpoint.get("publication")).get("status")

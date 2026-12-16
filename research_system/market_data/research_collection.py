@@ -16,6 +16,7 @@ from typing import Any, NotRequired, Protocol, TypedDict, Unpack, cast
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from research_system.common.records import parse_record
 from research_system.common.timeutil import as_aware_utc
 from research_system.configuration.settings import Settings
 from research_system.contracts.collection_jobs import CollectionJobRequest
@@ -272,7 +273,7 @@ class _ArchiveInputs:
         refresh: _ArchiveRefresh | None,
     ) -> _ArchiveInputs:
         # Context must use the published facts chosen at the requested cutoff.
-        raw = dict(snapshot.payload_json.get("raw") or {})
+        raw = parse_record(snapshot.payload_json.get("raw"))
         basic = _selected_snapshot(repository, coverage, "0_basic")
         basic_raw = _parse_subject_data(basic)
         subject = next(

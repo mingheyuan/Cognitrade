@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 
+from research_system.common.records import parse_record
 from research_system.common.timeutil import utc_now
 from research_system.market_data import (
     fund_collection_jobs,
@@ -90,7 +91,7 @@ bundle_proposal_requires_degraded_ack = fund_collection_publication.bundle_propo
 
 
 def parse_subscription_candidate(job: MarketDataCollectionJob) -> Mapping[str, Any] | None:
-    candidate: Mapping[str, Any] | None = dict(job.checkpoint_json or {}).get("publication_candidate")
+    candidate: Mapping[str, Any] | None = parse_record(job.checkpoint_json).get("publication_candidate")
     return candidate
 
 

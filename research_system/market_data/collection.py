@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select, update
 
+from research_system.common.records import parse_record
 from research_system.contracts.collection_jobs import (
     CollectionJobProgress,
     ProviderProgress,
@@ -481,7 +482,7 @@ class MarketDataCollectionCoordinator:
             with self.database.session() as session:
                 job = session.get(MarketDataCollectionJob, job_id)
                 recovery = (
-                    dict(dict(job.checkpoint_json or {}).get("agent_recovery") or {})
+                    parse_record(parse_record(job.checkpoint_json).get("agent_recovery"))
                     if job is not None
                     else {}
                 )
@@ -791,7 +792,7 @@ class MarketDataCollectionCoordinator:
             progress = CollectionJobProgress.from_db(job.progress_json)
             progress.provider = provider
             job.progress_json = progress.to_db()
-            checkpoint = dict(job.checkpoint_json or {})
+            checkpoint = parse_record(job.checkpoint_json)
             checkpoint["provider_progress"] = provider.model_dump(mode="json", exclude_unset=True)
             job.checkpoint_json = checkpoint
             job.updated_at = now

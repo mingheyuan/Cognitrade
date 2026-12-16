@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from sqlalchemy.exc import OperationalError
 
+from research_system.common.records import iter_mappings, parse_record
 from research_system.market_data.collection_reuse import needs_provider
 from research_system.market_data.collection_tasks import (
     CollectionSpec,
@@ -432,16 +433,14 @@ class CollectionWork:
             self.coordinator.registry.get(spec["dimension"]).snapshot_type: spec["dimension"] for spec in specs
         }
         historical = any(as_of != self.coordinator._local_today(spec["exchange_timezone"]) for spec in specs)
-        for snapshot in snapshots:
-            if not isinstance(snapshot, Mapping):
-                continue
+        for snapshot in iter_mappings(snapshots):
             kind = str(snapshot.get("snapshot_type") or "")
             dimension = dimensions.get(kind)
             prepared = dict(snapshot)
             if historical:
                 if dimension is None:
                     continue
-                reconstruction = dict(prepared.get("historical_reconstruction") or {})
+                reconstruction = parse_record(prepared.get("historical_reconstruction"))
                 if (
                     reconstruction.get("safe") is not True
                     or reconstruction.get("requested_as_of_date") != as_of.isoformat()

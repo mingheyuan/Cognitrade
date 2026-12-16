@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy.orm import Session
 
+from research_system.common.records import parse_record, parse_values
 from research_system.common.timeutil import timestamp_iso
 from research_system.market_data.bundles import (
     BundleIntegrityError,
@@ -90,7 +91,7 @@ def bundle_proposal_requires_degraded_ack(proposal: Mapping[str, Any]) -> bool:
 
 
 def parse_portfolio_symbols(checkpoint: Mapping[str, Any]) -> list[str]:
-    holdings = list(checkpoint.get("holdings") or [])
+    holdings = parse_values(checkpoint.get("holdings"))
     symbols = [str(item.get("symbol") or "").strip().upper() for item in holdings]
     if len(holdings) != 10 or len(set(symbols)) != 10 or any(not item for item in symbols):
         raise CollectionJobError(
@@ -102,7 +103,7 @@ def parse_portfolio_symbols(checkpoint: Mapping[str, Any]) -> list[str]:
 
 
 def parse_publication(checkpoint: Mapping[str, Any]) -> dict[str, object]:
-    return dict(checkpoint.get("publication") or {})
+    return parse_record(checkpoint.get("publication"))
 
 
 def parse_parent_symbol(job: MarketDataCollectionJob) -> str:
@@ -175,7 +176,7 @@ def propose_holdings(
 
 
 def parse_task_checkpoint(task: MarketDataCollectionTask) -> dict[str, object]:
-    return dict(task.checkpoint_json or {})
+    return parse_record(task.checkpoint_json)
 
 
 def publication_lock_scopes(

@@ -11,6 +11,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from research_system.common.records import parse_values
 from research_system.contracts.collection_jobs import CollectionJobProgress
 from research_system.market_data.contracts import CollectionStatus
 from research_system.market_data.fund_collection_jobs import (
@@ -125,11 +126,11 @@ def release_pair(job: MarketDataCollectionJob, task: MarketDataCollectionTask, n
 
 
 def parse_child_ids(checkpoint: Mapping[str, Any]) -> list[str]:
-    return list(checkpoint.get("child_job_ids") or [])
+    return parse_values(checkpoint.get("child_job_ids"))
 
 
 def parse_child_runs(checkpoint: Mapping[str, Any]) -> list[Mapping[str, Any]]:
-    return list(checkpoint.get("child_runs") or [])
+    return parse_values(checkpoint.get("child_runs"))
 
 
 def replace_latest_run(runs: list[Mapping[str, Any]], run: FundChildRun) -> bool:

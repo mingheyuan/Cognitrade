@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import select, update
 
+from research_system.common.records import parse_record, parse_values
 from research_system.common.timeutil import timestamp_iso
 from research_system.market_data.collection import (
     DEFAULT_COLLECTION_CONCURRENCY,
@@ -267,12 +268,12 @@ class MarketDataSubscriptionService:
                 "symbol": row.symbol,
                 "market": row.market,
                 "exchange_timezone": row.exchange_timezone,
-                "dimensions": list(row.dimensions_json or []),
+                "dimensions": parse_values(row.dimensions_json),
                 "max_concurrency": max(
                     MIN_COLLECTION_CONCURRENCY,
                     min(int(row.max_concurrency), MAX_COLLECTION_CONCURRENCY),
                 ),
-                "schedule": dict(row.schedule_json or {}),
+                "schedule": parse_record(row.schedule_json),
                 "claim_until": claim_until,
             }
 
@@ -390,8 +391,8 @@ class MarketDataSubscriptionService:
             "market": row.market,
             "exchange_timezone": row.exchange_timezone,
             "enabled": row.enabled,
-            "dimensions": list(row.dimensions_json or []),
-            "schedule": dict(row.schedule_json or {}),
+            "dimensions": parse_values(row.dimensions_json),
+            "schedule": parse_record(row.schedule_json),
             "max_concurrency": max(
                 MIN_COLLECTION_CONCURRENCY,
                 min(int(row.max_concurrency), MAX_COLLECTION_CONCURRENCY),

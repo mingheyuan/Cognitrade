@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Any, Protocol, TypedDict
 
+from research_system.common.records import parse_record, parse_values
 from research_system.common.timeutil import as_aware_utc
 from research_system.market_data.company_profile_dependencies import (
     check_company_profile_dependencies,
@@ -67,7 +68,7 @@ class BundlePublicationError(RuntimeError):
 
 
 def _parse_issue_records(coverage: CoverageResult) -> list[Mapping[str, Any]]:
-    records = list(coverage.uzi_integrity.get("issues") or [])
+    records = parse_values(coverage.uzi_integrity.get("issues"))
     return [issue for issue in records if isinstance(issue, dict)]
 
 
@@ -659,8 +660,8 @@ def _parse_stored_slot(
     evidence: list[MarketDataEvidence],
     series: list[MarketDataSeriesPoint],
 ) -> _StoredSlot:
-    payload = dict(snapshot.payload_json or {})
-    manifest = dict(snapshot.query_manifest_json or {})
+    payload = parse_record(snapshot.payload_json)
+    manifest = parse_record(snapshot.query_manifest_json)
     calculated_snapshot_hash = snapshot_content_hash(
         symbol=snapshot.symbol,
         market=snapshot.market,
@@ -676,7 +677,7 @@ def _parse_stored_slot(
         source_version=snapshot.source_version,
         source_priority=snapshot.source_priority,
         query_manifest=manifest,
-        field_sources=dict(snapshot.field_sources_json or {}),
+        field_sources=parse_record(snapshot.field_sources_json),
         series_hashes=[point.content_hash for point in series],
     )
     if calculated_snapshot_hash != snapshot.content_hash:
@@ -867,7 +868,7 @@ def _parse_native_facts(
     native_result = project_native_result(snapshot, version=projection_version)
     audit_payload: dict[str, object] = {
         "evidence_grade": snapshot.evidence_grade,
-        "validation": dict(snapshot.validation_json or {}),
+        "validation": parse_record(snapshot.validation_json),
         "normalized_payload_hash": snapshot.content_hash,
     }
     if contract.dimension == "0_basic":
@@ -1088,7 +1089,7 @@ class BundleMaterializer:
                 f"bundle has {len(items)} items; expected {len(materialization_registry)}"
             )
 
-        coverage = dict(bundle.coverage_json or {})
+        coverage = parse_record(bundle.coverage_json)
         degraded = (
             coverage.get("report_generatable") is True
             and coverage.get("quality") == "degraded"
