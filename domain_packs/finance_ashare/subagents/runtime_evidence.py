@@ -25,6 +25,9 @@ from research_system.market_data.report_inputs import (
     ReportInputError,
 )
 from research_system.runtime.event_store import record_runtime_failure
+from research_system.runtime.execution.core.execution_context import (
+    ExecutionNodeContext,
+)
 
 
 def snapshot_quality(snapshot: dict[str, object]) -> str:
@@ -347,11 +350,13 @@ def assert_frozen_workflow_identity(context: PackContext) -> None:
         if isinstance(manifest, dict)
         else {}
     )
-    from research_system.strategies.runtime_pins import deployed_prompt_hash
+    from research_system.market_data.runtime_pins import deployed_workflow_pins
 
+    # The manifest was frozen with the graph deployment’s model settings.
+    settings = context.settings if isinstance(context, ExecutionNodeContext) else None
     if (
         all(pins.get(key) for key in ("workflow_commit", "model_id", "prompt_hash"))
-        and pins["prompt_hash"] != deployed_prompt_hash()
+        and pins["prompt_hash"] != deployed_workflow_pins(settings)["prompt_hash"]
     ):
         raise ReportInputError(
             "report_workflow_version_mismatch",
