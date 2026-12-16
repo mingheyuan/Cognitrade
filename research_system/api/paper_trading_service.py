@@ -19,12 +19,11 @@ from research_system.api.paper_accounts import (
 from research_system.api.paper_accounts import (
     DEFAULT_INITIAL_CASH as _DEFAULT_INITIAL_CASH,
 )
+from research_system.api.paper_fills import ExchangeOrder, PaperFills
 from research_system.api.paper_orders import (
-    DEFAULT_EXCHANGE_FUND_EXECUTION_PROFILE,
     DEFAULT_OTC_FUND_EXECUTION_PROFILE,
     DEFAULT_STOCK_EXECUTION_PROFILE,
     ExecutionProfile,
-    PaperOrderLedger,
 )
 from research_system.api.paper_portfolio import PaperPortfolio
 from research_system.api.trading_calendar import AShareTradingCalendar
@@ -37,7 +36,7 @@ from research_system.runtime import (
 )
 
 
-class PaperTradingService(PaperOrderLedger, PaperPortfolio):
+class PaperTradingService(PaperFills, PaperPortfolio):
     """Persistent server-side A-share paper ledger with FIFO lots and T+1 sells."""
 
     def __init__(
@@ -144,47 +143,20 @@ class PaperTradingService(PaperOrderLedger, PaperPortfolio):
                 execution_profile=execution_profile,
             )
 
-        if quantity is None or isinstance(quantity, bool) or int(quantity) <= 0:
-            raise PaperTradingError("invalid_quantity", "委托数量必须是正整数")
-        normalized_quantity = int(quantity)
-        normalized_order_type = str(order_type or "").strip().lower()
-        if normalized_order_type not in {"market", "limit"}:
-            raise PaperTradingError("invalid_order_type", "委托类型只能是 market 或 limit")
-        normalized_limit_price: Decimal | None = None
-        if normalized_order_type == "limit":
-            normalized_limit_price = self._decimal(limit_price)
-            if normalized_limit_price <= 0:
-                raise PaperTradingError("invalid_limit_price", "限价委托价格必须大于 0")
-        elif limit_price not in (None, ""):
-            raise PaperTradingError("unexpected_limit_price", "市价委托不能指定 limit_price")
-
-        if execution_profile is None and resolved_asset_type == "exchange_fund":
-            normalized_profile = DEFAULT_EXCHANGE_FUND_EXECUTION_PROFILE.copy()
-        else:
-            normalized_profile = self._execution_profile(execution_profile)
-        resolved_asset_type = str(normalized_profile["asset_type"])
-
-        # Resolve retries before touching the quote provider. This preserves the
-        # original fill even when a duplicate arrives during a provider outage.
+        request = self._parse_exchange_order(
+            tenant_id=tenant_id, user_id=user_id, client_order_id=normalized_client_order_id,
+            side=normalized_side, quantity=quantity, order_type=order_type,
+            limit_price=limit_price, execution_profile=execution_profile, resolved_asset_type=resolved_asset_type,
+        )
+        # A retried order can still be read during an outage at the quote provider.
         with self._lock, self._connection() as connection:
             account = self._active_account(connection, tenant_id=tenant_id, user_id=user_id)
-            existing = connection.execute(
-                "SELECT * FROM paper_orders WHERE account_id = ? AND client_order_id = ?",
-                (account["account_id"], normalized_client_order_id),
-            ).fetchone()
+            existing = self._prior_order(connection, account, request.client_order_id)
             if existing is not None:
-                self._assert_idempotent_order(
-                    existing,
-                    side=normalized_side,
-                    quantity=normalized_quantity,
-                    order_type=normalized_order_type,
-                    limit_price=normalized_limit_price,
-                    execution_profile=normalized_profile,
-                )
-                payload = self._order_payload(existing)
-                payload["idempotent_replay"] = True
-                return payload
+                return self._replay_exchange_order(existing, request)
+        return self._match_exchange_order(symbol, request)
 
+    def _match_exchange_order(self, symbol: str, request: ExchangeOrder) -> dict[str, object]:
         trade_moment = self.clock()
         if self.enforce_market_hours and not self.trading_calendar.is_market_open(trade_moment):
             raise PaperTradingError(
@@ -198,217 +170,36 @@ class PaperTradingService(PaperOrderLedger, PaperPortfolio):
                 },
             )
 
-        # The browser never supplies an executable price. Every fill starts from
-        # a fresh server-side quote so a stale/tampered client cannot mint cash.
-        # Order placement is an explicit mutating action, so it may acquire a
-        # live quote. Public Finance GETs use the separate DB-only get_quote.
-        quote = self._acquire_quote(symbol, refresh=True, asset_type=resolved_asset_type)
-        self._validate_tradable_quote(quote, side=normalized_side)
-        quote_price = self._decimal(quote["latest_price"])
+        # Only an explicit submission may request an executable server quote.
+        quote = self._acquire_quote(symbol, refresh=True, asset_type=request.profile["asset_type"])
+        quote_price = self._validate_tradable_quote(quote, side=request.side)
         match = self.matcher.match(
             symbol=str(quote["symbol"]),
-            side=normalized_side,
-            quantity=normalized_quantity,
-            order_type=normalized_order_type,
+            side=request.side,
+            quantity=request.quantity,
+            order_type=request.order_type,
             quote=quote,
-            limit_price=normalized_limit_price,
+            limit_price=request.limit_price,
             moment=trade_moment,
         )
         if match.fill_price is None:
             return self._place_pending_order(
-                tenant_id=tenant_id,
-                user_id=user_id,
+                tenant_id=request.tenant_id,
+                user_id=request.user_id,
                 quote=quote,
-                side=normalized_side,
-                quantity=normalized_quantity,
-                client_order_id=normalized_client_order_id,
-                order_type=normalized_order_type,
-                limit_price=normalized_limit_price,
+                side=request.side,
+                quantity=request.quantity,
+                client_order_id=request.client_order_id,
+                order_type=request.order_type,
+                limit_price=request.limit_price,
                 quote_price=quote_price,
                 trade_moment=trade_moment,
                 engine=match.engine,
-                execution_profile=normalized_profile,
+                execution_profile=request.profile,
             )
-        fill_price = match.fill_price
-        gross = (fill_price * normalized_quantity).quantize(CENT, rounding=ROUND_HALF_UP)
-        commission, transfer_fee, stamp_duty = self._fees(
-            gross,
-            side=normalized_side,
-            execution_profile=normalized_profile,
+        return self._book_immediate_fill(
+            request, quote, quote_price, trade_moment, match, match.fill_price,
         )
-        fees = commission + transfer_fee + stamp_duty
-        now = timestamp_iso(trade_moment)
-        trade_date = self.trading_calendar.trading_date(trade_moment)
-        next_available_date = self.trading_calendar.next_trading_day(trade_date)
-
-        with self._lock, self._connection() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            account = self._active_account(connection, tenant_id=tenant_id, user_id=user_id)
-            existing = connection.execute(
-                "SELECT * FROM paper_orders WHERE account_id = ? AND client_order_id = ?",
-                (account["account_id"], normalized_client_order_id),
-            ).fetchone()
-            if existing is not None:
-                connection.rollback()
-                self._assert_idempotent_order(
-                    existing,
-                    side=normalized_side,
-                    quantity=normalized_quantity,
-                    order_type=normalized_order_type,
-                    limit_price=normalized_limit_price,
-                    execution_profile=normalized_profile,
-                )
-                payload = self._order_payload(existing)
-                payload["idempotent_replay"] = True
-                return payload
-
-            board_lot = int(normalized_profile["board_lot"])
-            if normalized_side == "buy" and normalized_quantity % board_lot != 0:
-                connection.rollback()
-                raise PaperTradingError("invalid_board_lot", f"买入数量必须是 {board_lot} 份的整数倍")
-
-            realized_pnl_cents: int | None = None
-            total_cents = self._to_cents(gross + fees)
-            if normalized_side == "buy":
-                cash_cents = self._available_cash_cents(connection, account=account)
-                if total_cents > cash_cents:
-                    connection.rollback()
-                    raise PaperTradingError(
-                        "insufficient_cash",
-                        "可用资金不足",
-                        status_code=409,
-                        details={
-                            "required": self._from_cents(total_cents),
-                            "available": self._from_cents(cash_cents),
-                        },
-                    )
-                next_cash_cents = int(account["cash_cents"]) - total_cents
-            else:
-                lots = connection.execute(
-                    """
-                    SELECT * FROM paper_position_lots
-                    WHERE account_id = ? AND symbol = ? AND remaining_quantity > 0 AND available_date <= ?
-                    ORDER BY acquired_at ASC, lot_id ASC
-                    """,
-                    (account["account_id"], str(quote["symbol"]), trade_date.isoformat()),
-                ).fetchall()
-                available_quantity = self._available_sell_quantity(
-                    connection,
-                    account_id=str(account["account_id"]),
-                    symbol=str(quote["symbol"]),
-                    trade_date=trade_date.isoformat(),
-                )
-                if normalized_quantity > available_quantity:
-                    connection.rollback()
-                    raise PaperTradingError(
-                        "insufficient_position",
-                        "T+1 可卖持仓不足",
-                        status_code=409,
-                        details={"requested": normalized_quantity, "available": available_quantity},
-                    )
-                if normalized_quantity % board_lot != 0 and normalized_quantity != available_quantity:
-                    connection.rollback()
-                    raise PaperTradingError(
-                        "invalid_board_lot",
-                        f"卖出数量应为 {board_lot} 份整数倍；清仓时允许卖出全部可用零份",
-                    )
-                cost_basis_micros = self._consume_lots(
-                    connection,
-                    lots=lots,
-                    quantity=normalized_quantity,
-                    now=now,
-                )
-                proceeds_cents = self._to_cents(gross - fees)
-                cost_basis_cents = self._to_cents(
-                    Decimal(cost_basis_micros) / Decimal("1000000")
-                )
-                realized_pnl_cents = proceeds_cents - cost_basis_cents
-                next_cash_cents = int(account["cash_cents"]) + proceeds_cents
-
-            order_id = generate_ulid()
-            connection.execute(
-                """
-                INSERT INTO paper_orders (
-                    order_id, account_id, client_order_id, symbol, security_name, side,
-                    quantity, quote_price_micros, fill_price_micros, gross_amount_cents,
-                    commission_cents, transfer_fee_cents, stamp_duty_cents,
-                    total_fees_cents, cash_effect_cents, realized_pnl_cents,
-                    quote_as_of, quote_source, trade_date, status, created_at
-                    , order_type, limit_price_micros, matching_engine,
-                    reserved_cash_cents, reserved_quantity, updated_at, filled_at
-                    , execution_profile_json, asset_type, shares_micros
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'filled', ?,
-                    ?, ?, ?, 0, 0, ?, ?, ?, ?, ?)
-                """,
-                (
-                    order_id,
-                    account["account_id"],
-                    normalized_client_order_id,
-                    str(quote["symbol"]),
-                    str(quote["name"]),
-                    normalized_side,
-                    normalized_quantity,
-                    self._to_micros(quote_price),
-                    self._to_micros(fill_price),
-                    self._to_cents(gross),
-                    self._to_cents(commission),
-                    self._to_cents(transfer_fee),
-                    self._to_cents(stamp_duty),
-                    self._to_cents(fees),
-                    -total_cents if normalized_side == "buy" else self._to_cents(gross - fees),
-                    realized_pnl_cents,
-                    str(quote.get("as_of") or ""),
-                    self._quote_source(quote),
-                    trade_date.isoformat(),
-                    now,
-                    normalized_order_type,
-                    self._to_micros(normalized_limit_price) if normalized_limit_price is not None else None,
-                    match.engine,
-                    now,
-                    now,
-                    self._execution_profile_json(normalized_profile),
-                    resolved_asset_type,
-                    normalized_quantity * 1_000_000,
-                ),
-            )
-            if normalized_side == "buy":
-                unit_cost = ((gross + fees) / normalized_quantity).quantize(MICRO, rounding=ROUND_HALF_UP)
-                connection.execute(
-                    """
-                    INSERT INTO paper_position_lots (
-                        lot_id, account_id, source_order_id, symbol, security_name,
-                        original_quantity, remaining_quantity, unit_cost_micros,
-                        acquired_at, available_date, updated_at,
-                        asset_type, original_shares_micros, remaining_shares_micros
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        generate_ulid(),
-                        account["account_id"],
-                        order_id,
-                        str(quote["symbol"]),
-                        str(quote["name"]),
-                        normalized_quantity,
-                        normalized_quantity,
-                        self._to_micros(unit_cost),
-                        now,
-                        next_available_date.isoformat(),
-                        now,
-                        resolved_asset_type,
-                        normalized_quantity * 1_000_000,
-                        normalized_quantity * 1_000_000,
-                    ),
-                )
-            connection.execute(
-                "UPDATE paper_accounts SET cash_cents = ?, updated_at = ? WHERE account_id = ?",
-                (next_cash_cents, now, account["account_id"]),
-            )
-            order = connection.execute(
-                "SELECT * FROM paper_orders WHERE order_id = ?",
-                (order_id,),
-            ).fetchone()
-            connection.commit()
-            return self._order_payload(order)
 
     def get_portfolio(
         self,
@@ -902,13 +693,6 @@ class PaperTradingService(PaperOrderLedger, PaperPortfolio):
             },
         }
 
-    @staticmethod
-    def _quote_source(quote: dict[str, Any]) -> str:
-        source = quote.get("source")
-        if isinstance(source, dict):
-            return str(source.get("provider_id") or source.get("vendor") or "finance_pack")
-        return str(source or "finance_pack")
-
     def _resolve_asset_type(
         self,
         *,
@@ -1315,7 +1099,7 @@ class PaperTradingService(PaperOrderLedger, PaperPortfolio):
             connection.commit()
             return self._order_payload(updated)
 
-    def _validate_tradable_quote(self, quote: dict[str, Any], *, side: str) -> None:
+    def _validate_tradable_quote(self, quote: dict[str, object], *, side: str) -> Decimal:
         if quote.get("tradable") is False or quote.get("suspended") is True:
             raise PaperTradingError("security_suspended", "该证券当前停牌或不可交易", status_code=409)
         price = self._decimal(quote.get("latest_price"))
@@ -1327,6 +1111,7 @@ class PaperTradingService(PaperOrderLedger, PaperPortfolio):
             raise PaperTradingError("price_limit_reached", "证券已触及涨停价，模拟买入不成交", status_code=409)
         if side == "sell" and limit_down is not None and price <= self._decimal(limit_down):
             raise PaperTradingError("price_limit_reached", "证券已触及跌停价，模拟卖出不成交", status_code=409)
+        return price
 
 
 __all__ = ["PaperTradingError", "PaperTradingService"]
