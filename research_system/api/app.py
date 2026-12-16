@@ -104,8 +104,13 @@ async def _call_with_idempotency(request: Request, call_next: RequestResponseEnd
         or not request.url.path.startswith("/api/v2/finance")
     ):
         return await call_next(request)
+    # Starlette state can be empty before startup, or supplied by an ASGI host.
     runtime = getattr(request.app.state, "api_runtime", None)
-    service = getattr(runtime, "api_idempotency", None)
+    service = (
+        runtime.api_idempotency
+        if type(runtime) is ApiRuntimeState
+        else getattr(runtime, "api_idempotency", None)
+    )
     principal = _idempotency_principal(request, runtime)
     if service is None or principal is None:
         return await call_next(request)
@@ -366,16 +371,20 @@ class _StartedServices:
         report_inputs = ReportInputService(
             DatabaseReportInputGateway(database, runtime_settings=self.settings)
         )
-        bind_report_inputs = getattr(self.runs, "bind_report_inputs", None)
-        if callable(bind_report_inputs):
-            bind_report_inputs(report_inputs)
-        bind_market_data = getattr(finance, "bind_market_data_center", None)
-        if callable(bind_market_data):
-            bind_market_data(self.market_data)
-        # Only resume previously persisted user jobs and enabled subscriptions.
-        start_market_data = getattr(self.market_data, "start", None)
-        if callable(start_market_data):
-            start_market_data()
+        # Injected factories can omit the database bindings or startup hook.
+        if type(self.runs) is AgentOSRunService:
+            self.runs.bind_report_inputs(report_inputs)
+        elif callable(bind_inputs := getattr(self.runs, "bind_report_inputs", None)):
+            bind_inputs(report_inputs)
+        if type(finance) is FinanceMarketDataService:
+            finance.bind_market_data_center(self.market_data)
+        elif callable(bind_market := getattr(finance, "bind_market_data_center", None)):
+            bind_market(self.market_data)
+        # Recovery may consume both bindings immediately.
+        if type(self.market_data) is MarketDataCenterService:
+            self.market_data.start()
+        elif callable(start := getattr(self.market_data, "start", None)):
+            start()
         self.signals = factories.signal_engine(database)
         self.verification = factories.strategy_verification(database)
         self.paper_execution = factories.strategy_paper_execution(database, paper_trading)
@@ -392,13 +401,20 @@ class _StartedServices:
 
     def start_runtime(self, root: Path, config: ApiConfig) -> ApiRuntimeState:
         chat_service = self.factories.chat_service(self.settings)
-        bind_chat_completion = getattr(self.runs, "bind_chat_completion", None)
-        if callable(bind_chat_completion):
-            bind_chat_completion(chat_service.record_run_completion)
+        # An injected run service need not support a completion callback.
+        if type(self.runs) is AgentOSRunService:
+            self.runs.bind_chat_completion(chat_service.record_run_completion)
+        elif callable(bind_chat := getattr(self.runs, "bind_chat_completion", None)):
+            bind_chat(chat_service.record_run_completion)
         finance = self.factories.finance_market_data(self.settings)
         paper_trading = self.factories.paper_trading(self.settings, finance)
         self.strategies = self.factories.strategy_service(self.settings)
-        database = getattr(self.strategies, "database", None)
+        # A factory may supply a stateless strategy service.
+        database = (
+            self.strategies.database
+            if type(self.strategies) is StrategyService
+            else getattr(self.strategies, "database", None)
+        )
         if database is not None:
             self._start_database_services(database, finance, paper_trading)
         return ApiRuntimeState(
@@ -434,8 +450,18 @@ class _StartedServices:
             self.runs,
             self.strategies,
         ):
-            close = getattr(service, "close", None)
-            if callable(close):
+            if service is None:
+                continue
+            if type(service) in (
+                MarketDataCenterService,
+                StrategyBacktestService,
+                ReportOrchestrationService,
+                FundHoldingReportService,
+                AgentOSRunService,
+                StrategyService,
+            ):
+                service.close()
+            elif callable(close := getattr(service, "close", None)):
                 close()
         shutdown_telemetry()
 
