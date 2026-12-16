@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import date
-from typing import Any, TypedDict
+from typing import TypedDict
 
 from research_system.common.numbers import first_float, parse_non_boolean_float
 from research_system.contracts.report_sources import HoldingReportSource
@@ -140,11 +140,11 @@ def weighted_bounds(
 
 
 def extract_fund_factor_values(payload: Mapping[str, object]) -> dict[str, float | None]:
-    direct = _record(payload.get("factor_values"))
-    returns = _record(payload.get("returns_pct"))
-    risk = _record(payload.get("risk"))
-    benchmark = _record(payload.get("benchmark"))
-    comparison = _record(payload.get("comparison"))
+    direct = _parse_record(payload.get("factor_values"))
+    returns = _parse_record(payload.get("returns_pct"))
+    risk = _parse_record(payload.get("risk"))
+    benchmark = _parse_record(payload.get("benchmark"))
+    comparison = _parse_record(payload.get("comparison"))
     values = {
         "year_1_return": first_float(
             direct.get("year_1_return"),
@@ -177,7 +177,7 @@ def extract_fund_factor_values(payload: Mapping[str, object]) -> dict[str, float
         "fee": first_float(
             direct.get("fee"),
             payload.get("fee_pct"),
-            _record(payload.get("fees")).get("management_fee_pct"),
+            _parse_record(payload.get("fees")).get("management_fee_pct"),
         ),
         "return_consistency": first_float(
             direct.get("return_consistency"),
@@ -234,7 +234,7 @@ class _HoldingFactors:
         row_score = 0.0
         observed_weight = 0.0
         for name, factor_weight in self.weights.items():
-            value = parse_non_boolean_float(extracted.get(name))
+            value = extracted.get(name)
             if value is None:
                 continue
             clamped = _clamp(value)
@@ -406,7 +406,7 @@ def extract_uzi_score(payload: Mapping[str, object]) -> float | None:
     direct = first_float(
         payload.get("uzi_overall_score"),
         payload.get("overall_score"),
-        _record(payload.get("synthesis")).get("overall_score"),
+        _parse_record(payload.get("synthesis")).get("overall_score"),
     )
     if direct is not None:
         return _clamp(direct)
@@ -468,7 +468,7 @@ def _interpolate(value: float, points: tuple[tuple[float, float], ...]) -> float
     return 0.0
 
 
-def _record(value: Any) -> dict[str, Any]:
+def _parse_record(value: object) -> dict[str, object]:
     return dict(value) if isinstance(value, dict) else {}
 
 
@@ -480,19 +480,72 @@ def _unit(value: float) -> float:
     return min(1.0, max(0.0, float(value)))
 
 
-def extract_uzi_stock_factors(payload: dict[str, Any]) -> dict[str, Any]:
-    """Extract formal 0-100 quantitative factors from a stock's UZI analysis output."""
+class _DimensionScore(TypedDict):
+    factor_key: str
+    dimension_key: str
+    label: str
+    raw_score: float | None
+    score: float | None
+    weight: float | None
+    summary: str
 
-    root = _unwrap_uzi_stock_result(payload)
-    synthesis = _record(root.get("synthesis"))
-    panel = _record(root.get("panel"))
-    dims_outer = _record(root.get("dimensions"))
-    dims_inner = _record(dims_outer.get("dimensions")) or dims_outer
 
-    factor_values: dict[str, float | None] = {}
-    dimensions_detail: list[dict[str, Any]] = []
+class _Votes(TypedDict):
+    bullish: int
+    neutral: int
+    bearish: int
+    skip: int
+
+
+class _SchoolScore(_Votes):
+    factor_key: str
+    school_id: str
+    label: str
+    consensus: float | None
+    avg_score: float | None
+    verdict: str
+    dominant_signal: str
+    active: int
+    members: int
+
+
+class _PanelSummary(_Votes):
+    consensus: float | None
+    consensus_valid: bool
+    active: int
+    total: int
+    vote_distribution: dict[str, object]
+    abstention_distribution: dict[str, object]
+
+
+class StockFactors(TypedDict):
+    symbol: str
+    name: str
+    verdict_label: str
+    report_allowed: object
+    quality_status: str
+    factor_values: dict[str, float | None]
+    dimensions: list[_DimensionScore]
+    panel_summary: _PanelSummary
+    schools: list[_SchoolScore]
+
+
+class WeightedStockFactors(StockFactors):
+    weight_pct: float | None
+
+
+class FactorCollection(TypedDict):
+    stocks: list[WeightedStockFactors]
+    portfolio_factors: dict[str, float | None]
+
+
+def _parse_dimension_factors(
+    dimensions: dict[str, object], factor_values: dict[str, float | None]
+) -> list[_DimensionScore]:
+    dims_inner = _parse_record(dimensions.get("dimensions")) or dimensions
+    dimensions_detail: list[_DimensionScore] = []
     for factor_key, dim_key, label_cn in UZI_DIMENSION_FACTOR_SPECS:
-        entry = _record(dims_inner.get(dim_key))
+        entry = _parse_record(dims_inner.get(dim_key))
         raw_score = parse_non_boolean_float(entry.get("score"))
         norm_score = _clamp(round(raw_score * 10.0, 2)) if raw_score is not None else None
         factor_values[factor_key] = norm_score
@@ -508,6 +561,116 @@ def extract_uzi_stock_factors(payload: dict[str, Any]) -> dict[str, Any]:
             }
         )
 
+    return dimensions_detail
+
+
+def _parse_votes(row: Mapping[str, object]) -> _Votes:
+    return {
+        "bullish": int(parse_non_boolean_float(row.get("bullish")) or 0),
+        "neutral": int(parse_non_boolean_float(row.get("neutral")) or 0),
+        "bearish": int(parse_non_boolean_float(row.get("bearish")) or 0),
+        "skip": int(parse_non_boolean_float(row.get("skip")) or 0),
+    }
+
+
+def _parse_panel_factors(
+    panel: dict[str, object],
+    synthesis: dict[str, object],
+    schools: dict[str, dict[str, object]],
+    factor_values: dict[str, float | None],
+) -> tuple[_PanelSummary, dict[str, _Votes]]:
+    distribution = _parse_votes(_parse_record(panel.get("signal_distribution")))
+    bullish, neutral = distribution["bullish"], distribution["neutral"]
+    bearish, skip = distribution["bearish"], distribution["skip"]
+    active = bullish + neutral + bearish
+    school_votes: dict[str, _Votes] = {}
+    if active == 0:
+        # The historical count retains panel skips and includes unregistered schools.
+        for key, school in schools.items():
+            votes = _parse_votes(school)
+            school_votes[key] = votes
+            bullish += votes["bullish"]
+            neutral += votes["neutral"]
+            bearish += votes["bearish"]
+            skip += votes["skip"]
+        active = bullish + neutral + bearish
+    total_votes = active + skip
+
+    factor_values["uzi_panel_bullish_ratio"] = (
+        round(bullish / active * 100.0, 2) if active > 0 else None
+    )
+    factor_values["uzi_panel_bearish_ratio"] = (
+        round(bearish / active * 100.0, 2) if active > 0 else None
+    )
+    factor_values["uzi_panel_net_sentiment"] = (
+        round(_clamp(50.0 + ((bullish - bearish) / active) * 50.0), 2) if active > 0 else None
+    )
+    factor_values["uzi_panel_active_ratio"] = (
+        round(active / total_votes * 100.0, 2) if total_votes > 0 else None
+    )
+
+    valid = synthesis.get("consensus_valid")
+    summary: _PanelSummary = {
+        "consensus": factor_values["uzi_panel_consensus"],
+        "consensus_valid": bool(valid if valid is not None else panel.get("consensus_valid")),
+        "bullish": bullish,
+        "neutral": neutral,
+        "bearish": bearish,
+        "skip": skip,
+        "active": active,
+        "total": total_votes,
+        "vote_distribution": _parse_record(panel.get("vote_distribution")),
+        "abstention_distribution": _parse_record(panel.get("abstention_distribution")),
+    }
+    return summary, school_votes
+
+
+def _parse_school_factors(
+    schools: dict[str, dict[str, object]],
+    votes: dict[str, _Votes],
+    factor_values: dict[str, float | None],
+) -> list[_SchoolScore]:
+    schools_detail: list[_SchoolScore] = []
+    for factor_key, sid, label_cn in UZI_SCHOOL_FACTOR_SPECS:
+        sc = schools.get(sid, {})
+        consensus = parse_non_boolean_float(sc.get("consensus"))
+        avg_score = parse_non_boolean_float(sc.get("avg_score"))
+        s_active = int(parse_non_boolean_float(sc.get("n_active")) or 0)
+        s_members = int(parse_non_boolean_float(sc.get("n_members")) or 0)
+        # A school whose members all skipped reports 0.0 as a placeholder.
+        score = round(_clamp(consensus), 2) if consensus is not None else None
+        factor_values[factor_key] = score if s_active > 0 or s_members == 0 else None
+        counts = votes[sid] if sid in votes else _parse_votes(sc)
+        schools_detail.append(
+            {
+                "factor_key": factor_key,
+                "school_id": sid,
+                "label": str(sc.get("label") or label_cn),
+                "consensus": score,
+                "avg_score": round(_clamp(avg_score), 2) if avg_score is not None else None,
+                "verdict": str(sc.get("verdict") or ""),
+                "dominant_signal": str(sc.get("dominant_signal") or ""),
+                **counts,
+                "active": s_active,
+                "members": s_members,
+            }
+        )
+    return schools_detail
+
+
+def extract_uzi_stock_factors(payload: dict[str, object]) -> StockFactors:
+    """Extract formal 0-100 quantitative factors from a stock's UZI analysis output."""
+
+    return _parse_stock_factors(_parse_record(payload))
+
+
+def _parse_stock_factors(row: dict[str, object]) -> StockFactors:
+    root = _select_stock_result(row)
+    synthesis = _parse_record(root.get("synthesis"))
+    panel = _parse_record(root.get("panel"))
+    dims_outer = _parse_record(root.get("dimensions"))
+    factor_values: dict[str, float | None] = {}
+    dimensions_detail = _parse_dimension_factors(dims_outer, factor_values)
     overall_score = extract_uzi_score(root)
     fundamental_score = first_float(
         synthesis.get("fundamental_score"),
@@ -517,70 +680,20 @@ def extract_uzi_stock_factors(payload: dict[str, Any]) -> dict[str, Any]:
         synthesis.get("panel_consensus"),
         panel.get("panel_consensus"),
     )
-    factor_values["uzi_overall_score"] = round(_clamp(overall_score), 2) if overall_score is not None else None
-    factor_values["uzi_fundamental_score"] = round(_clamp(fundamental_score), 2) if fundamental_score is not None else None
-    factor_values["uzi_panel_consensus"] = round(_clamp(panel_consensus), 2) if panel_consensus is not None else None
-
-    signal_dist = _record(panel.get("signal_distribution"))
-    bullish = int(parse_non_boolean_float(signal_dist.get("bullish")) or 0)
-    neutral = int(parse_non_boolean_float(signal_dist.get("neutral")) or 0)
-    bearish = int(parse_non_boolean_float(signal_dist.get("bearish")) or 0)
-    skip = int(parse_non_boolean_float(signal_dist.get("skip")) or 0)
-    active = bullish + neutral + bearish
-    total_votes = active + skip
-    if active == 0:
-        # Fallback to school_scores counts if signal_distribution is missing.
-        school_src = _record(synthesis.get("school_scores")) or _record(panel.get("school_scores"))
-        for sc in school_src.values():
-            if not isinstance(sc, dict):
-                continue
-            bullish += int(parse_non_boolean_float(sc.get("bullish")) or 0)
-            neutral += int(parse_non_boolean_float(sc.get("neutral")) or 0)
-            bearish += int(parse_non_boolean_float(sc.get("bearish")) or 0)
-            skip += int(parse_non_boolean_float(sc.get("skip")) or 0)
-        active = bullish + neutral + bearish
-        total_votes = active + skip
-
-    factor_values["uzi_panel_bullish_ratio"] = round(bullish / active * 100.0, 2) if active > 0 else None
-    factor_values["uzi_panel_bearish_ratio"] = round(bearish / active * 100.0, 2) if active > 0 else None
-    factor_values["uzi_panel_net_sentiment"] = (
-        round(_clamp(50.0 + ((bullish - bearish) / active) * 50.0), 2) if active > 0 else None
+    factor_values["uzi_overall_score"] = round(overall_score, 2) if overall_score is not None else None
+    factor_values["uzi_fundamental_score"] = (
+        round(_clamp(fundamental_score), 2) if fundamental_score is not None else None
     )
-    factor_values["uzi_panel_active_ratio"] = round(active / total_votes * 100.0, 2) if total_votes > 0 else None
+    factor_values["uzi_panel_consensus"] = (
+        round(_clamp(panel_consensus), 2) if panel_consensus is not None else None
+    )
 
-    school_scores = _record(synthesis.get("school_scores")) or _record(panel.get("school_scores"))
-    schools_detail: list[dict[str, Any]] = []
-    for factor_key, sid, label_cn in UZI_SCHOOL_FACTOR_SPECS:
-        sc = _record(school_scores.get(sid))
-        consensus = parse_non_boolean_float(sc.get("consensus"))
-        avg_score = parse_non_boolean_float(sc.get("avg_score"))
-        s_active = int(parse_non_boolean_float(sc.get("n_active")) or 0)
-        s_members = int(parse_non_boolean_float(sc.get("n_members")) or 0)
-        # Skip schools (n_active == 0 with members present) carry 0.0 placeholder in raw JSON; map them to None so factors are not skewed.
-        norm_val = (
-            round(_clamp(consensus), 2)
-            if (consensus is not None and (s_active > 0 or s_members == 0))
-            else None
-        )
-        factor_values[factor_key] = norm_val
-        schools_detail.append(
-            {
-                "factor_key": factor_key,
-                "school_id": sid,
-                "label": str(sc.get("label") or label_cn),
-                "consensus": round(_clamp(consensus), 2) if consensus is not None else None,
-                "avg_score": round(_clamp(avg_score), 2) if avg_score is not None else None,
-                "verdict": str(sc.get("verdict") or ""),
-                "dominant_signal": str(sc.get("dominant_signal") or ""),
-                "bullish": int(parse_non_boolean_float(sc.get("bullish")) or 0),
-                "neutral": int(parse_non_boolean_float(sc.get("neutral")) or 0),
-                "bearish": int(parse_non_boolean_float(sc.get("bearish")) or 0),
-                "skip": int(parse_non_boolean_float(sc.get("skip")) or 0),
-                "active": s_active,
-                "members": s_members,
-            }
-        )
-
+    school_scores = _parse_record(synthesis.get("school_scores")) or _parse_record(
+        panel.get("school_scores")
+    )
+    schools = {key: _parse_record(value) for key, value in school_scores.items()}
+    summary, votes = _parse_panel_factors(panel, synthesis, schools, factor_values)
+    schools_detail = _parse_school_factors(schools, votes, factor_values)
     return {
         "symbol": str(root.get("symbol") or synthesis.get("ticker") or ""),
         "name": str(synthesis.get("name") or root.get("name") or ""),
@@ -589,44 +702,17 @@ def extract_uzi_stock_factors(payload: dict[str, Any]) -> dict[str, Any]:
         "quality_status": str(root.get("quality_status") or ""),
         "factor_values": factor_values,
         "dimensions": dimensions_detail,
-        "panel_summary": {
-            "consensus": factor_values["uzi_panel_consensus"],
-            "consensus_valid": bool(synthesis.get("consensus_valid") if synthesis.get("consensus_valid") is not None else panel.get("consensus_valid")),
-            "bullish": bullish,
-            "neutral": neutral,
-            "bearish": bearish,
-            "skip": skip,
-            "active": active,
-            "total": total_votes,
-            "vote_distribution": _record(panel.get("vote_distribution")),
-            "abstention_distribution": _record(panel.get("abstention_distribution")),
-        },
+        "panel_summary": summary,
         "schools": schools_detail,
     }
 
 
 def summarize_uzi_factor_collection(
-    items: Iterable[dict[str, Any]],
-) -> dict[str, Any]:
+    items: Iterable[dict[str, object]],
+) -> FactorCollection:
     """Build stock-level factor list and weight-averaged portfolio factors from UZI results."""
 
-    stocks: list[dict[str, Any]] = []
-    for item in items:
-        row = _record(item)
-        extracted = extract_uzi_stock_factors(row)
-        sym = str(extracted.get("symbol") or row.get("symbol") or "").strip()
-        if not sym:
-            continue
-        weight = first_float(row.get("weight"), row.get("effective_weight_pct"), row.get("fund_weight_pct"))
-        weight_pct = round(weight * 100.0, 4) if (weight is not None and weight <= 1.0 and row.get("weight") is not None) else weight
-        stocks.append(
-            {
-                **extracted,
-                "symbol": sym,
-                "name": str(row.get("name") or extracted.get("name") or sym),
-                "weight_pct": round(float(weight_pct), 4) if weight_pct is not None else None,
-            }
-        )
+    stocks = _parse_weighted_stocks(items)
 
     all_keys = list(stocks[0]["factor_values"].keys()) if stocks else []
     portfolio_factors: dict[str, float | None] = {}
@@ -634,11 +720,11 @@ def summarize_uzi_factor_collection(
         num = 0.0
         den = 0.0
         for st in stocks:
-            val = parse_non_boolean_float(st["factor_values"].get(key))
+            val = st["factor_values"][key]
             if val is None:
                 continue
-            w = parse_non_boolean_float(st.get("weight_pct"))
-            eff_w = float(w) if (w is not None and w > 0) else 1.0
+            w = st["weight_pct"]
+            eff_w = w if w is not None and w > 0 else 1.0
             num += val * eff_w
             den += eff_w
         portfolio_factors[key] = round(num / den, 2) if den > 0 else None
@@ -649,9 +735,36 @@ def summarize_uzi_factor_collection(
     }
 
 
-def _unwrap_uzi_stock_result(payload: dict[str, Any]) -> dict[str, Any]:
-    record = _record(payload)
-    if _record(record.get("dimensions")) or _record(record.get("synthesis")) or _record(record.get("panel")):
+def _parse_weighted_stocks(items: Iterable[dict[str, object]]) -> list[WeightedStockFactors]:
+    stocks: list[WeightedStockFactors] = []
+    for item in items:
+        row = _parse_record(item)
+        extracted = _parse_stock_factors(row)
+        sym = (extracted["symbol"] or str(row.get("symbol") or "")).strip()
+        if not sym:
+            continue
+        weight = first_float(
+            row.get("weight"), row.get("effective_weight_pct"), row.get("fund_weight_pct")
+        )
+        weight_pct = (
+            round(weight * 100.0, 4)
+            if (weight is not None and weight <= 1.0 and row.get("weight") is not None)
+            else weight
+        )
+        stock: WeightedStockFactors = {
+            **extracted,
+            "weight_pct": round(weight_pct, 4) if weight_pct is not None else None,
+        }
+        stock["symbol"] = sym
+        stock["name"] = str(row.get("name") or extracted["name"] or sym)
+        stocks.append(stock)
+
+    return stocks
+
+
+def _select_stock_result(record: dict[str, object]) -> dict[str, object]:
+    content = (record.get(key) for key in ("dimensions", "synthesis", "panel"))
+    if any(isinstance(value, dict) and value for value in content):
         return record
     source = parse_factor_source(record)
     if source is not None:
@@ -661,7 +774,7 @@ def _unwrap_uzi_stock_result(payload: dict[str, Any]) -> dict[str, Any]:
             return source.results[0].model_dump(exclude_unset=True)
     results = record.get("results")
     if isinstance(results, list) and results and isinstance(results[0], dict):
-        return _record(results[0])
+        return dict(results[0])
     return record
 
 
