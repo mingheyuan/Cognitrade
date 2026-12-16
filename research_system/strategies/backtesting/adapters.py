@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import date
 import math
 
-from research_system.strategies.contracts import StrategyDocumentV1
+from research_system.strategies.contracts import StrategyDocument, StrategyDocumentV1
 
 
 @dataclass(frozen=True)
@@ -57,7 +57,7 @@ class ExchangeExecutionAdapter:
         self.model_id = model_id
 
     @classmethod
-    def stock(cls, document: StrategyDocumentV1) -> "ExchangeExecutionAdapter":
+    def stock(cls, document: StrategyDocument) -> ExchangeExecutionAdapter:
         rules = document.asset_execution.stock
         return cls(
             board_lot=rules.board_lot,
