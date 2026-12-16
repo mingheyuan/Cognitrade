@@ -1075,79 +1075,88 @@ def _execute_stock_method(
     }, completed
 
 
-def _execute_portfolio_method(method_id: str, inputs: dict[str, Any]) -> dict[str, Any]:
-    holdings: list[dict[str, Any]] = []
-    for row in list(inputs.get("portfolio_holdings") or []):
-        if not isinstance(row, dict):
-            continue
-        holding = dict(row)
-        if not str(holding.get("ticker") or "").strip() and str(
-            holding.get("symbol") or ""
-        ).strip():
-            holding["ticker"] = str(holding["symbol"]).strip()
-        holdings.append(holding)
+def _parse_holdings(inputs: Mapping[str, object]) -> list[dict[str, object]]:
+    rows = cast(Iterable[object], inputs.get("portfolio_holdings") or [])
+    holdings = [dict(row) for row in list(rows) if isinstance(row, dict)]
+    for holding in holdings:
+        if not str(holding.get("ticker") or "").strip():
+            symbol = str(holding.get("symbol") or "").strip()
+            if symbol:
+                holding["ticker"] = symbol
+    return holdings
+
+
+def _allocation_holdings(holdings: list[dict[str, object]]) -> list[dict[str, object]]:
+    native_holdings = []
+    for holding in holdings:
+        native_holding = dict(holding)
+        if "market_value_yuan" not in native_holding:
+            for field in ("market_value", "value"):
+                amount = holding.get(field)
+                if amount is not None:
+                    native_holding["market_value_yuan"] = amount
+                    break
+        native_holdings.append(native_holding)
+    return native_holdings
+
+
+def _calculate_portfolio(
+    method_id: str, inputs: Mapping[str, object], holdings: list[dict[str, object]], gaps: list[str]
+) -> object:
+    if method_id == "portfolio_rebalance":
+        targets = inputs.get("asset_class_targets")
+        native_holdings = _allocation_holdings(holdings)
+        result = importlib.import_module("lib.deep_analysis_methods").build_portfolio_rebalance(
+            native_holdings, targets
+        )
+        if not isinstance(targets, dict):
+            gaps.append("native_defaults_used:portfolio_rebalance.target_allocation")
+        return result
+    if method_id == "returns_attribution":
+        result = importlib.import_module("lib.tier1.returns_attrib").build_returns_attribution(
+            holdings, inputs.get("benchmark_return")
+        )
+    else:
+        threshold = inputs.get("drift_threshold")
+        result = importlib.import_module("lib.tier1.rebalance").build_rebalance(
+            holdings,
+            inputs.get("rebalance_targets"),
+            float(5.0 if threshold is None else cast(float | str, threshold)),
+        )
+
+    if any(holding.get("weight") is None for holding in holdings):
+        gaps.append(f"native_defaults_used:{method_id}.weight_normalization")
+    if method_id == "holding_rebalance":
+        if not isinstance(inputs.get("rebalance_targets"), dict):
+            gaps.append("native_defaults_used:holding_rebalance.equal_weight")
+        gaps.append("native_defaults_used:holding_rebalance.fee_schedule")
+    return result
+
+
+def _execute_portfolio_method(method_id: str, inputs: Mapping[str, object]) -> dict[str, object]:
+    holdings = _parse_holdings(inputs)
     gaps: list[str] = []
     if not holdings:
         gaps.append("portfolio_holdings_missing")
-    if gaps:
         result = None
     else:
         try:
             _initialize_native_imports()
-            if method_id == "returns_attribution":
-                result = importlib.import_module(
-                    "lib.tier1.returns_attrib"
-                ).build_returns_attribution(holdings, inputs.get("benchmark_return"))
-                if any(holding.get("weight") is None for holding in holdings):
-                    gaps.append(
-                        "native_defaults_used:returns_attribution.weight_normalization"
-                    )
-            elif method_id == "holding_rebalance":
-                threshold = inputs.get("drift_threshold")
-                result = importlib.import_module("lib.tier1.rebalance").build_rebalance(
-                    holdings,
-                    inputs.get("rebalance_targets"),
-                    float(5.0 if threshold is None else threshold),
-                )
-                if any(holding.get("weight") is None for holding in holdings):
-                    gaps.append(
-                        "native_defaults_used:holding_rebalance.weight_normalization"
-                    )
-                if not isinstance(inputs.get("rebalance_targets"), dict):
-                    gaps.append("native_defaults_used:holding_rebalance.equal_weight")
-                gaps.append("native_defaults_used:holding_rebalance.fee_schedule")
-            else:
-                native_holdings: list[dict[str, Any]] = []
-                for holding in holdings:
-                    native_holding = dict(holding)
-                    if "market_value_yuan" not in native_holding:
-                        if holding.get("market_value") is not None:
-                            native_holding["market_value_yuan"] = holding.get(
-                                "market_value"
-                            )
-                        elif holding.get("value") is not None:
-                            native_holding["market_value_yuan"] = holding.get("value")
-                    native_holdings.append(native_holding)
-                result = importlib.import_module(
-                    "lib.deep_analysis_methods"
-                ).build_portfolio_rebalance(
-                    native_holdings, inputs.get("asset_class_targets")
-                )
-                if not isinstance(inputs.get("asset_class_targets"), dict):
-                    gaps.append(
-                        "native_defaults_used:portfolio_rebalance.target_allocation"
-                    )
+            result = _calculate_portfolio(method_id, inputs, holdings, gaps)
         except Exception as exc:  # noqa: BLE001 - Each native portfolio computation has an independent gap record.
             record_runtime_failure("uzi.native_portfolio", exc)
             result = None
             gaps.append(f"native_exception:{type(exc).__name__}")
 
-    if method_id == "returns_attribution" and isinstance(result, dict):
-        for ticker in list(result.get("missing_return_tickers") or []):
-            gaps.append(f"native_warning:missing_return:{ticker}")
-    if isinstance(result, dict) and result.get("error"):
-        gaps.append("native_error")
-    successful = isinstance(result, dict) and not result.get("error")
+    successful = False
+    if isinstance(result, dict):
+        if method_id == "returns_attribution":
+            missing = result.get("missing_return_tickers")
+            if missing:
+                gaps.extend(f"native_warning:missing_return:{ticker}" for ticker in list(missing))
+        successful = not result.get("error")
+        if not successful:
+            gaps.append("native_error")
     return {
         "method_id": method_id,
         "source_commit": UZI_SOURCE_COMMIT,
@@ -1159,7 +1168,12 @@ def _execute_portfolio_method(method_id: str, inputs: dict[str, Any]) -> dict[st
         "data_gap": gaps,
         "assumptions": {
             key: inputs.get(key)
-            for key in ("benchmark_return", "rebalance_targets", "drift_threshold", "asset_class_targets")
+            for key in (
+                "benchmark_return",
+                "rebalance_targets",
+                "drift_threshold",
+                "asset_class_targets",
+            )
             if key in inputs
         },
     }
