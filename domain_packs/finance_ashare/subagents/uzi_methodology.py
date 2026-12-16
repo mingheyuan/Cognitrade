@@ -7,8 +7,9 @@ no import or runtime dependency on the temporary UZI checkout or its CLI.
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import date
-from typing import Any, cast
+from typing import NamedTuple, cast
 
 from domain_packs.finance_ashare.subagents.uzi_financial_features import (
     FinancialFeatures,
@@ -36,7 +37,7 @@ from research_system.common.timeutil import parse_digit_date
 UZI_METHOD_VERSION = "3.9.4-adapted"
 UZI_SOURCE_COMMIT = "1306528f989987a79547d550f206ad93e48c5772"
 
-_PROFILES: dict[str, dict[str, Any]] = {
+_PROFILES: dict[str, dict[str, object]] = {
     "lite": {
         "depth": "lite",
         "label_cn": "速判模式",
@@ -263,7 +264,7 @@ _AI_CHAIN_KEYWORDS = (
 )
 
 
-def select_profile(inputs: dict[str, Any]) -> dict[str, Any]:
+def select_profile(inputs: Mapping[str, object]) -> dict[str, object]:
     supplied = next(
         (
             inputs.get(key)
@@ -298,169 +299,188 @@ def select_profile(inputs: dict[str, Any]) -> dict[str, Any]:
     return profile
 
 
-def _currency_symbol(currency: str | None, market_code: str | None = None) -> str:
+def _parse_currency_symbol(currency: str | None, market_code: str | None = None) -> str:
     normalized = str(currency or "").strip().upper()
     symbols = {
-        "CNY": "¥", "HKD": "HK$", "USD": "$", "EUR": "€", "GBP": "£",
-        "JPY": "JP¥", "KRW": "₩", "TWD": "NT$", "SGD": "S$", "CAD": "C$",
-        "AUD": "A$", "CHF": "CHF ", "SEK": "SEK ", "NOK": "NOK ",
-        "DKK": "DKK ", "BRL": "R$", "MXN": "MX$", "INR": "₹", "IDR": "Rp",
-        "MYR": "RM", "NZD": "NZ$", "ZAR": "R", "ILS": "₪", "PLN": "zł",
-        "CZK": "Kč", "HUF": "Ft", "THB": "฿",
+        "CNY": "¥",
+        "HKD": "HK$",
+        "USD": "$",
+        "EUR": "€",
+        "GBP": "£",
+        "JPY": "JP¥",
+        "KRW": "₩",
+        "TWD": "NT$",
+        "SGD": "S$",
+        "CAD": "C$",
+        "AUD": "A$",
+        "CHF": "CHF ",
+        "SEK": "SEK ",
+        "NOK": "NOK ",
+        "DKK": "DKK ",
+        "BRL": "R$",
+        "MXN": "MX$",
+        "INR": "₹",
+        "IDR": "Rp",
+        "MYR": "RM",
+        "NZD": "NZ$",
+        "ZAR": "R",
+        "ILS": "₪",
+        "PLN": "zł",
+        "CZK": "Kč",
+        "HUF": "Ft",
+        "THB": "฿",
     }
     if normalized in symbols:
         return symbols[normalized]
-    return {"A": "¥", "H": "HK$", "U": "$"}.get(str(market_code or "").upper(), f"{normalized} " if normalized else "")
+    return {"A": "¥", "H": "HK$", "U": "$"}.get(
+        str(market_code or "").upper(), f"{normalized} " if normalized else ""
+    )
 
 
-def _item_value_map(rows: Any) -> dict[str, Any]:
-    if not isinstance(rows, list):
-        return {}
-    return {
+class _Snapshot(NamedTuple):
+    row: dict[str, object]
+    facts: dict[str, object]
+
+
+class _SymbolSnapshots:
+    def __init__(self, rows: Sequence[object], symbol: str) -> None:
+        self.symbol = symbol
+        self.matches: list[_Snapshot] = []
+        self.grouped: dict[str, _Snapshot] = {}
+        for row in rows:
+            if isinstance(row, dict) and str(row.get("symbol") or "") == symbol:
+                facts = row.get("facts")
+                snapshot = _Snapshot(row, facts if isinstance(facts, dict) else {})
+                self.matches.append(snapshot)
+                self.grouped[str(row.get("snapshot_type") or "unknown")] = snapshot
+
+    def facts(self, kind: str) -> dict[str, object]:
+        snapshot = self.grouped.get(kind)
+        return snapshot.facts if snapshot is not None else {}
+
+    def snapshot_date(self, kind: str) -> object:
+        snapshot = self.grouped.get(kind)
+        return snapshot.row.get("snapshot_date") if snapshot is not None else None
+
+    def parse_market_source(self) -> bool:
+        market = self.grouped.get("market")
+        if market is None:
+            return False
+        return bool(dict(cast(Mapping[str, object], market.row.get("source") or {})))
+
+    def identity(self) -> tuple[str, str]:
+        # The original display period only includes snapshots up to the first resolved name.
+        name = self.symbol
+        dates: list[str] = []
+        for match in self.matches:
+            snapshot = match.row
+            snapshot_date = str(
+                snapshot.get("snapshot_date") or snapshot.get("data_period") or ""
+            ).strip()
+            if snapshot_date:
+                dates.append(snapshot_date)
+            facts = match.facts
+            info = parse_financial_section(facts, "info", "company_info")
+            for candidate in (
+                snapshot.get("name"),
+                snapshot.get("company_name"),
+                info.get("name"),
+                info.get("company_name"),
+                info.get("股票简称"),
+                info.get("名称"),
+                info.get("longName"),
+                info.get("shortName"),
+            ):
+                if str(candidate or "").strip():
+                    name = str(candidate).strip()
+                    break
+            if name != self.symbol:
+                break
+        return name, max(dates) if dates else ""
+
+
+def _parse_observations(raw: object) -> list[dict[str, object]]:
+    return [row for row in cast(Iterable[object], raw or []) if isinstance(row, dict)]
+
+
+def _parse_report_text(reports: list[dict[str, object]], *keys: str) -> list[str]:
+    results = []
+    for report in reports:
+        value = next((report[key] for key in keys if report.get(key)), None)
+        if value and (text := str(value).strip()):
+            results.append(text)
+    return results
+
+
+class _Research:
+    def __init__(self, facts: dict[str, object], name: str, symbol: str, eps: float | None) -> None:
+        reports = _parse_observations(facts.get("reports"))
+        self.reports = reports
+        self.name = name
+        if name == symbol:
+            names = _parse_report_text(reports, "股票简称", "name")
+            if names:
+                self.name = names[0]
+        brokers = set(_parse_report_text(reports, "机构", "broker"))
+        ratings = _parse_report_text(reports, "东财评级", "评级", "rating")
+        self.coverage = len(brokers) if reports else None
+        self.buy_rating_pct = (
+            sum(1 for rating in ratings if "买入" in rating or "增持" in rating) / len(ratings) * 100
+            if ratings
+            else None
+        )
+        consensus_eps_2026_values = [
+            value
+            for row in reports
+            if (
+                value := parse_percentage_points(
+                    row.get("2026-盈利预测-收益") or row.get("consensus_eps_2026")
+                )
+            )
+            is not None
+        ]
+        consensus_eps_2026 = (
+            sum(consensus_eps_2026_values) / len(consensus_eps_2026_values)
+            if consensus_eps_2026_values
+            else None
+        )
+        self.consensus_growth = (
+            (consensus_eps_2026 / eps - 1) * 100
+            if consensus_eps_2026 is not None and eps not in (None, 0)
+            else None
+        )
+
+    def parse_industry(self, facts: Mapping[str, object], info: Mapping[str, object]) -> str:
+        return str(
+            facts.get("industry")
+            or cast(Mapping[str, object], facts.get("resolved_sector") or {}).get("sector_name")
+            or next((row.get("行业") for row in self.reports if row.get("行业")), "")
+            or info.get("所属行业")
+            or ""
+        ).strip()
+
+
+def _parse_sentiment_heat(sentiment: dict[str, object], snapshot_date: object) -> float | None:
+    items = sentiment.get("hot_rank_latest")
+    rows = items if isinstance(items, list) else ()
+    sentiment_items = {
         str(row.get("item")): row.get("value")
         for row in rows
         if isinstance(row, dict) and str(row.get("item") or "").strip()
     }
-
-
-def _facts(snapshot: dict[str, Any] | None) -> dict[str, Any]:
-    if not isinstance(snapshot, dict):
-        return {}
-    value = snapshot.get("facts")
-    return value if isinstance(value, dict) else {}
-
-
-def _snapshot_for_symbol(snapshots: list[dict[str, Any]], symbol: str) -> dict[str, dict[str, Any]]:
-    result: dict[str, dict[str, Any]] = {}
-    for row in snapshots:
-        if not isinstance(row, dict) or str(row.get("symbol") or "") != symbol:
-            continue
-        snapshot_type = str(row.get("snapshot_type") or "unknown")
-        result[snapshot_type] = row
-    return result
-
-
-def _snapshot_identity(snapshots: list[dict[str, Any]], symbol: str) -> tuple[str, str]:
-    """Resolve display identity from source snapshots without inventing company data."""
-
-    name = symbol
-    dates: list[str] = []
-    for snapshot in snapshots:
-        if not isinstance(snapshot, dict) or str(snapshot.get("symbol") or "") != symbol:
-            continue
-        snapshot_date = str(snapshot.get("snapshot_date") or snapshot.get("data_period") or "").strip()
-        if snapshot_date:
-            dates.append(snapshot_date)
-        facts = _facts(snapshot)
-        info = parse_financial_section(facts, "info", "company_info")
-        for candidate in (
-            snapshot.get("name"),
-            snapshot.get("company_name"),
-            info.get("name"),
-            info.get("company_name"),
-            info.get("股票简称"),
-            info.get("名称"),
-            info.get("longName"),
-            info.get("shortName"),
-        ):
-            if str(candidate or "").strip():
-                name = str(candidate).strip()
-                break
-        if name != symbol:
-            break
-    return name, max(dates) if dates else ""
-
-
-def _parse_market_source(snapshot: dict[str,object] | None) -> bool:
-    if snapshot is None:
-        return False
-    return bool(dict(cast(dict[str,object],snapshot.get("source") or {})))
-
-
-def build_features(snapshot_rows: list[dict[str, Any]], symbol: str) -> dict[str, Any]:
-    grouped = _snapshot_for_symbol(snapshot_rows, symbol)
-    name, data_period = _snapshot_identity(snapshot_rows, symbol)
-    market_facts = _facts(grouped.get("market"))
-    fundamental_facts = _facts(grouped.get("fundamental"))
-    fields = FinancialFields(market_facts, fundamental_facts, _facts(grouped.get("valuation")))
-    info = fields.info
-    notices = _facts(grouped.get("notice"))
-    capital = _facts(grouped.get("capital_flow"))
-    sentiment = _facts(grouped.get("sentiment"))
-    events = _facts(grouped.get("events"))
-    lhb = _facts(grouped.get("lhb"))
-    kline = _facts(grouped.get("kline"))
-    research = _facts(grouped.get("research"))
-    industry_facts = _facts(grouped.get("industry"))
-    chain_facts = _facts(grouped.get("chain"))
-    fund_holders = _facts(grouped.get("fund_holders"))
-    metrics = FinancialFeatures(fields)
-    eps = metrics.eps.value
-    market_cap = metrics.market_cap
-    history = metrics.history
-    reports = [row for row in list(research.get("reports") or []) if isinstance(row, dict)]
-    if name == symbol:
-        reported_name = next(
-            (
-                str(row.get("股票简称") or row.get("name") or "").strip()
-                for row in reports
-                if str(row.get("股票简称") or row.get("name") or "").strip()
-            ),
-            "",
-        )
-        if reported_name:
-            name = reported_name
-    brokers = {
-        str(row.get("机构") or row.get("broker") or "").strip()
-        for row in reports
-        if str(row.get("机构") or row.get("broker") or "").strip()
-    }
-    ratings = [
-        str(row.get("东财评级") or row.get("评级") or row.get("rating") or "").strip()
-        for row in reports
-        if str(row.get("东财评级") or row.get("评级") or row.get("rating") or "").strip()
-    ]
-    research_coverage = len(brokers) if reports else None
-    buy_rating_pct = (
-        sum(1 for rating in ratings if "买入" in rating or "增持" in rating) / len(ratings) * 100
-        if ratings
-        else None
-    )
-    consensus_eps_2026_values = [
-        value
-        for row in reports
-        if (value := parse_percentage_points(row.get("2026-盈利预测-收益") or row.get("consensus_eps_2026"))) is not None
-    ]
-    consensus_eps_2026 = (
-        sum(consensus_eps_2026_values) / len(consensus_eps_2026_values)
-        if consensus_eps_2026_values
-        else None
-    )
-    consensus_growth_to_2026 = (
-        (consensus_eps_2026 / eps - 1) * 100
-        if consensus_eps_2026 is not None and eps not in (None, 0)
-        else None
-    )
-
-    industry = str(
-        industry_facts.get("industry")
-        or (industry_facts.get("resolved_sector") or {}).get("sector_name")
-        or next((row.get("行业") for row in reports if row.get("行业")), "")
-        or info.get("所属行业")
-        or ""
-    ).strip()
-
-    sentiment_items = _item_value_map(sentiment.get("hot_rank_latest"))
     sentiment_rank = parse_percentage_points(sentiment_items.get("rank"))
     sentiment_universe = parse_percentage_points(sentiment_items.get("marketAllCount"))
     sentiment_calc_date = parse_digit_date(sentiment_items.get("calcTime"))
-    sentiment_snapshot_date = parse_digit_date((grouped.get("sentiment") or {}).get("snapshot_date"))
-    sentiment_is_fresh = (
-        sentiment_calc_date is not None
-        and (sentiment_snapshot_date is None or abs((sentiment_snapshot_date - sentiment_calc_date).days) <= 7)
+    sentiment_snapshot_date = parse_digit_date(snapshot_date)
+    sentiment_is_fresh = sentiment_calc_date is not None and (
+        sentiment_snapshot_date is None
+        or abs((sentiment_snapshot_date - sentiment_calc_date).days) <= 7
     )
-    sentiment_heat = (
-        max(0.0, min(100.0, (sentiment_universe - sentiment_rank) / max(sentiment_universe - 1, 1) * 100))
+    return (
+        max(
+            0.0,
+            min(100.0, (sentiment_universe - sentiment_rank) / max(sentiment_universe - 1, 1) * 100),
+        )
         if sentiment_is_fresh
         and sentiment_rank is not None
         and sentiment_universe is not None
@@ -468,210 +488,305 @@ def build_features(snapshot_rows: list[dict[str, Any]], symbol: str) -> dict[str
         else None
     )
 
-    lhb_statistics = [row for row in list(lhb.get("lhb_statistics") or []) if isinstance(row, dict)]
+
+def _parse_lhb_count(snapshot: _Snapshot | None) -> float | None:
+    if snapshot is None:
+        return None
+    lhb = snapshot.facts
+    lhb_statistics = _parse_observations(lhb.get("lhb_statistics"))
     lhb_count_values = [
         value
         for row in lhb_statistics
         if (value := read_quote_metric(row, ("lhb_count_30d", "上榜次数", "count"))) is not None
     ]
-    lhb_count_30d: float | None = max(lhb_count_values) if lhb_count_values else None
-    if lhb_count_30d is None and lhb_statistics:
-        snapshot_day = parse_digit_date((grouped.get("lhb") or {}).get("snapshot_date")) or date.today()
+    if lhb_count_values:
+        return max(lhb_count_values)
+    if lhb_statistics:
+        snapshot_day = parse_digit_date(snapshot.row.get("snapshot_date")) or date.today()
         parsed_dates = [
             row_date
             for row in lhb_statistics
-            if (row_date := parse_digit_date(row.get("trade_date") or row.get("上榜日期") or row.get("日期")))
+            if (
+                row_date := parse_digit_date(
+                    row.get("trade_date") or row.get("上榜日期") or row.get("日期")
+                )
+            )
         ]
-        lhb_count_30d = float(
+        return float(
             sum(0 <= (snapshot_day - row_date).days <= 30 for row_date in parsed_dates)
             if parsed_dates
             else len(lhb_statistics)
         )
-    lhb_snapshot = grouped.get("lhb") or {}
-    lhb_available = (
-        isinstance(lhb_snapshot, dict)
-        and not lhb_snapshot.get("degraded")
-        and str(lhb.get("availability") or "available") == "available"
-    )
-    if lhb_count_30d is None and lhb_available and "lhb_statistics" in lhb:
-        latest_lhb_day = parse_digit_date(lhb.get("latest_lhb_date"))
-        snapshot_day = parse_digit_date(lhb_snapshot.get("snapshot_date")) or date.today()
-        lhb_count_30d = 1.0 if latest_lhb_day and 0 <= (snapshot_day - latest_lhb_day).days <= 30 else 0.0
+    if (
+        snapshot.row.get("degraded")
+        or str(lhb.get("availability") or "available") != "available"
+        or "lhb_statistics" not in lhb
+    ):
+        return None
+    latest_lhb_day = parse_digit_date(lhb.get("latest_lhb_date"))
+    snapshot_day = parse_digit_date(snapshot.row.get("snapshot_date")) or date.today()
+    return 1.0 if latest_lhb_day and 0 <= (snapshot_day - latest_lhb_day).days <= 30 else 0.0
 
-    event_rows = [
-        row
-        for row in [
-            *list(events.get("event_notices") or []),
-            *list(notices.get("recent_notices") or []),
-        ]
-        if isinstance(row, dict)
-    ]
-    event_titles = list(
-        dict.fromkeys(
-            str(row.get("公告标题") or row.get("标题") or row.get("title") or "").strip()
-            for row in event_rows
-            if str(row.get("公告标题") or row.get("标题") or row.get("title") or "").strip()
-        )
-    )
-    recent_events_count = len(event_titles) if event_rows else None
-    positive_catalyst_keywords = ("预告", "增长", "大订单", "中标", "新品", "合作", "并购", "增持", "回购")
-    has_positive_catalyst = (
-        any(keyword in title for title in event_titles for keyword in positive_catalyst_keywords)
-        if event_rows
-        else None
-    )
 
+class _Events(NamedTuple):
+    titles: list[str]
+    title_count: int | None
+    positive: bool | None
+
+
+def _parse_events(events: Mapping[str, object], notices: Mapping[str, object]) -> _Events:
+    rows = _parse_observations(events.get("event_notices"))
+    rows.extend(_parse_observations(notices.get("recent_notices")))
+    if not rows:
+        return _Events([], None, None)
+    titles = list(dict.fromkeys(_parse_report_text(rows, "公告标题", "标题", "title")))
+    positive_catalyst_keywords = (
+        "预告",
+        "增长",
+        "大订单",
+        "中标",
+        "新品",
+        "合作",
+        "并购",
+        "增持",
+        "回购",
+    )
+    positive = any(keyword in title for title in titles for keyword in positive_catalyst_keywords)
+    return _Events(titles, len(titles), positive)
+
+
+def _main_fund_flow(capital: dict[str, object], snapshot_date: object) -> float | None:
     from research_system.adapters.vendors.main_fund_flow import (
         AMOUNT,
         normalize_main_fund_flow,
     )
-    flow_view = normalize_main_fund_flow(capital, as_of_date=(grouped.get("capital_flow") or {}).get("snapshot_date"))
-    recent_flows = flow_view.get("recent_flows") or []
-    main_flow_values = [row[AMOUNT] / 100_000_000 for row in recent_flows[:5]]
-    main_fund_5d_net_yi = sum(main_flow_values) if main_flow_values else None
 
-    technical_values, technical_sources, technical_derivations = derive_kline_features(
-        kline,
-        symbol=symbol,
-        name=name,
-    )
-    # `stock_fund_stock_holder` returns fund products, not named managers.
-    # Do not mislabel its row count as the UZI `fund_manager_count` input.
-    fund_managers = fund_holders.get("fund_managers")
-    fund_manager_count = float(len(fund_managers)) if isinstance(fund_managers, list) else None
+    view = normalize_main_fund_flow(capital, as_of_date=snapshot_date)
+    rows = view.get("recent_flows", ())
+    amounts: list[float] = [row[AMOUNT] / 100_000_000 for row in rows[:5]]
+    return sum(amounts) if amounts else None
 
-    market_route = MarketRouter().classify(symbol=symbol, query=name)
-    normalized_market = market_route.market_code or None
-    country = str(
-        market_facts.get("country")
-        or fundamental_facts.get("country")
-        or market_route.country
-        or ""
-    ).strip().upper() or None
-    currency = str(
-        market_facts.get("currency")
-        or fundamental_facts.get("currency")
-        or info.get("currency")
-        or market_route.currency
-        or ""
-    ).strip().upper() or None
-    currency_symbol = _currency_symbol(currency, normalized_market)
-    matched_youzi = [
-        str(item)
-        for item in list(lhb.get("matched_youzi") or [])
-        if str(item).strip()
-    ]
-    ai_evidence_text = " ".join(
-        (
-            industry,
-            name,
-            " ".join(event_titles),
-            json.dumps(chain_facts, ensure_ascii=False, default=str) if chain_facts else "",
+
+class _SymbolFeatures:
+    def __init__(self, snapshots: _SymbolSnapshots) -> None:
+        self.snapshots = snapshots
+        symbol = snapshots.symbol
+        name, self.data_period = snapshots.identity()
+        market = snapshots.facts("market")
+        fundamental = snapshots.facts("fundamental")
+        fields = FinancialFields(market, fundamental, snapshots.facts("valuation"))
+        self.metrics = FinancialFeatures(fields)
+        self.research = _Research(snapshots.facts("research"), name, symbol, self.metrics.eps.value)
+        self.name = self.research.name
+        self.industry_facts = snapshots.facts("industry")
+        self.industry = self.research.parse_industry(self.industry_facts, fields.info)
+        self.sentiment_heat = _parse_sentiment_heat(
+            snapshots.facts("sentiment"), snapshots.snapshot_date("sentiment")
         )
-    ).lower()
-    ai_chain_keywords = [keyword for keyword in _AI_CHAIN_KEYWORDS if keyword.lower() in ai_evidence_text]
-    ai_chain_hit = bool(ai_chain_keywords) if ai_evidence_text.strip() else None
-    ai_smallcap = 0 < market_cap < 300 if market_cap is not None else None
-    values = {
-        **metrics.values(),
-        "industry": industry or None,
-        "research_coverage": research_coverage,
-        "buy_rating_pct": buy_rating_pct,
-        "consensus_growth_to_2026": consensus_growth_to_2026,
-        "sentiment_heat": sentiment_heat,
-        "lhb_30d_count": lhb_count_30d,
-        "recent_events_count": recent_events_count,
-        "has_positive_catalyst": has_positive_catalyst,
-        "main_fund_5d_net_yi": main_fund_5d_net_yi,
-        "fund_manager_count": fund_manager_count,
-        "roe_5y_min": history.roe_5y_min,
-        "roe_5y_above_15": history.roe_5y_above_15,
-        "consecutive_profit_years": history.consecutive_profit_years,
-        "pe_quantile_5y": history.pe_quantile_5y,
-        "market": normalized_market,
-        "country": country,
-        "currency": currency,
-        "currency_symbol": currency_symbol or None,
-        "matched_youzi": matched_youzi,
-        "ai_chain_hit": ai_chain_hit,
-        "ai_chain_keywords": ai_chain_keywords if ai_chain_hit is not None else None,
-        "ai_smallcap": ai_smallcap,
-        # Latest UZI marks source-less sole-dependency features as explicit
-        # missing values so affected rules are skipped rather than failed.
-        "founder_active": None,
-        "founder_ownership_pct": None,
-        "ev_to_revenue": None,
-        "governance_score": None,
-        "insider_selling_recent": None,
-        "retail_holding_pct": None,
-        "ceo_promotional_score": None,
-        "audit_qualified": None,
-        "off_balance_debt_ratio": None,
-        "capex_growth_yoy": None,
-        "btc_holdings_b": None,
-        **technical_values,
-    }
-    field_sources = metrics.sources(_parse_market_source(grouped.get("market")))
-    field_sources.update(technical_sources)
-    field_sources.update({
-        key: source
-        for key, source in {
-        "industry": "industry_snapshot" if industry_facts.get("industry") else "research_snapshot" if reports else None,
-        "research_coverage": "research_snapshot.reports" if reports else None,
-        "buy_rating_pct": "research_snapshot.reports" if ratings else None,
-        "consensus_growth_to_2026": "research_snapshot.reports+fundamental_snapshot" if consensus_growth_to_2026 is not None else None,
-        "sentiment_heat": "sentiment_snapshot.hot_rank_latest" if sentiment_heat is not None else None,
-        "lhb_30d_count": "lhb_snapshot.lhb_statistics" if lhb_count_30d is not None else None,
-        "recent_events_count": "events_snapshot+notice_snapshot" if recent_events_count is not None else None,
-        "has_positive_catalyst": "events_snapshot+notice_snapshot" if has_positive_catalyst is not None else None,
-        "main_fund_5d_net_yi": "capital_flow_snapshot.recent_flows" if main_fund_5d_net_yi is not None else None,
-        "fund_manager_count": "fund_holders_snapshot.holders" if fund_manager_count is not None else None,
-        "market": "symbol_identity" if normalized_market else None,
-        "country": "symbol_identity" if normalized_market else None,
-        "currency": "market_snapshot+fundamental_snapshot+symbol_identity" if currency else None,
-        "currency_symbol": "currency_mapping" if currency_symbol else None,
-        "revenue_b": metrics.revenue.source,
-        "rev": metrics.revenue.source,
-        "ai_chain_hit": "industry_snapshot+chain_snapshot+events_snapshot" if ai_chain_hit is not None else None,
-        "ai_chain_keywords": "industry_snapshot+chain_snapshot+events_snapshot" if ai_chain_hit is not None else None,
-        "ai_smallcap": "market_snapshot" if ai_smallcap is not None else None,
-        }.items()
-        if source
-    })
-    feature_derivations = [
-        *technical_derivations,
-        *(
-            ["sentiment_heat=current_rank_percentile_within_market_universe"]
-            if sentiment_heat is not None
-            else []
-        ),
-        *metrics.derivations(),
-        *(["ai_chain_hit=keyword_matches_in_verified_industry_chain_and_event_evidence"] if ai_chain_hit is not None else []),
-    ]
-    return {
-        "symbol": symbol,
-        "ticker": symbol,
-        "name": name,
-        "data_period": data_period,
-        **values,
-        "pct_change": metrics.pct_change,
-        "amount": metrics.amount,
-        "notice_count": read_quote_metric(notices, ("notice_count", "disclosures_count")),
-        "capital_flow": capital,
-        "sentiment": sentiment,
-        "segments": metrics.segments,
-        "field_sources": field_sources,
-        "feature_derivations": feature_derivations,
-        "assumptions": metrics.assumptions(),
-        "data_gap": [key for key, value in values.items() if value is None],
-        "sector": str(
-            _facts(grouped.get("sector")).get("sector")
-            or _facts(grouped.get("sector")).get("name")
-            or industry
-            or ""
-        ),
-        "available_fields": [key for key, value in values.items() if value is not None],
-    }
+        self.lhb_count = _parse_lhb_count(snapshots.grouped.get("lhb"))
+        self.events = _parse_events(snapshots.facts("events"), snapshots.facts("notice"))
+        self.main_flow = _main_fund_flow(
+            snapshots.facts("capital_flow"), snapshots.snapshot_date("capital_flow")
+        )
+        self.technical_values, self.technical_sources, self.technical_derivations = (
+            derive_kline_features(snapshots.facts("kline"), symbol=symbol, name=self.name)
+        )
+        # Product holdings do not count as named fund managers.
+        managers = snapshots.facts("fund_holders").get("fund_managers")
+        self.manager_count = float(len(managers)) if isinstance(managers, list) else None
+        self._parse_market(market, fundamental, fields.info)
+        self._parse_chain(snapshots.facts("lhb"), snapshots.facts("chain"))
+
+    def _parse_market(
+        self,
+        market_facts: Mapping[str, object],
+        fundamental_facts: Mapping[str, object],
+        info: Mapping[str, object],
+    ) -> None:
+        market_route = MarketRouter().classify(symbol=self.snapshots.symbol, query=self.name)
+        self.market = market_route.market_code or None
+        self.country = (
+            str(
+                market_facts.get("country")
+                or fundamental_facts.get("country")
+                or market_route.country
+                or ""
+            )
+            .strip()
+            .upper()
+            or None
+        )
+        self.currency = (
+            str(
+                market_facts.get("currency")
+                or fundamental_facts.get("currency")
+                or info.get("currency")
+                or market_route.currency
+                or ""
+            )
+            .strip()
+            .upper()
+            or None
+        )
+        self.currency_symbol = _parse_currency_symbol(self.currency, self.market)
+
+    def _parse_chain(self, lhb: dict[str, object], chain_facts: dict[str, object]) -> None:
+        youzi = cast(Iterable[object], lhb.get("matched_youzi") or [])
+        self.matched_youzi = [str(item) for item in youzi if str(item).strip()]
+        market_cap = self.metrics.market_cap
+        ai_evidence_text = " ".join(
+            (
+                self.industry,
+                self.name,
+                " ".join(self.events.titles),
+                json.dumps(chain_facts, ensure_ascii=False, default=str) if chain_facts else "",
+            )
+        ).lower()
+        self.chain_keywords = [
+            keyword for keyword in _AI_CHAIN_KEYWORDS if keyword.lower() in ai_evidence_text
+        ]
+        self.chain_hit = bool(self.chain_keywords) if ai_evidence_text.strip() else None
+        self.smallcap = 0 < market_cap < 300 if market_cap is not None else None
+
+    def values(self) -> dict[str, object]:
+        return {
+            **self.metrics.values(),
+            "industry": self.industry or None,
+            "research_coverage": self.research.coverage,
+            "buy_rating_pct": self.research.buy_rating_pct,
+            "consensus_growth_to_2026": self.research.consensus_growth,
+            "sentiment_heat": self.sentiment_heat,
+            "lhb_30d_count": self.lhb_count,
+            "recent_events_count": self.events.title_count,
+            "has_positive_catalyst": self.events.positive,
+            "main_fund_5d_net_yi": self.main_flow,
+            "fund_manager_count": self.manager_count,
+            "roe_5y_min": self.metrics.history.roe_5y_min,
+            "roe_5y_above_15": self.metrics.history.roe_5y_above_15,
+            "consecutive_profit_years": self.metrics.history.consecutive_profit_years,
+            "pe_quantile_5y": self.metrics.history.pe_quantile_5y,
+            "market": self.market,
+            "country": self.country,
+            "currency": self.currency,
+            "currency_symbol": self.currency_symbol or None,
+            "matched_youzi": self.matched_youzi,
+            "ai_chain_hit": self.chain_hit,
+            "ai_chain_keywords": self.chain_keywords if self.chain_hit is not None else None,
+            "ai_smallcap": self.smallcap,
+            # Latest UZI marks source-less sole-dependency features as explicit
+            # missing values so affected rules are skipped rather than failed.
+            "founder_active": None,
+            "founder_ownership_pct": None,
+            "ev_to_revenue": None,
+            "governance_score": None,
+            "insider_selling_recent": None,
+            "retail_holding_pct": None,
+            "ceo_promotional_score": None,
+            "audit_qualified": None,
+            "off_balance_debt_ratio": None,
+            "capex_growth_yoy": None,
+            "btc_holdings_b": None,
+            **self.technical_values,
+        }
+
+    def sources(self) -> dict[str, str]:
+        field_sources = self.metrics.sources(self.snapshots.parse_market_source())
+        field_sources.update(self.technical_sources)
+        field_sources.update(
+            {
+                key: source
+                for key, source in {
+                    "industry": "industry_snapshot"
+                    if self.industry_facts.get("industry")
+                    else "research_snapshot"
+                    if self.research.reports
+                    else None,
+                    "research_coverage": "research_snapshot.reports" if self.research.reports else None,
+                    "buy_rating_pct": "research_snapshot.reports"
+                    if self.research.buy_rating_pct is not None
+                    else None,
+                    "consensus_growth_to_2026": "research_snapshot.reports+fundamental_snapshot"
+                    if self.research.consensus_growth is not None
+                    else None,
+                    "sentiment_heat": "sentiment_snapshot.hot_rank_latest"
+                    if self.sentiment_heat is not None
+                    else None,
+                    "lhb_30d_count": "lhb_snapshot.lhb_statistics"
+                    if self.lhb_count is not None
+                    else None,
+                    "recent_events_count": "events_snapshot+notice_snapshot"
+                    if self.events.title_count is not None
+                    else None,
+                    "has_positive_catalyst": "events_snapshot+notice_snapshot"
+                    if self.events.positive is not None
+                    else None,
+                    "main_fund_5d_net_yi": "capital_flow_snapshot.recent_flows"
+                    if self.main_flow is not None
+                    else None,
+                    "fund_manager_count": "fund_holders_snapshot.holders"
+                    if self.manager_count is not None
+                    else None,
+                    "market": "symbol_identity" if self.market else None,
+                    "country": "symbol_identity" if self.market else None,
+                    "currency": "market_snapshot+fundamental_snapshot+symbol_identity"
+                    if self.currency
+                    else None,
+                    "currency_symbol": "currency_mapping" if self.currency_symbol else None,
+                    "revenue_b": self.metrics.revenue.source,
+                    "rev": self.metrics.revenue.source,
+                    "ai_chain_hit": "industry_snapshot+chain_snapshot+events_snapshot"
+                    if self.chain_hit is not None
+                    else None,
+                    "ai_chain_keywords": "industry_snapshot+chain_snapshot+events_snapshot"
+                    if self.chain_hit is not None
+                    else None,
+                    "ai_smallcap": "market_snapshot" if self.smallcap is not None else None,
+                }.items()
+                if source
+            }
+        )
+        return field_sources
+
+    def derivations(self) -> list[str]:
+        derivations = self.technical_derivations.copy()
+        if self.sentiment_heat is not None:
+            derivations.append("sentiment_heat=current_rank_percentile_within_market_universe")
+        derivations.extend(self.metrics.derivations())
+        if self.chain_hit is not None:
+            derivations.append(
+                "ai_chain_hit=keyword_matches_in_verified_industry_chain_and_event_evidence"
+            )
+        return derivations
+
+    def report(self) -> dict[str, object]:
+        values = self.values()
+        field_sources = self.sources()
+        sector = self.snapshots.facts("sector")
+        return {
+            "symbol": self.snapshots.symbol,
+            "ticker": self.snapshots.symbol,
+            "name": self.name,
+            "data_period": self.data_period,
+            **values,
+            "pct_change": self.metrics.pct_change,
+            "amount": self.metrics.amount,
+            "notice_count": read_quote_metric(
+                self.snapshots.facts("notice"), ("notice_count", "disclosures_count")
+            ),
+            "capital_flow": self.snapshots.facts("capital_flow"),
+            "sentiment": self.snapshots.facts("sentiment"),
+            "segments": self.metrics.segments,
+            "field_sources": field_sources,
+            "feature_derivations": self.derivations(),
+            "assumptions": self.metrics.assumptions(),
+            "data_gap": [key for key, value in values.items() if value is None],
+            "sector": str(sector.get("sector") or sector.get("name") or self.industry or ""),
+            "available_fields": [key for key, value in values.items() if value is not None],
+        }
+
+
+def build_features(snapshot_rows: Sequence[object], symbol: str) -> dict[str, object]:
+    return _SymbolFeatures(_SymbolSnapshots(snapshot_rows, symbol)).report()
 
 
 UZI_QUICK_SCAN_INVESTOR_IDS: tuple[str, ...] = (
@@ -695,11 +810,11 @@ UZI_QUICK_SCAN_DIMENSIONS: tuple[str, ...] = (
 
 
 def _parse_scan_dimension(
-    row: dict[str, object] | None,
+    snapshot: _Snapshot | None,
 ) -> tuple[dict[str, object], str]:
-    if row is None:
+    if snapshot is None:
         return {}, "data_gap"
-    facts = _facts(row)
+    row, facts = snapshot
     raw = facts.get("_uzi_raw_result")
     data = raw.get("data") if isinstance(raw, dict) else None
     if not isinstance(data, dict):
@@ -719,15 +834,15 @@ def _parse_scan_dimension(
 def build_quick_scan(snapshot_rows: list[dict[str, object]], symbols: list[str]) -> dict[str, object]:
     """Evaluate the four quick-scan dimensions with the ten UZI 3.9.4 seats."""
     symbol = str((symbols or [""])[0] or "").strip()
-    grouped = _snapshot_for_symbol(snapshot_rows, symbol)
+    snapshots = _SymbolSnapshots(snapshot_rows, symbol)
     dimensions = {
-        key: _parse_scan_dimension(grouped.get(kind))
+        key: _parse_scan_dimension(snapshots.grouped.get(kind))
         for key, kind in zip(
             UZI_QUICK_SCAN_DIMENSIONS, ("fundamental", "kline", "valuation", "trap"), strict=True
         )
     }
     dimension_status = {key: status for key, (_, status) in dimensions.items()}
-    features = build_features(snapshot_rows, symbol) if symbol else {}
+    features = _SymbolFeatures(snapshots).report() if symbol else {}
     trap_data, trap_status = dimensions["18_trap"]
     trap_level = str(trap_data.get("trap_level") or "").strip() or None
     # Upstream stock_features defaults an absent trap payload to safe.  The
