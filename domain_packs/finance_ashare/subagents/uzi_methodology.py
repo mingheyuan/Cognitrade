@@ -6,22 +6,22 @@ no import or runtime dependency on the temporary UZI checkout or its CLI.
 
 from __future__ import annotations
 
-from datetime import date
 import json
-import math
 import re
-import statistics
+from datetime import date
 from typing import Any
 
+from domain_packs.finance_ashare.subagents.uzi_kline_features import (
+    derive_kline_features,
+    read_quote_metric,
+)
 from domain_packs.finance_ashare.subagents.uzi_panel_registry import (
     PANEL_REGISTRY,
 )
 from domain_packs.finance_ashare.subagents.uzi_panel_rules import evaluate_investor
 from research_system.adapters.vendors.market_router import MarketRouter
-
 from research_system.common.numbers import parse_percentage_points
 from research_system.common.timeutil import parse_digit_date
-
 
 UZI_METHOD_VERSION = "3.9.4-adapted"
 UZI_SOURCE_COMMIT = "1306528f989987a79547d550f206ad93e48c5772"
@@ -288,14 +288,6 @@ def select_profile(inputs: dict[str, Any]) -> dict[str, Any]:
     return profile
 
 
-def _first_number(mapping: dict[str, Any], keys: tuple[str, ...]) -> float | None:
-    for key in keys:
-        value = parse_percentage_points(mapping.get(key))
-        if value is not None:
-            return value
-    return None
-
-
 def _metric_number(mapping: dict[str, Any], keys: tuple[str, ...]) -> float | None:
     """Read both flat financial fields and the nested metric payloads."""
 
@@ -361,142 +353,6 @@ def _metric_amount_yi(mapping: dict[str, Any], keys: tuple[str, ...]) -> float |
         if amount is not None:
             return amount
     return None
-
-
-def _row_number(row: dict[str, Any], *keys: str) -> float | None:
-    for key in keys:
-        number = parse_percentage_points(row.get(key))
-        if number is not None:
-            return number
-    return None
-
-
-def _moving_average(values: list[float], period: int) -> float | None:
-    if len(values) < period:
-        return None
-    return sum(values[-period:]) / period
-
-
-def _kline_rule_features(
-    facts: dict[str, Any],
-    *,
-    symbol: str,
-    name: str,
-) -> tuple[dict[str, Any], dict[str, str], list[str]]:
-    """Derive UZI rule inputs from real OHLCV bars, without default values."""
-
-    history = facts.get("history") or facts.get("market_hist") or facts
-    bars = list(history.get("bars") or []) if isinstance(history, dict) else []
-    normalized: list[dict[str, Any]] = []
-    for index, raw in enumerate(bars):
-        if not isinstance(raw, dict):
-            continue
-        close = _row_number(raw, "close", "收盘", "Close")
-        high = _row_number(raw, "high", "最高", "High")
-        low = _row_number(raw, "low", "最低", "Low")
-        if close is None or close <= 0 or high is None or low is None:
-            continue
-        normalized.append(
-            {
-                "index": index,
-                "date": parse_digit_date(raw.get("date") or raw.get("日期") or raw.get("Date")),
-                "close": close,
-                "high": high,
-                "low": low,
-                "volume": _row_number(raw, "volume", "成交量", "Volume"),
-            }
-        )
-    normalized.sort(key=lambda row: (row["date"] or date.min, row["index"]))
-    closes = [float(row["close"]) for row in normalized]
-    highs = [float(row["high"]) for row in normalized]
-    volumes = [row["volume"] for row in normalized]
-    features: dict[str, Any] = {}
-    derivations: list[str] = []
-    if not closes:
-        return features, {}, derivations
-
-    last = closes[-1]
-    ma_values = {period: _moving_average(closes, period) for period in (5, 10, 20, 60, 120, 200)}
-    if all(ma_values[period] is not None for period in (5, 10, 20, 60, 120)):
-        features["ma_bull_aligned"] = bool(
-            ma_values[5] > ma_values[10] > ma_values[20] > ma_values[60] > ma_values[120]
-        )
-        derivations.append("ma_bull_aligned=MA5>MA10>MA20>MA60>MA120")
-    if ma_values[200] is not None:
-        features["price_above_ma200"] = bool(last > ma_values[200])
-        derivations.append("price_above_ma200=latest_close>MA200")
-    # Weinstein stage needs a comparable 200-day average from 60 sessions ago.
-    if len(closes) >= 260 and ma_values[200] is not None:
-        ma200_60_sessions_ago = sum(closes[-260:-60]) / 200
-        above = last > ma_values[200]
-        rising = ma_values[200] > ma200_60_sessions_ago
-        features["stage_num"] = 2 if above and rising else 1 if not above and rising else 3 if above else 4
-        derivations.append("stage_num=Weinstein(latest_close,MA200,MA200_60_sessions_ago)")
-
-    if len(closes) >= 15:
-        changes = [closes[index] - closes[index - 1] for index in range(len(closes) - 14, len(closes))]
-        average_gain = sum(max(change, 0.0) for change in changes) / 14
-        average_loss = sum(max(-change, 0.0) for change in changes) / 14
-        rsi = 100.0 if average_loss == 0 and average_gain > 0 else 50.0 if average_loss == 0 else 100 - 100 / (1 + average_gain / average_loss)
-        features["rsi"] = round(rsi, 4)
-        features["rsi_overbought"] = rsi > 70
-        derivations.append("rsi=14_session_simple_RSI")
-
-    if len(closes) >= 60:
-        high_60 = max(highs[-60:])
-        if high_60 > 0:
-            features["pct_from_60d_high"] = round((last - high_60) / high_60 * 100, 4)
-            derivations.append("pct_from_60d_high=(latest_close/max_high_60-1)*100")
-    if len(closes) >= 200:
-        year_window = min(250, len(closes))
-        year_high = max(highs[-year_window:])
-        if year_high > 0:
-            features["pct_from_year_high"] = round((last - year_high) / year_high * 100, 4)
-            derivations.append(f"pct_from_year_high=(latest_close/max_high_{year_window}-1)*100")
-
-    if len(closes) >= 20:
-        return_window = closes[-253:] if len(closes) >= 253 else closes
-        returns = [return_window[index] / return_window[index - 1] - 1 for index in range(1, len(return_window))]
-        if len(returns) >= 2:
-            features["volatility_1y"] = round(statistics.stdev(returns) * math.sqrt(252) * 100, 4)
-            derivations.append("volatility_1y=stdev(daily_returns)*sqrt(252)*100")
-        drawdown_window = closes[-252:] if len(closes) >= 252 else closes
-        peak = drawdown_window[0]
-        max_drawdown = 0.0
-        for close in drawdown_window:
-            peak = max(peak, close)
-            max_drawdown = min(max_drawdown, (close - peak) / peak)
-        features["max_drawdown_1y"] = round(max_drawdown * 100, 4)
-        derivations.append("max_drawdown_1y=min(close/running_peak-1)*100")
-
-    dated = [(row["date"], float(row["close"])) for row in normalized if row["date"] is not None]
-    if dated:
-        latest_year = dated[-1][0].year
-        year_rows = [(row_date, close) for row_date, close in dated if row_date.year == latest_year]
-        if len(year_rows) >= 2 and year_rows[0][1] > 0:
-            features["ytd_return"] = round((year_rows[-1][1] / year_rows[0][1] - 1) * 100, 4)
-            derivations.append("ytd_return=(latest_close/first_trading_close_of_year-1)*100")
-
-    numeric_volumes = [float(value) for value in volumes if value is not None and value >= 0]
-    if len(numeric_volumes) == len(volumes) and len(numeric_volumes) >= 20:
-        average_5 = sum(numeric_volumes[-5:]) / 5
-        average_20 = sum(numeric_volumes[-20:]) / 20
-        if average_20 > 0:
-            features["vol_amplified"] = average_5 > average_20
-            derivations.append("vol_amplified=average_volume_5>average_volume_20")
-
-    if len(closes) >= 2:
-        raw_code = re.sub(r"\D", "", symbol)[-6:]
-        limit_threshold = 29.5 if raw_code.startswith(("4", "8")) else 19.5 if raw_code.startswith(("300", "301", "688", "689")) else 4.8 if name.upper().startswith(("ST", "*ST")) else 9.5
-        recent = closes[-31:]
-        features["has_limit_up_recent"] = any(
-            previous > 0 and (current / previous - 1) * 100 >= limit_threshold
-            for previous, current in zip(recent, recent[1:])
-        )
-        derivations.append(f"has_limit_up_recent=30_session_return>={limit_threshold}%")
-
-    sources = {key: "kline_snapshot.history.bars" for key, value in features.items() if value is not None}
-    return features, sources, derivations
 
 
 def _item_value_map(rows: Any) -> dict[str, Any]:
@@ -619,9 +475,9 @@ def build_features(snapshot_rows: list[dict[str, Any]], symbol: str) -> dict[str
     industry_facts = _facts(grouped.get("industry"))
     chain_facts = _facts(grouped.get("chain"))
     fund_holders = _facts(grouped.get("fund_holders"))
-    price = _first_number(market, ("latest_price", "price", "spot", "收盘", "close"))
-    market_cap = _amount_yi(_first_number(market, ("market_cap", "market_cap_yi", "总市值")))
-    shares = _first_number(market, ("shares_outstanding_yi", "shares", "total_shares", "总股本"))
+    price = read_quote_metric(market, ("latest_price", "price", "spot", "收盘", "close"))
+    market_cap = _amount_yi(read_quote_metric(market, ("market_cap", "market_cap_yi", "总市值")))
+    shares = read_quote_metric(market, ("shares_outstanding_yi", "shares", "total_shares", "总股本"))
     if shares is not None and abs(shares) >= 1_000_000:
         shares /= 100_000_000
     revenue, revenue_source = first_amount_with_source(
@@ -729,8 +585,8 @@ def build_features(snapshot_rows: list[dict[str, Any]], symbol: str) -> dict[str
     eps, eps_source = first_number_with_source(("eps", "EPS", "每股收益", "基本每股收益"))
     if shares is None and market_cap is not None and price and price > 0:
         shares = market_cap / price
-    net_margin_source = "financial_abstract" if _first_number(financial, ("net_margin", "净利率")) is not None else None
-    net_margin = _first_number(financial, ("net_margin", "净利率"))
+    net_margin_source = "financial_abstract" if read_quote_metric(financial, ("net_margin", "净利率")) is not None else None
+    net_margin = read_quote_metric(financial, ("net_margin", "净利率"))
     if net_margin is None:
         net_margin, net_margin_source = first_number_with_source(
             ("net_margin", "净利率", "销售净利率", "销售净利率(%)", "sale_net_interest_ratio")
@@ -740,19 +596,19 @@ def build_features(snapshot_rows: list[dict[str, Any]], symbol: str) -> dict[str
         net_margin_source = "+".join(item for item in (net_profit_source, revenue_source) if item)
     elif net_margin is not None and abs(net_margin) <= 1:
         net_margin *= 100
-    pe = _first_number(market, ("pe_ttm", "pe", "市盈率"))
-    pb = _first_number(market, ("pb", "市净率"))
-    ps = _first_number(market, ("ps", "市销率"))
-    peg = _first_number(market, ("peg", "PEG值", "PEG"))
+    pe = read_quote_metric(market, ("pe_ttm", "pe", "市盈率"))
+    pb = read_quote_metric(market, ("pb", "市净率"))
+    ps = read_quote_metric(market, ("ps", "市销率"))
+    peg = read_quote_metric(market, ("peg", "PEG值", "PEG"))
     dividend_yield, dividend_yield_source = first_number_with_source(
         ("dividend_yield", "dividend_yield_ttm", "股息率", "股息率TTM")
     )
     if dividend_yield is not None and 0 < abs(dividend_yield) <= 1:
         dividend_yield *= 100
-    roe = _first_number(banking, ("roe",))
+    roe = read_quote_metric(banking, ("roe",))
     if roe is None:
-        roe = _first_number(financial, ("roe", "ROE"))
-    roe_source = "banking_metrics" if _first_number(banking, ("roe",)) is not None else "financial_abstract" if _first_number(financial, ("roe", "ROE")) is not None else None
+        roe = read_quote_metric(financial, ("roe", "ROE"))
+    roe_source = "banking_metrics" if read_quote_metric(banking, ("roe",)) is not None else "financial_abstract" if read_quote_metric(financial, ("roe", "ROE")) is not None else None
     if roe is None:
         roe, roe_source = first_number_with_source(
             (
@@ -765,7 +621,7 @@ def build_features(snapshot_rows: list[dict[str, Any]], symbol: str) -> dict[str
                 "index_full_diluted_roe",
             )
         )
-    debt_ratio = _first_number(
+    debt_ratio = read_quote_metric(
         financial,
         ("debt_ratio", "asset_liability_ratio", "debt_to_assets", "资产负债率"),
     )
@@ -779,8 +635,8 @@ def build_features(snapshot_rows: list[dict[str, Any]], symbol: str) -> dict[str
         roe *= 100
     if debt_ratio is not None and abs(debt_ratio) <= 1:
         debt_ratio *= 100
-    pct_change = _first_number(market, ("pct_change", "change_pct", "涨跌幅"))
-    revenue_growth = _first_number(
+    pct_change = read_quote_metric(market, ("pct_change", "change_pct", "涨跌幅"))
+    revenue_growth = read_quote_metric(
         financial,
         ("revenue_growth_yoy", "revenue_growth", "revenue_yoy", "营收同比"),
     )
@@ -806,7 +662,7 @@ def build_features(snapshot_rows: list[dict[str, Any]], symbol: str) -> dict[str
                 "calculate_operating_income_total_yoy_growth_ratio",
             )
         )
-    profit_growth = _first_number(financial, ("profit_growth", "net_profit_yoy", "净利润同比"))
+    profit_growth = read_quote_metric(financial, ("profit_growth", "net_profit_yoy", "净利润同比"))
     profit_growth_source = "financial_abstract" if profit_growth is not None else None
     if profit_growth is None:
         profit_growth, profit_growth_source = first_number_with_source(
@@ -819,7 +675,7 @@ def build_features(snapshot_rows: list[dict[str, Any]], symbol: str) -> dict[str
                 "calculate_parent_holder_net_profit_yoy_growth_ratio",
             )
         )
-    amount = _first_number(market, ("amount", "成交额"))
+    amount = read_quote_metric(market, ("amount", "成交额"))
     if revenue_growth is not None and abs(revenue_growth) <= 1:
         revenue_growth *= 100
     if profit_growth is not None and abs(profit_growth) <= 1:
@@ -912,7 +768,7 @@ def build_features(snapshot_rows: list[dict[str, Any]], symbol: str) -> dict[str
     historical_pe = [
         value
         for row in valuation_history
-        if (value := _row_number(row, "PE(TTM)", "pe_ttm", "pe")) is not None and value > 0
+        if (value := read_quote_metric(row, ("PE(TTM)", "pe_ttm", "pe"))) is not None and value > 0
     ]
     pe_quantile_5y = (
         sum(value <= pe for value in historical_pe) / len(historical_pe) * 100
@@ -997,7 +853,7 @@ def build_features(snapshot_rows: list[dict[str, Any]], symbol: str) -> dict[str
     lhb_count_values = [
         value
         for row in lhb_statistics
-        if (value := _row_number(row, "lhb_count_30d", "上榜次数", "count")) is not None
+        if (value := read_quote_metric(row, ("lhb_count_30d", "上榜次数", "count"))) is not None
     ]
     lhb_count_30d: float | None = max(lhb_count_values) if lhb_count_values else None
     if lhb_count_30d is None and lhb_statistics:
@@ -1046,13 +902,16 @@ def build_features(snapshot_rows: list[dict[str, Any]], symbol: str) -> dict[str
         else None
     )
 
-    from research_system.adapters.vendors.main_fund_flow import AMOUNT, normalize_main_fund_flow
+    from research_system.adapters.vendors.main_fund_flow import (
+        AMOUNT,
+        normalize_main_fund_flow,
+    )
     flow_view = normalize_main_fund_flow(capital, as_of_date=(grouped.get("capital_flow") or {}).get("snapshot_date"))
     recent_flows = flow_view.get("recent_flows") or []
     main_flow_values = [row[AMOUNT] / 100_000_000 for row in recent_flows[:5]]
     main_fund_5d_net_yi = sum(main_flow_values) if main_flow_values else None
 
-    technical_values, technical_sources, technical_derivations = _kline_rule_features(
+    technical_values, technical_sources, technical_derivations = derive_kline_features(
         kline,
         symbol=symbol,
         name=name,
@@ -1241,7 +1100,7 @@ def build_features(snapshot_rows: list[dict[str, Any]], symbol: str) -> dict[str
             "market_cap_yi": "market_snapshot",
             "pct_change": "market_snapshot",
             "pe_ttm": "market_snapshot",
-            "ps": "market_snapshot" if _first_number(market, ("ps", "市销率")) is not None else "+".join(item for item in ("market_snapshot", revenue_source) if item),
+            "ps": "market_snapshot" if read_quote_metric(market, ("ps", "市销率")) is not None else "+".join(item for item in ("market_snapshot", revenue_source) if item),
             "peg": "market_snapshot",
             "pe_x_pb": "market_snapshot",
             "cash_to_marketcap_ratio": "+".join(item for item in (cash_source, "market_snapshot") if item),
@@ -1295,7 +1154,7 @@ def build_features(snapshot_rows: list[dict[str, Any]], symbol: str) -> dict[str
             else []
         ),
         *(["pe_x_pb=pe_ttm*pb"] if pe_x_pb is not None else []),
-        *(["ps=market_cap/revenue"] if ps is not None and _first_number(market, ("ps", "市销率")) is None else []),
+        *(["ps=market_cap/revenue"] if ps is not None and read_quote_metric(market, ("ps", "市销率")) is None else []),
         *(["cash_to_marketcap_ratio=cash/market_cap"] if cash_to_marketcap_ratio is not None else []),
         *(["revenue_growth_3y_cagr=(revenue_t/revenue_t_minus_3)^(1/3)-1"] if revenue_growth_3y_cagr is not None else []),
         *(["net_profit_growth_3y=(profit_t/profit_t_minus_3)^(1/3)-1"] if net_profit_growth_3y is not None else []),
@@ -1310,7 +1169,7 @@ def build_features(snapshot_rows: list[dict[str, Any]], symbol: str) -> dict[str
         **values,
         "pct_change": pct_change,
         "amount": amount,
-        "notice_count": _first_number(notices, ("notice_count", "disclosures_count")),
+        "notice_count": read_quote_metric(notices, ("notice_count", "disclosures_count")),
         "capital_flow": capital,
         "sentiment": sentiment,
         "segments": segments,
