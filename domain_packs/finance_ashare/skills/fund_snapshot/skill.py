@@ -1,48 +1,31 @@
 from __future__ import annotations
 
 import hashlib
-import re
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, date, datetime
-from io import BytesIO, StringIO
-from pathlib import Path
+from io import BytesIO
 from typing import Any
 
 import akshare as ak
-import pandas as pd
-import requests
-
-try:
-    from akshare.utils import demjson as _demjson
-
-    def _decode_jsonish(raw: str) -> Any:
-        return _demjson.decode(raw)
-except ImportError:
-    from akshare.utils import jsonish as _jsonish
-
-    def _decode_jsonish(raw: str) -> Any:
-        return _jsonish.loads(raw)
-from bs4 import BeautifulSoup
 from pypdf import PdfReader
 from pypdf.errors import PyPdfError
 
 from domain_packs.finance_ashare.fund_master import FundSecurityMaster
+from domain_packs.finance_ashare.skills.fund_snapshot.disclosures import FundDisclosures
 from domain_packs.finance_ashare.skills.fund_snapshot.fields import (
-    FundFields,
     SecurityHolding,
     TargetFund,
 )
-from research_system.adapters.akshare import queries
+from domain_packs.finance_ashare.skills.fund_snapshot.sources import FundSources
 from research_system.adapters.vendors.akshare_utils import (
     call_with_retry,
 )
-from research_system.contracts.providers import ProviderError
 from research_system.runtime.event_store import record_runtime_failure
 
 # AKShare loaders return tables or raise transport, decoding and column errors.
 _FUND_SOURCE_ERRORS = (OSError, ValueError, TypeError, LookupError, RuntimeError, ArithmeticError)
 
-class FundSnapshotSkill(FundFields):
+class FundSnapshotSkill(FundSources, FundDisclosures):
     """Collect real fund identity, ranking, NAV risk and disclosed holdings."""
 
     skill_name = "fund_snapshot_skill"
@@ -166,7 +149,7 @@ class FundSnapshotSkill(FundFields):
                 )
 
         enriched: list[dict[str, Any]] = []
-        fund_source_refs: list[dict[str, str]] = []
+        fund_source_refs: list[dict[str, str | None]] = []
         for candidate in candidates[:limit]:
             code = str(candidate["fund_code"])
             row: dict[str, Any] = dict(candidate)
@@ -891,66 +874,17 @@ class FundSnapshotSkill(FundFields):
     ) -> None:
         """Bind archive rows to the downloaded official report, or fail closed."""
 
-        reader = PdfReader(BytesIO(pdf_bytes), strict=False)
-        text = "\n".join(page.extract_text() or "" for page in reader.pages)
-        searchable = re.sub(r"\s+", " ", text)
-        compact = re.sub(r"\s+", "", text)
-        cls._verify_report_fund_code(searchable, fund_code)
-        period_markers = {
-            period_end.strftime("%Y年%m月%d日").replace("月0", "月").replace("年0", "年").replace("日0", "日"),
-            f"{period_end.year}年{period_end.month}月{period_end.day}日",
-            period_end.isoformat(),
-        }
-        if not any(marker in compact for marker in period_markers):
-            raise ValueError("official report period does not match holdings period")
-        if len(rows) < 10:
-            raise ValueError("official report verification requires at least ten holdings")
-
-        mismatches: list[str] = []
-        # Every candidate returned to the adapter must be bound to this report.
-        # The adapter is allowed to skip unsupported/duplicate securities while
-        # selecting ten A-shares, so checking only the first ten would leave
-        # later fallback candidates unaudited.
-        for row in rows:
-            code = str(row.get("code") or "").strip()
-            name = re.sub(r"\s+", "", str(row.get("name") or ""))
-            expected_weight = cls._numeric(row.get("weight_pct"))
-            if not code or not name or expected_weight is None:
-                mismatches.append(code or "missing_identity")
-                continue
-            verified = False
-            for match in re.finditer(re.escape(code), searchable):
-                window = searchable[match.start() : match.start() + 320]
-                if name not in re.sub(r"\s+", "", window):
-                    continue
-                values = [
-                    float(value)
-                    for value in re.findall(r"(?<!\d)(\d{1,3}(?:\.\d+))(?!\d)", window)
-                ]
-                if any(abs(value - expected_weight) <= 0.011 for value in values):
-                    verified = True
-                    break
-            if not verified:
-                mismatches.append(code)
-        if mismatches:
-            raise ValueError(
-                "official report holdings mismatch: " + ",".join(mismatches)
-            )
+        cls._verify_report_rows(
+            rows,
+            text=cls._report_text(pdf_bytes),
+            period_end=period_end,
+            fund_code=fund_code,
+        )
 
     @staticmethod
-    def _verify_report_fund_code(text: str, fund_code: str) -> None:
-        """Require the requested share class to be identified by the report."""
-
-        code = FundSecurityMaster.normalize_code(fund_code)
-        searchable = re.sub(r"\s+", " ", str(text or ""))
-        if not code:
-            raise ValueError("requested fund code is invalid")
-        labels = ("基金主代码", "基金代码", "交易代码", "下属分级基金")
-        for match in re.finditer(rf"(?<!\d){re.escape(code)}(?!\d)", searchable):
-            context = searchable[max(0, match.start() - 180) : match.start()]
-            if any(label in context for label in labels):
-                return
-        raise ValueError(f"official report does not identify requested fund code {code}")
+    def _report_text(pdf_bytes: bytes) -> str:
+        reader = PdfReader(BytesIO(pdf_bytes), strict=False)
+        return "\n".join(page.extract_text() or "" for page in reader.pages)
 
     def _historical_target_fund(
         self,
@@ -995,8 +929,7 @@ class FundSnapshotSkill(FundFields):
             )
             return {}, None, errors
         try:
-            reader = PdfReader(BytesIO(pdf_bytes), strict=False)
-            text = "\n".join(page.extract_text() or "" for page in reader.pages)
+            text = self._report_text(pdf_bytes)
             self._verify_report_fund_code(text, code)
             target = self._parse_target_fund_report(
                 text,
@@ -1045,45 +978,6 @@ class FundSnapshotSkill(FundFields):
             "report_id": report["report_id"],
         }
         return self._normalize_target_fund(target), proof, errors
-
-    def _periodic_report_refs(
-        self,
-        code: str,
-        *,
-        as_of_date: date,
-    ) -> list[dict[str, Any]]:
-        reports: list[dict[str, Any]] = []
-        for row in self._rows(self.announcement_loader(code)):
-            report_id = str(row.get("报告ID") or "").strip()
-            title = str(row.get("公告标题") or "").strip()
-            published = self._calendar_date(row.get("公告日期"))
-            period_end = self._report_period_end(title)
-            if (
-                not report_id
-                or published is None
-                or period_end is None
-                or published > as_of_date
-                or period_end > as_of_date
-            ):
-                continue
-            reports.append(
-                {
-                    "report_id": report_id,
-                    "title": title,
-                    "published_at": published.isoformat(),
-                    "period_end": period_end,
-                    "content_ref": f"https://pdf.dfcfw.com/pdf/H2_{report_id}_1.pdf",
-                }
-            )
-        reports.sort(
-            key=lambda item: (
-                item["period_end"],
-                self._calendar_date(item["published_at"]) or date.min,
-                str(item["report_id"]),
-            ),
-            reverse=True,
-        )
-        return reports
 
     @classmethod
     def _normalize_holding_periods(
@@ -1209,96 +1103,8 @@ class FundSnapshotSkill(FundFields):
         text = f"{row.get('fund_name') or ''} {row.get('fund_type') or ''}".casefold()
         return "联接" in text or "fof" in text
 
-    @staticmethod
-    def _asset_report_dates(preferred_period: str | None) -> list[str]:
-        report_dates: list[str] = []
-        match = re.search(r"(20\d{2}).*?([1-4])季度", str(preferred_period or ""))
-        if match:
-            quarter_ends = {"1": "0331", "2": "0630", "3": "0930", "4": "1231"}
-            report_dates.append(f"{match.group(1)}{quarter_ends[match.group(2)]}")
-        today = datetime.now(UTC).date()
-        completed_quarter = (today.month - 1) // 3
-        year = today.year
-        if completed_quarter == 0:
-            year -= 1
-            completed_quarter = 4
-        quarter_ends = {1: "0331", 2: "0630", 3: "0930", 4: "1231"}
-        for offset in range(12):
-            quarter_index = completed_quarter - offset
-            candidate_year = year + (quarter_index - 1) // 4
-            candidate_quarter = (quarter_index - 1) % 4 + 1
-            report_dates.append(f"{candidate_year}{quarter_ends[candidate_quarter]}")
-        return list(dict.fromkeys(report_dates))
-
-    @staticmethod
-    def _load_nav(code: str):
-        return call_with_retry(
-            lambda: ak.fund_open_fund_info_em(symbol=code, indicator="单位净值走势", period="成立来"),
-            retries=2,
-            delay_seconds=0.25,
-        )
-
-    @staticmethod
-    def _load_holdings(code: str, year: str):
-        try:
-            return queries.call_with_retry(
-                lambda: ak.fund_portfolio_hold_em(symbol=code, date=year),
-                retries=1,
-                delay_seconds=1.0,
-            )
-        except ProviderError as exc:
-            record_runtime_failure("fund.akshare_holdings", exc)
-            url = "https://fundf10.eastmoney.com/FundArchivesDatas.aspx"
-            response = requests.get(
-                url,
-                params={
-                    "type": "jjcc",
-                    "code": code,
-                    "topline": "10000",
-                    "year": year,
-                    "month": "",
-                    "rt": "0.913877030254846",
-                },
-                headers={
-                    "User-Agent": "Mozilla/5.0",
-                    "Referer": f"https://fundf10.eastmoney.com/ccmx_{code}.html",
-                },
-                timeout=20,
-            )
-            response.raise_for_status()
-            text = response.text
-            start = text.find("{")
-            if start < 0:
-                raise ValueError(
-                    "EastMoney holdings response did not contain a data object"
-                ) from None
-            payload = _decode_jsonish(text[start:-1])
-            content = str(payload.get("content") or "")
-            if not content:
-                return []
-            soup = BeautifulSoup(content, features="lxml")
-            periods = [item.get_text(" ", strip=True) for item in soup.find_all("h4", class_="t")]
-            frames = pd.read_html(StringIO(content), converters={"股票代码": str})
-            return [
-                {"period": periods[index] if index < len(periods) else None, "rows": frame.to_dict("records")}
-                for index, frame in enumerate(frames)
-            ]
-
-    @staticmethod
-    def _load_asset_holdings(code: str, report_date: str) -> dict[str, Any]:
-        response = requests.get(
-            "https://danjuanfunds.com/djapi/fundx/base/fund/record/asset/percent",
-            params={"fund_code": code, "report_date": report_date},
-            headers={"User-Agent": "Mozilla/5.0 (compatible; Cognitrade/1.0)"},
-            timeout=20,
-        )
-        response.raise_for_status()
-        payload = response.json()
-        data = payload.get("data") if isinstance(payload, dict) else None
-        return dict(data) if isinstance(data, dict) else {}
-
     @classmethod
-    def _load_target_fund_disclosure(cls, code: str) -> dict[str, Any]:
+    def _load_target_fund_disclosure(cls, code: str) -> TargetFund:
         announcements = call_with_retry(
             lambda: ak.fund_announcement_report_em(symbol=code),
             retries=2,
@@ -1319,8 +1125,7 @@ class FundSnapshotSkill(FundFields):
             report_id = str(report.get("报告ID") or "").strip()
             source_ref = f"https://pdf.dfcfw.com/pdf/H2_{report_id}_1.pdf"
             pdf_bytes = cls._download_report_pdf(source_ref)
-            reader = PdfReader(BytesIO(pdf_bytes), strict=False)
-            text = "\n".join(page.extract_text() or "" for page in reader.pages)
+            text = cls._report_text(pdf_bytes)
             target = cls._parse_target_fund_report(
                 text,
                 report_id=report_id,
@@ -1330,204 +1135,5 @@ class FundSnapshotSkill(FundFields):
                 target["published_at"] = cls._date_value(report.get("公告日期"))
                 return target
         return {}
-
-    @staticmethod
-    def _download_report_pdf(source_ref: str) -> bytes:
-        headers = {
-            "User-Agent": "Mozilla/5.0 (compatible; Cognitrade/1.0)",
-            "Referer": "https://fundf10.eastmoney.com/",
-        }
-        response = requests.get(source_ref, headers=headers, timeout=30)
-        response.raise_for_status()
-        if response.content.startswith(b"%PDF"):
-            return response.content
-
-        # EastMoney may return an EO_Bot JavaScript challenge instead of the
-        # public report. Chromium completes that challenge and exposes the
-        # resulting file as a download; no account, cookie, or private API is
-        # involved.
-        from playwright.sync_api import Error as PlaywrightError
-        from playwright.sync_api import sync_playwright
-
-        with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(headless=True)
-            try:
-                context = browser.new_context(
-                    accept_downloads=True,
-                    user_agent=(
-                        "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 "
-                        "Chrome/151 Safari/537.36"
-                    ),
-                    extra_http_headers={"Referer": "https://fundf10.eastmoney.com/"},
-                )
-                page = context.new_page()
-                with page.expect_download(timeout=45_000) as pending:
-                    try:
-                        page.goto(source_ref, wait_until="domcontentloaded", timeout=45_000)
-                    except PlaywrightError as exc:
-                        if "Download is starting" not in str(exc):
-                            raise
-                download = pending.value
-                if download.failure():
-                    raise ValueError("EastMoney report download failed")
-                download_path = download.path()
-                if download_path is None:
-                    raise ValueError("EastMoney report download path is unavailable")
-                pdf_bytes = Path(download_path).read_bytes()
-            finally:
-                browser.close()
-        if not pdf_bytes.startswith(b"%PDF"):
-            raise ValueError("EastMoney report response is not a PDF")
-        return pdf_bytes
-
-    @classmethod
-    def _parse_target_fund_report(
-        cls,
-        text: str,
-        *,
-        report_id: str,
-        source_ref: str,
-    ) -> dict[str, Any]:
-        compact = re.sub(r"\s+", " ", text)
-        identity: tuple[re.Match[str], re.Match[str]] | None = None
-        for heading in re.finditer(r"目标基金\s*基本情况", compact):
-            section = compact[heading.end() : heading.end() + 4_000]
-            next_heading = re.search(
-                r"目标基金\s*产品说明|\s\d+\.\d+(?:\.\d+)?\s+[\u4e00-\u9fff]",
-                section,
-            )
-            if next_heading:
-                section = section[: next_heading.start()]
-            code_match = re.search(r"基金主代码\s*(\d{6})", section)
-            name_match = re.search(r"基金名称\s+(.+?)\s+基金主代码", section)
-            if code_match and name_match:
-                identity = (code_match, name_match)
-                break
-
-        holding_value: tuple[str, str] | None = None
-        target_code = identity[0].group(1) if identity else ""
-        target_name = re.sub(r"\s+", "", identity[1].group(1)) if identity else ""
-        target_name_stem = re.split(
-            r"交易型|开放式|证券投资基金|ETF",
-            target_name,
-            maxsplit=1,
-        )[0]
-        for heading in re.finditer(r"期末投资目标基金明细", compact):
-            section = compact[heading.end() : heading.end() + 8_000]
-            next_heading = re.search(
-                r"\s\d+\.\d+(?:\.\d+)?\s+[\u4e00-\u9fff]",
-                section,
-            )
-            if next_heading:
-                section = section[: next_heading.start()]
-            # A table-of-contents occurrence has no disclosed row.  Require the
-            # actual target identity plus the market-value/weight pair so the
-            # first heading cannot shadow the report body.
-            compact_section = re.sub(r"\s+", "", section)
-            if not target_code or (
-                target_code not in compact_section
-                and target_name not in compact_section
-                and (
-                    len(target_name_stem) < 6
-                    or target_name_stem not in compact_section
-                )
-            ):
-                continue
-            value_match = re.search(
-                r"([0-9][0-9,]*\.\d{2})\s+([0-9]{1,3}(?:\.\d+)?)",
-                section,
-            )
-            if value_match:
-                holding_value = (value_match.group(1), value_match.group(2))
-                break
-        if identity is None or holding_value is None:
-            return {}
-        code_match, name_match = identity
-        market_value, weight = holding_value
-        report_period_match = re.search(
-            r"本报告期自\s*(20\d{2})\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日"
-            r"\s*起至\s*(?:20\d{2}\s*年\s*)?(\d{1,2})\s*月\s*(\d{1,2})\s*日",
-            compact[:4000],
-        )
-        report_date_match = report_period_match or re.search(
-            r"(20\d{2})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日",
-            compact[:4000],
-        )
-        report_date = None
-        if report_date_match:
-            report_date = (
-                f"{int(report_date_match.group(1)):04d}-"
-                f"{int(report_date_match.group(2)):02d}-"
-                f"{int(report_date_match.group(3)):02d}"
-            )
-        return {
-            "code": code_match.group(1),
-            "name": re.sub(r"\s+", "", name_match.group(1)),
-            "weight_pct": cls._percent_value(weight),
-            "market_value_10k": round(float(market_value.replace(",", "")) / 10_000, 6),
-            "report_date": report_date,
-            "report_id": report_id,
-            "source_ref": source_ref,
-        }
-
-    @staticmethod
-    def _load_overview(code: str):
-        return call_with_retry(
-            lambda: ak.fund_individual_basic_info_xq(symbol=code, timeout=15),
-            retries=2,
-            delay_seconds=0.25,
-        )
-
-    @staticmethod
-    def _load_achievement(code: str) -> dict[str, Any]:
-        response = requests.get(
-            f"https://danjuanfunds.com/djapi/fundx/base/fund/achievement/{code}",
-            headers={"User-Agent": "Mozilla/5.0 (compatible; Cognitrade/1.0)"},
-            timeout=20,
-        )
-        response.raise_for_status()
-        payload = response.json()
-        data = payload.get("data") if isinstance(payload, dict) else None
-        return dict(data) if isinstance(data, dict) else {}
-
-    @staticmethod
-    def _load_manager_tenure(code: str):
-        response = requests.get(
-            f"https://fundf10.eastmoney.com/jjjl_{code}.html",
-            headers={"User-Agent": "Mozilla/5.0 (compatible; Cognitrade/1.0)"},
-            timeout=20,
-        )
-        response.raise_for_status()
-        frames = pd.read_html(StringIO(response.text))
-        return next(
-            (
-                frame
-                for frame in frames
-                if {"起始期", "截止期", "基金经理", "任职期间", "任职回报"}.issubset(
-                    {str(column) for column in frame.columns}
-                )
-            ),
-            pd.DataFrame(),
-        )
-
-    @staticmethod
-    def _load_scale_history(code: str) -> list[dict[str, Any]]:
-        response = requests.get(
-            "https://fundf10.eastmoney.com/FundArchivesDatas.aspx",
-            params={"type": "gmbd", "mode": "0", "code": code, "rt": "0.1"},
-            headers={
-                "User-Agent": "Mozilla/5.0 (compatible; Cognitrade/1.0)",
-                "Referer": f"https://fundf10.eastmoney.com/gmbd_{code}.html",
-            },
-            timeout=20,
-        )
-        response.raise_for_status()
-        text = response.text
-        start = text.find("{")
-        if start < 0:
-            return []
-        payload = _decode_jsonish(text[start:-1])
-        rows = payload.get("data") if isinstance(payload, dict) else None
-        return [dict(row) for row in rows] if isinstance(rows, list) else []
 
 __all__ = ["FundSnapshotSkill"]
