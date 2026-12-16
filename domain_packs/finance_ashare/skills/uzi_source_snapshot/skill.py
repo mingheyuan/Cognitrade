@@ -10,8 +10,11 @@ from domain_packs.finance_ashare.skills.fundamental_snapshot.skill import (
     FundamentalSnapshotSkill,
 )
 from domain_packs.finance_ashare.skills.market_snapshot.skill import MarketSnapshotSkill
-from research_system.adapters.akshare.queries import call_with_retry, table_error_type, table_failure
-from research_system.adapters.vendors import akshare_utils
+from domain_packs.finance_ashare.skills.uzi_source_snapshot.research import (
+    collect_macro,
+    collect_reports,
+    collect_risk_news,
+)
 from research_system.adapters.akshare.catalyst import (
     AkShareCatalystAdapter,
     describe_disclosure_error,
@@ -19,7 +22,13 @@ from research_system.adapters.akshare.catalyst import (
 from research_system.adapters.akshare.pit_context import (
     AkSharePitContextAdapter,
 )
+from research_system.adapters.akshare.queries import (
+    call_with_retry,
+    table_error_type,
+    table_failure,
+)
 from research_system.adapters.akshare.sector import AkShareSectorAdapter
+from research_system.adapters.vendors import akshare_utils
 from research_system.adapters.vendors.akshare_utils import (
     coerce_numeric,
     normalize_value,
@@ -40,9 +49,9 @@ from research_system.adapters.vendors.yfinance_fundamental_adapter import (
     YFinanceFundamentalAdapter,
 )
 from research_system.contracts.providers import ProviderError
+from research_system.market_data.instruments import SecurityIdentityResolver
 from research_system.runtime.event_store import record_runtime_failure
 from research_system.schemas.snapshots import SnapshotSource, VerifiedSnapshot
-from research_system.market_data.instruments import SecurityIdentityResolver
 
 UZI_INDUSTRY_MATERIALS: dict[str, tuple[tuple[str, str], ...]] = {
     "光学光电子": (("玻璃", "FG0"), ("铜", "CU0")),
@@ -473,137 +482,9 @@ class UziSourceSnapshotSkill:
                 },
             )
         if self.snapshot_type == "research":
-            try:
-                reports = AkShareCatalystAdapter().get_symbol_research_reports(
-                    symbol=symbol, limit=50 if as_of_date is not None else 10,
-                    **({"as_of_date": as_of_date} if as_of_date is not None else {}),
-                )
-                if as_of_date is not None:
-                    reports = self._bounded_rows(
-                        reports,
-                        as_of_date=as_of_date,
-                        window_days=365,
-                    )[:10]
-                trace = [
-                    {
-                        "source_id": "em_data",
-                        "status": "available" if reports else "no_data",
-                        "count": len(reports),
-                    }
-                ]
-            except RESPONSE_ERRORS as exc:
-                record_runtime_failure("snapshots.reports", exc)
-                reports = []
-                trace = [
-                    {
-                        "source_id": "em_data",
-                        "status": "provider_unavailable",
-                        "error_type": exc.__class__.__name__,
-                    }
-                ]
-            search = (
-                {"results": [], "source_trace": []}
-                if as_of_date is not None
-                else self._safe_search(
-                    query=f"{query} 研报 评级 目标价", dimension="research"
-                )
-            )
-            browser = (
-                {"evidence": {}, "source_trace": []}
-                if as_of_date is not None
-                else self._safe_browser(
-                    source_ids=("stockstar",), symbol=symbol, query=query
-                )
-            )
-            return {
-                "reports": reports,
-                "web_research": search.get("results") or [],
-                "browser_evidence": browser.get("evidence") or {},
-                "availability": "available"
-                if reports or search.get("results") or browser.get("evidence")
-                else "data_gap",
-                "data_gap": []
-                if reports or search.get("results") or browser.get("evidence")
-                else ["research_reports_missing"],
-                "_source": {
-                    "vendor": "akshare",
-                    "provider_id": "akshare_research",
-                    "source_id": "em_data",
-                },
-                "_source_trace": [
-                    *trace,
-                    *list(search.get("source_trace") or []),
-                    *list(browser.get("source_trace") or []),
-                ],
-            }
+            return collect_reports(self, AkShareCatalystAdapter, query, symbol, as_of_date)
         if self.snapshot_type == "macro":
-            adapter = AkShareSectorAdapter()
-            query_end = as_of_date or date.today()
-            query_start = query_end - timedelta(days=30)
-            query_window = {
-                "start": query_start.isoformat(),
-                "end": query_end.isoformat(),
-            }
-            attempt = {
-                "source_id": "em_push2",
-                "interface": "akshare.index_zh_a_hist",
-                "symbol": "000300",
-                "request_executed": True,
-                "query_window": query_window,
-            }
-            try:
-                benchmark = adapter.get_benchmark_snapshot(
-                    start_date=query_start.strftime("%Y%m%d"),
-                    end_date=query_end.strftime("%Y%m%d"),
-                )
-                trace = [
-                    {
-                        **attempt,
-                        "status": "available" if benchmark else "no_data",
-                    }
-                ]
-            except RESPONSE_ERRORS as exc:
-                record_runtime_failure("snapshots.benchmark", exc)
-                benchmark = {}
-                trace = [
-                    {
-                        **attempt,
-                        "status": "provider_unavailable",
-                        **describe_disclosure_error(exc),
-                    }
-                ]
-            search = (
-                {"results": [], "source_trace": []}
-                if as_of_date is not None
-                else self._safe_search(
-                    query=f"{query} 利率 汇率 宏观 政策 大宗商品",
-                    dimension="macro",
-                )
-            )
-            news = (
-                {"sources": {}, "source_trace": []}
-                if as_of_date is not None
-                else self._safe_news(symbol=symbol, name=query)
-            )
-            available = bool(benchmark or search.get("results") or news.get("sources"))
-            return {
-                "benchmark": benchmark,
-                "query_window": query_window,
-                "web_search": search.get("results") or [],
-                "news_multi_source": news.get("sources") or {},
-                "availability": "available" if available else "data_gap",
-                "data_gap": [] if available else ["macro_evidence_missing"],
-                "_source": {
-                    "vendor": "uzi_macro",
-                    "provider_id": "uzi_macro_multi",
-                    "source_id": "ddgs" if search.get("results") else "em_push2",
-                },
-                "_source_trace": [
-                    *trace,
-                    *list(search.get("source_trace") or []),
-                    *list(news.get("source_trace") or []),
-                ],
-            }
+            return collect_macro(self, AkShareSectorAdapter, query, symbol, as_of_date)
         if self.snapshot_type == "industry":
             return self._industry_context(symbol, query=query, as_of_date=as_of_date, dependencies=dependencies)
         if self.snapshot_type == "chain":
@@ -878,73 +759,7 @@ class UziSourceSnapshotSkill:
                 },
             )
         if self.snapshot_type == "trap":
-            try:
-                catalyst_news = AkShareCatalystAdapter().get_symbol_news(
-                    symbol=symbol, limit=50 if as_of_date is not None else 10
-                )
-                if as_of_date is not None:
-                    catalyst_news = self._bounded_rows(
-                        catalyst_news,
-                        as_of_date=as_of_date,
-                        window_days=365,
-                    )[:10]
-                trace = [
-                    {
-                        "source_id": "em_data",
-                        "status": "available" if catalyst_news else "no_data",
-                        "count": len(catalyst_news),
-                    }
-                ]
-            except RESPONSE_ERRORS as exc:
-                record_runtime_failure("snapshots.catalysts", exc)
-                catalyst_news = []
-                trace = [
-                    {
-                        "source_id": "em_data",
-                        "status": "provider_unavailable",
-                        "error_type": exc.__class__.__name__,
-                    }
-                ]
-            direct_news = (
-                {"sources": {}, "source_trace": []}
-                if as_of_date is not None
-                else self._safe_news(symbol=symbol, name=query)
-            )
-            search = self._historical_safe_search(
-                query=f"{query} 风险 骗局 荐股 庄家 股吧",
-                dimension="trap",
-                historical=as_of_date is not None,
-            )
-            hot = (
-                {"mentions": {}, "total_hits": 0, "source_trace": []}
-                if as_of_date is not None
-                else self._safe_hottrend(name=query, symbol=symbol)
-            )
-            available = bool(
-                catalyst_news
-                or direct_news.get("sources")
-                or search.get("results")
-                or hot.get("total_hits")
-            )
-            return {
-                "news": catalyst_news,
-                "news_multi_source": direct_news.get("sources") or {},
-                "web_search": search.get("results") or [],
-                "hot_trend_mentions": hot,
-                "availability": "available" if available else "data_gap",
-                "data_gap": [] if available else ["trap_news_missing"],
-                "_source": {
-                    "vendor": "uzi_trap",
-                    "provider_id": "uzi_trap_multi",
-                    "source_id": "ddgs" if search.get("results") else "em_data",
-                },
-                "_source_trace": [
-                    *trace,
-                    *list(direct_news.get("source_trace") or []),
-                    *list(search.get("source_trace") or []),
-                    *list(hot.get("source_trace") or []),
-                ],
-            }
+            return collect_risk_news(self, AkShareCatalystAdapter, query, symbol, as_of_date)
         if self.snapshot_type == "peers":
             fundamental = FundamentalSnapshotSkill(
                 provider_registry=self.provider_registry
