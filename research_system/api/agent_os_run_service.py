@@ -45,6 +45,17 @@ class _ReportFreezer(Protocol):
     def freeze_request(self, request: RequestEnvelope) -> RequestEnvelope: ...
 
 
+_RESUMABLE_STATUSES = frozenset({
+    "running", "paused", "waiting_approval", "gated", "timed_out", "failed", "cancelled",
+})
+
+
+class _CoreResumeResult(Protocol):
+    status: str
+    message: str
+    artifact_ids: list[str]
+
+
 class _ResumableBatch(TypedDict):
     status: str
     holdings: list[Mapping[str, object]]
@@ -431,47 +442,12 @@ class AgentOSRunService(RunHistory, RunDiagnostics, BackgroundRuns):
                 "resume_from": None,
             }
         if detail.get("mode") == "core":
-            state = MainAgentState.model_validate(detail["snapshot"])
-            turn_status = str((detail.get("turn") or {}).get("status") or "")
-            if state.status == "paused" or turn_status in {
-                "running",
-                "paused",
-                "waiting_approval",
-                "gated",
-                "timed_out",
-                "failed",
-                "cancelled",
-            }:
-                result = self.agent_os.resume(run_id)
-                return {
-                    "run_id": run_id,
-                    "mode": "core",
-                    "status": result.status,
-                    "resumable": False,
-                    "resume_from": None,
-                    "message": result.message,
-                    "artifact_ids": list(result.artifact_ids),
-                }
-            return {
-                "run_id": run_id,
-                "mode": "core",
-                "status": state.status,
-                "resumable": False,
-                "resume_from": None,
-            }
+            return self._resume_core(run_id, detail)
         snapshot = self._snapshot(run_id)
         return {
             "run_id": run_id,
             "status": snapshot.status,
-            "resumable": snapshot.status in {
-                "running",
-                "paused",
-                "waiting_approval",
-                "gated",
-                "timed_out",
-                "failed",
-                "cancelled",
-            },
+            "resumable": snapshot.status in _RESUMABLE_STATUSES,
             "resume_from": {
                 "graph_revision": snapshot.graph.revision,
                 "pending_nodes": [
@@ -480,6 +456,29 @@ class AgentOSRunService(RunHistory, RunDiagnostics, BackgroundRuns):
                     if state.status in {"pending", "waiting", "running"}
                 ],
             },
+        }
+
+    def _resume_core(self, run_id: str, detail: Mapping[str, Any]) -> dict[str, object]:
+        state = MainAgentState.model_validate(detail["snapshot"])
+        turn_status = str((detail.get("turn") or {}).get("status") or "")
+        if state.status == "paused" or turn_status in _RESUMABLE_STATUSES:
+            # The core branch returns a MainAgentRunResult, unlike graph runs.
+            result = cast(_CoreResumeResult, self.agent_os.resume(run_id))
+            return {
+                "run_id": run_id,
+                "mode": "core",
+                "status": result.status,
+                "resumable": False,
+                "resume_from": None,
+                "message": result.message,
+                "artifact_ids": list(result.artifact_ids),
+            }
+        return {
+            "run_id": run_id,
+            "mode": "core",
+            "status": state.status,
+            "resumable": False,
+            "resume_from": None,
         }
 
     def cancel(
@@ -568,19 +567,21 @@ class AgentOSRunService(RunHistory, RunDiagnostics, BackgroundRuns):
         response_status = snapshot.status
         artifacts = self.agent_os.inspect_run(snapshot.run_id).get("artifacts") or []
         final_ids = set(result.final_artifact_ids)
-        return ResponseEnvelope(
-            request_id=snapshot.request_id,
-            run_id=snapshot.run_id,
-            intent=self._intent(snapshot),
-            status=response_status,
-            message=runtime_status_message(snapshot.status),
-            progress=ProgressState(
+        # RunStatus also covers initial states. ResponseEnvelope owns admission
+        # to the smaller set of response statuses and its original validation errors.
+        return ResponseEnvelope.model_validate({
+            "request_id": snapshot.request_id,
+            "run_id": snapshot.run_id,
+            "intent": self._intent(snapshot),
+            "status": response_status,
+            "message": runtime_status_message(snapshot.status),
+            "progress": ProgressState(
                 current_phase="execution_graph",
                 latest_event=f"graph_run_{snapshot.status}",
                 status_message=runtime_status_message(snapshot.status),
                 percent=100 if snapshot.status in {"completed", "completed_partial", "failed", "cancelled", "timed_out", "gated"} else 0,
             ),
-            result={
+            "result": {
                 "protocol": "agent_os",
                 "graph_id": snapshot.graph.graph_id,
                 "graph_revision": snapshot.graph.revision,
@@ -588,11 +589,11 @@ class AgentOSRunService(RunHistory, RunDiagnostics, BackgroundRuns):
                 "final_artifact_ids": list(result.final_artifact_ids),
                 "tool_call_count": snapshot.tool_call_count,
             },
-            artifacts=[
+            "artifacts": [
                 artifact for artifact in artifacts
                 if str(artifact.get("artifact_id") or "") in final_ids
                 or artifact.get("artifact_type") == "assistant_message"
             ],
-        )
+        })
 
 __all__ = ["AgentOSRunService"]
