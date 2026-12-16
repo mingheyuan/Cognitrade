@@ -10,9 +10,9 @@ from __future__ import annotations
 
 import importlib
 import math
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Protocol, cast
 
 from domain_packs.finance_ashare.subagents.uzi_bonus_inputs import (
     select_bonus_inputs,
@@ -117,218 +117,41 @@ _REQUIRED_DIMENSIONS: dict[str, tuple[str, ...]] = {
 }
 
 
-def build_uzi_raw(snapshot_rows: list[dict[str, Any]], symbol: str) -> dict[str, Any]:
-    _initialize_native_imports()
-    market_router = importlib.import_module("lib.market_router")
-    target_info = market_router.parse_ticker(symbol)
-    target_symbol = target_info.full
-    dimensions: dict[str, dict[str, Any]] = {}
-    root_fields: dict[str, Any] = {}
-    has_root_transport = False
-    top_level_fields: dict[str, Any] = {}
-    scoped_rows = []
-    for row in snapshot_rows:
-        if not isinstance(row, dict):
-            continue
-        row_symbol = str(row.get("symbol") or "").strip()
-        if not row_symbol:
-            continue
-        try:
-            row_target = market_router.parse_ticker(row_symbol).full
-        except (TypeError, ValueError):
-            row_target = row_symbol
-        if row_target != target_symbol:
-            continue
-        snapshot_type = str(row.get("snapshot_type") or "").strip()
-        fetcher_id = _FETCHER_BY_SNAPSHOT_TYPE.get(snapshot_type)
-        if not fetcher_id:
-            continue
-        scoped_rows.append(row)
-        excluded_from_scoring, degradation = _snapshot_scoring_exclusion(row)
-        facts = row.get("facts") if isinstance(row.get("facts"), dict) else {}
-        transport_limits = facts.get("_uzi_transport_limitations") or {}
-        unsafe_bonus = (
-            isinstance(transport_limits, dict)
-            and transport_limits.get("bonus_status") == "not_fixed_historical"
-        )
-        transported_root = (
-            facts.get("_uzi_root_fields")
-            if isinstance(facts.get("_uzi_root_fields"), dict)
-            else {}
-        )
-        if transported_root:
-            has_root_transport = True
-        for root_key in ("ticker", "market", "code", "full", "fetched_at"):
-            transported = transported_root.get(root_key)
-            if (
-                isinstance(transported, dict)
-                and transported.get("present") is True
-                and root_key not in root_fields
-            ):
-                root_fields[root_key] = transported.get("value")
-        spill_fields = (
-            facts.get("_uzi_top_level_fields")
-            if isinstance(facts.get("_uzi_top_level_fields"), dict)
-            else {}
-        )
-        for spill_key in ("fund_managers", "similar_stocks"):
-            spill = spill_fields.get(spill_key)
-            if (
-                isinstance(spill, dict)
-                and spill.get("present") is True
-                and spill_key not in top_level_fields
-            ):
-                # Preserve UZI's symbol-root transport exactly.  In
-                # particular, absent, None and [] are three different states.
-                top_level_fields[spill_key] = spill.get("value")
-        raw = facts.get("_uzi_raw_result")
-        if isinstance(raw, dict):
-            native_result = dict(raw)
-            if excluded_from_scoring:
-                native_result["_excluded_from_scoring"] = True
-                native_result["_degradation"] = degradation
-            native_data = dict(native_result.get("data") or {})
-            # Recovery sources are allowed to fill an absent field only.  The
-            # exact upstream fetcher object remains authoritative and is never
-            # overwritten.  Metadata/provenance keys stay outside ``data``.
-            recovered = {
-                str(key): value
-                for key, value in facts.items()
-                if not str(key).startswith("_")
-                and key
-                not in {
-                    "availability",
-                    "data_gap",
-                    "message",
-                    "degrade_reason",
-                    "browser_evidence",
-                    "fallback_search_results",
-                    "fund_managers",
-                    "similar_stocks",
-                    # These are ArtifactBoard display aliases derived from
-                    # the same native payload.  They must never be recovered
-                    # back into UZI's original dimension envelope.
-                    "market_overview",
-                    "financial_abstract",
-                    "history",
-                }
-            }
-            recovered_fields: list[str] = []
-            for key, value in recovered.items():
-                if (
-                    key not in native_data or _missing_native_value(native_data.get(key))
-                ) and not _missing_native_value(value):
-                    native_data[key] = value
-                    recovered_fields.append(key)
-            native_result["data"] = native_data
-            if recovered_fields:
-                native_result["recovery"] = {
-                    "field_policy": "fill_missing_only",
-                    "fields": recovered_fields,
-                    "source_trace": list(
-                        row.get("source_trace")
-                        or facts.get("_uzi_source_trace")
-                        or row.get("source_refs")
-                        or []
-                    ),
-                }
-            # Match lib.pipeline.collect/run exactly: declared top-level fields
-            # are removed from the dimension payload and written beside
-            # ``dimensions``.  Keep the frozen snapshot itself untouched.
-            if fetcher_id == "6_fund_holders":
-                fund_managers = native_data.pop("fund_managers", None)
-                if (
-                    "fund_managers" not in top_level_fields
-                    and not unsafe_bonus
-                    and isinstance(raw.get("data"), dict)
-                    and "fund_managers" in raw["data"]
-                ):
-                    top_level_fields["fund_managers"] = fund_managers
-                native_result["data"] = native_data
-                dimensions[fetcher_id] = native_result
-            elif fetcher_id == "similar_stocks":
-                if (
-                    "similar_stocks" not in top_level_fields
-                    and not unsafe_bonus
-                    and "similar_stocks" in native_data
-                ):
-                    top_level_fields["similar_stocks"] = native_data.get(
-                        "similar_stocks"
-                    )
-            else:
-                dimensions[fetcher_id] = native_result
-        elif excluded_from_scoring and fetcher_id != "similar_stocks":
-            dimensions[fetcher_id] = {
-                "data": {},
-                "error": str(
-                    degradation.get("reason_code")
-                    or "historical_unavailable_disclosure"
-                ),
-                "_excluded_from_scoring": True,
-                "_degradation": degradation,
-            }
-    if uses_owned_bonus_inputs(scoped_rows):
-        top_level_fields = {key: decision["value"] for key, decision in select_bonus_inputs(scoped_rows).items()
-                            if decision["present"]}
-    if has_root_transport:
-        # Root-routed snapshots carry the exact lane-specific root envelope.
-        # Preserve legacy's fetched_at/no-code shape and pipeline's code/full
-        # shape instead of manufacturing a common superset.
-        raw = {
-            **root_fields,
-            "dimensions": dimensions,
-            **top_level_fields,
-        }
-    else:
-        # Compatibility path for older/on-demand snapshots that predate the
-        # root-field transport contract.
-        basic_result = dimensions.get("0_basic") or {}
-        basic_market = basic_result.get("market")
-        resolved_ticker = str(basic_result.get("ticker") or symbol).strip() or symbol
-        try:
-            resolved_info = market_router.parse_ticker(resolved_ticker)
-        except (TypeError, ValueError):
-            resolved_info = target_info
-        raw = {
-            "ticker": resolved_ticker,
-            "market": basic_market if basic_market in {"A", "H", "U"} else resolved_info.market,
-            "code": resolved_info.code,
-            "full": resolved_info.full,
-            "dimensions": dimensions,
-            **top_level_fields,
-        }
-    if uses_skill_bonus_inputs(scoped_rows):
-        # Pinned SKILL wave 3 has root bonus values, no 6_fund_holders dimension
-        # or pipeline code/full aliases. The original rows/proofs stay intact.
-        raw["dimensions"].pop("6_fund_holders", None)
-        raw.pop("code", None)
-        raw.pop("full", None)
-    return raw
+class _Ticker(Protocol):
+    full: str
+    code: str
+    market: str
 
 
-def _snapshot_scoring_exclusion(
-    row: Mapping[str, Any],
-) -> tuple[bool, dict[str, Any]]:
+class _MarketRouter(Protocol):
+    def parse_ticker(self, raw: str) -> _Ticker: ...
+
+
+_NON_NATIVE_FIELDS = {
+    "availability",
+    "data_gap",
+    "message",
+    "degrade_reason",
+    "browser_evidence",
+    "fallback_search_results",
+    "fund_managers",
+    "similar_stocks",
+    # These are ArtifactBoard display aliases derived from
+    # the same native payload.  They must never be recovered
+    # back into UZI's original dimension envelope.
+    "market_overview",
+    "financial_abstract",
+    "history",
+}
+
+
+def _snapshot_scoring_exclusion(row: Mapping[str, object]) -> tuple[bool, dict[str, object]]:
     """Read the persisted, audit-backed scoring policy from a frozen row."""
-
-    scoring_policy = (
-        row.get("scoring_policy")
-        if isinstance(row.get("scoring_policy"), Mapping)
-        else {}
-    )
-    query_manifest = (
-        row.get("query_manifest")
-        if isinstance(row.get("query_manifest"), Mapping)
-        else {}
-    )
-    degradation = (
-        dict(query_manifest.get("degradation"))
-        if isinstance(query_manifest.get("degradation"), Mapping)
-        else {}
-    )
+    scoring_policy = _parse_observations(row.get("scoring_policy"))
+    query_manifest = _parse_observations(row.get("query_manifest"))
+    degradation = dict(_parse_observations(query_manifest.get("degradation")))
     excluded = bool(
-        scoring_policy.get("excluded") is True
-        or degradation.get("excluded_from_scoring") is True
+        scoring_policy.get("excluded") is True or degradation.get("excluded_from_scoring") is True
     )
     if excluded and not degradation:
         degradation = {
@@ -337,6 +160,175 @@ def _snapshot_scoring_exclusion(
             "message": scoring_policy.get("reason"),
         }
     return excluded, degradation
+
+
+def _parse_source_trace(row: Mapping[str, object], facts: Mapping[str, object]) -> list[object]:
+    trace = row.get("source_trace") or facts.get("_uzi_source_trace") or row.get("source_refs") or []
+    return list(cast(Iterable[object], trace))
+
+
+def _parse_native_data(
+    row: Mapping[str, object],
+    facts: Mapping[str, object],
+    result: dict[str, object],
+) -> dict[str, object]:
+    data = dict(cast(Mapping[str, object], result.get("data") or {}))
+    # Recovery fills missing observations without replacing the native fetcher's values.
+    candidates = {
+        str(key): value
+        for key, value in facts.items()
+        if not str(key).startswith("_") and key not in _NON_NATIVE_FIELDS
+    }
+    recovered = []
+    for key, value in candidates.items():
+        if _missing_native_value(data.get(key)) and not _missing_native_value(value):
+            data[key] = value
+            recovered.append(key)
+    result["data"] = data
+    if recovered:
+        result["recovery"] = {
+            "field_policy": "fill_missing_only",
+            "fields": recovered,
+            "source_trace": _parse_source_trace(row, facts),
+        }
+    return data
+
+
+def _copy_transport_fields(
+    source: Mapping[str, object],
+    keys: tuple[str, ...],
+    target: dict[str, object],
+) -> None:
+    # The first explicit value wins, even when that value is null or an empty list.
+    for key in keys:
+        field = source.get(key)
+        if isinstance(field, dict) and field.get("present") is True and key not in target:
+            target[key] = field.get("value")
+
+
+class _RawDimensions:
+    def __init__(self) -> None:
+        self.dimensions: dict[str, dict[str, object]] = {}
+        self.root_fields: dict[str, object] = {}
+        self.has_root_transport = False
+        self.top_level_fields: dict[str, object] = {}
+        self.scoped_rows: list[Mapping[str, object]] = []
+
+    def add(self, fetcher_id: str, row: Mapping[str, object]) -> None:
+        self.scoped_rows.append(row)
+        excluded, degradation = _snapshot_scoring_exclusion(row)
+        facts = _parse_native_fields(row.get("facts"))
+        root = _parse_native_fields(facts.get("_uzi_root_fields"))
+        if root:
+            self.has_root_transport = True
+        _copy_transport_fields(
+            root, ("ticker", "market", "code", "full", "fetched_at"), self.root_fields
+        )
+        _copy_transport_fields(
+            _parse_native_fields(facts.get("_uzi_top_level_fields")),
+            ("fund_managers", "similar_stocks"),
+            self.top_level_fields,
+        )
+
+        raw = facts.get("_uzi_raw_result")
+        if isinstance(raw, dict):
+            native_result = dict(raw)
+            if excluded:
+                native_result["_excluded_from_scoring"] = True
+                native_result["_degradation"] = degradation
+            data = _parse_native_data(row, facts, native_result)
+            limits = _parse_native_fields(facts.get("_uzi_transport_limitations"))
+            self._extract_bonus(
+                fetcher_id, raw.get("data"), data, limits.get("bonus_status") == "not_fixed_historical"
+            )
+            if fetcher_id != "similar_stocks":
+                self.dimensions[fetcher_id] = native_result
+        elif excluded and fetcher_id != "similar_stocks":
+            self.dimensions[fetcher_id] = {
+                "data": {},
+                "error": str(degradation.get("reason_code") or "historical_unavailable_disclosure"),
+                "_excluded_from_scoring": True,
+                "_degradation": degradation,
+            }
+
+    def _extract_bonus(
+        self, fetcher_id: str, original: object, data: dict[str, object], unsafe: bool
+    ) -> None:
+        if fetcher_id == "6_fund_holders":
+            managers = data.pop("fund_managers", None)
+            if (
+                "fund_managers" not in self.top_level_fields
+                and not unsafe
+                and isinstance(original, dict)
+                and "fund_managers" in original
+            ):
+                self.top_level_fields["fund_managers"] = managers
+        elif (
+            fetcher_id == "similar_stocks"
+            and "similar_stocks" not in self.top_level_fields
+            and not unsafe
+            and "similar_stocks" in data
+        ):
+            self.top_level_fields["similar_stocks"] = data["similar_stocks"]
+
+    def _legacy_root(self, symbol: str, target: _Ticker, router: _MarketRouter) -> dict[str, object]:
+        # On-demand snapshots may predate the root transport fields.
+        basic = self.dimensions.get("0_basic")
+        market = basic.get("market") if basic is not None else None
+        ticker = basic.get("ticker") if basic is not None else None
+        resolved_ticker = str(ticker or symbol).strip() or symbol
+        try:
+            info = router.parse_ticker(resolved_ticker)
+        except (TypeError, ValueError):
+            info = target
+        return {
+            "ticker": resolved_ticker,
+            "market": market if market in {"A", "H", "U"} else info.market,
+            "code": info.code,
+            "full": info.full,
+        }
+
+    def assemble(self, symbol: str, target: _Ticker, router: _MarketRouter) -> dict[str, object]:
+        bonus = self.top_level_fields
+        if uses_owned_bonus_inputs(self.scoped_rows):
+            bonus = {
+                key: decision["value"]
+                for key, decision in select_bonus_inputs(self.scoped_rows).items()
+                if decision["present"]
+            }
+        root = (
+            self.root_fields if self.has_root_transport else self._legacy_root(symbol, target, router)
+        )
+        raw: dict[str, object] = {**root, "dimensions": self.dimensions, **bonus}
+        if uses_skill_bonus_inputs(self.scoped_rows):
+            # Wave 3 has only the top-level bonus and retains no pipeline code/full aliases.
+            self.dimensions.pop("6_fund_holders", None)
+            raw.pop("code", None)
+            raw.pop("full", None)
+        return raw
+
+
+def build_uzi_raw(snapshot_rows: Sequence[object], symbol: str) -> dict[str, Any]:
+    _initialize_native_imports()
+    router = cast(_MarketRouter, importlib.import_module("lib.market_router"))
+    target = router.parse_ticker(symbol)
+    assembly = _RawDimensions()
+    for row in snapshot_rows:
+        if not isinstance(row, dict):
+            continue
+        row_symbol = str(row.get("symbol") or "").strip()
+        if not row_symbol:
+            continue
+        try:
+            row_target = router.parse_ticker(row_symbol).full
+        except (TypeError, ValueError):
+            row_target = row_symbol
+        if row_target == target.full:
+            kind = str(row.get("snapshot_type") or "").strip()
+            fetcher_id = _FETCHER_BY_SNAPSHOT_TYPE.get(kind)
+            if fetcher_id:
+                assembly.add(fetcher_id, row)
+    return assembly.assemble(symbol, target, router)
 
 
 def _missing_native_value(value: object) -> bool:
@@ -936,7 +928,7 @@ def _execute_stock_method(
     inputs: dict[str, Any],
 ) -> dict[str, Any]:
     raw = build_uzi_raw(snapshot_rows, symbol)
-    dimensions = dict(raw.get("dimensions") or {})
+    dimensions = cast(Mapping[str, object], raw["dimensions"])
     assumptions = _method_assumptions(inputs, method_id)
     hard_gaps = _hard_input_gaps(method_id, assumptions)
     if hard_gaps:
