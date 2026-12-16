@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import importlib
-from typing import Any, Mapping
+from collections.abc import Mapping, Sequence
+from typing import NotRequired, TypedDict, cast
 
 from domain_packs.finance_ashare.subagents.uzi_392_native_methods import build_uzi_raw
 from domain_packs.finance_ashare.vendor.uzi_3_9_2.runtime import (
@@ -12,13 +13,23 @@ from domain_packs.finance_ashare.vendor.uzi_3_9_2.runtime import (
     uzi_snapshot_scoring_scope,
 )
 
-
 _PROMOTION_CONTEXT = ("朋友推荐", "群里说", "老师带", "内幕消息", "直播间", "跟单")
 
 
-def execute_panel_only(snapshot_rows: list[dict[str, Any]], symbols: list[str]) -> dict[str, Any]:
+class _Dimension(TypedDict):
+    data: dict[str, object]
+    error: NotRequired[object]
+
+
+class _CommandRow(TypedDict):
+    symbol: str
+    result: dict[str, object] | None
+    data_gap: list[str]
+
+
+def execute_panel_only(snapshot_rows: Sequence[object], symbols: list[str]) -> dict[str, object]:
     _initialize()
-    results: list[dict[str, Any]] = []
+    results: list[_CommandRow] = []
     for symbol in symbols:
         raw = build_uzi_raw(snapshot_rows, symbol)
         gaps = _required_dimension_gaps(raw, ("0_basic", "1_financials"))
@@ -45,29 +56,33 @@ def execute_panel_only(snapshot_rows: list[dict[str, Any]], symbols: list[str]) 
 
 
 def execute_scan_trap(
-    snapshot_rows: list[dict[str, Any]],
+    snapshot_rows: Sequence[object],
     symbols: list[str],
     *,
     query: str,
-) -> dict[str, Any]:
-    results: list[dict[str, Any]] = []
+) -> dict[str, object]:
+    results: list[_CommandRow] = []
     promotion_context = [marker for marker in _PROMOTION_CONTEXT if marker in query]
     for symbol in symbols:
         raw = build_uzi_raw(snapshot_rows, symbol)
-        trap = (raw.get("dimensions") or {}).get("18_trap")
-        gaps = [] if _dimension_available(trap) else ["dimension_missing:18_trap"]
-        data = (trap or {}).get("data") if isinstance(trap, dict) else None
-        snippets = data.get("snippets") if isinstance(data, dict) else None
-        evidence_rows = [
-            row
-            for values in (snippets or {}).values()
-            for row in (values if isinstance(values, list) else [])
-            if isinstance(row, dict) and any(str(row.get(key) or "").strip() for key in ("title", "body", "url"))
-        ]
-        if not gaps and not evidence_rows:
-            gaps.append("trap_search_evidence_missing")
-        if gaps:
-            results.append({"symbol": symbol, "result": None, "data_gap": gaps})
+        dimensions = cast(Mapping[str, _Dimension], raw["dimensions"])
+        trap = dimensions.get("18_trap")
+        if trap is None:
+            results.append(
+                {"symbol": symbol, "result": None, "data_gap": ["dimension_missing:18_trap"]}
+            )
+            continue
+        data = trap["data"]
+        evidence = _parse_search_evidence(data.get("snippets"))
+        if trap.get("error") or not data:
+            results.append(
+                {"symbol": symbol, "result": None, "data_gap": ["dimension_missing:18_trap"]}
+            )
+            continue
+        if not evidence:
+            results.append(
+                {"symbol": symbol, "result": None, "data_gap": ["trap_search_evidence_missing"]}
+            )
             continue
         base_result = dict(data)
         adjusted_result = _escalate_trap_level(base_result, promotion_context)
@@ -85,15 +100,32 @@ def execute_scan_trap(
     return _command_envelope("scan-trap", results, phase="complete")
 
 
+def _parse_search_evidence(snippets: object) -> list[Mapping[str, object]]:
+    sources = cast(Mapping[str, object], snippets or {})
+    return [
+        row
+        for values in sources.values()
+        if isinstance(values, list)
+        for row in values
+        if isinstance(row, dict)
+        and any(str(row.get(key) or "").strip() for key in ("title", "body", "url"))
+    ]
+
+
+def _parse_segmental_model(inputs: Mapping[str, object] | None) -> dict[str, object]:
+    supplied = inputs.get("segmental_model") if inputs else None
+    return dict(cast(Mapping[str, object], supplied or {}))
+
+
 def execute_segmental_model(
-    snapshot_rows: list[dict[str, Any]],
+    snapshot_rows: Sequence[object],
     symbols: list[str],
-    inputs: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
+    inputs: Mapping[str, object] | None = None,
+) -> dict[str, object]:
     _initialize()
     segmental = importlib.import_module("lib.segmental_model")
-    supplied = dict((inputs or {}).get("segmental_model") or {})
-    results: list[dict[str, Any]] = []
+    supplied = _parse_segmental_model(inputs)
+    results: list[_CommandRow] = []
     for symbol in symbols:
         raw = build_uzi_raw(snapshot_rows, symbol)
         gaps = _required_dimension_gaps(raw, ("0_basic", "1_financials", "5_chain"))
@@ -107,59 +139,68 @@ def execute_segmental_model(
             results.append(
                 {
                     "symbol": symbol,
-                    "result": {"phase": "discovery", "skeleton": skeleton, "markdown": markdown, "validation": None},
+                    "result": {
+                        "phase": "discovery",
+                        "skeleton": skeleton,
+                        "markdown": markdown,
+                        "validation": None,
+                    },
                     "data_gap": ["segmental_model_assumptions_required"],
                 }
             )
             continue
         validation = segmental.validate_model(supplied, raw)
+        passed = validation.get("passed")
         results.append(
             {
                 "symbol": symbol,
                 "result": {
-                    "phase": "validated" if validation.get("passed") else "validation_failed",
+                    "phase": "validated" if passed else "validation_failed",
                     "skeleton": skeleton,
                     "markdown": markdown,
                     "filled_model": supplied,
                     "validation": validation,
                 },
-                "data_gap": [] if validation.get("passed") else ["segmental_model_validation_failed"],
+                "data_gap": [] if passed else ["segmental_model_validation_failed"],
             }
         )
     phase = "validated" if supplied else "awaiting_assumptions"
     return _command_envelope("segmental-model", results, phase=phase)
 
 
-def _command_envelope(command_id: str, results: list[dict[str, Any]], *, phase: str) -> dict[str, Any]:
+def _command_envelope(command_id: str, results: list[_CommandRow], *, phase: str) -> dict[str, object]:
     gaps = list(
         dict.fromkeys(
-            f"{row.get('symbol') or 'unknown'}:{gap}"
-            for row in results
-            for gap in list(row.get("data_gap") or [])
+            f"{row['symbol'] or 'unknown'}:{gap}" for row in results for gap in row["data_gap"]
         )
     )
-    completed = [row for row in results if isinstance(row.get("result"), dict) and not row.get("data_gap")]
+    complete = all(row["result"] is not None and not row["data_gap"] for row in results)
     return {
         "command_id": command_id,
         "source_commit": UZI_SOURCE_COMMIT,
         "implementation": "vendored_uzi_3_9_2_command_boundary",
         "phase": phase,
         "results": results,
-        "quality_status": "available" if results and len(completed) == len(results) else "degraded" if any(row.get("result") for row in results) else "data_gap",
+        "quality_status": "available"
+        if results and complete
+        else "degraded"
+        if any(row["result"] for row in results)
+        else "data_gap",
         "data_gap": gaps or ([] if results else ["target_missing"]),
     }
 
 
-def _required_dimension_gaps(raw: dict[str, Any], dimensions: tuple[str, ...]) -> list[str]:
-    values = dict(raw.get("dimensions") or {})
-    return [f"dimension_missing:{dimension}" for dimension in dimensions if not _dimension_available(values.get(dimension))]
+def _required_dimension_gaps(raw: dict[str, object], dimensions: tuple[str, ...]) -> list[str]:
+    # Assembly guarantees a data dictionary even for a dimension excluded from scoring.
+    values = cast(Mapping[str, _Dimension], raw["dimensions"])
+    return [
+        f"dimension_missing:{dimension}"
+        for dimension in dimensions
+        if (value := values.get(dimension)) is None or value.get("error") or not value["data"]
+    ]
 
 
-def _dimension_available(value: object) -> bool:
-    return isinstance(value, dict) and not value.get("error") and isinstance(value.get("data"), dict) and bool(value["data"])
-
-
-def _escalate_trap_level(base: dict[str, Any], context: list[str]) -> dict[str, Any]:
+def _escalate_trap_level(base: dict[str, object], context: list[str]) -> dict[str, object]:
     result = dict(base)
     if not context:
         return result

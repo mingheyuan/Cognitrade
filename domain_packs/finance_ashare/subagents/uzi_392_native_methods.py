@@ -308,7 +308,7 @@ class _RawDimensions:
         return raw
 
 
-def build_uzi_raw(snapshot_rows: Sequence[object], symbol: str) -> dict[str, Any]:
+def build_uzi_raw(snapshot_rows: Sequence[object], symbol: str) -> dict[str, object]:
     _initialize_native_imports()
     router = cast(_MarketRouter, importlib.import_module("lib.market_router"))
     target = router.parse_ticker(symbol)
