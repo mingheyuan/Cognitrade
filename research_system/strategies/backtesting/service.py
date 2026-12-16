@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import builtins
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -38,6 +38,7 @@ from research_system.strategies.backtesting.instruments import (
 from research_system.strategies.backtesting.lineage import (
     FINAL_REPORT_STATUSES,
     LineageLink,
+    TracedTrade,
     enrich_trade_lineage,
     lineage_links,
     select_backtest_signals,
@@ -58,6 +59,7 @@ from research_system.strategies.backtesting.report_condition_ledger import (
 )
 from research_system.strategies.backtesting.result_store import (
     ContentAddressedResultStore,
+    StoredObject,
     json_content_hash,
 )
 from research_system.strategies.backtesting.signal_core import (
@@ -242,6 +244,69 @@ def _reserve_run(
     return row
 
 
+class _ManifestReference(TypedDict):
+    content_hash: str
+    uri: str
+    size_bytes: int
+
+
+def _assemble_result(
+    inputs: BacktestInputs,
+    request: Mapping[str, object],
+    mode_result: ModeResult,
+    *,
+    market_hashes: dict[str, str],
+    native_conditions: bool,
+    technical_core: str,
+    traced_trades: Sequence[TracedTrade],
+) -> tuple[dict[str, object], str, list[LineageLink]]:
+    start_date = inputs.start_date
+    end_date = inputs.end_date
+    mode = inputs.mode
+    strategy = inputs.strategy
+    version = inputs.version
+    assignment = inputs.assignment
+    signals = inputs.signals
+    reports = inputs.reports
+    result: dict[str, object] = {
+        "schema_version": "2" if native_conditions else "1",
+        "engine": {
+            "technical_core": technical_core,
+            "ledger": REPORT_CONDITION_ENGINE
+            if native_conditions
+            else "cognitrade-deterministic-ledger-v1",
+        },
+        "strategy": {
+            "id": strategy.id,
+            "version_id": version.id,
+            "content_hash": version.content_hash,
+        },
+        "assignment_id": assignment.id,
+        "fund_code": assignment.fund_code,
+        "fund_name": assignment.fund_name,
+        "mode": mode.value,
+        "period": {"start": start_date, "end": end_date},
+        "instruments": mode_result.instruments,
+        "market_data_hashes": market_hashes,
+        "report_set_ids": [report.id for report in reports],
+        "benchmarks": mode_result.benchmarks,
+        **mode_result.ledger,
+    }
+    links = lineage_links(traced_trades)
+    input_hash = json_content_hash(
+        {
+            "request": {
+                key: value for key, value in request.items() if key != "market_data_manifest_hash"
+            },
+            "strategy_content_hash": version.content_hash,
+            "reports": [(row.id, row.source_hash, row.revision) for row in reports],
+            "signals": [(row.id, row.content_hash) for row in signals],
+            "market_data_hashes": market_hashes,
+        }
+    )
+    return result, input_hash, links
+
+
 class StrategyBacktestService:
     def __init__(
         self,
@@ -267,7 +332,7 @@ class StrategyBacktestService:
             thread_name_prefix="cognitrade-strategy-backtest",
         )
         self._lock = RLock()
-        self._futures: dict[str, Future] = {}
+        self._futures: dict[str, Future[None]] = {}
         self._closed = False
         if recover:
             self._recover()
@@ -529,11 +594,9 @@ class StrategyBacktestService:
                 return
             future = self._executor.submit(self._execute, backtest_id)
             self._futures[backtest_id] = future
-            future.add_done_callback(
-                lambda completed, key=backtest_id: self._forget(key, completed)
-            )
+            future.add_done_callback(lambda completed: self._forget(backtest_id, completed))
 
-    def _forget(self, backtest_id: str, future: Future) -> None:
+    def _forget(self, backtest_id: str, future: Future[None]) -> None:
         with self._lock:
             if self._futures.get(backtest_id) is future:
                 self._futures.pop(backtest_id, None)
@@ -552,52 +615,16 @@ class StrategyBacktestService:
                 daemon=True,
             )
             heartbeat.start()
-            control = lambda: self._check_control(backtest_id)
+
+            def control() -> None:
+                self._check_control(backtest_id)
+
             control()
             result, input_hash, signal_links = self._run(scope, request, control=control)
             control()
             stored = self.result_store.put_json(result)
             control()
-            with self.database.session() as session:
-                row = session.get(BacktestRun, backtest_id)
-                if row is None:
-                    return
-                if row.cancel_requested:
-                    row.status = "cancelled"
-                    row.completed_at = datetime.now(UTC)
-                    row.lease_owner = None
-                    row.lease_until = None
-                    return
-                row.status = "completed"
-                row.input_snapshot_hash = input_hash
-                row.metrics_json = dict(result["metrics"])
-                row.result_object_uri = stored.uri
-                row.result_content_hash = stored.content_hash
-                row.completed_at = datetime.now(UTC)
-                row.lease_owner = None
-                row.lease_until = None
-                for link in signal_links:
-                    session.add(
-                        BacktestSignalLink(
-                            backtest_run_id=row.id,
-                            signal_id=link["signal_id"],
-                            trading_date=link["trading_date"],
-                            usage_reason=link["usage_reason"],
-                        )
-                    )
-                self._retain_result_object(
-                    session,
-                    backtest_id=row.id,
-                    content_hash=stored.content_hash,
-                    uri=stored.uri,
-                    size_bytes=stored.size_bytes,
-                )
-                manifest = result.get("market_data_manifest")
-                if manifest:
-                    self._retain_result_object(
-                        session, backtest_id=row.id, content_hash=manifest["content_hash"],
-                        uri=manifest["uri"], size_bytes=manifest["size_bytes"],
-                    )
+            self._save_completion(backtest_id, result, stored, input_hash, signal_links)
         except _BacktestControlRequested:
             with self.database.session() as session:
                 row = session.get(BacktestRun, backtest_id)
@@ -622,6 +649,58 @@ class StrategyBacktestService:
             heartbeat_stop.set()
             if heartbeat is not None:
                 heartbeat.join(timeout=1.0)
+
+    def _save_completion(
+        self,
+        backtest_id: str,
+        result: Mapping[str, object],
+        stored: StoredObject,
+        input_hash: str,
+        signal_links: Sequence[LineageLink],
+    ) -> None:
+        with self.database.session() as session:
+            row = session.get(BacktestRun, backtest_id)
+            if row is None:
+                return
+            if row.cancel_requested:
+                row.status = "cancelled"
+                row.completed_at = datetime.now(UTC)
+                row.lease_owner = None
+                row.lease_until = None
+                return
+            row.status = "completed"
+            row.input_snapshot_hash = input_hash
+            row.metrics_json = dict(cast(Mapping[str, object], result["metrics"]))
+            row.result_object_uri = stored.uri
+            row.result_content_hash = stored.content_hash
+            row.completed_at = datetime.now(UTC)
+            row.lease_owner = None
+            row.lease_until = None
+            for link in signal_links:
+                session.add(
+                    BacktestSignalLink(
+                        backtest_run_id=row.id,
+                        signal_id=link["signal_id"],
+                        trading_date=link["trading_date"],
+                        usage_reason=link["usage_reason"],
+                    )
+                )
+            self._retain_result_object(
+                session,
+                backtest_id=row.id,
+                content_hash=stored.content_hash,
+                uri=stored.uri,
+                size_bytes=stored.size_bytes,
+            )
+            manifest = cast(_ManifestReference | None, result.get("market_data_manifest"))
+            if manifest:
+                self._retain_result_object(
+                    session,
+                    backtest_id=row.id,
+                    content_hash=manifest["content_hash"],
+                    uri=manifest["uri"],
+                    size_bytes=manifest["size_bytes"],
+                )
 
     def _run(
         self,
@@ -650,8 +729,11 @@ class StrategyBacktestService:
         benchmark_config = dict(request.get("benchmark") or {})
         if native_conditions:
             mode_result = self._run_report_conditions(
-                inputs, signal_payloads=signal_payloads, benchmark_config=benchmark_config,
-                market_hashes=market_hashes, control=control,
+                inputs,
+                signal_payloads=signal_payloads,
+                benchmark_config=benchmark_config,
+                market_hashes=market_hashes,
+                control=control,
             )
         else:
             technical = TechnicalBacktest(
@@ -687,39 +769,17 @@ class StrategyBacktestService:
             report_ids={report.id for report in reports},
         )
         control()
-        result = {
-            "schema_version": "2" if native_conditions else "1",
-            "engine": {
-                "technical_core": REPORT_CONDITION_ENGINE if native_conditions else self.signal_core.engine_version,
-                "ledger": REPORT_CONDITION_ENGINE if native_conditions else "cognitrade-deterministic-ledger-v1",
-            },
-            "strategy": {
-                "id": strategy.id,
-                "version_id": version.id,
-                "content_hash": version.content_hash,
-            },
-            "assignment_id": assignment.id,
-            "fund_code": assignment.fund_code,
-            "fund_name": assignment.fund_name,
-            "mode": mode.value,
-            "period": {"start": start_date, "end": end_date},
-            "instruments": mode_result.instruments,
-            "market_data_hashes": market_hashes,
-            "report_set_ids": [report.id for report in reports],
-            "benchmarks": mode_result.benchmarks,
-            **mode_result.ledger,
-        }
-        links = lineage_links(traced_trades)
-        input_hash = json_content_hash(
-            {
-                "request": {key: value for key, value in request.items() if key != "market_data_manifest_hash"},
-                "strategy_content_hash": version.content_hash,
-                "reports": [(row.id, row.source_hash, row.revision) for row in reports],
-                "signals": [(row.id, row.content_hash) for row in signals],
-                "market_data_hashes": market_hashes,
-            }
+        return _assemble_result(
+            inputs,
+            request,
+            mode_result,
+            market_hashes=market_hashes,
+            native_conditions=native_conditions,
+            technical_core=REPORT_CONDITION_ENGINE
+            if native_conditions
+            else self.signal_core.engine_version,
+            traced_trades=traced_trades,
         )
-        return result, input_hash, links
 
     def _run_report_conditions(
         self, inputs: BacktestInputs, *, signal_payloads: list[dict[str, Any]],
@@ -961,7 +1021,7 @@ class StrategyBacktestService:
 
     @staticmethod
     def _retain_result_object(
-        session,
+        session: Session,
         *,
         backtest_id: str,
         content_hash: str,
