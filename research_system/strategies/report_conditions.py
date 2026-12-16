@@ -4,17 +4,20 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Mapping
 from copy import deepcopy
+from dataclasses import dataclass
 from datetime import date
-from typing import Any
+from typing import NotRequired, TypedDict
 
-from research_system.common.numbers import to_float
+from research_system.common.numbers import to_float, to_positive_float
 from research_system.contracts.report_sources import HoldingReportSource
 from research_system.strategies.contracts import (
     FactorEntryPolicy,
     StrategyDocumentV2,
 )
 from research_system.strategies.factors import extract_uzi_stock_factors
+from research_system.strategies.models import DailyReportNode, DailyReportSet
 
 POSITIVE_VERDICTS = frozenset({"值得重仓", "可以蹲一蹲", "可以蹲（偏弱）"})
 NATIVE_VERDICTS = POSITIVE_VERDICTS | {
@@ -32,19 +35,18 @@ _PIT_ERRORS = {
 }
 
 
-def _record(value: Any) -> dict[str, Any]:
+def _parse_record(value: object) -> dict[str, object]:
     return value if isinstance(value, dict) else {}
 
 
-def _price(value: Any) -> float | None:
+def _parse_price(value: object) -> float | None:
     """Only upstream scalar CNY values are executable, not ranges or prose."""
     if isinstance(value, str):
         value = value.strip()
         if not re.fullmatch(r"[¥￥]?\s*\d+(?:\.\d+)?", value):
             return None
         value = value.lstrip("¥￥").strip()
-    price = to_float(value)
-    return price if price is not None and price > 0 else None
+    return to_positive_float(value)
 
 
 def native_synthesis(source: HoldingReportSource, symbol: str) -> tuple[dict[str, object], str]:
@@ -73,17 +75,33 @@ def _compare_threshold(value: float, op: str, threshold: float) -> bool:
     return False
 
 
-def _evaluate_factor_entry(source: dict[str, Any], policy: FactorEntryPolicy) -> dict[str, Any]:
-    extracted = extract_uzi_stock_factors(source)
-    values = dict(extracted.get("factor_values") or {})
-    matched_rules: list[dict[str, Any]] = []
-    failed_rules: list[dict[str, Any]] = []
+class _RuleResult(TypedDict):
+    factor_id: str
+    op: str
+    threshold: float
+    actual: float | None
+    reason: NotRequired[str]
+
+
+class _FactorEvaluation(TypedDict):
+    mode: str
+    passed: bool
+    matched_rules: list[_RuleResult]
+    failed_rules: list[_RuleResult]
+    observed_factors: dict[str, float | None]
+    active_panel_ratio: float | None
+
+
+def _evaluate_factor_entry(source: dict[str, object], policy: FactorEntryPolicy) -> _FactorEvaluation:
+    values: Mapping[str, float | None] = extract_uzi_stock_factors(source)["factor_values"]
+    matched_rules: list[_RuleResult] = []
+    failed_rules: list[_RuleResult] = []
     observed_factors: dict[str, float | None] = {}
 
     active_ratio = to_float(values.get("uzi_panel_active_ratio"))
     if policy.min_active_panel_ratio is not None:
         observed_factors["uzi_panel_active_ratio"] = active_ratio
-        ratio_entry = {
+        ratio_entry: _RuleResult = {
             "factor_id": "uzi_panel_active_ratio",
             "op": ">=",
             "threshold": policy.min_active_panel_ratio,
@@ -92,12 +110,17 @@ def _evaluate_factor_entry(source: dict[str, Any], policy: FactorEntryPolicy) ->
         if active_ratio is not None and active_ratio >= policy.min_active_panel_ratio:
             matched_rules.append(ratio_entry)
         else:
-            failed_rules.append({**ratio_entry, "reason": "missing" if active_ratio is None else "below_min_active_ratio"})
+            failed_rules.append(
+                {
+                    **ratio_entry,
+                    "reason": "missing" if active_ratio is None else "below_min_active_ratio",
+                }
+            )
 
     for rule in policy.rules:
         actual = to_float(values.get(rule.factor_id))
         observed_factors[rule.factor_id] = actual
-        entry = {
+        entry: _RuleResult = {
             "factor_id": rule.factor_id,
             "op": rule.op,
             "threshold": rule.threshold,
@@ -106,7 +129,9 @@ def _evaluate_factor_entry(source: dict[str, Any], policy: FactorEntryPolicy) ->
         if actual is not None and _compare_threshold(actual, rule.op, rule.threshold):
             matched_rules.append(entry)
         else:
-            failed_rules.append({**entry, "reason": "missing" if actual is None else "threshold_not_met"})
+            failed_rules.append(
+                {**entry, "reason": "missing" if actual is None else "threshold_not_met"}
+            )
 
     return {
         "mode": policy.mode,
@@ -118,12 +143,12 @@ def _evaluate_factor_entry(source: dict[str, Any], policy: FactorEntryPolicy) ->
     }
 
 
-def _reference_price_errors(
-    evidence: dict[str, Any],
+def _parse_reference_price_errors(
+    evidence: dict[str, object],
     *,
     symbol: str,
     as_of: date,
-    prices: dict[str, float | None],
+    prices: tuple[float, float, float] | None,
 ) -> list[str]:
     """Verify the actual 0_basic anchor used by the pinned native battle plan.
 
@@ -132,18 +157,16 @@ def _reference_price_errors(
     checks that its evidence really supports these exact executable prices.
     """
     errors: list[str] = []
-    anchor = _price(evidence.get("price"))
+    anchor = _parse_price(evidence.get("price"))
     if evidence.get("status") != "verified" or anchor is None:
         errors.append("report_reference_price_unverified")
-    if str(evidence.get("subject_code") or "").split(".")[0] != symbol.split(".")[0]:
+    if str(evidence.get("subject_code") or "").partition(".")[0] != symbol.partition(".")[0]:
         errors.append("report_reference_price_symbol_mismatch")
     if (
         evidence.get("basis"),
         evidence.get("currency"),
         evidence.get("price_unit"),
-    ) != ("raw_unadjusted", "CNY", "per_share") or evidence.get(
-        "source_field"
-    ) != "0_basic.data.price":
+    ) != ("raw_unadjusted", "CNY", "per_share") or evidence.get("source_field") != "0_basic.data.price":
         errors.append("report_reference_price_basis_unverified")
     try:
         trade_day = date.fromisoformat(str(evidence.get("trade_date") or ""))
@@ -152,32 +175,41 @@ def _reference_price_errors(
             errors.append("report_reference_price_date_mismatch")
     except ValueError:
         errors.append("report_reference_price_date_unverified")
-    if not all(
-        evidence.get(key) for key in ("provider", "snapshot_id", "bundle_id")
-    ) or any(
+    if not all(evidence.get(key) for key in ("provider", "snapshot_id", "bundle_id")) or any(
         not re.fullmatch(r"[0-9a-fA-F]{64}", str(evidence.get(key) or ""))
         for key in ("snapshot_content_hash", "bundle_manifest_hash")
     ):
         errors.append("report_reference_price_lineage_missing")
-    if anchor is not None and all(prices.values()):
-        expected = {
-            key: round(anchor * factor, 2)
-            for key, factor in (("entry", 0.92), ("stop", 0.85), ("target", 1.25))
-        }
-        if any(
-            not math.isclose(prices[key], expected[key], abs_tol=1e-9, rel_tol=0)
-            for key in expected
-        ):
-            errors.append("battle_plan_reference_price_mismatch")
+    if (
+        anchor is not None
+        and prices is not None
+        and any(
+            not math.isclose(price, round(anchor * factor, 2), abs_tol=1e-9, rel_tol=0)
+            for price, factor in zip(prices, (0.92, 0.85, 1.25), strict=True)
+        )
+    ):
+        errors.append("battle_plan_reference_price_mismatch")
     return errors
 
 
-def report_condition_calculation(
-    node, report_set, document: StrategyDocumentV2
-) -> dict[str, Any]:
+@dataclass(frozen=True)
+class _NativeReport:
+    source: HoldingReportSource
+    root: str
+    battle_plan: dict[str, object]
+    verdict_label: str
+    verdict: str
+    score: object
+    artifact_id: str | None
+    content_hash: str | None
+
+
+def _parse_native_report(
+    node: DailyReportNode, report_set: DailyReportSet
+) -> tuple[_NativeReport, list[str]]:
     source = HoldingReportSource.from_db(node.source_json)
     synthesis, root = native_synthesis(source, node.subject_code)
-    battle_plan = _record(_record(synthesis.get("dashboard")).get("battle_plan"))
+    battle_plan = _parse_record(_parse_record(synthesis.get("dashboard")).get("battle_plan"))
     verdict_label = str(synthesis.get("verdict_label") or "")
     # Upstream adds a school-disagreement suffix; score rounding is not authoritative.
     verdict = verdict_label.split("·", 1)[0].strip()
@@ -186,15 +218,15 @@ def report_condition_calculation(
         errors.append("holding_report_unavailable")
     if source.report_allowed is not True:
         errors.append("report_not_allowed")
-    if (to_float(source.critical_count) or 0) > 0:
+    critical_count = to_float(source.critical_count)
+    if critical_count is not None and critical_count > 0:
         errors.append("critical_issues_present")
     gaps = {
-        *map(str, node.data_gaps_json or []),
-        *map(str, report_set.data_gaps_json or []),
+        str(gap) for group in (node.data_gaps_json, report_set.data_gaps_json) if group for gap in group
     }
     errors.extend(sorted(gaps & _PIT_ERRORS))
     ticker = str(synthesis.get("ticker") or "")
-    if ticker and ticker.split(".")[0] != node.subject_code.split(".")[0]:
+    if ticker and ticker.partition(".")[0] != node.subject_code.partition(".")[0]:
         errors.append("report_symbol_mismatch")
     if not re.fullmatch(r"\d{6}(?:\.(?:SH|SZ|BJ))?", node.subject_code):
         errors.append("report_condition_market_unsupported")
@@ -211,38 +243,92 @@ def report_condition_calculation(
         errors.append("report_artifact_lineage_mismatch")
     if verdict not in NATIVE_VERDICTS:
         errors.append("native_verdict_missing_or_unknown")
-    prices = {key: _price(battle_plan.get(key)) for key in ("entry", "stop", "target")}
-    if any(value is None for value in prices.values()):
+    return _NativeReport(
+        source,
+        root,
+        battle_plan,
+        verdict_label,
+        verdict,
+        synthesis.get("overall_score"),
+        artifact_id,
+        content_hash,
+    ), errors
+
+
+def _parse_price_fields(
+    report: _NativeReport,
+    symbol: str,
+    as_of: date,
+) -> tuple[dict[str, object], list[str]]:
+    errors: list[str] = []
+    entry = _parse_price(report.battle_plan.get("entry"))
+    stop = _parse_price(report.battle_plan.get("stop"))
+    target = _parse_price(report.battle_plan.get("target"))
+    if entry is None or stop is None or target is None:
         errors.append("battle_plan_prices_not_executable")
-    elif not (prices["stop"] < prices["entry"] < prices["target"]):
-        errors.append("battle_plan_price_order_invalid")
-    reference_price_evidence = (
-        deepcopy(source.reference_price_evidence) if source.reference_price_evidence is not None else {}
+        prices = None
+    else:
+        prices = (entry, stop, target)
+        if not stop < entry < target:
+            errors.append("battle_plan_price_order_invalid")
+    evidence = report.source.reference_price_evidence
+    reference_price_evidence = deepcopy(evidence) if evidence is not None else {}
+    price_errors = _parse_reference_price_errors(
+        reference_price_evidence, symbol=symbol, as_of=as_of, prices=prices
     )
-    price_errors = _reference_price_errors(
-        reference_price_evidence,
-        symbol=node.subject_code,
-        as_of=report_set.as_of_date,
-        prices=prices,
-    )
+    errors.extend(price_errors)
+    return {
+        "prices": {"entry": entry, "stop": stop, "target": target},
+        "currency": "CNY" if not price_errors else None,
+        "price_unit": "per_share" if not price_errors else None,
+        "adjustment": "raw" if not price_errors else None,
+        "price_basis_verified": not price_errors,
+        "reference_price_evidence": reference_price_evidence,
+        "suggested_collection": {
+            "symbols": [symbol],
+            "market": "CN_EQUITY",
+            "dimensions": ["0_basic"],
+            "start_date": as_of.isoformat(),
+            "end_date": as_of.isoformat(),
+            "mode": "force_all",
+        }
+        if price_errors and reference_price_evidence.get("status") != "not_evaluated"
+        else None,
+    }, errors
+
+
+@dataclass(frozen=True)
+class _EntryDecision:
+    permitted: bool
+    price_mode: str
+    reason: str
+    evaluation: _FactorEvaluation | None
+
+
+def _entry_decision(report: _NativeReport, policy: FactorEntryPolicy | None) -> _EntryDecision:
+    native_ok = report.verdict in POSITIVE_VERDICTS
+    if policy is None or policy.mode == "native_verdict":
+        reason = "native_positive_verdict" if native_ok else "native_verdict_no_new_entry"
+        return _EntryDecision(native_ok, "battle_plan_entry", reason, None)
+    evaluation = _evaluate_factor_entry(report.source.public_payload(), policy)
+    if evaluation["passed"]:
+        return _EntryDecision(True, policy.entry_price_mode, "factor_entry_rules_met", evaluation)
+    if policy.mode == "native_or_factor" and native_ok:
+        return _EntryDecision(True, policy.entry_price_mode, "native_positive_verdict", evaluation)
+    return _EntryDecision(False, policy.entry_price_mode, "factor_entry_rules_not_met", evaluation)
+
+
+def report_condition_calculation(
+    node: DailyReportNode, report_set: DailyReportSet, document: StrategyDocumentV2
+) -> dict[str, object]:
+    report, errors = _parse_native_report(node, report_set)
+    price_fields, price_errors = _parse_price_fields(report, node.subject_code, report_set.as_of_date)
     errors.extend(price_errors)
     weight = to_float(node.disclosed_weight_pct)
     if weight is None or not 0 <= weight <= 100:
         errors.append("original_disclosed_weight_unavailable")
-    policy = document.report_signal.factor_entry
-    native_ok = verdict in NATIVE_VERDICTS and verdict in POSITIVE_VERDICTS
-    if policy is not None and policy.mode != "native_verdict":
-        factor_eval = _evaluate_factor_entry(source.public_payload(), policy)
-        if policy.mode == "factor_all":
-            permitted_by_rule = factor_eval["passed"]
-        else:
-            permitted_by_rule = native_ok or factor_eval["passed"]
-        entry_price_mode = policy.entry_price_mode
-    else:
-        factor_eval = None
-        permitted_by_rule = native_ok
-        entry_price_mode = "battle_plan_entry"
-    plan = {
+    decision = _entry_decision(report, document.report_signal.factor_entry)
+    plan: dict[str, object] = {
         "schema_version": "1",
         "model": document.report_signal.model,
         "extractor_version": document.report_signal.extractor_version,
@@ -251,53 +337,28 @@ def report_condition_calculation(
         "source_report_set_id": report_set.id,
         "source_report_revision": report_set.revision,
         "source_node_id": node.id,
-        "source_artifact_id": artifact_id,
-        "source_content_hash": content_hash,
-        "context_link_artifact_id": source.context_link_artifact_id,
-        "source_field": f"{root}.dashboard.battle_plan",
+        "source_artifact_id": report.artifact_id,
+        "source_content_hash": report.content_hash,
+        "context_link_artifact_id": report.source.context_link_artifact_id,
+        "source_field": f"{report.root}.dashboard.battle_plan",
         "report_as_of": report_set.as_of_date.isoformat(),
-        "native_verdict": verdict,
-        "native_verdict_label": verdict_label,
-        "native_overall_score": synthesis.get("overall_score"),
-        "native_battle_plan": deepcopy(battle_plan),
-        "prices": prices,
-        "currency": "CNY" if not price_errors else None,
-        "price_unit": "per_share" if not price_errors else None,
-        "adjustment": "raw" if not price_errors else None,
-        "price_basis_verified": not price_errors,
-        "reference_price_evidence": reference_price_evidence,
-        "suggested_collection": {
-            "symbols": [node.subject_code],
-            "market": "CN_EQUITY",
-            "dimensions": ["0_basic"],
-            "start_date": report_set.as_of_date.isoformat(),
-            "end_date": report_set.as_of_date.isoformat(),
-            "mode": "force_all",
-        }
-        if price_errors and reference_price_evidence.get("status") != "not_evaluated"
-        else None,
+        "native_verdict": report.verdict,
+        "native_verdict_label": report.verdict_label,
+        "native_overall_score": report.score,
+        "native_battle_plan": deepcopy(report.battle_plan),
+        **price_fields,
         "original_disclosed_weight_pct": weight,
         "entry_fraction": document.report_signal.entry_fraction,
         "max_single_stock_pct": document.execution.max_single_stock_pct,
-        "entry_price_mode": entry_price_mode,
-        "entry_permitted": not errors and permitted_by_rule,
+        "entry_price_mode": decision.price_mode,
+        "entry_permitted": not errors and decision.permitted,
         "executable": not errors,
         "errors": errors,
         "execution_rules": document.report_signal.model_dump(mode="json"),
-        **({"factor_evaluation": factor_eval} if factor_eval is not None else {}),
+        **({"factor_evaluation": decision.evaluation} if decision.evaluation is not None else {}),
     }
-    score = to_float(synthesis.get("overall_score"))
+    score = to_float(report.score)
     state = "BLOCKED" if errors else "ALLOW_BUY" if plan["entry_permitted"] else "WATCH"
-    if factor_eval is not None:
-        reason_ok = (
-            "native_positive_verdict"
-            if (policy is not None and policy.mode == "native_or_factor" and native_ok and not factor_eval["passed"])
-            else "factor_entry_rules_met"
-        )
-        reason_reject = "factor_entry_rules_not_met"
-    else:
-        reason_ok = "native_positive_verdict"
-        reason_reject = "native_verdict_no_new_entry"
     return {
         "subject_code": node.subject_code,
         "state": state,
@@ -305,7 +366,6 @@ def report_condition_calculation(
         "score_upper_bound": score if score is not None else 0.0,
         "confidence": float(node.confidence or 0.0),
         "coverage": 0.0 if errors else 1.0,
-        "reasons": errors
-        or [reason_ok if plan["entry_permitted"] else reason_reject],
+        "reasons": errors or [decision.reason],
         "execution_plan": plan,
     }
