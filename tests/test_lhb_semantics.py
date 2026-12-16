@@ -66,6 +66,7 @@ def test_native_runtime_entry_uses_corrected_coherent_collection_not_legacy_fall
     from research_system.runtime.platform.settings import Settings
     snapshot = {"facts": {"availability": "available", "lhb_count_30d": 1},
                 "source": {"source_id": "akshare_lhb", "provider_id": "akshare_lhb"},
+                "field_sources": {},
                 "source_trace": [{"provider_id": "akshare_lhb", "status": "available"}]}
     run = Mock(return_value=snapshot)
     monkeypatch.setattr(LHBSnapshotSkill, "run", run)

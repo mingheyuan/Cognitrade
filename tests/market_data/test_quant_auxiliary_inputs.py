@@ -533,27 +533,34 @@ def test_empty_auxiliary_job_scope_is_not_success(database):
         "evidence_bindings.py",
     ],
 )
-def test_auxiliary_and_projection_sources_change_execution_identity(name, monkeypatch):
+def test_auxiliary_and_projection_pins_track_explicit_versions(
+    name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from pathlib import Path
 
-    from research_system.strategies.runtime_pins import deployed_prompt_hash
+    from research_system.market_data import runtime_pins
 
+    target = Path(__file__).resolve().parents[2] / "research_system" / "market_data" / name
+    assert target.is_file()
     reader = Path.read_bytes
-    target = (
-        Path(__file__).resolve().parents[2] / "research_system" / "market_data" / name
-    )
-    deployed_prompt_hash.cache_clear()
-    baseline = deployed_prompt_hash()
-    try:
+    baseline = runtime_pins.deployed_prompt_hash()
+
+    def annotated_source(path: Path) -> bytes:
+        body = reader(path)
+        return body + b"\n# offline fixture\n" if path.resolve() == target else body
+
+    monkeypatch.setattr(Path, "read_bytes", annotated_source)
+    # Build the pins afresh so a cached deployment hash cannot hide a change.
+    assert runtime_pins.deployed_workflow_pins()["prompt_hash"] == baseline
+    if name == "quant_auxiliary.py":
+        monkeypatch.setattr(runtime_pins, "REPLAY_POLICY", "next-replay-policy")
+    elif name == "native_projection.py":
+        monkeypatch.setattr(runtime_pins, "PROJECTION_VERSION", "next-projection")
+    else:
         monkeypatch.setattr(
-            Path,
-            "read_bytes",
-            lambda path: reader(path) + (b"\n# fixture" if path == target else b""),
+            runtime_pins, "BEHAVIOR_VERSION", runtime_pins.BEHAVIOR_VERSION + 1
         )
-        deployed_prompt_hash.cache_clear()
-        assert deployed_prompt_hash() != baseline
-    finally:
-        deployed_prompt_hash.cache_clear()
+    assert runtime_pins.deployed_workflow_pins()["prompt_hash"] != baseline
 
 
 def test_manifest_binds_auxiliary_responses_and_never_absorbs_newer_ones(database):

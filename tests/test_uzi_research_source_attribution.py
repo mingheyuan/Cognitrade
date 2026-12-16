@@ -269,22 +269,25 @@ def test_shared_policy_change_rekeys_real_report_stage_cache_without_deleting_ol
     assert all(path.read_bytes() == body for path, body in old_files.items())
 
 
-def test_deployed_prompt_pin_includes_shared_policy_source(monkeypatch):
+def test_deployed_prompt_pin_tracks_shared_attribution_instructions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from domain_packs.finance_ashare import prompt_templates
+
     source_path = Path(qualitative.__file__).resolve()
     policy = qualitative.QUALITATIVE_SOURCE_ATTRIBUTION_RULES
     assert POLICY_MARKER in policy
-    read_bytes = Path.read_bytes
-    original = runtime_pins.deployed_prompt_hash.__wrapped__()
-    observed = []
+    assert prompt_templates.TEMPLATES["source_attribution"] == policy
+    reader = Path.read_bytes
+    baseline = runtime_pins.deployed_prompt_hash()
 
-    def changed_bytes(path):
-        body = read_bytes(path)
-        if path.resolve() == source_path:
-            observed.append(path)
-            return body + b"\n# offline attribution pin change\n"
-        return body
+    def annotated_source(path: Path) -> bytes:
+        body = reader(path)
+        return body + b"\n# attribution fixture\n" if path.resolve() == source_path else body
 
-    monkeypatch.setattr(Path, "read_bytes", changed_bytes)
-    changed = runtime_pins.deployed_prompt_hash.__wrapped__()
-    assert observed == [source_path]
-    assert original != changed
+    monkeypatch.setattr(Path, "read_bytes", annotated_source)
+    assert runtime_pins.deployed_workflow_pins()["prompt_hash"] == baseline
+    monkeypatch.setitem(
+        prompt_templates.TEMPLATES, "source_attribution", policy + "\n离线提示词版本测试"
+    )
+    assert runtime_pins.deployed_workflow_pins()["prompt_hash"] != baseline

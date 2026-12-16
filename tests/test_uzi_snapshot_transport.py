@@ -132,19 +132,26 @@ def test_restored_snapshots_cannot_bypass_version_guard_before_model_calls():
     analyze.assert_not_called()
 
 
-def test_transport_source_is_in_published_execution_hash():
-    from research_system.strategies.runtime_pins import deployed_prompt_hash
+def test_published_execution_hash_tracks_transport_version(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from research_system.runtime.providers import codex_transport
+    from research_system.strategies import runtime_pins
 
-    original_reader = Path.read_bytes
     target = Path(runtime.__file__).resolve()
-    deployed_prompt_hash.cache_clear()
-    baseline = deployed_prompt_hash()
-    try:
-        with patch.object(Path, "read_bytes", lambda path: original_reader(path) + (b"\n# transport change" if path == target else b"")):
-            deployed_prompt_hash.cache_clear()
-            assert deployed_prompt_hash() != baseline
-    finally:
-        deployed_prompt_hash.cache_clear()
+    reader = Path.read_bytes
+    baseline = runtime_pins.deployed_prompt_hash()
+
+    def annotated_source(path: Path) -> bytes:
+        body = reader(path)
+        return body + b"\n# transport fixture\n" if path.resolve() == target else body
+
+    monkeypatch.setattr(Path, "read_bytes", annotated_source)
+    assert runtime_pins.deployed_workflow_pins()["prompt_hash"] == baseline
+    monkeypatch.setattr(codex_transport, "TRANSPORT_VERSION", "next-transport")
+    changed = runtime_pins.deployed_workflow_pins()
+    assert changed["model_parameters"]["transport_version"] == "next-transport"
+    assert changed["prompt_hash"] != baseline
 
 
 def test_collector_capability_version_invalidates_old_artifact_cache():
