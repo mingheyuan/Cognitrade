@@ -6,6 +6,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from copy import deepcopy
 from pathlib import Path
+from threading import Event
 from typing import Any, NotRequired, TypedDict, cast
 
 from research_system.adapters.vendors.mx_api_adapter import MxApiAdapter
@@ -345,7 +346,12 @@ def recover_suggested_fixes_until_exhausted(
     seen_actions: set[tuple[str, str, str, str]] = set()
     cycles: list[dict[str, Any]] = []
     while True:
-        if cancellation is not None and callable(getattr(cancellation, "is_set", None)) and cancellation.is_set():
+        if isinstance(cancellation, Event):
+            cancelled = cancellation.is_set()
+        else:
+            # A pack may supply a custom cancellation token with a late-bound check.
+            cancelled = cancellation is not None and callable(getattr(cancellation, "is_set", None)) and cancellation.is_set()
+        if cancelled:
             exhausted_reason = "cancelled"
             break
         current = _exact_integrity(snapshots, resolved_symbols)
@@ -1384,7 +1390,8 @@ def _http_urls(value: Any) -> list[str]:
 
 
 def _cancelled(cancellation: Any | None) -> bool:
-    check = getattr(cancellation, "is_set", None)
+    # External cancellation tokens need not expose a threading.Event interface.
+    check = cancellation.is_set if isinstance(cancellation, Event) else getattr(cancellation, "is_set", None)
     return bool(callable(check) and check())
 
 

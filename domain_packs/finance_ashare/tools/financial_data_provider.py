@@ -20,9 +20,12 @@ def _integer_or_default(value: object, default: int) -> int:
     return int(value)
 
 
-def invoke(arguments: dict[str, Any], context) -> dict[str, Any]:
+# Standalone pack callers can omit progress, actor and cache metadata.
+def invoke(arguments: dict[str, Any], context: Any) -> dict[str, Any]:
     """Execute the Finance Pack data provider through the shared Tool Registry."""
-    progress_emitter = getattr(context, "progress_emitter", None)
+    from research_system.runtime.core.tool_registry import CoreToolContext
+    registered = type(context) is CoreToolContext
+    progress_emitter = context.progress_emitter if registered else getattr(context, "progress_emitter", None)
 
     def emit_progress(progress: dict[str, Any]) -> None:
         if not callable(progress_emitter):
@@ -38,8 +41,9 @@ def invoke(arguments: dict[str, Any], context) -> dict[str, Any]:
             current_action = f"已复用 {completed}/{total} 类缓存：{label}"
         else:
             current_action = f"正在采集 {completed + 1}/{total} 类真实数据：{label}"
+        actor = context.actor if registered else getattr(context, "actor", "")
         progress_emitter({
-            "node_id": str(getattr(context, "actor", "")).removeprefix("subagent:") or None,
+            "node_id": str(actor).removeprefix("subagent:") or None,
             "phase": "snapshot_collection",
             "status": "running",
             "progress_source": "runtime",
@@ -63,7 +67,7 @@ def invoke(arguments: dict[str, Any], context) -> dict[str, Any]:
             skip_enrichment=bool(arguments.get("skip_enrichment")),
             no_resume=bool(arguments.get("no_resume")),
             cancellation=context.cancellation,
-            cache_root=getattr(context, "cache_root", None),
+            cache_root=context.cache_root if registered else getattr(context, "cache_root", None),
             research_profile=str(arguments.get("research_profile") or "").strip() or None,
             progress_callback=emit_progress,
         )
@@ -79,12 +83,10 @@ def invoke(arguments: dict[str, Any], context) -> dict[str, Any]:
             or "financial_data_provider"
         )
         identifier = ":".join(
-            item
-            for item in (
+            item for item in (
                 str(row.get("snapshot_type") or "snapshot"),
                 str(row.get("symbol") or row.get("sector") or "unscoped"),
-            )
-            if item
+            ) if item
         )
         source_refs.append(
             {

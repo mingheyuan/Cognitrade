@@ -373,6 +373,8 @@ class HookRuntime:
     def _emit(self, event_type: str, *, hook_input: Any, hook: HookRunRecord) -> None:
         if self._emitter is None:
             return
+        # Generic hook payloads are mappings. Their keys do not supply envelope attributes.
+        typed = isinstance(hook_input, (StopHookInput, LifecycleInput))
         payload = {
             "hook_run_id": hook.hook_run_id,
             "hook_name": hook.hook_name,
@@ -381,9 +383,9 @@ class HookRuntime:
             "status": hook.status,
             "decision": hook.decision,
             "reason": hook.reason,
-            "run_id": getattr(hook_input, "run_id", None),
-            "thread_id": getattr(hook_input, "thread_id", None),
-            "turn_id": getattr(hook_input, "turn_id", None),
+            "run_id": hook_input.run_id if typed else getattr(hook_input, "run_id", None),
+            "thread_id": hook_input.thread_id if typed else getattr(hook_input, "thread_id", None),
+            "turn_id": hook_input.turn_id if typed else getattr(hook_input, "turn_id", None),
         }
         self._emitter(event_type, payload)
 

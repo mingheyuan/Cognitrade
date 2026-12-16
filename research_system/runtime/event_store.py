@@ -18,8 +18,9 @@ from uuid import uuid4
 
 from research_system.common import isolate_optional_operation
 from research_system.common.failures import record_runtime_failure
-from research_system.common.records import iter_record_items
+from research_system.common.records import iter_record_items, parse_section
 from research_system.runtime.storage.jsonl import append_jsonl
+from research_system.schemas.protocol import RequestEnvelope
 
 if TYPE_CHECKING:
     from research_system.contracts.native_fields import FieldRegistry
@@ -264,7 +265,9 @@ def trace_collection(function):
 
 @contextmanager
 def report_telemetry(*, run_id: str, request: Any, resume: bool = False):
-    manifest = (getattr(request, "slots", None) or {}).get("report_data_manifest") or {}
+    # Instrumentation also accepts standalone requests without an envelope.
+    slots = request.slots if isinstance(request, RequestEnvelope) else parse_section(getattr(request, "slots", None))
+    manifest = parse_section(slots.get("report_data_manifest"))
     with telemetry_span("report.generate", operation="report", run_id=run_id, resume=resume,
                         manifest_id=manifest.get("manifest_id") or manifest.get("id"),
                         manifest_hash=manifest.get("manifest_hash")) as result:
@@ -912,7 +915,11 @@ def observe_data_fields(
 
 
 def observe_report_inputs(request: Any) -> None:
-    slots = request.slots if isinstance(getattr(request, "slots", None), dict) else {}
+    if isinstance(request, RequestEnvelope):
+        slots = request.slots
+    else:
+        # External requests can expose the latest slots via a dynamic property.
+        slots = request.slots if isinstance(getattr(request, "slots", None), dict) else {}
     manifest = slots.get("report_data_manifest") or {}
     snapshots = slots.get("snapshots") or []
     emit_field_details = len(snapshots) <= 25

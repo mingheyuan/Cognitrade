@@ -23,6 +23,7 @@ except ImportError:  # pragma: no cover - POSIX
 
 from research_system.common.identifiers import generate_ulid
 from research_system.common.json_files import read_json, write_json
+from research_system.configuration import Settings
 
 # Local leases must still work in installations without the optional Redis driver.
 try:
@@ -352,9 +353,19 @@ def build_resource_lease_store(
     resource_lease_root: Path | None = None,
 ) -> ResourceLeaseStore | None:
     """Build the configured backend without forcing Redis in local tests."""
-    backend = str(getattr(settings, "tool_resource_lease_backend", "file") or "file").lower()
+    # Standalone callers can supply only a file root or partial Redis settings.
+    configured = settings if type(settings) is Settings else None
+    selected = (
+        configured.tool_resource_lease_backend
+        if configured is not None else getattr(settings, "tool_resource_lease_backend", "file")
+    )
+    backend = str(selected or "file").lower()
     if backend == "redis":
-        redis_url = str(getattr(settings, "tool_resource_lease_redis_url", "") or "").strip()
+        url = (
+            configured.tool_resource_lease_redis_url
+            if configured is not None else getattr(settings, "tool_resource_lease_redis_url", "")
+        )
+        redis_url = str(url or "").strip()
         if not redis_url:
             raise ResourceLeaseStoreError(
                 "tool_resource_lease_backend=redis requires tool_resource_lease_redis_url"
@@ -362,15 +373,19 @@ def build_resource_lease_store(
         return RedisResourceLeaseStore(
             redis_url,
             key_prefix=str(
-                getattr(settings, "tool_resource_lease_key_prefix", "cognitrade:tool:lease:")
+                configured.tool_resource_lease_key_prefix
+                if configured is not None else getattr(settings, "tool_resource_lease_key_prefix", "cognitrade:tool:lease:")
             ),
             timeout_seconds=float(
-                getattr(settings, "tool_resource_lease_redis_timeout_seconds", 0.5)
+                configured.tool_resource_lease_redis_timeout_seconds
+                if configured is not None else getattr(settings, "tool_resource_lease_redis_timeout_seconds", 0.5)
             ),
         )
     if backend != "file":
         raise ResourceLeaseStoreError(f"unknown Tool resource lease backend: {backend}")
-    root = resource_lease_root or getattr(settings, "tool_resource_lease_root", None)
+    root = resource_lease_root or (
+        configured.tool_resource_lease_root if configured is not None else getattr(settings, "tool_resource_lease_root", None)
+    )
     return FileResourceLeaseStore(Path(root)) if root else None
 
 

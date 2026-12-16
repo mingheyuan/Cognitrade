@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping
 from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
+from threading import Event
 from time import monotonic
 from typing import TYPE_CHECKING, Any, cast
 from zoneinfo import ZoneInfo
@@ -261,7 +262,8 @@ def _recover_research_pipeline(
 
 
 def _postfetch_observation_store(settings: Settings) -> ResearchDocumentStore | None:
-    root = getattr(settings, "workspace_root", None)
+    # A custom provider can omit the observation cache root.
+    root = settings.workspace_root if type(settings) is Settings else getattr(settings, "workspace_root", None)
     if root is None:
         return None
     from pathlib import Path
@@ -825,7 +827,8 @@ def _compact_stage(value: Any) -> dict[str, object]:
 
 
 def _cancelled(cancellation: Any | None) -> bool:
-    return bool(
+    # Injected cancellation objects may not have a check until execution.
+    return cancellation.is_set() if isinstance(cancellation, Event) else bool(
         cancellation is not None
         and callable(getattr(cancellation, "is_set", None))
         and cancellation.is_set()

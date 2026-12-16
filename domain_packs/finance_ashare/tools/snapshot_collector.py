@@ -340,12 +340,21 @@ def _uzi_profile_environment(
         # Spawned native fetchers inherit this request's source credentials.
         # The existing lock covers the complete worker lifetime and restores
         # values afterwards, so different Settings objects cannot cross-talk.
-        source_env = {
-            "TUSHARE_PROXY_TOKEN": getattr(settings, "tushare_proxy_token", None) or "",
-            "TUSHARE_PROXY_URL": getattr(settings, "tushare_proxy_url", None) or "",
-            "TUSHARE_TOKEN": getattr(settings, "tushare_token", None) or "",
-            "TUSHARE_REQUEST_TIMEOUT_SECONDS": str(getattr(settings, "tushare_request_timeout_seconds", 15)),
-        }
+        if type(settings) is Settings:
+            source_env = {
+                "TUSHARE_PROXY_TOKEN": settings.tushare_proxy_token or "",
+                "TUSHARE_PROXY_URL": settings.tushare_proxy_url or "",
+                "TUSHARE_TOKEN": settings.tushare_token or "",
+                "TUSHARE_REQUEST_TIMEOUT_SECONDS": str(settings.tushare_request_timeout_seconds),
+            }
+        else:
+            # External registries can supply a subset of source credentials.
+            source_env = {
+                "TUSHARE_PROXY_TOKEN": getattr(settings, "tushare_proxy_token", None) or "",
+                "TUSHARE_PROXY_URL": getattr(settings, "tushare_proxy_url", None) or "",
+                "TUSHARE_TOKEN": getattr(settings, "tushare_token", None) or "",
+                "TUSHARE_REQUEST_TIMEOUT_SECONDS": str(getattr(settings, "tushare_request_timeout_seconds", 15)),
+            }
         previous = {key: os.environ.get(key) for key in (*_UZI_PROFILE_ENV_KEYS, *source_env)}
         try:
             os.environ.update(source_env)
@@ -365,6 +374,13 @@ def _uzi_profile_environment(
                     os.environ.pop(key, None)
                 else:
                     os.environ[key] = value
+
+
+def _socket_timeout(settings: object) -> float:
+    if type(settings) is Settings:
+        return settings.baostock_socket_timeout_seconds
+    # Injected registries can leave socket policy to the adapter.
+    return cast(float, getattr(settings, "baostock_socket_timeout_seconds", DEFAULT_BAOSTOCK_SOCKET_TIMEOUT_SECONDS))
 
 
 def _parse_fixed_basic(
@@ -612,13 +628,7 @@ def _collect_snapshots_with_uzi_root_router(
     uzi_types = [item for item in symbol_types if _uses_uzi_fetcher(item)]
     settings = providers.settings
     runtime = Uzi392FetcherRuntime(workspace_root=settings.workspace_root)
-    install_baostock_socket_safety(
-        timeout_seconds=getattr(
-            settings,
-            "baostock_socket_timeout_seconds",
-            DEFAULT_BAOSTOCK_SOCKET_TIMEOUT_SECONDS,
-        )
-    )
+    install_baostock_socket_safety(timeout_seconds=_socket_timeout(settings))
 
     def collect_host(symbol: str, kind: str) -> dict[str, object]:
         return _collect_cached_snapshot(
@@ -1000,13 +1010,7 @@ def _run_uzi_fetcher_snapshot(
         else Settings.from_env(Path(__file__).resolve().parents[3])
     )
     runtime = Uzi392FetcherRuntime(workspace_root=settings.workspace_root)
-    install_baostock_socket_safety(
-        timeout_seconds=getattr(
-            settings,
-            "baostock_socket_timeout_seconds",
-            DEFAULT_BAOSTOCK_SOCKET_TIMEOUT_SECONDS,
-        )
-    )
+    install_baostock_socket_safety(timeout_seconds=_socket_timeout(settings))
     options = build_fetch_options(fetcher_id, settings, research_profile)
     collect_kwargs: NativeFetchArguments = {
         "ticker": str(symbol or "").strip(),

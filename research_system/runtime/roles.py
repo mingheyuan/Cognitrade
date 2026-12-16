@@ -8,6 +8,10 @@ from research_system.runtime.core.id_utils import generate_ulid
 from research_system.runtime.event_store import append_canonical_event
 from research_system.runtime.storage.jsonl import read_json, write_json
 from research_system.schemas.events import EventEnvelope
+from research_system.schemas.execution_runtime import (
+    ExecutionRunSnapshot,
+    NodeExecutionState,
+)
 from research_system.schemas.subagents import RoleContract
 from research_system.schemas.turn_runtime import ChildTurnSnapshot
 
@@ -155,13 +159,24 @@ class ChildTurnRuntime:
                 "source": "pack",
             }
             state = snapshot.node_states.get(node.node_id)
-            status = status_map.get(str(getattr(state, "status", node.status)), "ready")
-            usage = getattr(state, "usage", None)
-            usage_payload = (
-                usage.model_dump(mode="json")
-                if usage is not None and callable(getattr(usage, "model_dump", None))
-                else {}
-            )
+            if isinstance(state, NodeExecutionState):
+                status = status_map.get(str(state.status), "ready")
+                usage_payload = state.usage.model_dump(mode="json")
+                artifact_ids = list(state.output_artifact_ids)
+            elif state is None:
+                status = status_map.get(str(node.status), "ready")
+                usage_payload = {}
+                artifact_ids = []
+            else:
+                # External executors can expose a partial state and their own usage object.
+                status = status_map.get(str(getattr(state, "status", node.status)), "ready")
+                usage = getattr(state, "usage", None)
+                usage_payload = (
+                    usage.model_dump(mode="json")
+                    if usage is not None and callable(getattr(usage, "model_dump", None))
+                    else {}
+                )
+                artifact_ids = list(getattr(state, "output_artifact_ids", []) or [])
             existing = by_node.get(node.node_id)
             if existing is None:
                 child = ChildTurnSnapshot(
@@ -174,7 +189,7 @@ class ChildTurnRuntime:
                     objective=node.objective,
                     status=status,  # type: ignore[arg-type]
                     role_contract=role_contract,
-                    artifact_ids=list(getattr(state, "output_artifact_ids", []) or []),
+                    artifact_ids=artifact_ids,
                     usage=usage_payload,
                 )
                 event_type = "child_turn_projected"
@@ -184,7 +199,7 @@ class ChildTurnRuntime:
                     update={
                         "status": status,
                         "role_contract": role_contract,
-                        "artifact_ids": list(getattr(state, "output_artifact_ids", []) or []),
+                        "artifact_ids": artifact_ids,
                         "usage": usage_payload,
                         "updated_at": datetime.now(timezone.utc),
                     }
@@ -239,8 +254,8 @@ class ChildTurnRuntime:
             run_id=child.parent_run_id,
             thread_id=child.child_thread_id,
             request_id=str(snapshot.request_id),
-            user_id=getattr(snapshot, "user_id", None),
-            tenant_id=getattr(snapshot, "tenant_id", None),
+            user_id=snapshot.user_id if isinstance(snapshot, ExecutionRunSnapshot) else getattr(snapshot, "user_id", None),
+            tenant_id=snapshot.tenant_id if isinstance(snapshot, ExecutionRunSnapshot) else getattr(snapshot, "tenant_id", None),
             turn_id=child.child_turn_id,
             parent_turn_id=child.parent_turn_id,
             task_type="regular",

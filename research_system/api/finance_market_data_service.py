@@ -205,7 +205,13 @@ class FinanceMarketDataService:
                 return "stock"
             # Codes like 020464 or 005827 without an exchange suffix: check stock aliases first, then OTC fund catalog.
             stock_res = self.security_master.resolve(bare, allow_network=False)
-            if bare in getattr(self.security_master, "aliases", {}).values() or (
+            # External resolvers can support symbol resolution without an alias table.
+            aliases = (
+                self.security_master.aliases
+                if type(self.security_master) is AShareSecurityMaster
+                else getattr(self.security_master, "aliases", {})
+            )
+            if bare in aliases.values() or (
                 stock_res.matches and any(m.get("source") != "query_code" for m in stock_res.matches)
             ):
                 return "stock"

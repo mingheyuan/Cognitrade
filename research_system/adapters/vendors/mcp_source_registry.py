@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Literal, cast
 
 import yaml
+from research_system.configuration import Settings
 from research_system.common.records import iter_records, parse_record, parse_values
 
 
@@ -49,8 +50,11 @@ class McpSourceRegistry:
         if servers is not None:
             resolved_servers = list(servers)
         else:
+            # Standalone registries can be configured by path without application settings.
             resolved_servers = self._load_servers_from_path(
-                config_path or getattr(settings, "mcp_servers_path", None)
+                config_path or (
+                    settings.mcp_servers_path if type(settings) is Settings else getattr(settings, "mcp_servers_path", None)
+                )
             )
         self._servers = {server.id: server for server in resolved_servers}
 

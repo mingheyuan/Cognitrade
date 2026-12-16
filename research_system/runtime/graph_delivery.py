@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from time import monotonic
 from typing import TYPE_CHECKING, Any, cast
 
+from research_system.configuration import Settings
 from research_system.runtime.core.id_utils import generate_ulid
 from research_system.runtime.event_store import record_runtime_failure
 from research_system.runtime.presentation.display import runtime_status_message
@@ -583,7 +584,13 @@ def _synthesis_budget_seconds(
     *,
     deadline_at: float | None,
 ) -> float | None:
-    configured = float(getattr(agent_os.settings, "llm_request_timeout_seconds", 25.0))
+    settings = agent_os.settings
+    # Embedded agents can omit the synthesis timeout.
+    configured = float(
+        settings.llm_request_timeout_seconds
+        if type(settings) is Settings
+        else getattr(settings, "llm_request_timeout_seconds", 25.0)
+    )
     if deadline_at is None:
         return configured
     available = float(deadline_at) - monotonic() - _SYNTHESIS_FINALIZATION_RESERVE_SECONDS

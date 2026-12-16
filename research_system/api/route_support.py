@@ -45,7 +45,19 @@ def identity_scope_kwargs(
     service = getattr(target, "__self__", target)
     if principal is None or not principal.authenticated:
         return {}
-    if not getattr(service, "identity_scoped", False):
+    from research_system.api.agent_os_admin_service import AgentOSAdminService
+    from research_system.api.agent_os_dashboard_service import AgentOSDashboardService
+    from research_system.api.agent_os_run_service import AgentOSRunService
+    from research_system.api.chat_service import ChatService
+    from research_system.api.sse import RunEventSource
+
+    # Injected services opt into owner-scoped calls individually.
+    scoped = (
+        service.identity_scoped
+        if type(service) in (AgentOSAdminService, AgentOSDashboardService, AgentOSRunService, ChatService, RunEventSource)
+        else getattr(service, "identity_scoped", False)
+    )
+    if not scoped:
         return {}
     return {
         "user_id": str(principal.user_id or ""),
@@ -54,7 +66,17 @@ def identity_scope_kwargs(
 
 
 def research_validation_capabilities(run_service: Any) -> dict[str, list[str] | None]:
-    agent_os = getattr(run_service, "agent_os", None)
+    from research_system.api.agent_os_run_service import AgentOSRunService
+    from research_system.runtime import AgentOS
+
+    agent_os = run_service.agent_os if type(run_service) is AgentOSRunService else getattr(run_service, "agent_os", None)
+    if type(agent_os) is AgentOS:
+        return {
+            "supported_intents": list(agent_os.supported_intents()),
+            "supported_methods": list(agent_os.supported_methods()),
+            "supported_snapshot_types": list(agent_os.supported_snapshot_types()),
+        }
+    # Custom run services need not expose all three validation catalogs.
     capabilities: dict[str, list[str] | None] = {}
     for name in ("intents", "methods", "snapshot_types"):
         resolver = getattr(agent_os, f"supported_{name}", None)

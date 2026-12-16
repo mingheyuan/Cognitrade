@@ -73,22 +73,25 @@ def _validation_details(error):
 
 
 def _citation_details(context, suggestion):
-    from research_system.market_data.research_suggestions import literal_text_present
+    from research_system.market_data.research_suggestions import (
+        ProfileSuggestionCitation,
+        literal_text_present,
+    )
 
     citation = context.get("citation")
     if citation is None:
         return None
+    source_id = citation.source_snapshot_id if isinstance(citation, ProfileSuggestionCitation) else None
     documents = [row for row in context.get("documents", []) if isinstance(row, dict)
                  and row.get("evidence_id") == citation.evidence_id
-                 and (getattr(citation, "source_snapshot_id", None) is None
-                      or row.get("source_snapshot_id") == citation.source_snapshot_id)]
+                 and (source_id is None or row.get("source_snapshot_id") == source_id)]
     result = {"collection": context["citation_collection"], "index": context["citation_index"],
               "quote": _shape(citation.quote), "requested_evidence": _shape(citation.evidence_id),
               "bound_document_count": len(documents), "documents": [],
               "documents_truncated": len(documents) > 8}
     for row in documents[:8]:
         text = row.get("inline_content")
-        value = getattr(suggestion, "new_value", None)
+        value = suggestion.new_value if suggestion is not None else None
         result["documents"].append({
             "evidence_id": _identifier(row.get("evidence_id")), "document_hash": parse_sha256(row.get("document_hash")),
             "source_snapshot_id": _identifier(row.get("source_snapshot_id")),
@@ -111,7 +114,7 @@ def append_rejection_diagnostic(sink, *, index, kind, reason, context, suggestio
             "stage": context["stage"], "reason": reason,
             "replayability": "fingerprints_only_not_original_wire"}
     try:
-        field = getattr(suggestion, "field", None)
+        field = suggestion.field if suggestion is not None else None
         allowed = context.get("allowed_fields", ())
         known = context.get("known_fields", ())
         raw = context.get("raw")
@@ -120,7 +123,7 @@ def append_rejection_diagnostic(sink, *, index, kind, reason, context, suggestio
                   "field": field if field in known else None,
                   "requested_field": _shape(field), "allowed_fields": sorted(set(allowed) & set(known)),
                   "input": _identity(context.get("input", {})),
-                  "new_value": _shape(getattr(suggestion, "new_value", None)),
+                  "new_value": _shape(suggestion.new_value if suggestion is not None else None),
                   "old_value": _shape(raw.get(field)) if isinstance(raw, dict) and field in known else None,
                   "old_exists": field in raw if isinstance(raw, dict) and field in known else None,
                   "validation": validation_rows, "validation_truncated": truncated,

@@ -24,6 +24,7 @@ from domain_packs.finance_ashare.vendor.uzi_3_9_2.search_budget import (
 )
 from research_system.adapters.vendors.uzi_browser_adapter import UziBrowserAdapter
 from research_system.adapters.vendors.uzi_web_search_adapter import UziWebSearchAdapter
+from research_system.configuration import Settings
 
 VERSION = "uzi-native-postfetch-v3"
 BROWSER_SOURCES = {
@@ -82,8 +83,13 @@ class PostfetchSources:
 
     def __init__(self, settings):
         self.settings = settings
-        self.mx_available = bool(getattr(settings, "mx_api_key", None))
-        self.browser_enabled = bool(getattr(settings, "browser_sources_enabled", False))
+        if type(settings) is Settings:
+            self.mx_available = bool(settings.mx_api_key)
+            self.browser_enabled = bool(settings.browser_sources_enabled)
+        else:
+            # External postfetch sources can be configured independently.
+            self.mx_available = bool(getattr(settings, "mx_api_key", None))
+            self.browser_enabled = bool(getattr(settings, "browser_sources_enabled", False))
         self._reset_budget(None)
 
     def _reset_budget(self, receipt):
@@ -315,7 +321,8 @@ def recover_snapshot_postfetch(snapshots, *, symbols, profile, settings, cancell
     from domain_packs.finance_ashare.vendor.uzi_3_9_2.runtime import (
         Uzi392FetcherRuntime,
     )
-    if getattr(settings, "workspace_root", None) is not None:
+    root = settings.workspace_root if type(settings) is Settings else getattr(settings, "workspace_root", None)
+    if root is not None:
         Uzi392FetcherRuntime(workspace_root=settings.workspace_root)._initialize_import_boundary()
     source_template = sources if sources is not None else PostfetchSources(settings)
     deadline = deadline_at if deadline_at is not None else monotonic() + 600

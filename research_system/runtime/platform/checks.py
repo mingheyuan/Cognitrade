@@ -38,7 +38,7 @@ def run_checks(repo_root: Path) -> dict:
                 "tests_run": result.testsRun,
                 "failures": len(result.failures),
                 "errors": len(result.errors),
-                "skipped": len(getattr(result, "skipped", [])),
+                "skipped": len(result.skipped),
                 "output": stream.getvalue().strip(),
             }
         )

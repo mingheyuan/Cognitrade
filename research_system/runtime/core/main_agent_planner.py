@@ -20,7 +20,16 @@ class MainAgentPlanRole:
         return self._decision_for_patch(self.expand_compound(**kwargs))
 
     def evaluate_frontier(self, **kwargs):
-        evaluator = getattr(self.planner, "evaluate_frontier", None)
+        from research_system.runtime.planning.capability_planner import (
+            CapabilityDynamicPlanner,
+        )
+
+        # Third-party planners may only implement graph construction and expansion.
+        evaluator = (
+            self.planner.evaluate_frontier
+            if type(self.planner) is CapabilityDynamicPlanner
+            else getattr(self.planner, "evaluate_frontier", None)
+        )
         if evaluator is None:
             return None
         patch = evaluator(**kwargs)

@@ -15,6 +15,7 @@ from research_system.common.records import iter_mappings, parse_mapping, parse_o
 from research_system.market_data.contracts import (
     EvidenceGrade,
     EvidenceInput,
+    SeriesPointInput,
     SnapshotIngestInput,
     SnapshotStatus,
     canonical_hash,
@@ -47,6 +48,17 @@ class SnapshotIngestionError(ValueError):
     pass
 
 
+def _series_observation(point: Any) -> object:
+    if isinstance(point, SeriesPointInput):
+        value = point.value
+    elif isinstance(point, MarketDataSeriesPoint):
+        value = point.value_json
+    else:
+        # Custom evidence views can use either the ingest or stored column.
+        value = point.value if hasattr(point, "value") else point.value_json
+    return value
+
+
 def observe_snapshot(snapshot, *, registry=DEFAULT_DIMENSION_REGISTRY, evidence=(), series=(), usage="stored") -> None:
     """Project provenance for telemetry only; never mutate snapshots or hashes."""
     if not telemetry_enabled():
@@ -67,10 +79,13 @@ def observe_snapshot(snapshot, *, registry=DEFAULT_DIMENSION_REGISTRY, evidence=
             # contract stores a strictly empty verified-empty payload.
             payload = stored_native_payload(snapshot)
             retained_native_empty = True
-        query_paths = {
-            requirement.path
-            for requirement in getattr(contract, "field_query_requirements", ())
-        }
+        # External registry entries may predate field-level query evidence.
+        requirements = (
+            contract.field_query_requirements
+            if isinstance(contract, DimensionContract)
+            else getattr(contract, "field_query_requirements", ())
+        )
+        query_paths = {requirement.path for requirement in requirements}
         allowed_empty_fields = {}
         for path in set(contract.required_fields) | query_paths:
             found, value = _path_value(payload, path)
@@ -95,8 +110,10 @@ def observe_snapshot(snapshot, *, registry=DEFAULT_DIMENSION_REGISTRY, evidence=
             "origin": snapshot.origin, "task_id": snapshot.collection_task_id,
             "usage": usage, "source_version": snapshot.source_version,
             "ingestion_contract_version": (
-                getattr(snapshot, "contract_version", None)
-                or getattr(registry, "contract_version", None)
+                (snapshot.contract_version if isinstance(snapshot, MarketDataSnapshot)
+                 else getattr(snapshot, "contract_version", None))
+                or (registry.contract_version if isinstance(registry, DimensionRegistry)
+                    else getattr(registry, "contract_version", None))
             ),
             "quality": (snapshot.validation_json or {}).get("native_quality_status"),
             "gap_reason": disclosure.get("reason_code") if isinstance(disclosure, dict) else None,
@@ -121,8 +138,7 @@ def observe_snapshot(snapshot, *, registry=DEFAULT_DIMENSION_REGISTRY, evidence=
                            "source_kind": row.source_kind, "content_hash": row.content_hash} for row in evidence])
             by_series: dict[str, list] = {}
             for point in series:
-                by_series.setdefault(point.series_key, []).append(
-                    point.value if hasattr(point, "value") else point.value_json)
+                by_series.setdefault(point.series_key, []).append(_series_observation(point))
             for key, values in by_series.items():
                 observe_data_fields(payload={"_series_points": values}, field_sources=snapshot.field_sources_json or {},
                                     attributes={**attrs, "series_key": key})

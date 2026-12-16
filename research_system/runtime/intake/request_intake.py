@@ -4,6 +4,7 @@ import re
 import json
 from typing import Any
 
+from research_system.runtime.providers.codex_provider import CodexProvider
 from research_system.runtime.domain_packs.registry import DomainPackRegistry
 from research_system.runtime.event_store import record_runtime_failure
 from research_system.runtime.intake.pack_intake import PackIntakeService
@@ -381,7 +382,9 @@ class RequestIntakeService:
         provider = self.llm_provider
         if provider is None:
             return None
-        if not bool(getattr(provider, "available", False)):
+        # An external classifier can be installed without a readiness signal.
+        available = provider.available if type(provider) is CodexProvider else getattr(provider, "available", False)
+        if not bool(available):
             return None
         catalog = [
             {

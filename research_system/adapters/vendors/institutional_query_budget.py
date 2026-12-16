@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from time import monotonic
 
 from research_system.adapters.tushare.queries import QUERY_ERRORS
+from research_system.adapters.tushare.session import DimensionQueries
 
 from .provider_execution import safe_provider_error_type
 from .uzi_request_timeout import remaining_request_budget
@@ -26,7 +27,9 @@ def institutional_query_budget(q):
     seconds = getattr(q, "institutional_budget_seconds", 45.0)
     parent = remaining_request_budget()
     allowed = min(seconds, max(0.0, parent - 1.0)) if parent is not None else seconds
-    old = getattr(q, "deadline", None)
+    # Only the capital-flow caller assigns a reservation. External query sources
+    # can lack both the reservation and an enclosing deadline.
+    old = q.deadline if isinstance(q, DimensionQueries) else getattr(q, "deadline", None)
     if old is not None:
         q.deadline = monotonic() + allowed
     info = {"policy": POLICY, "reserved_seconds": seconds,
@@ -42,7 +45,7 @@ def institutional_query_budget(q):
 
 def read_fund_period(q, ticker, period):
     started = monotonic()
-    attempts = getattr(q, "query_attempts", [])
+    attempts = q.query_attempts if isinstance(q, DimensionQueries) else getattr(q, "query_attempts", [])
     before = len(attempts)
     info = {"period": f"{period[:4]}-{period[4:6]}-{period[6:]}",
             "status": "query_success", "raw_count": 0}

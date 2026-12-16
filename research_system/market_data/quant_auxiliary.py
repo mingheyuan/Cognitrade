@@ -32,6 +32,7 @@ from research_system.market_data.contracts import (
     cutoff_at_for_date,
 )
 from research_system.market_data.models import (
+    MarketDataBundleItem,
     MarketDataCollectionJob,
     MarketDataCollectionTask,
     MarketDataEvidence,
@@ -745,7 +746,11 @@ def raw_quant_inputs_from_bundle(
     from research_system.market_data.native_projection import PROJECTION_VERSION
 
     effective_version = projection_version or PROJECTION_VERSION
-    items = [item for item in bundle_items if getattr(item, "snapshot_id", None)]
+    # Embedded bundle projections can leave the snapshot reference out entirely.
+    items = [
+        item for item in bundle_items
+        if (item.snapshot_id if isinstance(item, MarketDataBundleItem) else getattr(item, "snapshot_id", None))
+    ]
     if effective_version in _OWNED_BONUS_PROJECTIONS:
         select_bonus_inputs = finance.bonus_inputs.select_bonus_inputs
 
