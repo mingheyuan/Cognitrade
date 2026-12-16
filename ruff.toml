@@ -210,7 +210,6 @@ max-statements = 60
 "research_system/strategies/paper_execution.py" = ["C901", "I001", "PLR0912", "PLR0915"]
 "research_system/strategies/report_conditions.py" = ["C901", "PLC0207", "PLR0912", "PLR0915"]
 "research_system/strategies/service.py" = ["I001"]
-"research_system/strategies/verification.py" = ["PIE810"]
 "scripts/benchmark_uzi_llm_concurrency.py" = ["EXE001", "I001"]
 "scripts/migrate_workspace.py" = ["UP017"]
 "scripts/run_uzi_agent_comparison.py" = ["ASYNC240", "C901", "FURB110", "PLR0912", "PLR0915", "TRY300"]
