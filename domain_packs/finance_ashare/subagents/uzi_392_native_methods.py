@@ -12,7 +12,7 @@ import importlib
 import math
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Protocol, cast
+from typing import Any, Protocol, TypedDict, cast
 
 from domain_packs.finance_ashare.subagents.uzi_bonus_inputs import (
     select_bonus_inputs,
@@ -732,17 +732,11 @@ def _method_quality_gaps(
     return list(dict.fromkeys(gaps))
 
 
-def _feature_quality_gaps(
-    method_id: str,
-    features: Mapping[str, Any],
-    assumptions: Mapping[str, Any],
-) -> list[str]:
+def _financial_feature_gaps(method_id: str, features: Mapping[str, object]) -> list[str]:
     gaps: list[str] = []
     if method_id in {"dcf", "initiation_report", "ic_memo", "model_update"}:
         price_available = not _missing_positive_observation(features.get("price"))
-        shares_available = not _missing_positive_observation(
-            features.get("shares_outstanding_yi")
-        )
+        shares_available = not _missing_positive_observation(features.get("shares_outstanding_yi"))
         derivable_shares = price_available and not _missing_positive_observation(
             features.get("market_cap_yi")
         )
@@ -763,50 +757,47 @@ def _feature_quality_gaps(
                 gaps.append("native_proxy_used:quick_lbo.ebitda")
         else:
             gaps.append("native_proxy_used:quick_lbo.ebitda_from_net_income")
-    if method_id == "porter_bcg" and _missing_positive_observation(
-        features.get("market_cap_yi")
-    ):
-        gaps.append("observation_missing:market_cap_yi")
-    if method_id == "value_creation_plan" and not features.get("market_share"):
-        gaps.append("observation_missing:market_share")
-    if method_id == "model_update" and "target_price" in assumptions and not features.get(
-        "price"
-    ):
-        gaps.append("observation_missing:price")
-    if method_id == "thesis_tracker":
-        if _missing_native_value(features.get("roe_last")) and not _missing_native_value(
-            features.get("roe_latest")
-        ):
-            gaps.append("native_source_limitation:roe_last_alias")
-    if method_id == "dd_checklist":
-        if _missing_native_value(features.get("roe_last")) and not _missing_native_value(
-            features.get("roe_latest")
-        ):
-            gaps.append("native_source_limitation:dd_checklist.roe_last_alias")
-    if method_id == "quantitative_screen":
-        style = str(assumptions.get("style") or "quality")
-        if style in {"growth", "gulp", "short"} and _missing_native_value(
-            features.get("roe_last")
-        ) and not _missing_native_value(features.get("roe_latest")):
-            gaps.append("native_source_limitation:roe_last_alias")
-        if style == "growth" and _missing_native_value(
-            features.get("eps_growth_3y")
-        ) and not _missing_native_value(features.get("net_profit_growth_latest")):
-            gaps.append("native_source_limitation:eps_growth_3y_alias")
     return gaps
 
 
-def _native_result_quality_gaps(method_id: str, result: object) -> list[str]:
-    if not isinstance(result, dict):
-        return []
-    gaps: list[str] = []
-    if method_id == "comps" and int(result.get("peer_count") or 0) < 2:
-        gaps.append("observation_missing:comps.peer_count")
-    if method_id == "comps" and int(result.get("peer_count") or 0) >= 2 and not dict(
-        result.get("peer_stats") or {}
+def _feature_quality_gaps(
+    method_id: str,
+    features: Mapping[str, object],
+    assumptions: Mapping[str, object],
+) -> list[str]:
+    gaps = _financial_feature_gaps(method_id, features)
+    if method_id == "porter_bcg" and _missing_positive_observation(features.get("market_cap_yi")):
+        gaps.append("observation_missing:market_cap_yi")
+    if method_id == "value_creation_plan" and not features.get("market_share"):
+        gaps.append("observation_missing:market_share")
+    if method_id == "model_update" and "target_price" in assumptions and not features.get("price"):
+        gaps.append("observation_missing:price")
+    style = str(assumptions.get("style") or "quality") if method_id == "quantitative_screen" else None
+    if (method_id in {"thesis_tracker", "dd_checklist"} or style in {"growth", "gulp", "short"}) and (
+        _missing_native_value(features.get("roe_last"))
+        and not _missing_native_value(features.get("roe_latest"))
     ):
-        gaps.append("observation_missing:comps.peer_valuation_metrics")
-    if method_id == "earnings_preview" and list(result.get("consensus_notes") or []):
+        alias = "dd_checklist.roe_last_alias" if method_id == "dd_checklist" else "roe_last_alias"
+        gaps.append(f"native_source_limitation:{alias}")
+    if (
+        style == "growth"
+        and _missing_native_value(features.get("eps_growth_3y"))
+        and not _missing_native_value(features.get("net_profit_growth_latest"))
+    ):
+        gaps.append("native_source_limitation:eps_growth_3y_alias")
+    return gaps
+
+
+def _parse_result_gaps(method_id: str, result: Mapping[str, object]) -> list[str]:
+    gaps: list[str] = []
+    if method_id == "comps":
+        if int(cast(str | int, result.get("peer_count") or 0)) < 2:
+            gaps.append("observation_missing:comps.peer_count")
+        elif not dict(cast(Mapping[str, object], result.get("peer_stats") or {})):
+            gaps.append("observation_missing:comps.peer_valuation_metrics")
+    if method_id == "earnings_preview" and list(
+        cast(Iterable[object], result.get("consensus_notes") or [])
+    ):
         gaps.append("native_warning:earnings_preview.consensus_missing")
     if method_id == "model_update":
         for key in ("dcf_impact", "comps_impact"):
@@ -826,38 +817,47 @@ def _nested_valuation_quality_gaps(
     if not isinstance(dcf_result, dict) or dcf_result.get("error"):
         gaps.append("native_warning:nested_dcf_unavailable")
     else:
-        gaps.extend(_native_result_quality_gaps("dcf", dcf_result))
+        gaps.extend(_parse_result_gaps("dcf", dcf_result))
     if not isinstance(comps_result, dict) or comps_result.get("error"):
         gaps.append("native_warning:nested_comps_unavailable")
     else:
-        gaps.extend(_native_result_quality_gaps("comps", comps_result))
+        gaps.extend(_parse_result_gaps("comps", comps_result))
     return list(dict.fromkeys(gaps))
 
 
-def _hard_input_gaps(method_id: str, assumptions: Mapping[str, Any]) -> list[str]:
+def _consensus_gaps(consensus: object) -> list[str]:
+    gaps: list[str] = []
+    if not isinstance(consensus, dict):
+        return ["explicit_assumption_invalid:consensus"]
+    for key in ("rev", "ni"):
+        value = consensus.get(key)
+        if _missing_native_value(value):
+            gaps.append(f"explicit_assumption_missing:consensus.{key}")
+        elif (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(float(value))
+            or float(value) <= 0
+        ):
+            gaps.append(f"explicit_assumption_invalid:consensus.{key}")
+    return gaps
+
+
+def _hard_input_gaps(method_id: str, assumptions: Mapping[str, object]) -> list[str]:
     gaps: list[str] = []
     if method_id == "earnings_review" and "consensus" in assumptions:
-        consensus = assumptions.get("consensus")
-        if not isinstance(consensus, dict):
-            return ["explicit_assumption_invalid:consensus"]
-        for key in ("rev", "ni"):
-            value = consensus.get(key)
-            if _missing_native_value(value):
-                gaps.append(f"explicit_assumption_missing:consensus.{key}")
-            elif (
-                isinstance(value, bool)
-                or not isinstance(value, (int, float))
-                or not math.isfinite(float(value))
-                or float(value) <= 0
-            ):
-                gaps.append(f"explicit_assumption_invalid:consensus.{key}")
-    if method_id == "thesis_tracker" and "direction" in assumptions and assumptions.get(
-        "direction"
-    ) not in {"long", "short"}:
+        return _consensus_gaps(assumptions["consensus"])
+    if (
+        method_id == "thesis_tracker"
+        and "direction" in assumptions
+        and assumptions.get("direction") not in {"long", "short"}
+    ):
         gaps.append("explicit_assumption_invalid:direction")
-    if method_id == "quantitative_screen" and "style" in assumptions and assumptions.get(
-        "style"
-    ) not in {"value", "growth", "quality", "short", "gulp"}:
+    if (
+        method_id == "quantitative_screen"
+        and "style" in assumptions
+        and assumptions.get("style") not in {"value", "growth", "quality", "short", "gulp"}
+    ):
         gaps.append("explicit_assumption_invalid:style")
     if method_id == "accretion_dilution":
         target = assumptions.get("target")
@@ -867,7 +867,11 @@ def _hard_input_gaps(method_id: str, assumptions: Mapping[str, Any]) -> list[str
             gaps.extend(
                 f"explicit_assumption_missing:target.{key}"
                 for key in (
-                    "ticker", "name", "shares_yi", "price", "net_income_yi",
+                    "ticker",
+                    "name",
+                    "shares_yi",
+                    "price",
+                    "net_income_yi",
                 )
                 if _missing_native_value(target.get(key))
             )
@@ -885,54 +889,164 @@ def _hard_input_gaps(method_id: str, assumptions: Mapping[str, Any]) -> list[str
     return gaps
 
 
+class _StockRow(TypedDict):
+    symbol: str
+    result: object
+    data_gap: list[str]
+
+
 def execute_native_method(
     method_id: str,
-    snapshot_rows: list[dict[str, Any]],
+    snapshot_rows: Sequence[object],
     symbols: list[str],
-    inputs: Mapping[str, Any] | None = None,
+    inputs: Mapping[str, object] | None = None,
 ) -> dict[str, Any]:
     if method_id not in UZI_NATIVE_METHOD_IDS:
         raise ValueError(f"Unsupported UZI 3.9.4 native method: {method_id}")
-    inputs = dict(inputs or {})
+    inputs = dict(inputs) if inputs is not None else {}
     if method_id in {"returns_attribution", "holding_rebalance", "portfolio_rebalance"}:
         return _execute_portfolio_method(method_id, inputs)
-    results = [_execute_stock_method(method_id, snapshot_rows, symbol, inputs) for symbol in symbols]
+
+    results: list[_StockRow] = []
+    completed = 0
+    for symbol in symbols:
+        row, success = _execute_stock_method(method_id, snapshot_rows, symbol, inputs)
+        results.append(row)
+        completed += success
     gaps = list(
         dict.fromkeys(
-            f"{row.get('symbol') or 'unknown'}:{gap}"
-            for row in results
-            for gap in list(row.get("data_gap") or [])
+            f"{row['symbol'] or 'unknown'}:{gap}" for row in results for gap in row["data_gap"]
         )
     )
-    completed = [
-        row
-        for row in results
-        if isinstance(row.get("result"), dict)
-        and not row["result"].get("error")
-    ]
     return {
         "method_id": method_id,
         "source_commit": UZI_SOURCE_COMMIT,
         "implementation": "vendored_uzi_3_9_2_pure_function",
         "results": results,
-        "quality_status": "available" if results and len(completed) == len(results) and not gaps else "degraded" if completed else "data_gap",
+        "quality_status": "available"
+        if results and completed == len(results) and not gaps
+        else "degraded"
+        if completed
+        else "data_gap",
         "data_gap": gaps or ([] if results else ["symbols_missing"]),
         "assumptions": _method_assumptions(inputs, method_id),
     }
 
 
+class _StockComputation:
+    def __init__(
+        self, raw: dict[str, object], features: Mapping[str, object], assumptions: dict[str, object]
+    ) -> None:
+        self.raw = raw
+        self.features = features
+        self.assumptions = assumptions
+        self.fin = importlib.import_module("lib.fin_models")
+        self.workflow = importlib.import_module("lib.research_workflow")
+        self.deep = importlib.import_module("lib.deep_analysis_methods")
+
+    def calculate(self, method_id: str, quality_gaps: list[str]) -> object:
+        if method_id in {"dcf", "comps", "three_statement", "quick_lbo", "accretion_dilution"}:
+            return self._financial_model(method_id)
+        if method_id in {"initiation_report", "ic_memo", "model_update"}:
+            return self._valuation_report(method_id, quality_gaps)
+        if method_id in {
+            "earnings_review",
+            "catalyst_calendar",
+            "thesis_tracker",
+            "morning_note",
+            "quantitative_screen",
+            "sector_review",
+        }:
+            return self._research_workflow(method_id)
+        features, raw, deep = self.features, self.raw, self.deep
+        if method_id == "porter_bcg":
+            return deep.build_competitive_analysis(features, raw)
+        if method_id == "dd_checklist":
+            return deep.build_dd_checklist(features, raw)
+        if method_id == "unit_economics":
+            return deep.build_unit_economics(features, raw)
+        if method_id == "value_creation_plan":
+            return deep.build_value_creation_plan(features, raw)
+        if method_id == "ai_readiness":
+            return importlib.import_module("lib.tier1.ai_readiness").build_ai_readiness(features, raw)
+        if method_id == "earnings_preview":
+            return importlib.import_module("lib.tier1.earnings_preview").build_earnings_preview(
+                features, raw
+            )
+        raise AssertionError(method_id)
+
+    def _valuation_report(self, method_id: str, quality_gaps: list[str]) -> object:
+        features, raw = self.features, self.raw
+        nested_dcf = self.fin.compute_dcf(features)
+        nested_comps = self.fin.build_comps_table(features, _parse_peer_features(raw))
+        quality_gaps.extend(_nested_valuation_quality_gaps(nested_dcf, nested_comps))
+        if method_id == "initiation_report":
+            return self.workflow.build_initiating_coverage(features, raw, nested_dcf, nested_comps)
+        if method_id == "ic_memo":
+            return self.deep.build_ic_memo(features, raw, nested_dcf, nested_comps)
+        return importlib.import_module("lib.tier1.model_update").build_model_update(
+            features, raw, self.assumptions or None, nested_dcf, nested_comps
+        )
+
+    def _financial_model(self, method_id: str) -> object:
+        features, assumptions, fin = self.features, self.assumptions, self.fin
+        if method_id == "dcf":
+            return fin.compute_dcf(features, assumptions or None)
+        if method_id == "comps":
+            return fin.build_comps_table(features, _parse_peer_features(self.raw))
+        if method_id == "three_statement":
+            return fin.project_three_stmt(features, assumptions or None)
+        if method_id == "quick_lbo":
+            return fin.quick_lbo(features, **assumptions)
+        deal = dict(assumptions)
+        target = dict(cast(Mapping[str, object], deal.pop("target")))
+        acquirer = {
+            **features,
+            "shares_yi": features.get("shares_outstanding_yi"),
+            "net_income_yi": features.get("net_profit_latest_yi"),
+        }
+        return fin.accretion_dilution(acquirer, target, **deal)
+
+    def _research_workflow(self, method_id: str) -> object:
+        features, raw, workflow, assumptions = self.features, self.raw, self.workflow, self.assumptions
+        if method_id == "earnings_review":
+            return workflow.build_earnings_analysis(
+                features, raw, consensus=assumptions.get("consensus")
+            )
+        if method_id == "catalyst_calendar":
+            return workflow.build_catalyst_calendar(features, raw)
+        if method_id == "thesis_tracker":
+            return workflow.build_thesis_tracker(
+                features, raw, direction=str(assumptions.get("direction") or "long")
+            )
+        if method_id == "morning_note":
+            return workflow.build_morning_note(features, raw)
+        if method_id == "quantitative_screen":
+            workflow_features = dict(features)
+            if not workflow_features.get("moat_known") and workflow_features.get("moat_total") is None:
+                # UZI 3.9.4 preserves a missing moat as None, while this
+                # older internal screen still performs one direct comparison.
+                # Keep raw/features truthful and normalize only its reader copy.
+                workflow_features["moat_total"] = 0
+            return workflow.run_idea_screen(
+                workflow_features,
+                style=str(assumptions.get("style") or "quality"),
+            )
+        return workflow.build_sector_overview(features, raw)
+
+
 def _execute_stock_method(
     method_id: str,
-    snapshot_rows: list[dict[str, Any]],
+    snapshot_rows: Sequence[object],
     symbol: str,
-    inputs: dict[str, Any],
-) -> dict[str, Any]:
+    inputs: Mapping[str, object],
+) -> tuple[_StockRow, bool]:
     raw = build_uzi_raw(snapshot_rows, symbol)
     dimensions = cast(Mapping[str, object], raw["dimensions"])
     assumptions = _method_assumptions(inputs, method_id)
     hard_gaps = _hard_input_gaps(method_id, assumptions)
     if hard_gaps:
-        return {"symbol": symbol, "result": None, "data_gap": hard_gaps}
+        return {"symbol": symbol, "result": None, "data_gap": hard_gaps}, False
     quality_gaps = _method_quality_gaps(method_id, dimensions, assumptions)
 
     try:
@@ -940,102 +1054,25 @@ def _execute_stock_method(
         features = importlib.import_module("lib.stock_features").extract_features(raw, {})
         quality_gaps.extend(_feature_quality_gaps(method_id, features, assumptions))
 
-        fin = importlib.import_module("lib.fin_models")
-        workflow = importlib.import_module("lib.research_workflow")
-        deep = importlib.import_module("lib.deep_analysis_methods")
-        nested_dcf: dict[str, Any] | None = None
-        nested_comps: dict[str, Any] | None = None
-        if method_id in {"initiation_report", "ic_memo", "model_update"}:
-            nested_dcf = fin.compute_dcf(features)
-            nested_comps = fin.build_comps_table(features, _peer_features(raw))
-            quality_gaps.extend(
-                _nested_valuation_quality_gaps(nested_dcf, nested_comps)
-            )
-        if method_id == "dcf":
-            result = fin.compute_dcf(features, assumptions or None)
-        elif method_id == "comps":
-            result = fin.build_comps_table(features, _peer_features(raw))
-        elif method_id == "three_statement":
-            result = fin.project_three_stmt(features, assumptions or None)
-        elif method_id == "quick_lbo":
-            result = fin.quick_lbo(features, **assumptions)
-        elif method_id == "accretion_dilution":
-            deal = dict(assumptions)
-            target = dict(deal.pop("target"))
-            acquirer = {
-                **features,
-                "shares_yi": features.get("shares_outstanding_yi"),
-                "net_income_yi": features.get("net_profit_latest_yi"),
-            }
-            result = fin.accretion_dilution(acquirer, target, **deal)
-        elif method_id == "initiation_report":
-            result = workflow.build_initiating_coverage(
-                features, raw, nested_dcf, nested_comps
-            )
-        elif method_id == "earnings_review":
-            result = workflow.build_earnings_analysis(features, raw, consensus=assumptions.get("consensus"))
-        elif method_id == "catalyst_calendar":
-            result = workflow.build_catalyst_calendar(features, raw)
-        elif method_id == "thesis_tracker":
-            result = workflow.build_thesis_tracker(features, raw, direction=str(assumptions.get("direction") or "long"))
-        elif method_id == "morning_note":
-            result = workflow.build_morning_note(features, raw)
-        elif method_id == "quantitative_screen":
-            workflow_features = dict(features)
-            if (
-                not workflow_features.get("moat_known")
-                and workflow_features.get("moat_total") is None
-            ):
-                # UZI 3.9.4 preserves a missing moat as None, while this
-                # older internal screen still performs one direct comparison.
-                # Keep raw/features truthful and normalize only its reader copy.
-                workflow_features["moat_total"] = 0
-            result = workflow.run_idea_screen(
-                workflow_features,
-                style=str(assumptions.get("style") or "quality"),
-            )
-        elif method_id == "sector_review":
-            result = workflow.build_sector_overview(features, raw)
-        elif method_id == "ic_memo":
-            result = deep.build_ic_memo(
-                features, raw, nested_dcf, nested_comps
-            )
-        elif method_id == "porter_bcg":
-            result = deep.build_competitive_analysis(features, raw)
-        elif method_id == "dd_checklist":
-            result = deep.build_dd_checklist(features, raw)
-        elif method_id == "unit_economics":
-            result = deep.build_unit_economics(features, raw)
-        elif method_id == "value_creation_plan":
-            result = deep.build_value_creation_plan(features, raw)
-        elif method_id == "ai_readiness":
-            result = importlib.import_module("lib.tier1.ai_readiness").build_ai_readiness(features, raw)
-        elif method_id == "earnings_preview":
-            result = importlib.import_module("lib.tier1.earnings_preview").build_earnings_preview(features, raw)
-        elif method_id == "model_update":
-            result = importlib.import_module("lib.tier1.model_update").build_model_update(
-                features, raw, assumptions or None, nested_dcf, nested_comps
-            )
-        else:
-            raise AssertionError(method_id)
+        result = _StockComputation(raw, features, assumptions).calculate(method_id, quality_gaps)
     except Exception as exc:  # noqa: BLE001 - One native stock method can fail without invalidating other methods.
         record_runtime_failure("uzi.native_stock", exc)
         return {
             "symbol": symbol,
             "result": None,
-            "data_gap": list(
-                dict.fromkeys([*quality_gaps, f"native_exception:{type(exc).__name__}"])
-            ),
-        }
-
-    if isinstance(result, dict) and result.get("error"):
-        quality_gaps.append("native_error")
-    quality_gaps.extend(_native_result_quality_gaps(method_id, result))
+            "data_gap": list(dict.fromkeys([*quality_gaps, f"native_exception:{type(exc).__name__}"])),
+        }, False
+    completed = False
+    if isinstance(result, dict):
+        completed = not result.get("error")
+        if not completed:
+            quality_gaps.append("native_error")
+        quality_gaps.extend(_parse_result_gaps(method_id, result))
     return {
         "symbol": symbol,
         "result": result,
         "data_gap": list(dict.fromkeys(quality_gaps)),
-    }
+    }, completed
 
 
 def _execute_portfolio_method(method_id: str, inputs: dict[str, Any]) -> dict[str, Any]:
@@ -1159,30 +1196,30 @@ def _dimension_available(value: object) -> bool:
     )
 
 
-def _method_assumptions(inputs: Mapping[str, Any], method_id: str) -> dict[str, Any]:
-    all_assumptions = inputs.get("method_assumptions")
-    if isinstance(all_assumptions, dict) and isinstance(all_assumptions.get(method_id), dict):
-        return dict(all_assumptions[method_id])
-    if method_id == "model_update" and isinstance(inputs.get("model_updates"), dict):
-        return dict(inputs["model_updates"])
-    return {}
+def _method_assumptions(inputs: Mapping[str, object], method_id: str) -> dict[str, object]:
+    all_assumptions = _parse_native_fields(inputs.get("method_assumptions"))
+    specific = all_assumptions.get(method_id)
+    if isinstance(specific, dict):
+        assumptions = dict(specific)
+    elif method_id == "model_update":
+        assumptions = dict(_parse_native_fields(inputs.get("model_updates")))
+    else:
+        assumptions = {}
+    return assumptions
 
 
-def _peer_features(raw: dict[str, Any]) -> list[dict[str, Any]]:
-    peers = raw.get("similar_stocks")
-    result: list[dict[str, Any]] = []
-    for row in peers or []:
-        if not isinstance(row, dict):
-            continue
-        result.append(
-            {
-                **row,
-                "ticker": row.get("ticker") or row.get("code"),
-                "pe": row.get("pe") or row.get("pe_ttm"),
-                "market_cap_yi": row.get("market_cap_yi") or row.get("market_cap"),
-            }
-        )
-    return result
+def _parse_peer_features(raw: Mapping[str, object]) -> list[dict[str, object]]:
+    peers = cast(Iterable[object], raw.get("similar_stocks") or [])
+    return [
+        {
+            **row,
+            "ticker": row.get("ticker") or row.get("code"),
+            "pe": row.get("pe") or row.get("pe_ttm"),
+            "market_cap_yi": row.get("market_cap_yi") or row.get("market_cap"),
+        }
+        for row in peers
+        if isinstance(row, dict)
+    ]
 
 
 __all__ = ["UZI_NATIVE_METHOD_IDS", "build_uzi_raw", "execute_native_method"]
