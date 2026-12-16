@@ -133,7 +133,6 @@ max-statements = 60
 "research_system/market_data/resolver.py" = ["C901", "UP017"]
 "research_system/market_data/subscriptions.py" = ["UP017"]
 "research_system/market_data/uzi_gate.py" = ["C901", "PLR0912"]
-"research_system/runtime/agent_os.py" = ["C901", "I001", "SIM102", "TRY004", "UP017", "UP037"]
 "research_system/runtime/config/__init__.py" = ["F822"]
 "research_system/runtime/core/__init__.py" = ["F822"]
 "research_system/runtime/core/approvals.py" = ["I001", "UP017"]
