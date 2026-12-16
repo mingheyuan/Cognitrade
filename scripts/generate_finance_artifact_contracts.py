@@ -21,6 +21,7 @@ SCHEMA_ROOT = PACK_ROOT / "artifact_schemas"
 DOMAIN_MANIFEST = PACK_ROOT / "domain.yaml"
 DEFAULT_OUTPUT = (
     REPOSITORY_ROOT
+    / "archive"
     / "frontend"
     / "src"
     / "artifacts"
