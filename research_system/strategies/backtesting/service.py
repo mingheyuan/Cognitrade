@@ -19,21 +19,17 @@ from research_system.strategies.backtesting.adapters import (
     ExchangeExecutionAdapter,
 )
 from research_system.strategies.backtesting.benchmarks import (
-    buy_hold_benchmark,
     index_benchmark,
     parse_benchmark_config,
-    static_holdings_benchmark,
 )
 from research_system.strategies.backtesting.inputs import (
     BacktestInputs,
     ModeRequest,
     ModeResult,
     build_report_schedule,
-    holding_name,
 )
 from research_system.strategies.backtesting.instruments import (
     InstrumentResolver,
-    TradableInstrument,
 )
 from research_system.strategies.backtesting.lineage import (
     FINAL_REPORT_STATUSES,
@@ -45,10 +41,7 @@ from research_system.strategies.backtesting.lineage import (
     signal_payload,
 )
 from research_system.strategies.backtesting.market_data_gateway import (
-    FrozenSeriesLoader,
-    MarketBar,
     MarketDataGateway,
-    MarketSeries,
     frozen_series_loader,
 )
 from research_system.strategies.backtesting.report_condition_ledger import (
@@ -56,6 +49,12 @@ from research_system.strategies.backtesting.report_condition_ledger import (
 )
 from research_system.strategies.backtesting.report_condition_ledger import (
     run_report_conditions,
+)
+from research_system.strategies.backtesting.report_replay import (
+    FrozenReportPrices,
+    ReplayManifest,
+    prepare_report_signals,
+    validate_report_price_basis,
 )
 from research_system.strategies.backtesting.result_store import (
     ContentAddressedResultStore,
@@ -365,7 +364,7 @@ class StrategyBacktestService:
                 session, scope, assignment=assignment, version=version, fund_code=fund_code,
                 start_date=start_date, end_date=end_date, native_conditions=native_conditions,
             )
-        expected = _trading_dates(start_date, end_date)
+        expected = trading_dates(start_date, end_date)
         report_dates = {row.as_of_date for row in available_reports}
         missing = [value for value in expected if value not in report_dates]
         payload: dict[str, object] = {
@@ -442,7 +441,7 @@ class StrategyBacktestService:
                         end_date=end_date,
                         as_of_date=end_date,
                     ).source
-                _validate_report_price_basis(source, price_basis_date or start_date, end_date)
+                validate_report_price_basis(source, price_basis_date or start_date, end_date)
             except StrategyDomainError as exc:
                 missing.append({"symbol": symbol, "code": exc.code, "message": exc.message, **exc.details})
         return missing
@@ -782,112 +781,70 @@ class StrategyBacktestService:
         )
 
     def _run_report_conditions(
-        self, inputs: BacktestInputs, *, signal_payloads: list[dict[str, Any]],
-        benchmark_config: dict[str, Any], market_hashes: dict[str, str], control: Callable[[], None],
+        self,
+        inputs: BacktestInputs,
+        *,
+        signal_payloads: Sequence[dict[str, object]],
+        benchmark_config: Mapping[str, object],
+        market_hashes: dict[str, str],
+        control: Callable[[], None],
     ) -> ModeResult:
-        schedule = build_report_schedule(inputs.reports, inputs.nodes_by_report, include_unavailable=True)
-        symbols = sorted({node.subject_code for nodes in inputs.nodes_by_report.values()
-                          for node in nodes if node.node_type == "holding_uzi"})
-        instruments = {symbol: InstrumentResolver.resolve_stock(symbol.split(".")[0], holding_name(symbol, inputs.nodes_by_report))
-                       for symbol in symbols}
-        stock_signals = {symbol: [row for row in signal_payloads if row["kind"] == "holding_stock"
-                                 and row["subject_code"] == symbol] for symbol in symbols}
-        # Recheck queued/recovered jobs as well: old preflight success must not
-        # turn ten blocked plans into a seemingly valid all-cash replay.
-        plan_readiness = native_plan_readiness(
-            [row for rows in stock_signals.values() for row in rows],
-            _trading_dates(inputs.start_date, inputs.end_date),
+        schedule = build_report_schedule(
+            inputs.reports, inputs.nodes_by_report, include_unavailable=True
         )
-        if not plan_readiness["executable_plan_covered_dates"]:
-            raise StrategyConflict(
-                "backtest_report_plans_blocked", "区间内没有可执行报告计划；这不是合法零成交",
-                details={"report_plan_blockers": plan_readiness["report_plan_blockers"],
-                         "executable_plan_coverage": plan_readiness["executable_plan_coverage"]},
-            )
-        price_basis_date = min([inputs.start_date, *(row.as_of_date for row in inputs.signals)])
-        if any(
-            row["execution_plan"] is None or not row["execution_plan"].model_fields_set
-            for rows in stock_signals.values() for row in rows
-        ):
-            raise StrategyConflict("native_execution_plan_missing", "原生回放需要冻结的报告条件，不能使用旧四态信号")
+        signals = prepare_report_signals(inputs, signal_payloads)
+        instruments = signals.instruments
         loader = frozen_series_loader(self.market_data_gateway)
-        if loader is None and not inputs.request.get("market_data_manifest_hash"):
-            raise StrategyConflict("frozen_market_gateway_unavailable", "原生条件回测需要数据中心只读行情入口")
-        observations: dict[str, dict[str, Any]] = {}
         replay_hash = inputs.request.get("market_data_manifest_hash")
-        replay_manifest = self._read_market_manifest(
-            replay_hash, tenant_id=inputs.assignment.tenant_id, user_id=inputs.assignment.user_id,
-            start_date=inputs.start_date, end_date=inputs.end_date,
-        ) if replay_hash else None
-        benchmark_failures: dict[str, dict[str, Any]] = {}
-
-        def frozen_series(instrument: TradableInstrument) -> builtins.list[MarketBar]:
-            control()
-            if replay_manifest is not None:
-                observation = replay_manifest["observations"].get(instrument.instrument_id)
-                if not observation:
-                    raise StrategyConflict("market_manifest_symbol_missing", "冻结行情清单不含所需证券，不能联网补取",
-                                           details={"symbol": instrument.code})
-                if observation.get("instrument", {}).get("instrument_id") != instrument.instrument_id:
-                    raise StrategyConflict("market_manifest_instrument_mismatch", "冻结行情证券身份不一致")
-                series = MarketSeries(instrument, tuple(observation["bars"]), observation["content_hash"],
-                                      observation["source"], tuple(observation.get("degraded_reasons") or []))
-            else:
-                # A missing loader is allowed only when replaying a manifest.
-                series = cast(FrozenSeriesLoader, loader)(
-                    instrument,
-                    start_date=price_basis_date,
-                    end_date=inputs.end_date,
-                    as_of_date=inputs.end_date,
-                )
-            _validate_report_price_basis(series.source, price_basis_date, inputs.end_date)
-            market_hashes[instrument.instrument_id] = series.content_hash
-            observations[instrument.instrument_id] = series.payload()
-            return list(series.bars)
-
-        bars = {symbol: frozen_series(instrument) for symbol, instrument in instruments.items()}
-        ledger = run_report_conditions(
-            instruments=instruments, bars_by_symbol=bars, stock_signals=stock_signals,
-            adapter=ExchangeExecutionAdapter.stock(inputs.document), initial_cash=inputs.initial_cash,
-            start_date=inputs.start_date, end_date=inputs.end_date, control=control,
-        )
-        ledger["report_plan_readiness"] = plan_readiness
-        benchmarks = {}
-        if benchmark_config.get("initial_disclosed_weights_static", True):
-            benchmarks["initial_disclosed_weights_static"] = static_holdings_benchmark(
-                schedule, bars, inputs.start_date, inputs.end_date,
+        if loader is None and not replay_hash:
+            raise StrategyConflict(
+                "frozen_market_gateway_unavailable", "原生条件回测需要数据中心只读行情入口"
             )
-        requested_indexes = []
-        if benchmark_config.get("hs300", True):
-            requested_indexes.append(("hs300", "000300", "沪深300"))
-        if benchmark_config.get("custom_code"):
-            requested_indexes.append(("custom", str(benchmark_config["custom_code"]), str(benchmark_config.get("custom_name") or "自定义基准")))
-        for key, code, name in requested_indexes:
-            if replay_manifest is not None and key in replay_manifest.get("benchmark_failures", {}):
-                benchmarks[key] = replay_manifest["benchmark_failures"][key]
-                benchmark_failures[key] = benchmarks[key]
-                continue
-            try:
-                benchmark_bars = frozen_series(InstrumentResolver.resolve_index(code, name))
-                if benchmark_bars and benchmark_bars[0].get("open") is None:
-                    raise StrategyConflict("benchmark_open_unavailable", "基准首日缺少真实开盘价")
-                benchmarks[key] = buy_hold_benchmark(benchmark_bars, inputs.start_date, inputs.end_date)
-            except StrategyDomainError as exc:
-                benchmarks[key] = {"status": "unavailable", "reason": exc.code, "details": exc.details}
-                benchmark_failures[key] = benchmarks[key]
-        manifest = self.result_store.put_json({
-            "schema_version": "1", "purpose": "report_condition_backtest_prices",
-            "tenant_id": inputs.assignment.tenant_id, "user_id": inputs.assignment.user_id,
-            "period": {"start": inputs.start_date, "end": inputs.end_date}, "observations": observations,
-            "benchmark_failures": benchmark_failures,
-        })
-        ledger["market_data_manifest"] = {"uri": manifest.uri, "content_hash": manifest.content_hash,
-                                          "size_bytes": manifest.size_bytes}
-        ledger["report_execution_plans"] = {
-            row["id"]: row["execution_plan"].public_payload()
-            for rows in stock_signals.values() for row in rows
+        replay_manifest = (
+            self._read_market_manifest(
+                replay_hash,
+                tenant_id=inputs.assignment.tenant_id,
+                user_id=inputs.assignment.user_id,
+                start_date=inputs.start_date,
+                end_date=inputs.end_date,
+            )
+            if replay_hash
+            else None
+        )
+        prices = FrozenReportPrices(
+            start=inputs.start_date,
+            end=inputs.end_date,
+            price_basis_date=signals.price_basis_date,
+            manifest=cast(ReplayManifest | None, replay_manifest),
+            loader=loader,
+            control=control,
+            market_hashes=market_hashes,
+        )
+        bars = {symbol: prices.bars_for(instrument) for symbol, instrument in instruments.items()}
+        ledger = run_report_conditions(
+            instruments=instruments,
+            bars_by_symbol=bars,
+            stock_signals=signals.by_symbol,
+            adapter=ExchangeExecutionAdapter.stock(inputs.document),
+            initial_cash=inputs.initial_cash,
+            start_date=inputs.start_date,
+            end_date=inputs.end_date,
+            control=control,
+        )
+        ledger["report_plan_readiness"] = signals.readiness
+        benchmarks = prices.benchmarks(benchmark_config, schedule, bars)
+        manifest = prices.store_manifest(self.result_store, inputs.assignment)
+        ledger["market_data_manifest"] = {
+            "uri": manifest.uri,
+            "content_hash": manifest.content_hash,
+            "size_bytes": manifest.size_bytes,
         }
-        return ModeResult(ledger=ledger, benchmarks=benchmarks, instruments=[row.payload() for row in instruments.values()])
+        ledger["report_execution_plans"] = {key: plan.public_payload() for key, plan in signals.plans}
+        return ModeResult(
+            ledger=ledger,
+            benchmarks=benchmarks,
+            instruments=[row.payload() for row in instruments.values()],
+        )
 
     def _read_market_manifest(
         self, content_hash: str, *, tenant_id: str, user_id: str, start_date: date, end_date: date,
@@ -1162,35 +1119,6 @@ class StrategyBacktestService:
             "created_at": row.created_at,
             "completed_at": row.completed_at,
         }
-
-
-def _trading_dates(start: date, end: date) -> list[date]:
-    return trading_dates(start, end)
-
-
-def _validate_report_price_basis(source: dict[str, Any], start: date, end: date) -> None:
-    if (source.get("adjustment") != "raw" or source.get("currency") != "CNY"
-            or source.get("price_unit") != "per_share"):
-        raise StrategyConflict("report_price_basis_mismatch", "原生人民币每股价位必须使用已核实的未复权 CNY 行情")
-    # Dependency-injected test data must identify itself, never masquerade as
-    # audited production observations in a frozen replay manifest.
-    if source.get("evidence_mode") == "fixture":
-        return
-    coverage = source.get("corporate_action_coverage") or {}
-    try:
-        first = date.fromisoformat(str(coverage.get("start")))
-        last = date.fromisoformat(str(coverage.get("end")))
-    except (TypeError, ValueError):
-        first = last = None
-    sessions = trading_dates(start, end)
-    if (coverage.get("verified") is not True or first is None or last is None
-            or first > start or not sessions or last < sessions[-1]):
-        raise StrategyConflict(
-            "report_price_action_coverage_unverified",
-            "缺少报告定价日至回测结束日的公司行动/复权查询证明，不能假定未发生除权",
-            details={"required_price_basis_range": {"start": start.isoformat(), "end": end.isoformat()},
-                     "snapshot_id": source.get("snapshot_id")},
-        )
 
 
 def _aware(value: datetime | None) -> datetime | None:

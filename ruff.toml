@@ -198,7 +198,6 @@ max-statements = 60
 "research_system/strategies/backtesting/adapters.py" = ["I001", "UP037"]
 "research_system/strategies/backtesting/hikyuu_signal_runner.py" = ["I001"]
 "research_system/strategies/backtesting/report_condition_ledger.py" = ["C901", "PLR0912", "PLR0915"]
-"research_system/strategies/backtesting/service.py" = ["C901"]
 "research_system/strategies/contracts.py" = ["RUF022", "UP037"]
 "research_system/strategies/factors.py" = ["FURB110", "RUF007"]
 "research_system/strategies/legacy_index.py" = ["UP012"]
