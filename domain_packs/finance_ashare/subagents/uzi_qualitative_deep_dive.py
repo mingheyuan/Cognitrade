@@ -10,14 +10,14 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
 from threading import Event, get_ident
 from time import monotonic
-from typing import Any, Literal, NamedTuple, Protocol, TypedDict, cast
+from typing import Any, Literal, NamedTuple, NotRequired, Protocol, TypedDict, cast
 
 from pydantic import (
     BaseModel,
@@ -247,10 +247,51 @@ class _DimensionReport(TypedDict):
     associations: list[dict[str, str]]
 
 
+class _EvidenceRecord(TypedDict):
+    url: str
+    source: str
+    title: str
+    finding: str
+    content_hash: str
+    content_ref: str
+    evidence_mode: str
+
+
+class _ArchiveMetadata(TypedDict):
+    evidence_id: object
+    provider: object
+    published_at: object
+    observed_at: object
+    grade: object
+    content_scope: NotRequired[str]
+    full_document_reading_claimed: NotRequired[bool]
+    text_extraction: NotRequired[dict[str, object]]
+    representation_view: NotRequired[dict[str, object]]
+
+
+class _ArchiveRecord(_EvidenceRecord, _ArchiveMetadata):
+    archive_bindings: list[dict[str, object]]
+
+
+class _DimensionContext(TypedDict):
+    snapshot_types: list[str]
+    allowed_urls: list[str]
+    evidence_records: list[_EvidenceRecord]
+    snapshots: list[dict[str, object]]
+    prompt_view: dict[str, object]
+
+
+class _TextCandidate(NamedTuple):
+    row_index: int
+    ref_index: int
+    ref: dict[str, Any]
+    binding: dict[str, object] | None
+
+
 def apply_qualitative_deep_dive(
     deep_analysis: dict[str, Any],
     *,
-    snapshot_rows: list[dict[str, Any]],
+    snapshot_rows: Iterable[object],
     llm_provider: Any | None,
     cancellation: Event | None = None,
     progress_callback: _Progress | None = None,
@@ -326,7 +367,7 @@ class _QualitativeWave:
     """One cycle of group requests sharing the same frozen evidence and progress."""
 
     def __init__(
-        self, llm_provider: object, evidence_bundle: dict[str, dict[str, object]],
+        self, llm_provider: object, evidence_bundle: dict[str, _DimensionContext],
         progress_callback: _Progress | None, analysis_cycle: int | None,
     ) -> None:
         self.llm_provider = llm_provider
@@ -640,7 +681,7 @@ class _QualitativeWave:
             "group_count": 3,
             "completed_group_count": len(self.completed),
             "evidence_count": sum(len(row["evidence"]) for row in partial_dimensions.values()),
-            "input_source_count": sum(len(cast(list[str], context["allowed_urls"])) for context in self.evidence_bundle.values()),
+            "input_source_count": sum(len(context["allowed_urls"]) for context in self.evidence_bundle.values()),
             "association_count": sum(len(row["associations"]) for row in partial_dimensions.values()),
             "input_gaps": _input_evidence_gaps(self.evidence_bundle),
             "errors": self.errors,
@@ -661,17 +702,21 @@ def check_qualitative_prompt_budget(system_prompt: str, user_prompt: str) -> Non
         )
 
 
+class _ReaderOptions(TypedDict, total=False):
+    frozen_corpus: FrozenDocuments
+
+
 def _evaluate_group(
     provider: Any,
     *,
     system_prompt: str,
     group_label: str,
     dimensions: tuple[str, str],
-    evidence_bundle: dict[str, dict[str, Any]],
+    evidence_bundle: dict[str, _DimensionContext],
     user_prompt: str | None = None,
-    research_profile: Literal["medium", "deep"] = "deep",
-    frozen_corpus=None,
-    validation_context: dict | None = None,
+    research_profile: _Profile = "deep",
+    frozen_corpus: FrozenDocuments | None = None,
+    validation_context: dict[str, object] | None = None,
 ) -> QualitativeGroupResult:
     user_prompt = user_prompt or build_group_user_prompt(
         group_label=group_label,
@@ -691,7 +736,8 @@ def _evaluate_group(
             **(validation_context if validation_context is not None else citation_validation_context(evidence_bundle)),
             "citation_binding_audit": [],
         }
-        result = parse_uzi_structured(
+        options: _ReaderOptions = {"frozen_corpus": frozen_corpus} if frozen_corpus is not None else {}
+        result: QualitativeGroupResult = parse_uzi_structured(
             provider,
             system_prompt=system_prompt,
             user_prompt=user_prompt,
@@ -700,7 +746,7 @@ def _evaluate_group(
             temperature=0.1,
             research_profile=research_profile,
             uzi_stage=f"qualitative_{group_label}",
-            **({"frozen_corpus": frozen_corpus} if frozen_corpus is not None else {}),
+            **options,
         )
         metadata = getattr(provider, "last_call_metadata", {})
         result._frozen_read_audit = metadata.get("frozen_read_audit", {}) if isinstance(metadata, dict) else {}
@@ -728,7 +774,7 @@ def _evaluate_group(
 
 def compact_frozen_reader_hints(
     corpus: FrozenDocuments,
-    evidence_bundle: dict[str, dict[str, Any]],
+    evidence_bundle: Mapping[str, _DimensionContext],
     *,
     max_catalog_chars: int = 16000,
     max_urls_chars: int = 4000,
@@ -736,7 +782,7 @@ def compact_frozen_reader_hints(
 ) -> str:
     """Build bounded prioritized catalog, allowed-URL, and inline short-doc hints."""
 
-    catalog = sorted(corpus._catalog, key=reader_hints.catalog_priority)
+    catalog = sorted(cast(Sequence[reader_hints.CatalogEntry], corpus._catalog), key=reader_hints.catalog_priority)
     urls = {dim: bundle["allowed_urls"] for dim, bundle in evidence_bundle.items()}
     return prompts.TEMPLATES["catalog"].format(
         catalog=reader_hints.encode_catalog(catalog, max_catalog_chars),
@@ -749,7 +795,7 @@ def build_group_user_prompt(
     *,
     group_label: str,
     dimensions: tuple[str, str],
-    evidence_bundle: dict[str, dict[str, Any]],
+    evidence_bundle: Mapping[str, object],
     repair_feedback: list[str] | None = None,
     workflow: Literal["report", "data_center"] = "report",
     shared_evidence: bool = False,
@@ -938,7 +984,7 @@ def _notify_qualitative_rejection(
     analysis_cycle: int | None,
     completed: int,
     group_label: str,
-    failure: dict[str, Any],
+    failure: Mapping[str, object],
 ) -> None:
     if not callable(progress_callback):
         return
@@ -962,8 +1008,8 @@ def _notify_qualitative_rejection(
 
 
 def fixed_report_inputs(
-    rows: list[dict[str, Any]], deep_analysis: dict[str, Any], *, bounded_view: bool = True,
-) -> tuple[list[dict[str, Any]], dict[str, Any], list[dict[str, Any]]]:
+    rows: Iterable[object], deep_analysis: Mapping[str, object], *, bounded_view: bool = True,
+) -> tuple[list[dict[str, object]], dict[str, object], list[_ArchiveRecord]]:
     """Read-only view of this stock's already materialized inputs, never fetch.
 
     Legacy unscoped rows retain their dimension-local behavior; they cannot
@@ -975,7 +1021,7 @@ def fixed_report_inputs(
     )
 
     scope = parse_report_scope(rows, deep_analysis)
-    truncations: list[dict[str, Any]] = []
+    truncations: list[dict[str, object]] = []
     prompt_rows, shared_transport = _materialized_transport_view(scope.rows)
     context_rows = project_company_snapshots(prompt_rows)
     # The pre-projection hash binds even facts beyond a displayed text prefix
@@ -1004,16 +1050,8 @@ def fixed_report_inputs(
     # Keep the original rows in fixed_input_hash. A new manifest may retain
     # both an old inline prefix and a verified full representation of the
     # same original PDF; that is provenance, not two independent fact bodies.
-    prompt_rows, representations = _document_representation_view(prompt_rows, scope.target)
-    stock_documents = []
-    for row in prompt_rows:
-        if scope.target is not None and symbol_identity(row.get("symbol")) == scope.target:
-            stock_documents.extend(_archived_document_records(row, preserve_full_text=True))
-    for record in stock_documents:
-        representation = representations.get((record["content_hash"], record["url"]))
-        if representation is not None:
-            record.update(representation)
-    documents = {}
+    prompt_rows, stock_documents = _document_representation_view(prompt_rows, scope.target)
+    documents: dict[tuple[str, str, str], _ArchiveRecord] = {}
     for record in stock_documents:
         key = (record["url"], record["finding"], record["title"])
         previous = documents.get(key)
@@ -1037,7 +1075,7 @@ def project_company_snapshots(prompt_rows: list[dict[str, object]]) -> list[dict
     # remain shareable regardless of which dimension originally stored them.
     context_rows = []
     for row in prompt_rows:
-        item = {key: row[key] for key in (
+        item: dict[str, object] = {key: row[key] for key in (
             "snapshot_type", "dimension", "dimension_id", "symbol", "snapshot_id", "content_hash",
             "snapshot_date", "data_period", "published_at", "observed_at", "effective_at",
             "quality_status", "availability_status", "query_manifest", "materialized_transport_view",
@@ -1051,8 +1089,8 @@ def project_company_snapshots(prompt_rows: list[dict[str, object]]) -> list[dict
 
 
 def _materialized_transport_view(
-    rows: list[dict[str, Any]],
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    rows: list[dict[str, object]],
+) -> tuple[list[dict[str, object]], dict[str, object]]:
     """Share root transport and separate materializer audit from model facts.
 
     BundleMaterializer has already applied the pinned native projection. Its
@@ -1064,14 +1102,14 @@ def _materialized_transport_view(
     The caller hashes the *original* scoped rows for cache/input identity.
     """
     projected = []
-    shared: dict[str, Any] = {}
+    shared: dict[str, object] = {}
     for row in rows:
         original = row.get("facts")
         if not isinstance(original, dict):
             projected.append(row)
             continue
         facts = dict(original)
-        metadata: dict[str, Any] = {"version": "materialized-research-transport-v2"}
+        metadata: dict[str, object] = {"version": "materialized-research-transport-v2"}
         native = facts.get("_uzi_raw_result")
         native_data = native.get("data") if isinstance(native, dict) else None
         data_refs = {}
@@ -1092,13 +1130,12 @@ def _materialized_transport_view(
         refs = {}
         for key in ("_uzi_root_fields", "_uzi_top_level_fields"):
             value = facts.get(key)
-            if not isinstance(value, dict):
-                continue
-            serialized = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-            digest = sha256(serialized.encode()).hexdigest()
-            shared.setdefault(digest, value)
-            refs[key] = digest
-            del facts[key]
+            if isinstance(value, dict):
+                serialized = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                digest = sha256(serialized.encode()).hexdigest()
+                shared.setdefault(digest, value)
+                refs[key] = digest
+                del facts[key]
         if refs:
             metadata["native_transport_refs"] = refs
         audit = facts.get("_market_data_audit")
@@ -1117,7 +1154,12 @@ def _materialized_transport_view(
     return projected, shared
 
 
-def _verified_materialized_text_binding(row: dict[str, Any], ref: dict[str, Any]) -> dict[str, Any] | None:
+def _parse_manifest_value(row: Mapping[str, object], key: str) -> object:
+    manifest = row.get("query_manifest")
+    return cast(Mapping[str, object], manifest).get(key) if manifest else None
+
+
+def _verified_materialized_text_binding(row: dict[str, object], ref: dict[str, object]) -> dict[str, object] | None:
     """Verify the frozen in-memory body, never discover/reopen a sidecar.
 
     BundleMaterializer already checks the immutable evidence-key association
@@ -1132,7 +1174,7 @@ def _verified_materialized_text_binding(row: dict[str, Any], ref: dict[str, Any]
     binding = ref.get("text_extraction")
     if not isinstance(binding, dict):
         return None
-    archive = (row.get("query_manifest") or {}).get("research_archive")
+    archive = _parse_manifest_value(row, "research_archive")
     expected = archive.get("text_extractions", []) if isinstance(archive, dict) else []
     if not isinstance(expected, list) or not any(
         isinstance(item, dict) and isinstance(item.get("evidence_key"), str)
@@ -1166,37 +1208,40 @@ def _verified_materialized_text_binding(row: dict[str, Any], ref: dict[str, Any]
 
 
 def _document_representation_view(
-    rows: list[dict[str, Any]], target: tuple[str, str, str] | None,
-) -> tuple[list[dict[str, Any]], dict[tuple[str, str], dict[str, Any]]]:
-    candidates: dict[tuple[str, str], list[tuple[int, int, dict, dict | None]]] = {}
+    rows: list[dict[str, object]], target: tuple[str, str, str] | None,
+) -> tuple[list[dict[str, object]], list[_ArchiveRecord]]:
+    candidates: dict[tuple[str, str], list[_TextCandidate]] = {}
+    documents: dict[tuple[int, int], _ArchiveRecord] = {}
     for row_index, row in enumerate(rows):
         if target is None or symbol_identity(row.get("symbol")) != target:
             continue
-        for ref_index, ref in enumerate(row.get("source_refs") or []):
-            # Reuse exactly the existing stock/archive scope requirements.
-            records = _archived_document_records({**row, "source_refs": [ref]})
-            if not records or records[0]["url"] != ref.get("url"):
-                continue
-            key = (ref["content_hash"], ref["url"])
-            candidates.setdefault(key, []).append((
-                row_index, ref_index, ref, _verified_materialized_text_binding(row, ref),
-            ))
+        for ref_index, ref, record in _parse_archive_records(row):
+            # Preserve the complete materialized text only for the shared collection.
+            record["finding"] = str(ref["content"])
+            record["content_scope"] = "complete_frozen_materialized_text_not_original_document"
+            record["full_document_reading_claimed"] = False
+            documents[row_index, ref_index] = record
+            if record["url"] == ref.get("url"):
+                key = (ref["content_hash"], ref["url"])
+                candidates.setdefault(key, []).append(_TextCandidate(
+                    row_index, ref_index, ref, _verified_materialized_text_binding(row, ref),
+                ))
     projected = list(rows)
-    representations = {}
+    representations: dict[tuple[str, str], tuple[dict[str, object], dict[str, object]]] = {}
     for key, entries in candidates.items():
-        bound = [entry for entry in entries if entry[3] is not None]
-        legacy = [entry for entry in entries if entry[2].get("text_extraction") is None]
+        bound = [(entry, entry.binding) for entry in entries if entry.binding is not None]
+        legacy = [entry for entry in entries if entry.ref.get("text_extraction") is None]
         identities = {json.dumps(
-            {name: value for name, value in entry[3].items() if name != "text_content_ref"},
+            {name: value for name, value in details.items() if name != "text_content_ref"},
             sort_keys=True, ensure_ascii=False,
-        ) for entry in bound}
+        ) for _, details in bound}
         # Do not rank conflicting extractions or hide an unverified version.
         # URL equality is intentionally stricter than source-hash equality;
         # distinct frozen URL relationships remain independently readable.
         if not legacy or len(identities) != 1 or len(bound) + len(legacy) != len(entries):
             continue
-        selected = bound[0]
-        selected_id = selected[2].get("id")
+        selected, selected_binding = bound[0]
+        selected_id = selected.ref.get("id")
         lineage = []
         for row_index, ref_index, ref, binding in entries:
             owner = rows[row_index]
@@ -1213,8 +1258,9 @@ def _document_representation_view(
             })
             if (row_index, ref_index) == selected[:2]:
                 continue
+            del documents[row_index, ref_index]
             if projected[row_index] is rows[row_index]:
-                projected[row_index] = {**owner, "source_refs": list(owner["source_refs"])}
+                projected[row_index] = {**owner, "source_refs": list(cast(Sequence[object], owner["source_refs"]))}
             # Retain the fixed ref and its source relationship, not a second
             # copy of the original's body. No fact or original is overwritten.
             projected_ref = {name: value for name, value in ref.items() if name != "content"}
@@ -1222,27 +1268,30 @@ def _document_representation_view(
                 "status": "body_in_shared_bound_full_text_not_missing",
                 "selected_evidence_id": selected_id,
                 "source_content_hash": key[0],
-                "selected_text_sha256": selected[3]["text_content_hash"],
+                "selected_text_sha256": selected_binding["text_content_hash"],
                 "original_text_sha256": sha256(ref["content"].encode("utf-8")).hexdigest(),
                 "original_text_characters": len(ref["content"]),
             }
-            projected[row_index]["source_refs"][ref_index] = projected_ref
-        representations[key] = {
-            "text_extraction": deepcopy(selected[3]),
-            "representation_view": {
-                "status": "bound_full_text_replaces_legacy_body_in_prompt_only",
-                "fixed_inputs_unchanged": True, "facts_are_not_additional_evidence": True,
-                "selected_evidence_id": selected_id, "source_bindings": lineage,
-            },
-        }
-    return projected, representations
+            cast(list[object], projected[row_index]["source_refs"])[ref_index] = projected_ref
+        representations[key] = (deepcopy(selected_binding), {
+            "status": "bound_full_text_replaces_legacy_body_in_prompt_only",
+            "fixed_inputs_unchanged": True, "facts_are_not_additional_evidence": True,
+            "selected_evidence_id": selected_id, "source_bindings": lineage,
+        })
+    for record in documents.values():
+        representation = representations.get((record["content_hash"], record["url"]))
+        if representation is not None:
+            record["text_extraction"], record["representation_view"] = representation
+    return projected, list(documents.values())
 
 
-def _archived_document_records(
-    row: dict[str, Any], *, preserve_full_text: bool = False,
-) -> list[dict[str, Any]]:
-    records = []
-    for ref in row.get("source_refs") or []:
+def _parse_archive_records(
+    row: Mapping[str, object],
+) -> Iterator[tuple[int, dict[str, Any], _ArchiveRecord]]:
+    refs = row.get("source_refs")
+    if not refs:
+        return
+    for index, ref in enumerate(cast(Iterable[object], refs)):
         if (
             isinstance(ref, dict)
             and ref.get("type") == "market_data_evidence"
@@ -1253,14 +1302,13 @@ def _archived_document_records(
         ):
             # Archive proof binds this document, not arbitrary related links
             # nested in its metadata. Each shared document needs its own ref.
-            extracted = _extract_evidence_records(ref, recursive=False)
-            metadata = {
-                "evidence_id": ref.get("id"),
-                **{key: ref.get(key) for key in ("provider", "published_at", "observed_at", "grade")},
-            }
-            for record in extracted:
-                record.update(metadata)
-                record["archive_bindings"] = [{
+            for excerpt in _extract_evidence_records(ref, recursive=False):
+                metadata: _ArchiveMetadata = {
+                    "evidence_id": ref.get("id"), "provider": ref.get("provider"),
+                    "published_at": ref.get("published_at"), "observed_at": ref.get("observed_at"),
+                    "grade": ref.get("grade"),
+                }
+                bindings: list[dict[str, object]] = [{
                     **metadata, "snapshot_id": row.get("snapshot_id"),
                     "dimension": row.get("dimension") or row.get("dimension_id"),
                     "symbol": row.get("symbol"), "url": ref.get("url"),
@@ -1268,46 +1316,42 @@ def _archived_document_records(
                     "evidence_mode": ref.get("evidence_mode"),
                     "text_sha256": sha256(str(ref["content"]).encode()).hexdigest(),
                 }]
-            if preserve_full_text:
-                for record in extracted:
-                    # Share one complete frozen text copy across all groups.
-                    # Dimension-local ordinary snippets retain their old bound.
-                    record["finding"] = str(ref["content"])
-                    record["content_scope"] = "complete_frozen_materialized_text_not_original_document"
-                    record["full_document_reading_claimed"] = False
-            records.extend(extracted)
-    return records
+                record: _ArchiveRecord = {**excerpt, **metadata, "archive_bindings": bindings}
+                yield index, ref, record
 
 
 def build_dimension_context(
-    rows: list[dict[str, Any]], dimension: str, *, stock_documents: list[dict[str, Any]] | None = None,
+    rows: Iterable[object], dimension: str, *, stock_documents: Sequence[_ArchiveRecord] | None = None,
     include_prompt_snapshots: bool = True,
-) -> dict[str, Any]:
+) -> _DimensionContext:
     snapshot_types = set(_DIMENSION_TYPES[dimension])
     selected = [
         row for row in rows
         if isinstance(row, dict) and str(row.get("snapshot_type") or "") in snapshot_types
     ]
-    evidence_records: list[dict[str, str]] = []
+    evidence_records: list[_EvidenceRecord] = []
     for row in selected:
         # A URL recovered after the cutoff does not prove what its page said
         # then. Historical materialization supplies verified, frozen excerpts.
         # Do not infer historical mode from today's date: the same manifest
         # must keep the same evidence semantics when replayed tomorrow.
-        historical = (row.get("query_manifest") or {}).get("pit_mode") == "historical_reconstruction"
+        historical = _parse_manifest_value(row, "pit_mode") == "historical_reconstruction"
         if historical:
-            evidence_records.extend(_archived_document_records(row))
+            evidence_records.extend(record for _, _, record in _parse_archive_records(row))
         else:
             evidence_records.extend(_extract_evidence_records(row))
     deduped_records = list({(row["url"], row["finding"], row["title"]): row for row in evidence_records}.values())
     # Global reuse applies only to this stock's fixed archived documents, not
     # to every URL/snippet in a neighboring dimension or the same hostname.
-    allowed_urls = list(dict.fromkeys(row["url"] for row in [*deduped_records, *(stock_documents or [])]))
+    sources = dict.fromkeys(record["url"] for record in deduped_records)
+    if stock_documents:
+        sources.update(dict.fromkeys(record["url"] for record in stock_documents))
+    allowed_urls = list(sources)
     from domain_packs.finance_ashare.subagents.uzi_input_views import (
         PROMPT_EVIDENCE_VIEW_VERSION,
     )
-    view_truncations: list[dict[str, Any]] = []
-    compact_rows = [
+    view_truncations: list[dict[str, object]] = []
+    compact_rows: list[dict[str, object]] = [
         {
             "snapshot_type": row.get("snapshot_type"),
             "symbol": row.get("symbol"),
@@ -1335,8 +1379,8 @@ def build_dimension_context(
     }
 
 
-def _extract_evidence_records(value: Any, *, recursive: bool = True) -> list[dict[str, str]]:
-    records: list[dict[str, str]] = []
+def _extract_evidence_records(value: Any, *, recursive: bool = True) -> list[_EvidenceRecord]:
+    records: list[_EvidenceRecord] = []
     if isinstance(value, dict):
         url = str(value.get("url") or value.get("pdf") or value.get("link") or "").strip().rstrip(".,;，。；)")
         if url.startswith(("http://", "https://")):
@@ -1369,7 +1413,7 @@ def _extract_evidence_records(value: Any, *, recursive: bool = True) -> list[dic
 
 
 def compact_qualitative_value(value: Any, *, depth: int = 0, path: str = "",
-             truncations: list[dict[str, Any]] | None = None) -> Any:
+             truncations: list[dict[str, object]] | None = None) -> Any:
     from domain_packs.finance_ashare.subagents.uzi_input_views import (
         compact_evidence_view,
     )
@@ -1385,7 +1429,7 @@ def _group_citations_complete(group: QualitativeGroupResult) -> bool:
 def validate_group(
     group: QualitativeGroupResult,
     expected_dimensions: tuple[str, str],
-    evidence_bundle: dict[str, dict[str, Any]],
+    evidence_bundle: Mapping[str, _DimensionContext],
 ) -> None:
     actual = [row.dimension_id for row in group.dimensions]
     if len(actual) != len(set(actual)) or set(actual) != set(expected_dimensions):
@@ -1415,14 +1459,14 @@ def validate_group(
             )
 
 
-def _input_evidence_gaps(evidence_bundle: dict[str, dict[str, Any]]) -> list[str]:
+def _input_evidence_gaps(evidence_bundle: Mapping[str, _DimensionContext]) -> list[str]:
     return [f"{dimension}:frozen_citations_unavailable"
             for dimension, context in evidence_bundle.items() if not context["allowed_urls"]]
 
 
 def _with_frozen_input_failures(
-    failures: list[dict[str, object]], evidence_bundle: dict[str, dict[str, Any]],
-) -> list[dict[str, Any]]:
+    failures: list[dict[str, object]], evidence_bundle: Mapping[str, _DimensionContext],
+) -> list[dict[str, object]]:
     """Diagnose failed execution after the Agent call; never relax URL checks."""
     records = [dict(row) for row in failures]
     for label, dimensions in QUALITATIVE_GROUPS:
