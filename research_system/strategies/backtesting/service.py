@@ -6,22 +6,19 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from threading import Event, RLock, Thread
-from typing import Any, TypedDict, cast
+from typing import Any, cast
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
-from research_system.contracts.report_sources import HoldingReportSource
 from research_system.runtime.core.id_utils import generate_ulid
 from research_system.runtime.event_store import record_runtime_failure
 from research_system.strategies.backtesting import lineage
 from research_system.strategies.backtesting.adapters import (
     ExchangeExecutionAdapter,
-    OTCExecutionAdapter,
 )
 from research_system.strategies.backtesting.benchmarks import (
     buy_hold_benchmark,
-    category_benchmark,
     index_benchmark,
     parse_benchmark_config,
     static_holdings_benchmark,
@@ -34,7 +31,6 @@ from research_system.strategies.backtesting.inputs import (
     holding_name,
 )
 from research_system.strategies.backtesting.instruments import (
-    AssetType,
     InstrumentResolver,
 )
 from research_system.strategies.backtesting.lineage import (
@@ -48,11 +44,6 @@ from research_system.strategies.backtesting.lineage import (
 from research_system.strategies.backtesting.market_data_gateway import (
     MarketDataGateway,
     MarketSeries,
-)
-from research_system.strategies.backtesting.portfolio_ledger import (
-    run_exchange_single_asset,
-    run_holdings_portfolio,
-    run_otc_single_asset,
 )
 from research_system.strategies.backtesting.report_condition_ledger import (
     ENGINE_VERSION as REPORT_CONDITION_ENGINE,
@@ -68,6 +59,7 @@ from research_system.strategies.backtesting.signal_core import (
     HikyuuSignalCore,
     TechnicalSignalCore,
 )
+from research_system.strategies.backtesting.technical_modes import TechnicalBacktest
 from research_system.strategies.contracts import (
     BacktestMode,
     StrategyDocument,
@@ -96,11 +88,6 @@ prune_dominated_signals = lineage.prune_dominated_signals
 
 class _BacktestControlRequested(RuntimeError):
     pass
-
-
-class _FundSource(TypedDict):
-    report_as_of: date
-    source: dict[str, object]
 
 
 class StrategyBacktestService:
@@ -586,22 +573,20 @@ class StrategyBacktestService:
                 inputs, signal_payloads=signal_payloads, benchmark_config=benchmark_config,
                 market_hashes=market_hashes, control=control,
             )
-        elif mode == BacktestMode.FUND_ONLY:
-            mode_result = self._run_fund_only(
-                inputs,
+        else:
+            technical = TechnicalBacktest(
+                inputs=inputs,
+                market_data_gateway=self.market_data_gateway,
+                signal_core=self.signal_core,
                 fund_signals=fund_signals,
                 benchmark_config=benchmark_config,
                 market_hashes=market_hashes,
                 control=control,
             )
-        else:
-            mode_result = self._run_holdings_portfolio(
-                inputs,
-                signal_payloads=signal_payloads,
-                fund_signals=fund_signals,
-                benchmark_config=benchmark_config,
-                market_hashes=market_hashes,
-                control=control,
+            mode_result = (
+                technical.run_fund_only()
+                if mode == BacktestMode.FUND_ONLY
+                else technical.run_holdings(signal_payloads)
             )
         custom_code = str(benchmark_config.get("custom_code") or "").strip()
         if custom_code and not native_conditions:
@@ -778,215 +763,6 @@ class StrategyBacktestService:
         if payload.get("period") != {"start": start_date.isoformat(), "end": end_date.isoformat()}:
             raise StrategyConflict("market_manifest_period_mismatch", "请求区间与冻结行情清单不一致")
         return payload
-
-    def _run_fund_only(
-        self,
-        inputs: BacktestInputs,
-        *,
-        fund_signals: list[dict[str, Any]],
-        benchmark_config: dict[str, Any],
-        market_hashes: dict[str, str],
-        control: Callable[[], None],
-    ) -> ModeResult:
-        fund_sources: list[_FundSource] = [
-            {
-                "report_as_of": report.as_of_date,
-                "source": next(
-                    (
-                        HoldingReportSource.from_db(node.source_json).public_payload()
-                        for node in inputs.nodes_by_report[report.id]
-                        if node.node_type == "fund_report"
-                    ),
-                    {},
-                ),
-            }
-            for report in inputs.reports
-        ]
-        latest_fund_payload = next(
-            (entry["source"] for entry in reversed(fund_sources) if entry["source"]),
-            {},
-        )
-        instrument = InstrumentResolver.resolve_fund(
-            latest_fund_payload,
-            code=inputs.assignment.fund_code,
-            name=inputs.assignment.fund_name,
-        )
-        series = self.market_data_gateway.get_series(
-            instrument,
-            start_date=inputs.warmup_start,
-            end_date=inputs.end_date,
-            as_of_date=inputs.end_date,
-            fund_sources=fund_sources,
-        )
-        control()
-        bars = list(series.bars)
-        market_hashes[instrument.instrument_id] = series.content_hash
-        events = self.signal_core.events(
-            instrument=instrument,
-            bars=bars,
-            signals=fund_signals,
-            fast_period=inputs.document.execution.fast_period,
-            slow_period=inputs.document.execution.slow_period,
-        )
-        control()
-        if instrument.asset_type == AssetType.OTC_FUND:
-            ledger = run_otc_single_asset(
-                instrument=instrument,
-                bars=bars,
-                events=events,
-                fund_signals=fund_signals,
-                adapter=OTCExecutionAdapter.from_document(inputs.document),
-                initial_cash=inputs.initial_cash,
-                start_date=inputs.start_date,
-                end_date=inputs.end_date,
-            )
-        else:
-            ledger = run_exchange_single_asset(
-                instrument=instrument,
-                bars=bars,
-                events=events,
-                adapter=ExchangeExecutionAdapter.exchange_fund(inputs.document),
-                initial_cash=inputs.initial_cash,
-                start_date=inputs.start_date,
-                end_date=inputs.end_date,
-            )
-        benchmarks: dict[str, Any] = {}
-        if benchmark_config.get("fund_buy_and_hold", True):
-            benchmarks["fund_buy_and_hold"] = buy_hold_benchmark(
-                bars,
-                inputs.start_date,
-                inputs.end_date,
-            )
-        if benchmark_config.get("category_index"):
-            category_code, category_name = category_benchmark(latest_fund_payload)
-            benchmarks["category_index"] = (
-                index_benchmark(
-                    self.market_data_gateway,
-                    code=category_code,
-                    name=category_name,
-                    start_date=inputs.start_date,
-                    end_date=inputs.end_date,
-                    market_hashes=market_hashes,
-                )
-                if category_code
-                else {
-                    "status": "unavailable",
-                    "reason": "category_index_code_unavailable",
-                }
-            )
-        if benchmark_config.get("hs300"):
-            benchmarks["hs300"] = index_benchmark(
-                self.market_data_gateway,
-                code="000300",
-                name="沪深300",
-                start_date=inputs.start_date,
-                end_date=inputs.end_date,
-                market_hashes=market_hashes,
-            )
-        return ModeResult(
-            ledger=ledger,
-            benchmarks=benchmarks,
-            instruments=[instrument.payload()],
-        )
-
-    def _run_holdings_portfolio(
-        self,
-        inputs: BacktestInputs,
-        *,
-        signal_payloads: list[dict[str, Any]],
-        fund_signals: list[dict[str, Any]],
-        benchmark_config: dict[str, Any],
-        market_hashes: dict[str, str],
-        control: Callable[[], None],
-    ) -> ModeResult:
-        report_schedule = build_report_schedule(inputs.reports, inputs.nodes_by_report)
-        symbols = sorted(
-            {
-                symbol
-                for report in report_schedule
-                for symbol in cast(dict[str, float], report["target_weights"])
-            }
-        )
-        instruments = {
-            symbol: InstrumentResolver.resolve_stock(
-                symbol,
-                holding_name(symbol, inputs.nodes_by_report),
-            )
-            for symbol in symbols
-        }
-        stock_signals = {
-            symbol: [
-                row
-                for row in signal_payloads
-                if row["kind"] == "holding_stock" and row["subject_code"] == symbol
-            ]
-            for symbol in symbols
-        }
-        bars_by_symbol: dict[str, list[dict[str, Any]]] = {}
-        events_by_symbol: dict[str, list[dict[str, Any]]] = {}
-        for symbol, instrument in instruments.items():
-            control()
-            if not stock_signals[symbol]:
-                raise StrategyConflict(
-                    "holding_signal_missing",
-                    f"持仓 {symbol} 缺少可追溯个股信号",
-                )
-            series = self.market_data_gateway.get_series(
-                instrument,
-                start_date=inputs.warmup_start,
-                end_date=inputs.end_date,
-                as_of_date=inputs.end_date,
-            )
-            bars_by_symbol[symbol] = list(series.bars)
-            market_hashes[instrument.instrument_id] = series.content_hash
-            events_by_symbol[symbol] = self.signal_core.events(
-                instrument=instrument,
-                bars=bars_by_symbol[symbol],
-                signals=stock_signals[symbol],
-                fast_period=inputs.document.execution.fast_period,
-                slow_period=inputs.document.execution.slow_period,
-            )
-            control()
-        ledger = run_holdings_portfolio(
-            instruments=instruments,
-            bars_by_symbol=bars_by_symbol,
-            events_by_symbol=events_by_symbol,
-            stock_signals=stock_signals,
-            fund_signals=fund_signals,
-            report_schedule=report_schedule,
-            adapter=ExchangeExecutionAdapter.stock(inputs.document),
-            initial_cash=inputs.initial_cash,
-            start_date=inputs.start_date,
-            end_date=inputs.end_date,
-            max_single_stock_pct=inputs.document.execution.max_single_stock_pct,
-            drift_pct_points=inputs.document.execution.rebalance_drift_pct_points,
-            fallback_trading_days=trading_dates(inputs.start_date, inputs.end_date),
-        )
-        control()
-        benchmarks: dict[str, Any] = {}
-        if benchmark_config.get("initial_disclosed_weights_static", True):
-            benchmarks["initial_disclosed_weights_static"] = (
-                static_holdings_benchmark(
-                    report_schedule,
-                    bars_by_symbol,
-                    inputs.start_date,
-                    inputs.end_date,
-                )
-            )
-        if benchmark_config.get("hs300", True):
-            benchmarks["hs300"] = index_benchmark(
-                self.market_data_gateway,
-                code="000300",
-                name="沪深300",
-                start_date=inputs.start_date,
-                end_date=inputs.end_date,
-                market_hashes=market_hashes,
-            )
-        return ModeResult(
-            ledger=ledger,
-            benchmarks=benchmarks,
-            instruments=[value.payload() for value in instruments.values()],
-        )
 
     def _load_inputs(
         self,
