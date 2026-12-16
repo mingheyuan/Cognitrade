@@ -6,7 +6,9 @@ import re
 import sqlite3
 import uuid
 from collections import Counter
-from typing import Any
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import cast
 
 from qdrant_client import QdrantClient
 from qdrant_client.http import models
@@ -43,9 +45,7 @@ _SEARCH_STOPWORDS = {
     "with",
 }
 
-_GENERIC_SNAPSHOT_TYPES = frozenset(
-    {"lhb", "capital_flow", "sentiment", "events", "policy"}
-)
+_GENERIC_SNAPSHOT_TYPES = frozenset({"lhb", "capital_flow", "sentiment", "events", "policy"})
 _SECTOR_FACT_FIELDS = (
     "sector_type",
     "latest_hist",
@@ -65,7 +65,7 @@ _SECTOR_FACT_FIELDS = (
 
 def _append_present_fields(
     parts: list[str],
-    values: dict[str, Any],
+    values: Mapping[str, object],
     fields: tuple[tuple[str, str], ...] | tuple[str, ...],
 ) -> None:
     for field in fields:
@@ -76,7 +76,7 @@ def _append_present_fields(
 
 
 def _snapshot_header(
-    payload: dict[str, Any],
+    payload: Mapping[str, object],
     snapshot_type: str,
     target: str,
 ) -> list[str]:
@@ -87,14 +87,19 @@ def _snapshot_header(
     ]
 
 
-def _append_snapshot_metadata(parts: list[str], payload: dict[str, Any]) -> None:
+def _append_snapshot_metadata(parts: list[str], payload: Mapping[str, object]) -> None:
     _append_present_fields(parts, payload, ("field_sources", "source_trace"))
     if payload.get("degraded"):
         parts.append(f"degraded: {payload.get('degrade_reason')}")
 
 
-def _market_snapshot_text(payload: dict[str, Any]) -> str:
-    facts = payload.get("facts", {})
+def _snapshot_facts(payload: Mapping[str, object]) -> Mapping[str, object]:
+    return cast(Mapping[str, object], payload.get("facts", {}))
+
+
+def _market_snapshot_text(payload: Mapping[str, object]) -> str:
+    facts = _snapshot_facts(payload)
+    history = cast(Mapping[str, object], facts.get("market_hist", {}))
     parts = _snapshot_header(
         payload,
         "market",
@@ -103,7 +108,7 @@ def _market_snapshot_text(payload: dict[str, Any]) -> str:
     _append_present_fields(
         parts,
         {
-            "latest_bar": facts.get("market_hist", {}).get("latest_bar", {}),
+            "latest_bar": history.get("latest_bar", {}),
             "market_overview": facts.get("market_overview", {}),
         },
         ("latest_bar", "market_overview"),
@@ -112,7 +117,7 @@ def _market_snapshot_text(payload: dict[str, Any]) -> str:
     return "\n".join(parts)
 
 
-def _fundamental_snapshot_text(payload: dict[str, Any]) -> str:
+def _fundamental_snapshot_text(payload: Mapping[str, object]) -> str:
     parts = _snapshot_header(
         payload,
         "fundamental",
@@ -120,14 +125,14 @@ def _fundamental_snapshot_text(payload: dict[str, Any]) -> str:
     )
     _append_present_fields(
         parts,
-        payload.get("facts", {}),
+        _snapshot_facts(payload),
         (("info", "company_info"), ("financial_abstract", "financial_abstract")),
     )
     _append_snapshot_metadata(parts, payload)
     return "\n".join(parts)
 
 
-def _notice_snapshot_text(payload: dict[str, Any]) -> str:
+def _notice_snapshot_text(payload: Mapping[str, object]) -> str:
     parts = _snapshot_header(
         payload,
         "notice",
@@ -135,20 +140,15 @@ def _notice_snapshot_text(payload: dict[str, Any]) -> str:
     )
     _append_present_fields(
         parts,
-        payload.get("facts", {}),
+        _snapshot_facts(payload),
         ("latest_notice", "recent_notices"),
     )
     _append_snapshot_metadata(parts, payload)
     return "\n".join(parts)
 
 
-def _generic_snapshot_text(payload: dict[str, Any], snapshot_type: str) -> str:
-    target = (
-        payload.get("symbol")
-        or payload.get("sector")
-        or payload.get("theme")
-        or "unknown target"
-    )
+def _generic_snapshot_text(payload: Mapping[str, object], snapshot_type: str) -> str:
+    target = payload.get("symbol") or payload.get("sector") or payload.get("theme") or "unknown target"
     parts = _snapshot_header(payload, snapshot_type, str(target))
     facts = payload.get("facts", {})
     if facts:
@@ -157,18 +157,18 @@ def _generic_snapshot_text(payload: dict[str, Any], snapshot_type: str) -> str:
     return "\n".join(parts)
 
 
-def _sector_snapshot_text(payload: dict[str, Any]) -> str:
+def _sector_snapshot_text(payload: Mapping[str, object]) -> str:
     parts = _snapshot_header(
         payload,
         "sector",
         str(payload.get("sector") or "unknown sector"),
     )
-    _append_present_fields(parts, payload.get("facts", {}), _SECTOR_FACT_FIELDS)
+    _append_present_fields(parts, _snapshot_facts(payload), _SECTOR_FACT_FIELDS)
     _append_snapshot_metadata(parts, payload)
     return "\n".join(parts)
 
 
-def _logic_block_text(payload: dict[str, Any]) -> str:
+def _logic_block_text(payload: Mapping[str, object]) -> str:
     parts = [
         f"logic block for {payload.get('source_record_id') or 'unknown source'}",
         f"block_type: {payload.get('block_type')}",
@@ -182,7 +182,7 @@ def _logic_block_text(payload: dict[str, Any]) -> str:
     return "\n".join(parts)
 
 
-def _distilled_dimension_text(payload: dict[str, Any]) -> str:
+def _distilled_dimension_text(payload: Mapping[str, object]) -> str:
     dimension_name = payload.get("dimension_name")
     canonical_name = payload.get("canonical_dimension_name") or dimension_name
     parts = [
@@ -206,7 +206,7 @@ def _distilled_dimension_text(payload: dict[str, Any]) -> str:
     return "\n".join(parts)
 
 
-def _review_finding_text(payload: dict[str, Any]) -> str:
+def _review_finding_text(payload: Mapping[str, object]) -> str:
     parts = [
         f"review finding for {payload.get('target_kind') or 'unknown_target'}",
         f"finding_type: {payload.get('finding_type')}",
@@ -218,7 +218,7 @@ def _review_finding_text(payload: dict[str, Any]) -> str:
     return "\n".join(parts)
 
 
-def _methodology_result_text(payload: dict[str, Any]) -> str:
+def _methodology_result_text(payload: Mapping[str, object]) -> str:
     parts = [
         f"methodology result for {payload.get('symbol') or 'unknown_symbol'}",
         f"methodology_type: {payload.get('methodology_type')}",
@@ -237,7 +237,7 @@ def _methodology_result_text(payload: dict[str, Any]) -> str:
     return "\n".join(parts)
 
 
-def _generic_payload_text(payload: dict[str, Any]) -> str:
+def _generic_payload_text(payload: Mapping[str, object]) -> str:
     parts = [
         str(payload[key])
         for key in ("title", "content", "summary", "conclusion", "risk")
@@ -250,8 +250,312 @@ class QdrantUnavailableError(RuntimeError):
     pass
 
 
-class QdrantAdapter:
-    def __init__(self, settings: Settings, embedding_provider: Any | None = None) -> None:
+class _IndexPayloads:
+    def to_payload(self, artifact: ArtifactRecord) -> dict[str, object]:
+        content = artifact.content
+        return {
+            "artifact_id": artifact.artifact_id,
+            "record_type": artifact.artifact_type,
+            "schema_version": artifact.schema_version,
+            "source_type": self._source_type(artifact),
+            "symbol": content.get("symbol"),
+            "sector": content.get("sector"),
+            "theme": content.get("theme"),
+            "dimension_tags": content.get("dimension_tags", []),
+            "dimension_family": content.get("dimension_family"),
+            "scenario_tags": content.get("scenario_tags", []),
+            "methodology_tags": content.get("methodology_tags", []),
+            "dimension_key": content.get("dimension_key"),
+            "methodology_type": content.get("methodology_type"),
+            "peer_group_tags": content.get("peer_group_tags", []),
+            "assumption_tags": content.get("assumption_tags", []),
+            "sensitivity_tags": content.get("sensitivity_tags", []),
+            "valuation_band_label": content.get("valuation_band_label"),
+            "publish_time": self._publish_time(artifact),
+            "document_title": self._document_title(artifact),
+            "document_id": artifact.artifact_id,
+            "run_id": artifact.run_id,
+            "thread_id": artifact.thread_id,
+            "executor": artifact.producer.executor,
+            "capability": artifact.producer.capability,
+            "node_id": artifact.producer.node_id,
+            "content": self._payload_text(content),
+            "source_refs": artifact.source_refs,
+        }
+
+    def _point_id(self, artifact_id: str) -> str:
+        return str(uuid.uuid5(uuid.NAMESPACE_URL, artifact_id))
+
+    def _payload_text(self, payload: Mapping[str, object]) -> str:
+        snapshot_type = payload.get("snapshot_type")
+        if snapshot_type == "market":
+            return _market_snapshot_text(payload)
+
+        if snapshot_type == "fundamental":
+            return _fundamental_snapshot_text(payload)
+
+        if snapshot_type == "notice":
+            return _notice_snapshot_text(payload)
+
+        if snapshot_type in _GENERIC_SNAPSHOT_TYPES:
+            return _generic_snapshot_text(payload, str(snapshot_type))
+
+        if snapshot_type == "sector":
+            return _sector_snapshot_text(payload)
+
+        if payload.get("block_type"):
+            return _logic_block_text(payload)
+
+        if payload.get("dimension_name"):
+            return _distilled_dimension_text(payload)
+
+        if payload.get("finding_type"):
+            return _review_finding_text(payload)
+
+        if payload.get("methodology_type"):
+            return _methodology_result_text(payload)
+
+        return _generic_payload_text(payload)
+
+    def to_memory_payload(self, memory: MemoryRecord) -> dict[str, object]:
+        return {
+            "artifact_id": memory.memory_id,
+            "memory_id": memory.memory_id,
+            "record_type": "memory",
+            "memory_layer": memory.layer,
+            "memory_type": memory.memory_type,
+            "domain_id": memory.domain_id,
+            "scope": memory.scope,
+            "tenant_id": memory.tenant_id,
+            "user_id": memory.user_id,
+            "thread_id": memory.thread_id,
+            "status": memory.status,
+            "source_run_ids": list(memory.source_run_ids),
+            "source_artifact_ids": list(memory.source_artifact_ids),
+            "content": self._memory_payload_text(memory.content),
+            "memory_content": memory.content,
+            "created_at": memory.created_at.isoformat(),
+            "expires_at": memory.expires_at.isoformat() if memory.expires_at else None,
+        }
+
+    @staticmethod
+    def _memory_payload_text(content: Mapping[str, object]) -> str:
+        return json.dumps(content, ensure_ascii=False, sort_keys=True, default=str)
+
+    def _memory_point_id(self, memory_id: str) -> str:
+        return str(uuid.uuid5(uuid.NAMESPACE_URL, f"memory:{memory_id}"))
+
+    def _source_type(self, artifact: ArtifactRecord) -> str:
+        if artifact.artifact_type == "verified_snapshot":
+            return f"{artifact.content.get('snapshot_type', 'snapshot')}_snapshot"
+        if artifact.artifact_type == "logic_block":
+            return "logic_block"
+        if artifact.artifact_type == "distilled_dimension":
+            return "distilled_dimension"
+        if artifact.artifact_type == "review_finding":
+            return "review_finding"
+        return str(artifact.content.get("source_type", artifact.artifact_type))
+
+    def _document_title(self, artifact: ArtifactRecord) -> str:
+        if artifact.artifact_type == "verified_snapshot":
+            snapshot_type = artifact.content.get("snapshot_type", "snapshot")
+            target = artifact.content.get("symbol") or artifact.content.get("sector") or "unknown"
+            return f"{snapshot_type}_snapshot:{target}"
+        if artifact.artifact_type == "logic_block":
+            return f"logic_block:{artifact.content.get('block_type', 'unknown')}"
+        if artifact.artifact_type == "distilled_dimension":
+            return f"distilled_dimension:{artifact.content.get('dimension_name', 'unknown')}"
+        if artifact.artifact_type == "review_finding":
+            return f"review_finding:{artifact.content.get('finding_type', 'unknown')}"
+        return str(
+            artifact.content.get("title")
+            or artifact.content.get("snapshot_type")
+            or artifact.artifact_type
+        )
+
+    def _publish_time(self, artifact: ArtifactRecord) -> str:
+        if (
+            artifact.artifact_type == "verified_snapshot"
+            and artifact.content.get("snapshot_type") == "notice"
+        ):
+            latest_notice = artifact.content.get("facts", {}).get("latest_notice", {})
+            for key in ("鍏憡鏃堕棿", "鍏憡鏃ユ湡"):
+                value = latest_notice.get(key)
+                if value:
+                    return str(value)
+        return str(artifact.content.get("publish_time") or artifact.created_at.isoformat())
+
+
+@dataclass(frozen=True)
+class _Candidate:
+    key: str
+    point_id: object
+    payload: dict[str, object]
+
+    @classmethod
+    def from_provider(cls, point: object) -> _Candidate:
+        # Qdrant may omit payloads; a point ID is the only identity on an untagged hit.
+        payload = getattr(point, "payload", None) or {}
+        record = str(payload.get("artifact_id") or payload.get("memory_id") or "").strip()
+        point_id = getattr(point, "id", record)
+        return cls(record or str(point_id or ""), point_id, dict(payload))
+
+
+@dataclass(frozen=True)
+class _LexicalHit:
+    candidate: _Candidate
+    score: float
+    matched_terms: list[str]
+
+
+@dataclass(frozen=True)
+class _HybridRanking:
+    vector_weight: float
+    lexical_weight: float
+
+    def fuse(
+        self,
+        *,
+        query_text: str,
+        top_k: int,
+        vector_hits: list[object],
+        lexical_points: list[object],
+    ) -> list[dict[str, object]]:
+        candidates: dict[str, _Candidate] = {}
+        vectors: dict[str, tuple[int, float]] = {}
+        for rank, point in enumerate(vector_hits, start=1):
+            candidate = _Candidate.from_provider(point)
+            # Unlike scored query hits, raw Qdrant records need not have a score.
+            score = float(getattr(point, "score", 0.0) or 0.0)
+            vectors[candidate.key] = rank, score
+            candidates[candidate.key] = candidate
+
+        lexical_hits = self._score_lexical_hits(query_text=query_text, points=lexical_points)
+        max_lexical_score = max((hit.score for hit in lexical_hits), default=0.0)
+        lexical: dict[str, tuple[int, _LexicalHit]] = {}
+        for rank, hit in enumerate(lexical_hits, start=1):
+            key = hit.candidate.key
+            lexical[key] = rank, hit
+            candidates.setdefault(key, hit.candidate)
+
+        results: list[tuple[tuple[float, float, float], dict[str, object]]] = []
+        for key, candidate in candidates.items():
+            fused_score = 0.0
+            vector_score: float | None = None
+            lexical_score: float | None = None
+            terms: list[str] = []
+            if key in vectors:
+                vector_rank, vector_score = vectors[key]
+                if self.vector_weight > 0:
+                    fused_score += self.vector_weight * self._rrf_score(vector_rank)
+            if key in lexical:
+                lexical_rank, hit = lexical[key]
+                lexical_score, terms = hit.score, hit.matched_terms
+                if self.lexical_weight > 0:
+                    fused_score += self.lexical_weight * self._rrf_score(lexical_rank)
+                if max_lexical_score > 0:
+                    fused_score += 0.05 * (lexical_score / max_lexical_score)
+            order = (fused_score, lexical_score or 0.0, vector_score or 0.0)
+            results.append(
+                (
+                    order,
+                    {
+                        "id": candidate.point_id,
+                        "score": fused_score,
+                        "payload": candidate.payload,
+                        "vector_score": vector_score,
+                        "lexical_score": lexical_score,
+                        "matched_terms": terms,
+                    },
+                )
+            )
+        results.sort(key=lambda pair: pair[0], reverse=True)
+        return [result for _, result in results[:top_k]]
+
+    def _rrf_score(self, rank: int) -> float:
+        return 1.0 / (60.0 + float(rank))
+
+    def _score_lexical_hits(
+        self,
+        *,
+        query_text: str,
+        points: list[object],
+    ) -> list[_LexicalHit]:
+        query_terms = sorted(set(self._tokenize_text(query_text)))
+        if not query_terms:
+            return []
+        rows: list[tuple[_Candidate, Counter[str]]] = []
+        document_frequency: Counter[str] = Counter()
+        total_length = 0
+        for point in points:
+            candidate = _Candidate.from_provider(point)
+            tokens = self._tokenize_text(str(candidate.payload.get("content") or ""))
+            if not tokens:
+                continue
+            counts = Counter(tokens)
+            total_length += len(tokens)
+            for term in query_terms:
+                if counts.get(term):
+                    document_frequency[term] += 1
+            rows.append((candidate, counts))
+        if not rows:
+            return []
+        average_doc_length = total_length / len(rows)
+        scored: list[_LexicalHit] = []
+        for candidate, counts in rows:
+            matched_terms = [term for term in query_terms if counts.get(term)]
+            if not matched_terms:
+                continue
+            score = self._bm25_score(
+                query_terms=query_terms,
+                counts=counts,
+                document_frequency=document_frequency,
+                total_docs=len(rows),
+                average_doc_length=average_doc_length,
+            )
+            if score > 0:
+                scored.append(_LexicalHit(candidate, score, matched_terms))
+        scored.sort(key=lambda hit: hit.score, reverse=True)
+        return scored
+
+    def _bm25_score(
+        self,
+        *,
+        query_terms: list[str],
+        counts: Counter[str],
+        document_frequency: Counter[str],
+        total_docs: int,
+        average_doc_length: float,
+    ) -> float:
+        k1 = 1.5
+        b = 0.75
+        doc_length = sum(counts.values())
+        score = 0.0
+        for term in query_terms:
+            tf = float(counts.get(term, 0))
+            if tf <= 0:
+                continue
+            df = float(document_frequency.get(term, 0))
+            idf = math.log(1.0 + ((total_docs - df + 0.5) / (df + 0.5)))
+            numerator = tf * (k1 + 1.0)
+            denominator = tf + k1 * (1.0 - b + b * (doc_length / average_doc_length))
+            score += idf * (numerator / denominator)
+        return score
+
+    def _tokenize_text(self, text: str) -> list[str]:
+        lowered = text.lower()
+        tokens = [
+            token for token in re.findall(r"[a-z0-9]{2,}", lowered) if token not in _SEARCH_STOPWORDS
+        ]
+        for token in re.findall(r"[\u4e00-\u9fff]{2,}", text):
+            tokens.append(token)
+            if len(token) <= 16:
+                tokens.extend(token[index : index + 2] for index in range(len(token) - 1))
+        return [token for token in tokens if token.strip()]
+
+
+class QdrantAdapter(_IndexPayloads):
+    def __init__(self, settings: Settings, embedding_provider: object = None) -> None:
         self.settings = settings
         self.embedding_provider = embedding_provider
         self.collection_name = settings.qdrant_collection_name
@@ -275,7 +579,9 @@ class QdrantAdapter:
                 CollectionPersistence.CHECK_SAME_THREAD = True
             return QdrantClient(path=str(local_path))
         except (ApiException, OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
-            raise QdrantUnavailableError(f"Failed to open the local Qdrant collection {self.collection_name!r}") from exc
+            raise QdrantUnavailableError(
+                f"Failed to open the local Qdrant collection {self.collection_name!r}"
+            ) from exc
 
     def _ensure_collection(self) -> None:
         if self.client is None:
@@ -305,6 +611,7 @@ class QdrantAdapter:
             raise QdrantUnavailableError(
                 f"Failed to read metadata for collection {self.collection_name!r}"
             ) from None
+        # Qdrant may expose a single dense vector or a mapping of named vectors.
         config = getattr(collection, "config", None)
         params = getattr(config, "params", None)
         vectors = getattr(params, "vectors", None)
@@ -366,9 +673,11 @@ class QdrantAdapter:
         *,
         query_text: str,
         top_k: int = 10,
-        metadata_filters: dict[str, Any] | None = None,
-    ) -> list[dict[str, Any]]:
-        filters = {"record_type": "memory", **dict(metadata_filters or {})}
+        metadata_filters: Mapping[str, object] | None = None,
+    ) -> list[dict[str, object]]:
+        filters: dict[str, object] = {"record_type": "memory"}
+        if metadata_filters is not None:
+            filters.update(metadata_filters)
         return self.search(
             query_text=query_text,
             top_k=top_k,
@@ -380,11 +689,11 @@ class QdrantAdapter:
         *,
         query_text: str,
         top_k: int = 5,
-        metadata_filters: dict[str, Any] | None = None,
-    ) -> list[dict[str, Any]]:
+        metadata_filters: Mapping[str, object] | None = None,
+    ) -> list[dict[str, object]]:
         if self.client is None or top_k <= 0:
             return []
-        query_filter = self._build_filter(metadata_filters or {})
+        query_filter = self._build_filter(metadata_filters)
         candidate_limit = max(top_k * 8, self.hybrid_candidate_limit)
         vector_hits = self._query_vector_hits(
             query_text=query_text,
@@ -395,7 +704,7 @@ class QdrantAdapter:
             limit=candidate_limit,
             query_filter=query_filter,
         )
-        return self._fuse_hybrid_hits(
+        return _HybridRanking(self.vector_weight, self.lexical_weight).fuse(
             query_text=query_text,
             top_k=top_k,
             vector_hits=vector_hits,
@@ -405,6 +714,7 @@ class QdrantAdapter:
     def close(self) -> None:
         if self.client is None:
             return
+        # Only some versions of the local client expose per-collection SQLite handles.
         inner_client = getattr(self.client, "_client", None)
         collections = getattr(inner_client, "collections", {}) if inner_client is not None else {}
         for collection in list(collections.values()):
@@ -422,73 +732,9 @@ class QdrantAdapter:
         self.client = None
         self.available = False
 
-    def to_payload(self, artifact: ArtifactRecord) -> dict[str, Any]:
-        content = artifact.content
-        return {
-            "artifact_id": artifact.artifact_id,
-            "record_type": artifact.artifact_type,
-            "schema_version": artifact.schema_version,
-            "source_type": self._source_type(artifact),
-            "symbol": content.get("symbol"),
-            "sector": content.get("sector"),
-            "theme": content.get("theme"),
-            "dimension_tags": content.get("dimension_tags", []),
-            "dimension_family": content.get("dimension_family"),
-            "scenario_tags": content.get("scenario_tags", []),
-            "methodology_tags": content.get("methodology_tags", []),
-            "dimension_key": content.get("dimension_key"),
-            "methodology_type": content.get("methodology_type"),
-            "peer_group_tags": content.get("peer_group_tags", []),
-            "assumption_tags": content.get("assumption_tags", []),
-            "sensitivity_tags": content.get("sensitivity_tags", []),
-            "valuation_band_label": content.get("valuation_band_label"),
-            "publish_time": self._publish_time(artifact),
-            "document_title": self._document_title(artifact),
-            "document_id": artifact.artifact_id,
-            "run_id": artifact.run_id,
-            "thread_id": artifact.thread_id,
-            "executor": artifact.producer.executor,
-            "capability": artifact.producer.capability,
-            "node_id": artifact.producer.node_id,
-            "content": self._payload_text(content),
-            "source_refs": artifact.source_refs,
-        }
-
-    def _point_id(self, artifact_id: str) -> str:
-        return str(uuid.uuid5(uuid.NAMESPACE_URL, artifact_id))
-
-    def _payload_text(self, payload: dict[str, Any]) -> str:
-        snapshot_type = payload.get("snapshot_type")
-        if snapshot_type == "market":
-            return _market_snapshot_text(payload)
-
-        if snapshot_type == "fundamental":
-            return _fundamental_snapshot_text(payload)
-
-        if snapshot_type == "notice":
-            return _notice_snapshot_text(payload)
-
-        if snapshot_type in _GENERIC_SNAPSHOT_TYPES:
-            return _generic_snapshot_text(payload, str(snapshot_type))
-
-        if snapshot_type == "sector":
-            return _sector_snapshot_text(payload)
-
-        if payload.get("block_type"):
-            return _logic_block_text(payload)
-
-        if payload.get("dimension_name"):
-            return _distilled_dimension_text(payload)
-
-        if payload.get("finding_type"):
-            return _review_finding_text(payload)
-
-        if payload.get("methodology_type"):
-            return _methodology_result_text(payload)
-
-        return _generic_payload_text(payload)
-
-    def _build_filter(self, filters: dict[str, Any]) -> models.Filter | None:
+    def _build_filter(self, filters: Mapping[str, object] | None) -> models.Filter | None:
+        if filters is None:
+            return None
         allowed_keys = {
             "record_type",
             "memory_layer",
@@ -513,17 +759,18 @@ class QdrantAdapter:
             "methodology_type",
             "valuation_band_label",
         }
-        conditions = []
+        conditions: list[models.Condition] = []
         for key, value in filters.items():
             if key not in allowed_keys or value in (None, "", []):
                 continue
+            match: models.MatchAny | models.MatchValue
             if isinstance(value, list):
                 values = [item for item in value if item not in (None, "")]
                 if not values:
                     continue
                 match = models.MatchAny(any=values)
             else:
-                match = models.MatchValue(value=value)
+                match = models.MatchValue(value=cast(models.ValueVariants, value))
             conditions.append(models.FieldCondition(key=key, match=match))
         if not conditions:
             return None
@@ -535,7 +782,7 @@ class QdrantAdapter:
         query_text: str,
         limit: int,
         query_filter: models.Filter | None,
-    ) -> list[Any]:
+    ) -> list[object]:
         if self.client is None:
             return []
         vector = self._vectorize_text(query_text)
@@ -547,20 +794,23 @@ class QdrantAdapter:
             with_payload=True,
             with_vectors=False,
         )
-        return list(getattr(response, "points", []) or [])
+        # Older Qdrant responses can omit points for an empty result.
+        points = getattr(response, "points", None)
+        return list(points) if points else []
 
     def _scroll_points(
         self,
         *,
         limit: int,
         query_filter: models.Filter | None,
-    ) -> list[Any]:
+    ) -> list[object]:
         if self.client is None:
             return []
+        # External Qdrant clients expose different scroll signatures and result shapes.
         scroll = getattr(self.client, "scroll", None)
         if not callable(scroll):
             return []
-        kwargs: dict[str, Any] = {
+        kwargs: dict[str, object] = {
             "collection_name": self.collection_name,
             "limit": limit,
             "with_payload": True,
@@ -574,215 +824,10 @@ class QdrantAdapter:
             if "scroll_filter" in kwargs:
                 kwargs["query_filter"] = kwargs.pop("scroll_filter")
             response = scroll(**kwargs)
-        if isinstance(response, tuple):
-            return list(response[0] or [])
-        return list(getattr(response, "points", response) or [])
+        points = response[0] if isinstance(response, tuple) else getattr(response, "points", response)
+        return list(points) if points else []
 
-    def _fuse_hybrid_hits(
-        self,
-        *,
-        query_text: str,
-        top_k: int,
-        vector_hits: list[Any],
-        lexical_points: list[Any],
-    ) -> list[dict[str, Any]]:
-        candidates: dict[str, dict[str, Any]] = {}
-        vector_rank: dict[str, int] = {}
-        vector_score: dict[str, float] = {}
-        for rank, point in enumerate(vector_hits, start=1):
-            key = self._candidate_key(point)
-            vector_rank[key] = rank
-            vector_score[key] = float(getattr(point, "score", 0.0) or 0.0)
-            candidates[key] = {
-                "id": getattr(point, "id", key),
-                "payload": dict(getattr(point, "payload", {}) or {}),
-            }
-
-        lexical_hits = self._score_lexical_hits(
-            query_text=query_text,
-            points=lexical_points,
-        )
-        lexical_rank: dict[str, int] = {}
-        lexical_score: dict[str, float] = {}
-        lexical_match_terms: dict[str, list[str]] = {}
-        max_lexical_score = max((row["lexical_score"] for row in lexical_hits), default=0.0)
-        for rank, row in enumerate(lexical_hits, start=1):
-            key = row["key"]
-            lexical_rank[key] = rank
-            lexical_score[key] = float(row["lexical_score"])
-            lexical_match_terms[key] = list(row["matched_terms"])
-            candidates.setdefault(
-                key,
-                {
-                    "id": getattr(row["point"], "id", key),
-                    "payload": dict(getattr(row["point"], "payload", {}) or {}),
-                },
-            )
-
-        results: list[dict[str, Any]] = []
-        for key, candidate in candidates.items():
-            fused_score = 0.0
-            if key in vector_rank and self.vector_weight > 0:
-                fused_score += self.vector_weight * self._rrf_score(vector_rank[key])
-            if key in lexical_rank and self.lexical_weight > 0:
-                fused_score += self.lexical_weight * self._rrf_score(lexical_rank[key])
-            if key in lexical_score and max_lexical_score > 0:
-                fused_score += 0.05 * (lexical_score[key] / max_lexical_score)
-            results.append(
-                {
-                    "id": candidate["id"],
-                    "score": fused_score,
-                    "payload": candidate["payload"],
-                    "vector_score": vector_score.get(key),
-                    "lexical_score": lexical_score.get(key),
-                    "matched_terms": lexical_match_terms.get(key, []),
-                }
-            )
-        results.sort(
-            key=lambda item: (
-                float(item.get("score") or 0.0),
-                float(item.get("lexical_score") or 0.0),
-                float(item.get("vector_score") or 0.0),
-            ),
-            reverse=True,
-        )
-        return [
-            {
-                "id": item["id"],
-                "score": item["score"],
-                "payload": item["payload"],
-                "vector_score": item.get("vector_score"),
-                "lexical_score": item.get("lexical_score"),
-                "matched_terms": item.get("matched_terms", []),
-            }
-            for item in results[:top_k]
-        ]
-
-    def _rrf_score(self, rank: int) -> float:
-        return 1.0 / (60.0 + float(rank))
-
-    def _score_lexical_hits(
-        self,
-        *,
-        query_text: str,
-        points: list[Any],
-    ) -> list[dict[str, Any]]:
-        query_terms = sorted(self._extract_search_terms(query_text))
-        if not query_terms:
-            return []
-        rows: list[dict[str, Any]] = []
-        document_frequency: Counter[str] = Counter()
-        total_docs = 0
-        total_length = 0
-        for point in points:
-            payload = getattr(point, "payload", {}) or {}
-            tokens = self._tokenize_text(str(payload.get("content") or ""))
-            if not tokens:
-                continue
-            counts = Counter(tokens)
-            total_docs += 1
-            total_length += sum(counts.values())
-            for term in query_terms:
-                if counts.get(term):
-                    document_frequency[term] += 1
-            rows.append(
-                {
-                    "key": self._candidate_key(point),
-                    "point": point,
-                    "counts": counts,
-                }
-            )
-        if not rows or total_docs <= 0:
-            return []
-        average_doc_length = total_length / total_docs if total_length > 0 else 1.0
-        scored: list[dict[str, Any]] = []
-        for row in rows:
-            counts = row["counts"]
-            matched_terms = [term for term in query_terms if counts.get(term)]
-            if not matched_terms:
-                continue
-            score = self._bm25_score(
-                query_terms=query_terms,
-                counts=counts,
-                document_frequency=document_frequency,
-                total_docs=total_docs,
-                average_doc_length=average_doc_length,
-            )
-            if score <= 0:
-                continue
-            scored.append(
-                {
-                    "key": row["key"],
-                    "point": row["point"],
-                    "lexical_score": score,
-                    "matched_terms": matched_terms,
-                }
-            )
-        scored.sort(key=lambda item: float(item["lexical_score"]), reverse=True)
-        return scored
-
-    def _bm25_score(
-        self,
-        *,
-        query_terms: list[str],
-        counts: Counter[str],
-        document_frequency: Counter[str],
-        total_docs: int,
-        average_doc_length: float,
-    ) -> float:
-        k1 = 1.5
-        b = 0.75
-        doc_length = max(sum(counts.values()), 1)
-        score = 0.0
-        for term in query_terms:
-            tf = float(counts.get(term, 0))
-            if tf <= 0:
-                continue
-            df = float(document_frequency.get(term, 0))
-            idf = math.log(1.0 + ((total_docs - df + 0.5) / (df + 0.5)))
-            numerator = tf * (k1 + 1.0)
-            denominator = tf + k1 * (1.0 - b + b * (doc_length / max(average_doc_length, 1.0)))
-            score += idf * (numerator / denominator)
-        return score
-
-    def _candidate_key(self, point: Any) -> str:
-        payload = getattr(point, "payload", {}) or {}
-        record_id = str(
-            payload.get("artifact_id") or payload.get("memory_id") or ""
-        ).strip()
-        if record_id:
-            return record_id
-        return str(getattr(point, "id", "") or "")
-
-    def to_memory_payload(self, memory: MemoryRecord) -> dict[str, Any]:
-        return {
-            "artifact_id": memory.memory_id,
-            "memory_id": memory.memory_id,
-            "record_type": "memory",
-            "memory_layer": memory.layer,
-            "memory_type": memory.memory_type,
-            "domain_id": memory.domain_id,
-            "scope": memory.scope,
-            "tenant_id": memory.tenant_id,
-            "user_id": memory.user_id,
-            "thread_id": memory.thread_id,
-            "status": memory.status,
-            "source_run_ids": list(memory.source_run_ids),
-            "source_artifact_ids": list(memory.source_artifact_ids),
-            "content": self._memory_payload_text(memory.content),
-            "memory_content": memory.content,
-            "created_at": memory.created_at.isoformat(),
-            "expires_at": memory.expires_at.isoformat() if memory.expires_at else None,
-        }
-
-    @staticmethod
-    def _memory_payload_text(content: dict[str, Any]) -> str:
-        return json.dumps(content, ensure_ascii=False, sort_keys=True, default=str)
-
-    def _memory_point_id(self, memory_id: str) -> str:
-        return str(uuid.uuid5(uuid.NAMESPACE_URL, f"memory:{memory_id}"))
-
-    def _vectorize_text(self, text: str) -> list[float]:
+    def _vectorize_text(self, text: object) -> list[float]:
         normalized = str(text or "").strip()
         if normalized:
             embedded = self._embedding_vector(normalized)
@@ -790,11 +835,12 @@ class QdrantAdapter:
                 return embedded
         return self._hash_vectorize(normalized)
 
-    def _vectorize_payload(self, payload: dict[str, Any]) -> list[float]:
+    def _vectorize_payload(self, payload: Mapping[str, object]) -> list[float]:
         return self._vectorize_text(payload.get("content", ""))
 
     def _embedding_vector(self, text: str) -> list[float] | None:
-        provider = getattr(self, "embedding_provider", None)
+        # External embedding plugins may omit the model interface or availability flag.
+        provider = self.embedding_provider
         embed_texts = getattr(provider, "embed_texts", None)
         if not callable(embed_texts):
             return None
@@ -813,8 +859,8 @@ class QdrantAdapter:
             return None
         return self._coerce_vector_size(vectors[0])
 
-    def _coerce_vector_size(self, vector: list[float]) -> list[float]:
-        normalized = [float(item) for item in list(vector or [])]
+    def _coerce_vector_size(self, vector: list[float] | None) -> list[float]:
+        normalized = [float(item) for item in vector] if vector else []
         if len(normalized) == self.vector_size:
             return normalized
         if len(normalized) > self.vector_size:
@@ -829,56 +875,3 @@ class QdrantAdapter:
         for index, byte in enumerate(encoded):
             base[index % self.vector_size] += byte / 255.0
         return base
-
-    def _extract_search_terms(self, query: str) -> set[str]:
-        return set(self._tokenize_text(query))
-
-    def _tokenize_text(self, text: str) -> list[str]:
-        lowered = text.lower()
-        tokens = [
-            token
-            for token in re.findall(r"[a-z0-9]{2,}", lowered)
-            if token not in _SEARCH_STOPWORDS
-        ]
-        for token in re.findall(r"[\u4e00-\u9fff]{2,}", text):
-            tokens.append(token)
-            if len(token) <= 16:
-                tokens.extend(token[index:index + 2] for index in range(len(token) - 1))
-        return [token for token in tokens if token.strip()]
-
-    def _source_type(self, artifact: ArtifactRecord) -> str:
-        if artifact.artifact_type == "verified_snapshot":
-            return f"{artifact.content.get('snapshot_type', 'snapshot')}_snapshot"
-        if artifact.artifact_type == "logic_block":
-            return "logic_block"
-        if artifact.artifact_type == "distilled_dimension":
-            return "distilled_dimension"
-        if artifact.artifact_type == "review_finding":
-            return "review_finding"
-        return str(artifact.content.get("source_type", artifact.artifact_type))
-
-    def _document_title(self, artifact: ArtifactRecord) -> str:
-        if artifact.artifact_type == "verified_snapshot":
-            snapshot_type = artifact.content.get("snapshot_type", "snapshot")
-            target = artifact.content.get("symbol") or artifact.content.get("sector") or "unknown"
-            return f"{snapshot_type}_snapshot:{target}"
-        if artifact.artifact_type == "logic_block":
-            return f"logic_block:{artifact.content.get('block_type', 'unknown')}"
-        if artifact.artifact_type == "distilled_dimension":
-            return f"distilled_dimension:{artifact.content.get('dimension_name', 'unknown')}"
-        if artifact.artifact_type == "review_finding":
-            return f"review_finding:{artifact.content.get('finding_type', 'unknown')}"
-        return str(
-            artifact.content.get("title")
-            or artifact.content.get("snapshot_type")
-            or artifact.artifact_type
-        )
-
-    def _publish_time(self, artifact: ArtifactRecord) -> str:
-        if artifact.artifact_type == "verified_snapshot" and artifact.content.get("snapshot_type") == "notice":
-            latest_notice = artifact.content.get("facts", {}).get("latest_notice", {})
-            for key in ("鍏憡鏃堕棿", "鍏憡鏃ユ湡"):
-                value = latest_notice.get(key)
-                if value:
-                    return str(value)
-        return str(artifact.content.get("publish_time") or artifact.created_at.isoformat())
