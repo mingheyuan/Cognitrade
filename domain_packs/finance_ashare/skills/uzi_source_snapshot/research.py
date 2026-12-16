@@ -30,17 +30,17 @@ class ResearchSources(Protocol):
     def _safe_hottrend(self, *, name: str, symbol: str) -> Mapping[str, object]: ...
 
 
-def _parse_trace(response: Mapping[str, object]) -> list[dict[str, object]]:
+def parse_trace(response: Mapping[str, object]) -> list[dict[str, object]]:
     trace = response.get("source_trace")
     return list(cast(list[dict[str, object]], trace)) if trace else []
 
 
-def _parse_results(response: Mapping[str, object]) -> list[dict[str, object]]:
+def parse_results(response: Mapping[str, object]) -> list[dict[str, object]]:
     rows = response.get("results")
     return cast(list[dict[str, object]], rows) if rows else []
 
 
-def _parse_sources(
+def parse_sources(
     response: Mapping[str, object], key: Literal["evidence", "sources"]
 ) -> dict[str, object]:
     sources = response.get(key)
@@ -92,10 +92,10 @@ def collect_reports(
     if as_of_date is None:
         search = source._safe_search(query=f"{query} 研报 评级 目标价", dimension="research")
         browser = source._safe_browser(source_ids=("stockstar",), symbol=symbol, query=query)
-        results = _parse_results(search)
-        evidence = _parse_sources(browser, "evidence")
-        attempts.extend(_parse_trace(search))
-        attempts.extend(_parse_trace(browser))
+        results = parse_results(search)
+        evidence = parse_sources(browser, "evidence")
+        attempts.extend(parse_trace(search))
+        attempts.extend(parse_trace(browser))
     else:
         results, evidence = [], {}
     available = bool(reports or results or evidence)
@@ -141,10 +141,10 @@ def collect_macro(
     if as_of_date is None:
         search = source._safe_search(query=f"{query} 利率 汇率 宏观 政策 大宗商品", dimension="macro")
         news = source._safe_news(symbol=symbol, name=query)
-        results = _parse_results(search)
-        sources = _parse_sources(news, "sources")
-        attempts.extend(_parse_trace(search))
-        attempts.extend(_parse_trace(news))
+        results = parse_results(search)
+        sources = parse_sources(news, "sources")
+        attempts.extend(parse_trace(search))
+        attempts.extend(parse_trace(news))
     else:
         results, sources = [], {}
     available = bool(benchmark or results or sources)
@@ -182,8 +182,8 @@ def collect_risk_news(
         if as_of_date is None
         else {"mentions": {}, "total_hits": 0, "source_trace": []}
     )
-    sources = _parse_sources(direct, "sources") if as_of_date is None else {}
-    results = _parse_results(search)
+    sources = parse_sources(direct, "sources") if as_of_date is None else {}
+    results = parse_results(search)
     available = bool(articles or sources or results or hot.get("total_hits"))
     return {
         "news": articles,
@@ -199,8 +199,8 @@ def collect_risk_news(
         },
         "_source_trace": [
             trace,
-            *(_parse_trace(direct) if as_of_date is None else ()),
-            *_parse_trace(search),
-            *_parse_trace(hot),
+            *(parse_trace(direct) if as_of_date is None else ()),
+            *parse_trace(search),
+            *parse_trace(hot),
         ],
     }
