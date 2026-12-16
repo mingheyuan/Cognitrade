@@ -5,10 +5,10 @@ import hashlib
 import json
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple, Protocol, cast
 
 from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -16,11 +16,14 @@ from fastapi.responses import JSONResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import Headers
+from starlette.middleware.base import RequestResponseEndpoint
 
 from research_system.api.agent_os_run_service import AgentOSRunService
 from research_system.api.chat_service import ChatService
 from research_system.api.config import ApiConfig
 from research_system.api.dependencies import (
+    ApiPrincipal,
     ApiRuntimeState,
     authenticate_principal,
     require_principal,
@@ -64,6 +67,7 @@ from research_system.strategies import (
     MarketDataGateway,
     MutationReplay,
     MutationReservation,
+    OwnerScope,
     ReportOrchestrationService,
     SignalEngineService,
     StrategyBacktestService,
@@ -84,7 +88,7 @@ _DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[2]
 class LocalizedCORSMiddleware(CORSMiddleware):
     """Keep Starlette's CORS failures consistent with the Chinese API surface."""
 
-    def preflight_response(self, request_headers):
+    def preflight_response(self, request_headers: Headers) -> Response:
         response = super().preflight_response(request_headers)
         if response.status_code >= 400:
             response.body = "CORS 预检请求不符合允许策略".encode("utf-8")
@@ -92,7 +96,7 @@ class LocalizedCORSMiddleware(CORSMiddleware):
         return response
 
 
-async def _call_with_idempotency(request: Request, call_next):
+async def _call_with_idempotency(request: Request, call_next: RequestResponseEndpoint) -> Response:
     key = str(request.headers.get("Idempotency-Key") or "").strip()
     if (
         not key
@@ -145,7 +149,23 @@ async def _call_with_idempotency(request: Request, call_next):
         rollback.push_async_callback(_release_idempotency, service, scope, reservation)
         response = await call_next(request)
         rollback.pop_all()
-    response_body = b"".join([chunk async for chunk in response.body_iterator])
+    return await _persist_mutation_response(response, service, scope, reservation, target)
+
+
+class _ResponseStream(Protocol):
+    body_iterator: AsyncIterator[bytes]
+
+
+async def _persist_mutation_response(
+    response: Response,
+    service: ApiMutationIdempotencyService,
+    scope: OwnerScope,
+    reservation: MutationReservation,
+    target: str,
+) -> Response:
+    # Starlette's middleware call_next returns the downstream body as a stream.
+    stream = cast(_ResponseStream, response).body_iterator
+    response_body = b"".join([chunk async for chunk in stream])
     response_headers = dict(response.headers)
     rebuilt = Response(
         content=response_body,
@@ -179,7 +199,7 @@ async def _call_with_idempotency(request: Request, call_next):
     return rebuilt
 
 
-def _idempotency_principal(request: Request, runtime: Any):
+def _idempotency_principal(request: Request, runtime: object) -> ApiPrincipal | None:
     if not isinstance(runtime, ApiRuntimeState):
         return None
     credentials = None
@@ -199,7 +219,9 @@ def _idempotency_principal(request: Request, runtime: Any):
         return None
 
 
-async def _release_idempotency(service, scope, reservation: MutationReservation) -> None:
+async def _release_idempotency(
+    service: ApiMutationIdempotencyService, scope: OwnerScope, reservation: MutationReservation
+) -> None:
     try:
         await run_in_threadpool(service.release, scope, reservation)
     except SQLAlchemyError:
@@ -218,236 +240,210 @@ def _idempotency_error_response(request: Request, exc: StrategyDomainError) -> J
     return JSONResponse(status_code=exc.status_code, content={"error": error}, headers=headers)
 
 
-def create_app(
-    *,
-    settings: Settings | None = None,
-    api_config: ApiConfig | None = None,
-    agent_os_factory: Callable[[Settings], AgentOS] | None = None,
-    run_service_factory: Callable[[AgentOS], Any] | None = None,
-    fund_holding_report_factory: Callable[[Settings, AgentOS, Any], Any] | None = None,
-    chat_service_factory: Callable[[Settings], Any] | None = None,
-    event_source_factory: Callable[[Settings, ApiConfig], Any] | None = None,
-    finance_market_data_factory: Callable[[Settings], Any] | None = None,
-    market_data_center_factory: Callable[[Settings, Any], Any] | None = None,
-    paper_trading_factory: Callable[[Settings, Any], Any] | None = None,
-    strategy_service_factory: Callable[[Settings], Any] | None = None,
-    signal_engine_factory: Callable[[Any], Any] | None = None,
-    report_orchestration_factory: Callable[[Settings, Any, Any, Any, Any], Any] | None = None,
-    strategy_backtesting_factory: Callable[[Settings, Any, Any], Any] | None = None,
-    strategy_verification_factory: Callable[[Any], Any] | None = None,
-    strategy_paper_execution_factory: Callable[[Any, Any], Any] | None = None,
-    repo_root: Path | None = None,
-) -> FastAPI:
-    resolved_repo_root = (repo_root or _DEFAULT_REPO_ROOT).resolve()
-    resolved_api_config = api_config or ApiConfig.from_env(resolved_repo_root)
-    build_agent_os = agent_os_factory or AgentOS
-    build_chat_service = chat_service_factory or ChatService
-    build_event_source = event_source_factory or RunEventSource
-    build_finance_market_data = finance_market_data_factory or (
-        lambda current_settings: FinanceMarketDataService(
-            cache_root=current_settings.workspace_root / "cache"
-        )
+class _ApiFactories(NamedTuple):
+    agent_os: Callable[[Settings], AgentOS]
+    run_service: Callable[[AgentOS], Any] | None
+    fund_holding_report: Callable[[Settings, AgentOS, Any], Any] | None
+    chat_service: Callable[[Settings], Any]
+    event_source: Callable[[Settings, ApiConfig], Any]
+    finance_market_data: Callable[[Settings], Any]
+    market_data_center: Callable[[Settings, Any], Any]
+    paper_trading: Callable[[Settings, Any], Any]
+    strategy_service: Callable[[Settings], Any]
+    signal_engine: Callable[[Any], Any]
+    report_orchestration: Callable[[Settings, Any, Any, Any, Any], Any]
+    strategy_backtesting: Callable[[Settings, Any, Any], Any]
+    strategy_verification: Callable[[Any], Any]
+    strategy_paper_execution: Callable[[Any, Any], Any]
+
+
+def _finance_market_data(settings: Settings) -> FinanceMarketDataService:
+    return FinanceMarketDataService(cache_root=settings.workspace_root / "cache")
+
+
+def _market_center(settings: Settings, database: StrategyDatabase) -> MarketDataCenterService:
+    return MarketDataCenterService(database, settings)
+
+
+def _paper_trading(settings: Settings, market_data: FinanceMarketDataService) -> PaperTradingService:
+    return PaperTradingService(
+        database_path=settings.workspace_root / "paper_trading" / "paper_trading.sqlite3",
+        market_data=market_data,
+        enforce_market_hours=settings.paper_trading_enforce_market_hours,
     )
-    build_market_data_center = market_data_center_factory or (
-        lambda current_settings, database: MarketDataCenterService(
-            database,
-            current_settings,
-        )
+
+
+def _strategy_service(settings: Settings) -> StrategyService:
+    return StrategyService(
+        StrategyDatabase(resolve_database_url(settings)),
+        workspace_root=settings.workspace_root,
+        auto_bootstrap=settings.cognitrade_database_auto_bootstrap,
+        runtime_settings=settings,
     )
-    build_paper_trading = paper_trading_factory or (
-        lambda current_settings, market_data: PaperTradingService(
-            database_path=current_settings.workspace_root / "paper_trading" / "paper_trading.sqlite3",
-            market_data=market_data,
-            enforce_market_hours=current_settings.paper_trading_enforce_market_hours,
-        )
+
+
+def _report_orchestration(
+    settings: Settings,
+    database: StrategyDatabase,
+    run_service: Any,
+    holding_reports: Any,
+    signal_engine: SignalEngineService,
+) -> ReportOrchestrationService:
+    return ReportOrchestrationService(
+        database,
+        run_service=run_service,
+        holding_report_service=holding_reports,
+        workspace_root=settings.workspace_root,
+        max_workers=1 if database.is_sqlite else 4,
+        signal_engine=signal_engine,
+        historical_backfill_batch_timeout_seconds=settings.strategy_backfill_batch_timeout_seconds,
     )
-    build_strategy_service = strategy_service_factory or (
-        lambda current_settings: StrategyService(
-            StrategyDatabase(resolve_database_url(current_settings)),
-            workspace_root=current_settings.workspace_root,
-            auto_bootstrap=current_settings.cognitrade_database_auto_bootstrap,
-            runtime_settings=current_settings,
-        )
+
+
+def _strategy_backtesting(
+    settings: Settings,
+    database: StrategyDatabase,
+    market_data: FinanceMarketDataService,
+) -> StrategyBacktestService:
+    return StrategyBacktestService(
+        database,
+        market_data_gateway=MarketDataGateway(market_data, database=database),
+        object_store_root=settings.strategy_object_store_root
+        or settings.workspace_root / "strategy_objects",
+        max_workers=1 if database.is_sqlite else 4,
     )
-    build_signal_engine = signal_engine_factory or SignalEngineService
-    build_report_orchestration = report_orchestration_factory or (
-        lambda current_settings, database, current_run_service, holding_reports, signal_engine: (
-            ReportOrchestrationService(
+
+
+def _strategy_paper_execution(
+    database: StrategyDatabase, paper_trading: PaperTradingService
+) -> StrategyPaperExecutionService:
+    return StrategyPaperExecutionService(database, paper_trading=paper_trading)
+
+
+class _StartedServices:
+    """Each lifespan owns its service references even if startup stops partway through."""
+
+    def __init__(self, factories: _ApiFactories, settings: Settings) -> None:
+        self.factories = factories
+        self.settings = settings
+        self.strategies: Any | None = None
+        self.market_data: Any | None = None
+        self.signals: Any | None = None
+        self.verification: Any | None = None
+        self.paper_execution: Any | None = None
+        self.idempotency: ApiMutationIdempotencyService | None = None
+        self.backtesting: Any | None = None
+        self.orchestration: Any | None = None
+        self.agent_os = factories.agent_os(settings)
+        self.scheduler = MemoryExpirationScheduler(
+            self.agent_os.memory,
+            interval_seconds=settings.memory_expiration_interval_seconds,
+        )
+        self.runs = (
+            factories.run_service(self.agent_os)
+            if factories.run_service is not None
+            else AgentOSRunService(self.agent_os)
+        )
+        if factories.fund_holding_report is not None:
+            self.holdings = factories.fund_holding_report(settings, self.agent_os, self.runs)
+        elif isinstance(self.runs, AgentOSRunService):
+            self.holdings = FundHoldingReportService(
+                settings=settings,
+                agent_os=self.agent_os,
+                run_service=self.runs,
+            )
+        else:
+            self.holdings = None
+
+    def _start_database_services(
+        self,
+        database: StrategyDatabase,
+        finance: Any,
+        paper_trading: Any,
+    ) -> None:
+        factories = self.factories
+        self.market_data = factories.market_data_center(self.settings, database)
+        report_inputs = ReportInputService(
+            DatabaseReportInputGateway(database, runtime_settings=self.settings)
+        )
+        bind_report_inputs = getattr(self.runs, "bind_report_inputs", None)
+        if callable(bind_report_inputs):
+            bind_report_inputs(report_inputs)
+        bind_market_data = getattr(finance, "bind_market_data_center", None)
+        if callable(bind_market_data):
+            bind_market_data(self.market_data)
+        # Only resume previously persisted user jobs and enabled subscriptions.
+        start_market_data = getattr(self.market_data, "start", None)
+        if callable(start_market_data):
+            start_market_data()
+        self.signals = factories.signal_engine(database)
+        self.verification = factories.strategy_verification(database)
+        self.paper_execution = factories.strategy_paper_execution(database, paper_trading)
+        self.idempotency = ApiMutationIdempotencyService(database)
+        self.backtesting = factories.strategy_backtesting(self.settings, database, finance)
+        if self.holdings is not None:
+            self.orchestration = factories.report_orchestration(
+                self.settings,
                 database,
-                run_service=current_run_service,
-                holding_report_service=holding_reports,
-                workspace_root=current_settings.workspace_root,
-                max_workers=1 if database.is_sqlite else 4,
-                signal_engine=signal_engine,
-                historical_backfill_batch_timeout_seconds=(
-                    current_settings.strategy_backfill_batch_timeout_seconds
-                ),
+                self.runs,
+                self.holdings,
+                self.signals,
             )
-        )
-    )
-    build_strategy_backtesting = strategy_backtesting_factory or (
-        lambda current_settings, database, market_data: StrategyBacktestService(
-            database,
-            market_data_gateway=MarketDataGateway(market_data, database=database),
-            object_store_root=(
-                current_settings.strategy_object_store_root
-                or current_settings.workspace_root / "strategy_objects"
-            ),
-            max_workers=1 if database.is_sqlite else 4,
-        )
-    )
-    build_strategy_verification = strategy_verification_factory or StrategyVerificationService
-    build_strategy_paper_execution = (
-        strategy_paper_execution_factory
-        or (lambda database, paper_trading: StrategyPaperExecutionService(
-            database,
+
+    def start_runtime(self, root: Path, config: ApiConfig) -> ApiRuntimeState:
+        chat_service = self.factories.chat_service(self.settings)
+        bind_chat_completion = getattr(self.runs, "bind_chat_completion", None)
+        if callable(bind_chat_completion):
+            bind_chat_completion(chat_service.record_run_completion)
+        finance = self.factories.finance_market_data(self.settings)
+        paper_trading = self.factories.paper_trading(self.settings, finance)
+        self.strategies = self.factories.strategy_service(self.settings)
+        database = getattr(self.strategies, "database", None)
+        if database is not None:
+            self._start_database_services(database, finance, paper_trading)
+        return ApiRuntimeState(
+            repo_root=root,
+            settings=self.settings,
+            config=config,
+            agent_os=self.agent_os,
+            run_service=self.runs,
+            fund_holding_reports=self.holdings,
+            chat_service=chat_service,
+            event_source=self.factories.event_source(self.settings, config),
+            finance_market_data=finance,
+            market_data_center=self.market_data,
             paper_trading=paper_trading,
-        ))
-    )
+            strategies=self.strategies,
+            report_orchestration=self.orchestration,
+            signal_engine=self.signals,
+            strategy_backtesting=self.backtesting,
+            strategy_verification=self.verification,
+            strategy_paper_execution=self.paper_execution,
+            api_idempotency=self.idempotency,
+            mutation_lock=asyncio.Lock(),
+        )
 
-    @asynccontextmanager
-    async def lifespan(application: FastAPI):
-        strategy_service = None
-        signal_engine = None
-        report_orchestration = None
-        strategy_backtesting = None
-        strategy_verification = None
-        strategy_paper_execution = None
-        api_idempotency = None
-        market_data_service = None
-        effective_settings = settings or Settings.from_env(resolved_repo_root)
-        effective_settings.validate()
-        resolved_api_config.validate()
-        ensure_workspace_layout(effective_settings)
-        configure_telemetry()
-
-        agent_os = build_agent_os(effective_settings)
-        memory_scheduler = MemoryExpirationScheduler(
-            agent_os.memory,
-            interval_seconds=effective_settings.memory_expiration_interval_seconds,
-        )
-        run_service = (
-            run_service_factory(agent_os)
-            if run_service_factory is not None
-            else AgentOSRunService(agent_os)
-        )
-        fund_holding_report_service = (
-            fund_holding_report_factory(effective_settings, agent_os, run_service)
-            if fund_holding_report_factory is not None
-            else FundHoldingReportService(
-                settings=effective_settings,
-                agent_os=agent_os,
-                run_service=run_service,
-            )
-            if isinstance(run_service, AgentOSRunService)
-            else None
-        )
-        memory_scheduler.start()
-        try:
-            chat_service = build_chat_service(effective_settings)
-            bind_chat_completion = getattr(run_service, "bind_chat_completion", None)
-            if callable(bind_chat_completion):
-                bind_chat_completion(chat_service.record_run_completion)
-            finance_market_data = build_finance_market_data(effective_settings)
-            paper_trading = build_paper_trading(effective_settings, finance_market_data)
-            strategy_service = build_strategy_service(effective_settings)
-            strategy_database = getattr(strategy_service, "database", None)
-            if strategy_database is not None:
-                market_data_service = build_market_data_center(
-                    effective_settings,
-                    strategy_database,
-                )
-                report_inputs = ReportInputService(
-                    DatabaseReportInputGateway(strategy_database, runtime_settings=effective_settings)
-                )
-                bind_report_inputs = getattr(run_service, "bind_report_inputs", None)
-                if callable(bind_report_inputs):
-                    bind_report_inputs(report_inputs)
-                bind_market_data = getattr(finance_market_data, "bind_market_data_center", None)
-                if callable(bind_market_data):
-                    bind_market_data(market_data_service)
-                # Restart only jobs that were explicitly persisted by a user or
-                # enabled subscription. This does not create new acquisition.
-                start_market_data = getattr(market_data_service, "start", None)
-                if callable(start_market_data):
-                    start_market_data()
-                signal_engine = build_signal_engine(strategy_database)
-                strategy_verification = build_strategy_verification(strategy_database)
-                strategy_paper_execution = build_strategy_paper_execution(
-                    strategy_database,
-                    paper_trading,
-                )
-                api_idempotency = ApiMutationIdempotencyService(strategy_database)
-                strategy_backtesting = build_strategy_backtesting(
-                    effective_settings,
-                    strategy_database,
-                    finance_market_data,
-                )
-                if fund_holding_report_service is not None:
-                    report_orchestration = build_report_orchestration(
-                        effective_settings,
-                        strategy_database,
-                        run_service,
-                        fund_holding_report_service,
-                        signal_engine,
-                    )
-            runtime = ApiRuntimeState(
-                repo_root=resolved_repo_root,
-                settings=effective_settings,
-                config=resolved_api_config,
-                agent_os=agent_os,
-                run_service=run_service,
-                fund_holding_reports=fund_holding_report_service,
-                chat_service=chat_service,
-                event_source=build_event_source(effective_settings, resolved_api_config),
-                finance_market_data=finance_market_data,
-                market_data_center=market_data_service,
-                paper_trading=paper_trading,
-                strategies=strategy_service,
-                report_orchestration=report_orchestration,
-                signal_engine=signal_engine,
-                strategy_backtesting=strategy_backtesting,
-                strategy_verification=strategy_verification,
-                strategy_paper_execution=strategy_paper_execution,
-                api_idempotency=api_idempotency,
-                mutation_lock=asyncio.Lock(),
-            )
-            application.state.api_runtime = runtime
-            if not resolved_api_config.authentication_enabled:
-                LOGGER.warning("Cognitrade API authentication is disabled for local development")
-            yield
-        finally:
-            application.state.api_runtime = None
-            memory_scheduler.stop()
-            close_market_data = getattr(market_data_service, "close", None)
-            if callable(close_market_data):
-                close_market_data()
-            close_strategy_backtesting = getattr(strategy_backtesting, "close", None)
-            if callable(close_strategy_backtesting):
-                close_strategy_backtesting()
-            close_report_orchestration = getattr(report_orchestration, "close", None)
-            if callable(close_report_orchestration):
-                close_report_orchestration()
-            close_holding_reports = getattr(fund_holding_report_service, "close", None)
-            if callable(close_holding_reports):
-                close_holding_reports()
-            close = getattr(run_service, "close", None)
+    def close(self) -> None:
+        self.scheduler.stop()
+        # A factory can supply a stateless service without a close method.
+        for service in (
+            self.market_data,
+            self.backtesting,
+            self.orchestration,
+            self.holdings,
+            self.runs,
+            self.strategies,
+        ):
+            close = getattr(service, "close", None)
             if callable(close):
                 close()
-            close_strategies = getattr(strategy_service, "close", None)
-            if callable(close_strategies):
-                close_strategies()
-            shutdown_telemetry()
+        shutdown_telemetry()
 
-    application = FastAPI(
-        title="Cognitrade API",
-        description="A-share multi-agent research runtime HTTP adapter",
-        version="1.0.0",
-        lifespan=lifespan,
-    )
+
+def _install_middleware(application: FastAPI, config: ApiConfig) -> None:
     application.add_middleware(
         LocalizedCORSMiddleware,
-        allow_origins=list(resolved_api_config.cors_origins),
+        allow_origins=list(config.cors_origins),
         allow_credentials=False,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=[
@@ -470,7 +466,7 @@ def create_app(
     )
 
     @application.middleware("http")
-    async def attach_request_id(request: Request, call_next):
+    async def attach_request_id(request: Request, call_next: RequestResponseEndpoint) -> Response:
         supplied = str(request.headers.get("X-Request-ID") or "").strip()
         request_id = supplied if _REQUEST_ID_PATTERN.fullmatch(supplied) else generate_ulid()
         request.state.request_id = request_id
@@ -480,6 +476,8 @@ def create_app(
             response.headers.setdefault("Cache-Control", "no-store")
         return response
 
+
+def _install_routes(application: FastAPI) -> None:
     install_exception_handlers(application)
 
     versioned = APIRouter(
@@ -508,6 +506,73 @@ def create_app(
     finance_v2.include_router(strategy_paper.router)
     application.include_router(finance_v2)
 
+
+def create_app(
+    *,
+    settings: Settings | None = None,
+    api_config: ApiConfig | None = None,
+    agent_os_factory: Callable[[Settings], AgentOS] | None = None,
+    run_service_factory: Callable[[AgentOS], Any] | None = None,
+    fund_holding_report_factory: Callable[[Settings, AgentOS, Any], Any] | None = None,
+    chat_service_factory: Callable[[Settings], Any] | None = None,
+    event_source_factory: Callable[[Settings, ApiConfig], Any] | None = None,
+    finance_market_data_factory: Callable[[Settings], Any] | None = None,
+    market_data_center_factory: Callable[[Settings, Any], Any] | None = None,
+    paper_trading_factory: Callable[[Settings, Any], Any] | None = None,
+    strategy_service_factory: Callable[[Settings], Any] | None = None,
+    signal_engine_factory: Callable[[Any], Any] | None = None,
+    report_orchestration_factory: Callable[[Settings, Any, Any, Any, Any], Any] | None = None,
+    strategy_backtesting_factory: Callable[[Settings, Any, Any], Any] | None = None,
+    strategy_verification_factory: Callable[[Any], Any] | None = None,
+    strategy_paper_execution_factory: Callable[[Any, Any], Any] | None = None,
+    repo_root: Path | None = None,
+) -> FastAPI:
+    resolved_repo_root = (repo_root or _DEFAULT_REPO_ROOT).resolve()
+    resolved_api_config = api_config or ApiConfig.from_env(resolved_repo_root)
+    factories = _ApiFactories(
+        agent_os=agent_os_factory or AgentOS,
+        run_service=run_service_factory,
+        fund_holding_report=fund_holding_report_factory,
+        chat_service=chat_service_factory or ChatService,
+        event_source=event_source_factory or RunEventSource,
+        finance_market_data=finance_market_data_factory or _finance_market_data,
+        market_data_center=market_data_center_factory or _market_center,
+        paper_trading=paper_trading_factory or _paper_trading,
+        strategy_service=strategy_service_factory or _strategy_service,
+        signal_engine=signal_engine_factory or SignalEngineService,
+        report_orchestration=report_orchestration_factory or _report_orchestration,
+        strategy_backtesting=strategy_backtesting_factory or _strategy_backtesting,
+        strategy_verification=strategy_verification_factory or StrategyVerificationService,
+        strategy_paper_execution=strategy_paper_execution_factory or _strategy_paper_execution,
+    )
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+        effective_settings = settings or Settings.from_env(resolved_repo_root)
+        effective_settings.validate()
+        resolved_api_config.validate()
+        ensure_workspace_layout(effective_settings)
+        configure_telemetry()
+
+        services = _StartedServices(factories, effective_settings)
+        services.scheduler.start()
+        try:
+            application.state.api_runtime = services.start_runtime(resolved_repo_root, resolved_api_config)
+            if not resolved_api_config.authentication_enabled:
+                LOGGER.warning("Cognitrade API authentication is disabled for local development")
+            yield
+        finally:
+            application.state.api_runtime = None
+            services.close()
+
+    application = FastAPI(
+        title="Cognitrade API",
+        description="A-share multi-agent research runtime HTTP adapter",
+        version="1.0.0",
+        lifespan=lifespan,
+    )
+    _install_middleware(application, resolved_api_config)
+    _install_routes(application)
     return application
 
 
