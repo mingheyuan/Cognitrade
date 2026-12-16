@@ -14,7 +14,12 @@ from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from research_system.common import hashing
-from research_system.common.records import iter_record_items
+from research_system.common.records import (
+    iter_record_items,
+    parse_optional_list,
+    parse_optional_record,
+    parse_record_field,
+)
 from research_system.common.timeutil import optional_timestamp_utc
 from research_system.contracts.report_sources import HoldingReportSource
 from research_system.runtime.event_store import record_runtime_failure
@@ -57,7 +62,8 @@ _SLIM_NODE_KEEP_KEYS = frozenset({
 
 
 def parse_slim_qualitative_execution(qe: object) -> dict[str, object] | None:
-    if not isinstance(qe, dict):
+    qe = parse_optional_record(qe)
+    if qe is None:
         return None
     kept: dict[str, object] = {}
     for key in ("pending_evidence", "input_gaps", "errors"):
@@ -68,7 +74,8 @@ def parse_slim_qualitative_execution(qe: object) -> dict[str, object] | None:
 
 
 def parse_slim_self_review(sr: object) -> dict[str, object] | None:
-    if not isinstance(sr, dict):
+    sr = parse_optional_record(sr)
+    if sr is None:
         return None
     kept: dict[str, object] = {}
     issues = sr.get("issues")
@@ -91,13 +98,12 @@ def can_slim_holding_uzi_source(status: str, source: Mapping[str, Any]) -> bool:
     )
 
 
-def parse_slim_raw(raw: Mapping[str, Any]) -> dict[str, Any]:
-    dims = raw.get("dimensions")
-    slim_dims: dict[str, Any] = {}
-    if isinstance(dims, dict):
-        basic_dim = dims.get("0_basic")
-        basic_data = basic_dim.get("data") if isinstance(basic_dim, dict) else None
-        if isinstance(basic_data, dict) and basic_data.get("price") is not None:
+def parse_slim_raw(raw: Mapping[str, object]) -> dict[str, object]:
+    dims = parse_optional_record(raw.get("dimensions"))
+    slim_dims: dict[str, dict[str, object]] = {}
+    if dims is not None:
+        basic_data = parse_record_field(dims.get("0_basic"), "data")
+        if basic_data is not None and basic_data.get("price") is not None:
             slim_dims["0_basic"] = {
                 "data": {
                     k: basic_data[k]
@@ -112,10 +118,10 @@ def parse_slim_raw(raw: Mapping[str, Any]) -> dict[str, Any]:
                 slim_dims.setdefault(dim_key, {})["_market_data_observation"] = {
                     "reason_code": reason_code,
                 }
-    slim_raw: dict[str, Any] = {
+    slim_raw: dict[str, object] = {
         "ticker": raw.get("ticker"),
         "market": raw.get("market"),
-        "dimension_count": raw.get("dimension_count") or (len(dims) if isinstance(dims, dict) else 0),
+        "dimension_count": raw.get("dimension_count") or (len(dims) if dims is not None else 0),
         "omitted_in_replay": True,
     }
     if slim_dims:
@@ -123,62 +129,63 @@ def parse_slim_raw(raw: Mapping[str, Any]) -> dict[str, Any]:
     return slim_raw
 
 
-def parse_slim_result_row(row: Any) -> Any:
-    if not isinstance(row, dict):
-        return row
-    slim: dict[str, Any] = {}
+def parse_slim_result_row(row: object) -> object:
+    record = parse_optional_record(row)
+    return row if record is None else _slim_result_fields(record)
+
+
+def _slim_result_fields(row: Mapping[str, object]) -> dict[str, object]:
+    slim: dict[str, object] = {}
     for k in ("symbol", "school", "report_allowed", "quality_status", "agent_workflow_mode"):
         if k in row:
             slim[k] = row[k]
     raw = row.get("raw")
     if isinstance(raw, dict):
         slim["raw"] = parse_slim_raw(raw)
-    if isinstance(row.get("dimensions"), dict):
-        slim["dimensions"] = row["dimensions"]
-    if isinstance(row.get("panel"), dict):
-        slim["panel"] = {
-            k: v for k, v in row["panel"].items() if k in _SLIM_PANEL_KEYS
-        }
-    if isinstance(row.get("synthesis"), dict):
-        slim["synthesis"] = {
-            k: v for k, v in row["synthesis"].items() if k in _SLIM_SYNTHESIS_KEYS
-        }
-    if isinstance(row.get("integrity"), dict):
-        slim["integrity"] = {
-            k: v
-            for k, v in row["integrity"].items()
-            if k in {"status", "quality_status", "report_allowed", "critical_count", "warning_count"}
-        }
+    dimensions = parse_optional_record(row.get("dimensions"))
+    if dimensions is not None:
+        slim["dimensions"] = dimensions
+    for name, keys in (
+        ("panel", _SLIM_PANEL_KEYS),
+        ("synthesis", _SLIM_SYNTHESIS_KEYS),
+        ("integrity", {"status", "quality_status", "report_allowed", "critical_count", "warning_count"}),
+    ):
+        section = parse_optional_record(row.get(name))
+        if section is not None:
+            slim[name] = {k: v for k, v in section.items() if k in keys}
     slim_qe = parse_slim_qualitative_execution(row.get("qualitative_execution"))
     if slim_qe:
         slim["qualitative_execution"] = slim_qe
     slim_sr = parse_slim_self_review(row.get("self_review"))
     if slim_sr:
         slim["self_review"] = slim_sr
-    if isinstance(row.get("recovery_history"), list) and row["recovery_history"]:
-        slim["recovery_history"] = deepcopy(row["recovery_history"])
+    history = parse_optional_list(row.get("recovery_history"))
+    if history:
+        slim["recovery_history"] = deepcopy(history)
     return slim
 
 
-def slim_holding_uzi_source(source: dict[str, Any]) -> dict[str, Any]:
+def slim_holding_uzi_source(source: dict[str, object]) -> dict[str, object]:
     """Keep hot structured factors and repair metadata; full prose stays in canonical_run_id."""
     if not source:
         return source
-    slim: dict[str, Any] = {
+    slim: dict[str, object] = {
         k: source[k] for k in _SLIM_NODE_KEEP_KEYS if k in source
     }
-    if isinstance(source.get("recovery_history"), list) and source["recovery_history"]:
-        slim["recovery_history"] = deepcopy(source["recovery_history"])
+    history = parse_optional_list(source.get("recovery_history"))
+    if history:
+        slim["recovery_history"] = deepcopy(history)
     slim_qe = parse_slim_qualitative_execution(source.get("qualitative_execution"))
     if slim_qe:
         slim["qualitative_execution"] = slim_qe
     slim_sr = parse_slim_self_review(source.get("self_review"))
     if slim_sr:
         slim["self_review"] = slim_sr
-    if isinstance(source.get("results"), list):
-        slim["results"] = [parse_slim_result_row(row) for row in source["results"]]
+    results = parse_optional_list(source.get("results"))
+    if results is not None:
+        slim["results"] = [parse_slim_result_row(row) for row in results]
     if any(k in source for k in ("dimensions", "panel", "synthesis", "raw")):
-        row_slim = parse_slim_result_row(source)
+        row_slim = _slim_result_fields(source)
         for k in ("raw", "dimensions", "panel", "synthesis"):
             if k in row_slim:
                 slim[k] = row_slim[k]

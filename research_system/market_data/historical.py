@@ -7,7 +7,11 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Literal
 
-from research_system.common.records import parse_record, parse_values
+from research_system.common.records import (
+    parse_optional_mapping,
+    parse_record,
+    parse_values,
+)
 from research_system.common.timeutil import parse_date_object
 
 HistoricalStrategy = Literal[
@@ -336,9 +340,11 @@ def historical_failure_snapshot(
     Original error/timeout and source trace remain intact; an additional
     diagnostic trace classifies otherwise generic native failure envelopes.
     """
-    facts = snapshot.get("facts") or {}
-    envelope = facts.get("_uzi_raw_result") if isinstance(facts, Mapping) else None
-    if not isinstance(envelope, Mapping) or envelope.get("data") not in ({}, None):
+    facts = parse_optional_mapping(snapshot.get("facts"))
+    if not facts:
+        return None
+    envelope = parse_optional_mapping(facts.get("_uzi_raw_result"))
+    if envelope is None or envelope.get("data") not in ({}, None):
         return None
     if not (envelope.get("error") or envelope.get("_timeout")):
         return None

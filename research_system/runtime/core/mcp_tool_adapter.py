@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from time import monotonic
 
 from research_system.adapters.vendors.mcp_source_registry import McpServerSource
-from research_system.common.records import parse_required_record
+from research_system.common.records import parse_optional_record, parse_required_record
 
 
 class McpToolInvocationError(RuntimeError):
@@ -111,21 +111,22 @@ def invoke_mcp_tool(
         if isinstance(message, dict) and "id" in message
     }
     response = parse_required_record(responses.get(2), lambda: McpToolInvocationError(f'mcp tool invocation missing tools/call response: {server_source.id}/{tool_name}'))
-    error = response.get("error")
-    if isinstance(error, dict):
+    error = parse_optional_record(response.get("error"))
+    if error is not None:
         raise McpToolInvocationError(
             f"mcp tool invocation returned error: {server_source.id}/{tool_name} "
             f"{error.get('message') or error}"
         )
-    result = response.get("result")
-    if not isinstance(result, dict):
-        return {"result": result}
+    raw = response.get("result")
+    result = parse_optional_record(raw)
+    if result is None:
+        return {"result": raw}
     if result.get("isError"):
         raise McpToolInvocationError(
             f"mcp tool invocation returned tool error: {server_source.id}/{tool_name}"
         )
-    structured = result.get("structuredContent")
-    if isinstance(structured, dict):
+    structured = parse_optional_record(result.get("structuredContent"))
+    if structured is not None:
         return dict(structured)
     content = result.get("content")
     if isinstance(content, list):

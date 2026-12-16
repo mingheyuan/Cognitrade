@@ -4,6 +4,8 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
+from research_system.common.records import parse_optional_record
+
 
 def citation_validation_context(evidence_bundle: dict, stock_documents=()) -> dict:
     records = [record for group in evidence_bundle.values()
@@ -21,10 +23,11 @@ def citation_validation_context(evidence_bundle: dict, stock_documents=()) -> di
 
 
 def bind_citation(value: Any, context: Any) -> Any:
-    if not isinstance(value, dict):
+    citation = parse_optional_record(value)
+    if citation is None:
         return value
     bindings = context.get("frozen_citation_bindings", []) if isinstance(context, dict) else []
-    evidence_id, url = value.get("evidence_id"), value.get("url")
+    evidence_id, url = citation.get("evidence_id"), citation.get("url")
     if evidence_id:
         candidates = [row for row in bindings if row["evidence_id"] == evidence_id]
         if not candidates:
@@ -38,11 +41,11 @@ def bind_citation(value: Any, context: Any) -> Any:
     else:
         candidates = [row for row in bindings if url and row["url"] == url]
         if not candidates:
-            return value  # Existing unknown/non-archive and URL checks remain.
+            return citation  # Existing unknown/non-archive and URL checks remain.
     # ID conflicts are never resolved by choosing a date or the latest row.
     if evidence_id and len(candidates) != 1:
         raise ValueError("qualitative_archive_binding_conflict")
-    supplied = value.get("retrieved_at")
+    supplied = citation.get("retrieved_at")
     if len(candidates) != 1 and supplied is not None:
         # Legacy full citations can disambiguate by their actual archive time,
         # but never by publication time or the host's current time.
@@ -55,15 +58,15 @@ def bind_citation(value: Any, context: Any) -> Any:
     # Once the document/version is unambiguous, model-copied metadata has no
     # authority. Join it from the archive instead of spending a model repair
     # on URL/date transcription. Never change finding or the frozen record.
-    result = {**value, "evidence_id": binding["evidence_id"] if len(candidates) == 1 else None,
+    result = {**citation, "evidence_id": binding["evidence_id"] if len(candidates) == 1 else None,
               "url": binding["url"], "retrieved_at": observed}
     if isinstance(context.get("citation_binding_audit"), list):
         context["citation_binding_audit"].append({
             "evidence_id": result["evidence_id"], "content_hash": binding["content_hash"],
             "filled_fields": [key for key in ("evidence_id", "url", "retrieved_at")
-                              if value.get(key) is None and result.get(key) is not None],
+                              if citation.get(key) is None and result.get(key) is not None],
             "corrected_fields": [key for key in ("evidence_id", "url", "retrieved_at")
-                                 if value.get(key) is not None and value[key] != result[key]],
+                                 if citation.get(key) is not None and citation[key] != result[key]],
         })
     return result
 

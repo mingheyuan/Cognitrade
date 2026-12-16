@@ -8,6 +8,7 @@ from pathlib import Path
 from threading import RLock
 from typing import cast
 
+from research_system.common.records import parse_optional_record
 from research_system.runtime.agent_requests import (
     EventCallback,
     parse_run_document,
@@ -44,7 +45,7 @@ class RequestClarification:
         return self.run_store.load_run_paths(run_id).root / "clarification_pending.json"
 
     def _is_pending_clarification(self, run_id: str) -> bool:
-        return isinstance(read_json(self._clarification_path(run_id)), dict)
+        return parse_optional_record(read_json(self._clarification_path(run_id))) is not None
 
     def _merge_pending_clarification(
         self,
@@ -54,8 +55,8 @@ class RequestClarification:
     ) -> RequestEnvelope:
         if not run_id:
             return request
-        pending = read_json(self._clarification_path(run_id))
-        if not isinstance(pending, dict):
+        pending = parse_optional_record(read_json(self._clarification_path(run_id)))
+        if pending is None:
             return request
         paths = self.run_store.load_run_paths(run_id)
         original_payload = parse_run_document(

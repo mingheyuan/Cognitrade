@@ -10,15 +10,20 @@ import math
 from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
 from time import monotonic
-from typing import Any, cast
+from typing import Any, TypedDict, cast
 from zoneinfo import ZoneInfo
 
 from research_system.adapters.vendors.baostock_socket_safety import baostock_session
-from research_system.common.records import parse_record
+from research_system.common.records import (
+    parse_optional_list,
+    parse_optional_record,
+    parse_record,
+    parse_section,
+)
 from research_system.common.symbols import parse_price_evidence_code
 from research_system.contracts import KlineSnapshot
 from research_system.market_data.dimension_contracts import get_dimension_contract
-from research_system.market_data.ingestion import query_proof_errors
+from research_system.market_data.ingestion import query_record_errors
 from research_system.runtime.event_store import record_runtime_failure
 
 FIELDS = ("corporate_actions", "adjustment_factors")
@@ -37,21 +42,34 @@ def has_complete_price_evidence(snapshot: Any, as_of_date: date) -> bool:
         return False
     queries = manifest.get("field_queries") or {}
     for field in FIELDS:
-        values = payload.get(field)
-        proof = queries.get(field)
-        if not isinstance(values, list) or not isinstance(proof, dict):
+        values = parse_optional_list(payload.get(field))
+        proof = parse_optional_record(queries.get(field))
+        if values is None or proof is None:
             return False
         if proof.get("query_scope") != "field" or proof.get("field") != field:
             return False
-        if query_proof_errors(
-            proof, label=field, expected_count=len(values), require_zero=not values
+        if query_record_errors(
+            proof, label=field, expected_count=len(values), require_zero=not values,
+            minimum_window_days=0, allow_not_applicable=False,
         ):
             return False
-        window = proof.get("query_window") or {}
+        window = parse_section(proof.get("query_window"))
         first, last = _day(window.get("start")), _day(window.get("end"))
         if first is None or last is None or not first <= as_of_date <= last:
             return False
     return True
+
+
+class _PriceEvidence(TypedDict):
+    provider_version: str
+    observed_at: str
+    corporate_actions: list[dict[str, object]]
+    adjustment_factors: list[dict[str, object]]
+    field_queries: dict[str, object]
+    field_sources: dict[str, str]
+    status: str
+    retryable: bool
+    error_reason: str | None
 
 
 class BaoStockPriceEvidenceCollector:
@@ -61,12 +79,12 @@ class BaoStockPriceEvidenceCollector:
 
     def collect(
         self, *, symbol: str, start_date: date, end_date: date
-    ) -> dict[str, Any]:
+    ) -> _PriceEvidence:
         deadline = monotonic() + self.deadline_seconds
-        dividends: list[dict[str, Any]] = []
-        factors: list[dict[str, Any]] = []
-        dividend_sources: list[dict[str, Any]] = []
-        factor_source: dict[str, Any] | None = None
+        dividends: list[dict[str, object]] = []
+        factors: list[dict[str, object]] = []
+        dividend_sources: list[dict[str, object]] = []
+        factor_source: dict[str, object] | None = None
         try:
             code = parse_price_evidence_code(symbol)
             if (
@@ -198,11 +216,11 @@ class BaoStockPriceEvidenceCollector:
 
 
 def enrich_kline_snapshot(
-    snapshot: dict[str, Any],
+    snapshot: dict[str, object],
     *,
     as_of_date: date,
     collector: BaoStockPriceEvidenceCollector,
-) -> dict[str, Any]:
+) -> dict[str, object]:
     result = deepcopy(snapshot)
     evidence = collector.collect(
         symbol=str(snapshot.get("symbol") or ""),

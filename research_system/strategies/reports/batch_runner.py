@@ -16,6 +16,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from research_system.common.records import iter_records
 from research_system.contracts.holding_reports import FundInputResolver, FundInputs
 from research_system.contracts.report_jobs import (
     BatchWindow,
@@ -646,30 +647,30 @@ def find_latest_fund_run(
     return None
 
 
-def parse_fund_candidate(snapshot: Mapping[str, Any], fund_code: str) -> dict[str, Any]:
+def parse_fund_candidate(snapshot: Mapping[str, Any], fund_code: str) -> dict[str, object]:
     content = dict(snapshot.get("content") or {})
-    for row in content.get("funds") or []:
-        if isinstance(row, dict) and str(row.get("fund_code") or "") == str(fund_code):
+    for row in iter_records(content.get("funds") or []):
+        if str(row.get("fund_code") or "") == str(fund_code):
             return dict(row)
     return {}
 
 
-def parse_fund_analysis(artifacts: Sequence[Mapping[str, Any]], fund_code: str) -> dict[str, Any]:
+def parse_fund_analysis(artifacts: Sequence[Mapping[str, Any]], fund_code: str) -> dict[str, object]:
     artifact = next(
         (row for row in reversed(artifacts) if row.get("artifact_type") == "fund_analysis"),
         None,
     )
     content = dict((artifact or {}).get("content") or {})
     for key in ("funds", "results", "analyses"):
-        for row in content.get(key) or []:
-            if isinstance(row, dict) and str(row.get("fund_code") or "") == str(fund_code):
+        for row in iter_records(content.get(key) or []):
+            if str(row.get("fund_code") or "") == str(fund_code):
                 return dict(row)
     return content if str(content.get("fund_code") or "") == str(fund_code) else {}
 
 
-def parse_availability(snapshot: Mapping[str, Any], as_of: date) -> tuple[bool, dict[str, Any]]:
+def parse_availability(snapshot: Mapping[str, Any], as_of: date) -> tuple[bool, dict[str, object]]:
     created_at = str(snapshot.get("created_at") or "") or None
-    source_refs = [row for row in snapshot.get("source_refs") or [] if isinstance(row, dict)]
+    source_refs = list(iter_records(snapshot.get("source_refs") or []))
     published_at = next((str(row.get("published_at")) for row in source_refs if row.get("published_at")), None)
     first_seen_at = next(
         (

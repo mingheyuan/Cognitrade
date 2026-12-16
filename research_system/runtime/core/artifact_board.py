@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Callable
+from typing import TypeVar
 import hashlib
 import json
 from pathlib import Path
 from threading import RLock
 import time
 
+from research_system.common.records import parse_optional_record, parse_values
 from research_system.runtime.storage.jsonl import read_json
 from research_system.schemas.artifacts import ArtifactRecord
 
@@ -237,7 +240,10 @@ def _stream_json_default(value):
     raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
 
 
-def _with_permission_retry(fn, *, retries: int = 5, delay_seconds: float = 0.05):
+_T = TypeVar("_T")
+
+
+def _with_permission_retry(fn: Callable[[], _T], *, retries: int = 5, delay_seconds: float = 0.05) -> _T | None:
     last_error: Exception | None = None
     for attempt in range(retries):
         try:
@@ -270,12 +276,12 @@ class ArtifactBoard:
         }
 
     def _refresh_invalidated_artifacts(self) -> None:
-        snapshot = read_json(self.path.parent / "execution_snapshot.json")
-        if not isinstance(snapshot, dict):
+        snapshot = parse_optional_record(read_json(self.path.parent / "execution_snapshot.json"))
+        if snapshot is None:
             return
         self.invalidated_artifact_ids.update(
             str(artifact_id).strip()
-            for artifact_id in list(snapshot.get("invalidated_artifact_ids") or [])
+            for artifact_id in parse_values(snapshot.get("invalidated_artifact_ids"))
             if str(artifact_id).strip()
         )
 
@@ -711,7 +717,7 @@ class ArtifactBoard:
         self,
         *,
         thread_id: str | None | object = _UNSET,
-    ) -> dict[str, Any] | None:
+    ) -> dict[str, object] | None:
         """Read only the small ``collection`` block of the latest active stock_snapshot_bundle."""
         self._refresh_invalidated_artifacts()
         with self._lock:
@@ -741,7 +747,7 @@ class ArtifactBoard:
             if target_entry is None or not self.path.exists():
                 return None
 
-            def _load_collection() -> dict[str, Any] | None:
+            def _load_collection() -> dict[str, object] | None:
                 tail_bytes = min(target_entry.length, 65536)
                 with self.path.open("rb") as handle:
                     handle.seek(target_entry.offset + max(0, target_entry.length - tail_bytes))
@@ -754,7 +760,8 @@ class ArtifactBoard:
                     collection, _ = json.JSONDecoder().raw_decode(snippet)
                 except json.JSONDecodeError:
                     return None
-                if not isinstance(collection, dict):
+                collection = parse_optional_record(collection)
+                if collection is None:
                     return None
                 return {
                     "artifact_id": target_entry.artifact_id,

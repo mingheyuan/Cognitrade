@@ -97,3 +97,32 @@ def parse_required_list(value: object, error: Callable[[], Exception]) -> list[o
     if not isinstance(value, list):
         raise error()
     return value
+
+
+def parse_optional_record(value: object) -> dict[str, object] | None:
+    """Keep an empty JSON object distinct from a missing or non-object field."""
+    return value if isinstance(value, dict) else None
+
+
+def parse_record_field(value: object, key: str) -> dict[str, object] | None:
+    """Read a nested object without allocating a default or copying its contents."""
+    record = parse_optional_record(value)
+    return parse_optional_record(record.get(key)) if record is not None else None
+
+
+@overload
+def parse_optional_mapping(value: Mapping[str, _T]) -> Mapping[str, _T]: ...
+
+
+@overload
+def parse_optional_mapping(value: object) -> Mapping[str, object] | None: ...
+
+
+def parse_optional_mapping(value: object) -> Mapping[str, object] | None:
+    """Read evidence where the source also accepts immutable mappings."""
+    return value if isinstance(value, Mapping) else None
+
+
+def parse_optional_list(value: object) -> list[object] | None:
+    """Return the original array, distinguishing a non-array from an empty result."""
+    return value if isinstance(value, list) else None

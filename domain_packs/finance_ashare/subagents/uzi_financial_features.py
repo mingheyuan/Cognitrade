@@ -8,6 +8,7 @@ from typing import NamedTuple, cast
 
 from domain_packs.finance_ashare.subagents.uzi_kline_features import read_quote_metric
 from research_system.common.numbers import parse_percentage_points
+from research_system.common.records import parse_optional_record
 
 
 class ReportedMetric(NamedTuple):
@@ -50,8 +51,8 @@ class FinancialHistory(NamedTuple):
 def parse_financial_section(facts: Mapping[str, object], *names: str) -> dict[str, object]:
     """The first dictionary takes precedence even when its contents are empty."""
     for name in names:
-        value = facts.get(name)
-        if isinstance(value, dict):
+        value = parse_optional_record(facts.get(name))
+        if value is not None:
             return value
     return {}
 

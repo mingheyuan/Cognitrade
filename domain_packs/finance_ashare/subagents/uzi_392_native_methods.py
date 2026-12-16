@@ -23,7 +23,7 @@ from domain_packs.finance_ashare.vendor.uzi_3_9_2.runtime import (
     UZI_SOURCE_COMMIT,
     Uzi392FetcherRuntime,
 )
-from research_system.common.records import iter_records
+from research_system.common.records import iter_records, parse_optional_record
 from research_system.runtime.event_store import record_runtime_failure
 
 UZI_NATIVE_METHOD_IDS: tuple[str, ...] = (
@@ -826,10 +826,11 @@ def _nested_valuation_quality_gaps(
 
 def _consensus_gaps(consensus: object) -> list[str]:
     gaps: list[str] = []
-    if not isinstance(consensus, dict):
+    record = parse_optional_record(consensus)
+    if record is None:
         return ["explicit_assumption_invalid:consensus"]
     for key in ("rev", "ni"):
-        value = consensus.get(key)
+        value = record.get(key)
         if _missing_native_value(value):
             gaps.append(f"explicit_assumption_missing:consensus.{key}")
         elif (
@@ -1187,10 +1188,11 @@ def _initialize_native_imports() -> None:
 
 
 def _dimension_available(value: object) -> bool:
-    if not isinstance(value, dict) or value.get("error"):
+    envelope = parse_optional_record(value)
+    if envelope is None or envelope.get("error"):
         return False
-    data = value.get("data")
-    if not isinstance(data, dict) or not data or data.get("placeholder") is True:
+    data = parse_optional_record(envelope.get("data"))
+    if not data or data.get("placeholder") is True:
         return False
     metadata_only = {
         "source",

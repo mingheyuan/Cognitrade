@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import importlib
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, NotRequired, TypedDict
+from typing import Any, NotRequired, TypedDict, cast
 
 from research_system.adapters.vendors.mx_api_adapter import MxApiAdapter
 from research_system.adapters.vendors.uzi_browser_adapter import UziBrowserAdapter
@@ -17,6 +17,7 @@ from research_system.adapters.vendors.uzi_web_search_adapter import UziWebSearch
 from research_system.common.records import (
     iter_records,
     parse_mapping,
+    parse_optional_record,
     parse_record,
     parse_section,
     parse_values,
@@ -950,7 +951,7 @@ def _collect_qualitative_agent_group(
         evidence["browser_evidence"] = deepcopy(browser_payload.get("evidence") or {})
         traces.extend(parse_values(browser_payload.get("source_trace")))
 
-        facts = snapshot.setdefault("facts", {})
+        facts = cast(dict[str, object], snapshot.setdefault("facts", {}))
         existing = parse_values(facts.get("agent_qualitative_evidence"))
         existing.append(evidence)
         facts["agent_qualitative_evidence"] = existing
@@ -1217,7 +1218,7 @@ def _project_browser_evidence(
     return {}
 
 
-def _integrity_value(features: dict[str, Any], field: str) -> Any:
+def _integrity_value(features: Mapping[str, object], field: str) -> object:
     if field == "roe_history":
         return features.get("roe_5y_min")
     if field == "revenue_history":
@@ -1232,10 +1233,10 @@ def _integrity_value(features: dict[str, Any], field: str) -> Any:
     return features.get(field)
 
 
-def _find_snapshot(snapshots: list[dict[str, Any]], snapshot_type: str, symbol: str) -> dict[str, Any] | None:
+def _find_snapshot(snapshots: Sequence[dict[str, object]], snapshot_type: str, symbol: str) -> dict[str, object] | None:
     global_candidate = None
-    for snapshot in snapshots:
-        if not isinstance(snapshot, dict) or snapshot.get("snapshot_type") != snapshot_type:
+    for snapshot in iter_records(snapshots):
+        if snapshot.get("snapshot_type") != snapshot_type:
             continue
         row_symbol = str(snapshot.get("symbol") or "").strip()
         if row_symbol == symbol:
@@ -1245,8 +1246,8 @@ def _find_snapshot(snapshots: list[dict[str, Any]], snapshot_type: str, symbol: 
     return global_candidate
 
 
-def _snapshot_has_content(snapshot: dict[str, Any] | None) -> bool:
-    if not isinstance(snapshot, dict):
+def _snapshot_has_content(snapshot: Mapping[str, object] | None) -> bool:
+    if snapshot is None:
         return False
     if snapshot.get("degraded") and not snapshot.get("fallback_applied"):
         return False
@@ -1261,7 +1262,7 @@ def _snapshot_has_content(snapshot: dict[str, Any] | None) -> bool:
     )
 
 
-def _fallback_dimensions(snapshots: list[dict[str, Any]], symbol: str) -> list[dict[str, str]]:
+def _fallback_dimensions(snapshots: Sequence[dict[str, object]], symbol: str) -> list[dict[str, str]]:
     result = []
     for snapshot in iter_records(snapshots):
         row_symbol = str(snapshot.get("symbol") or "")
@@ -1280,7 +1281,7 @@ def _fallback_dimensions(snapshots: list[dict[str, Any]], symbol: str) -> list[d
     return result
 
 
-def _identity(snapshots: list[dict[str, Any]], symbol: str) -> dict[str, str]:
+def _identity(snapshots: Sequence[dict[str, object]], symbol: str) -> dict[str, str]:
     name = symbol
     industry = ""
     for snapshot in snapshots:
@@ -1299,15 +1300,16 @@ def _identity(snapshots: list[dict[str, Any]], symbol: str) -> dict[str, str]:
     return {"name": name, "industry": industry}
 
 
-def _qualitative_field_missing(snapshot: dict[str, Any], field: str) -> bool:
+def _qualitative_field_missing(snapshot: Mapping[str, object], field: str) -> bool:
     facts = parse_mapping(snapshot.get("facts"))
     if facts.get("_uzi_recovery"):
         return False
-    current: Any = facts
+    current: object = facts
     for part in field.split("."):
-        if not isinstance(current, dict):
+        section = parse_optional_record(current)
+        if section is None:
             return True
-        current = current.get(part)
+        current = section.get(part)
     if field == "event_timeline":
         return _missing(current) and all(
             _missing(facts.get(key))
@@ -1316,7 +1318,7 @@ def _qualitative_field_missing(snapshot: dict[str, Any], field: str) -> bool:
     return _missing(current) or (field == "contract_trend" and "无直接" in str(current))
 
 
-def _snapshot_needs_browser(snapshot: dict[str, Any]) -> tuple[bool, str]:
+def _snapshot_needs_browser(snapshot: Mapping[str, object]) -> tuple[bool, str]:
     facts = parse_mapping(snapshot.get("facts"))
     if snapshot.get("degraded"):
         return True, "snapshot_degraded"

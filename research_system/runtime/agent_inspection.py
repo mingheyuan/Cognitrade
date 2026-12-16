@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from research_system.common.records import parse_optional_record
 from research_system.runtime.core.artifact_board import ArtifactBoard
 from research_system.runtime.storage.jsonl import read_json
 from research_system.runtime.storage.runs.run_store import (
@@ -74,9 +75,10 @@ def _compact_dimensions(raw: Mapping[str, object]) -> dict[str, object]:
 
 
 def _compact_manifest_item(item: object) -> object:
-    if isinstance(item, dict):
+    record = parse_optional_record(item)
+    if record is not None:
         return {
-            k: item[k]
+            k: record[k]
             for k in (
                 "ordinal",
                 "symbol",
@@ -86,7 +88,7 @@ def _compact_manifest_item(item: object) -> object:
                 "weight",
                 "contract_version",
             )
-            if k in item
+            if k in record
         }
     return item
 
@@ -216,11 +218,13 @@ class RunInspection:
 
     @classmethod
     def _compact_inspect_request(cls, raw: object) -> object:
-        if not isinstance(raw, dict):
+        request = parse_optional_record(raw)
+        if request is None:
             return raw
-        updated = dict(raw)
-        if isinstance(updated.get("slots"), dict):
-            updated["slots"] = cls._compact_inspect_request_slots(updated["slots"])
+        updated = dict(request)
+        slots = parse_optional_record(updated.get("slots"))
+        if slots is not None:
+            updated["slots"] = cls._compact_inspect_request_slots(slots)
         for nested_key in ("request", "request_intake"):
             nested = updated.get(nested_key)
             if isinstance(nested, dict) and isinstance(nested.get("slots"), dict):

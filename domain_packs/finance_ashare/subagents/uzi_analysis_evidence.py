@@ -25,6 +25,7 @@ from domain_packs.finance_ashare.subagents.uzi_analysis_payloads import (
     debate_rounds,
 )
 from research_system.common.numbers import to_float
+from research_system.common.records import parse_record_field
 
 
 def normalize_narrative_core_paths(
@@ -440,9 +441,7 @@ def _indexed_sequence_items(value: Any) -> dict[str, object] | None:
         and len(value) == 1
         and "__uzi_indexed_sequence__" in value
     ):
-        seq = value["__uzi_indexed_sequence__"]
-        if isinstance(seq, dict) and isinstance(seq.get("items"), dict):
-            return cast(dict[str, object], seq["items"])
+        return parse_record_field(value["__uzi_indexed_sequence__"], "items")
     return None
 
 

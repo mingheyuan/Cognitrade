@@ -10,7 +10,7 @@ from threading import RLock
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 from research_system.common import isolate_optional_operation
-from research_system.common.records import parse_required_record
+from research_system.common.records import parse_optional_record, parse_required_record
 from research_system.configuration import Settings
 from research_system.runtime.core.artifact_board import ArtifactBoard
 from research_system.runtime.core.main_agent_planner import MainAgentPlanRole
@@ -77,8 +77,9 @@ def utc_now() -> datetime:
 
 
 def _parse_json_object(raw: object) -> dict[str, object] | None:
-    if isinstance(raw, dict):
-        return dict(raw)
+    record = parse_optional_record(raw)
+    if record is not None:
+        return dict(record)
     text = str(raw or "").strip()
     decoder = json.JSONDecoder()
     index = text.find("{")

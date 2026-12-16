@@ -4,13 +4,14 @@ from collections.abc import Callable, Iterable, Mapping
 from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
 from time import monotonic
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from research_system.common.records import (
+    parse_optional_mapping,
     parse_record,
     parse_required_mapping,
     parse_values,
@@ -617,7 +618,7 @@ def project_native_snapshot(
         }
     payload = deepcopy(parse_record(row.payload_json))
     native_result = project_native_result(row)
-    facts = deepcopy(native_result.get("data") or {})
+    facts = deepcopy(cast(dict[str, object], native_result["data"]))
     facts["_uzi_raw_result"] = native_result
     facts["_market_data_input_snapshot"] = {"snapshot_id": row.id, "content_hash": row.content_hash}
     if isinstance(payload.get("_uzi_execution"), Mapping):
@@ -731,8 +732,8 @@ def persist_recovered_snapshots(
 
 
 def _parse_recovery_binding(facts: Mapping[str, object]) -> tuple[str, object] | None:
-    binding = facts.get("_market_data_input_snapshot")
-    if not isinstance(binding, Mapping):
+    binding = parse_optional_mapping(facts.get("_market_data_input_snapshot"))
+    if binding is None:
         return None
     return str(binding.get("snapshot_id") or ""), binding.get("content_hash")
 
@@ -796,7 +797,7 @@ def _coverage_after_recovery(
     return rows
 
 
-def snapshot_identity(snapshot: dict[str, Any]) -> tuple[str, str, str]:
+def snapshot_identity(snapshot: Mapping[str, object]) -> tuple[str, str, str]:
     return (
         str(snapshot.get("symbol") or "").strip().upper(),
         str(snapshot.get("snapshot_type") or "").strip(),
@@ -804,7 +805,7 @@ def snapshot_identity(snapshot: dict[str, Any]) -> tuple[str, str, str]:
     )
 
 
-def _compact_stage(value: Any) -> dict[str, Any]:
+def _compact_stage(value: Any) -> dict[str, object]:
     stage = parse_record(value) if isinstance(value, dict) else {}
     return {
         key: stage.get(key)

@@ -32,7 +32,7 @@ from research_system.adapters.vendors.uzi_web_search_adapter import (
     TRUSTED_DOMAINS_BY_DIM,
 )
 from research_system.common import timeutil
-from research_system.common.records import parse_record
+from research_system.common.records import parse_optional_record, parse_record
 from research_system.market_data.contracts import EvidenceGrade, EvidenceInput
 from research_system.market_data.models import MarketDataEvidence
 from research_system.market_data.research_archive_text import (
@@ -238,19 +238,17 @@ class ResearchDocumentStore:
         digest = hashlib.sha256(str(url).strip().encode("utf-8")).hexdigest()
         return self.root / "_url_index" / digest[:2] / f"{digest}.json"
 
-    def lookup_immutable_url(self, url: str) -> dict[str, Any] | None:
+    def lookup_immutable_url(self, url: str) -> dict[str, object] | None:
         path = self._url_index_path(url)
         if not path.exists():
             return None
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            data = parse_optional_record(json.loads(path.read_text(encoding="utf-8")))
         except (OSError, ValueError) as exc:
             # An unreadable URL index cannot prove an immutable source match.
             record_runtime_failure("archive.url_index", exc)
             return None
-        if not isinstance(data, dict):
-            return None
-        if data.get("publication_time_basis") == "observed_upper_bound":
+        if data is None or data.get("publication_time_basis") == "observed_upper_bound":
             return None
         return data
 
@@ -404,8 +402,8 @@ class _CachedAttachment:
         content_ref = Path(str(cached.get("content_ref") or ""))
         if _verified_cache_bytes(content_ref, digest) is None:
             return None
-        text_binding = cached.get("text_extraction")
-        if not isinstance(text_binding, dict):
+        text_binding = parse_optional_record(cached.get("text_extraction"))
+        if text_binding is None:
             return None
         text_ref = Path(str(text_binding.get("text_content_ref") or ""))
         text_hash = str(text_binding.get("text_content_hash") or "")

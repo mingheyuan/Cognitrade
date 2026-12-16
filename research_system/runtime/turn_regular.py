@@ -4,6 +4,7 @@ from collections.abc import Callable
 from time import monotonic
 from typing import Any, Protocol
 
+from research_system.common.records import parse_optional_record
 from research_system.runtime.event_store import (
     append_canonical_event,
 )
@@ -88,8 +89,8 @@ class GraphExecutor:
         runtime = context.follow_up_runtime
         if runtime is None:
             return {}
-        payload = read_json(context.root / "execution_snapshot.json")
-        if not isinstance(payload, dict):
+        payload = parse_optional_record(read_json(context.root / "execution_snapshot.json"))
+        if payload is None:
             return {}
         snapshot = ExecutionRunSnapshot.model_validate(payload)
         child_by_id = {item.child_turn_id: item for item in context.turn.child_turns}

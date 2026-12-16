@@ -6,9 +6,14 @@ import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
-from typing import Any
+from typing import Any, cast
 
-from research_system.common.records import parse_record, parse_required_mapping
+from research_system.common.records import (
+    iter_mappings,
+    parse_optional_mapping,
+    parse_record,
+    parse_required_mapping,
+)
 from research_system.common.symbols import SIX_DIGIT_CODE, normalize_code
 from research_system.common.timeutil import as_aware_utc, parse_report_date
 from research_system.market_data.commodity_pit import (
@@ -235,12 +240,12 @@ def bundle_hashes_for_symbols(
 ) -> dict[str, str]:
     """Return request-symbol -> immutable per-security Bundle hash."""
 
-    if not isinstance(manifest, Mapping):
+    manifest = parse_optional_mapping(manifest)
+    if manifest is None:
         return {}
     items = {
         report_symbol_key(str(item.get("symbol") or "")): item
-        for item in manifest.get("items") or []
-        if isinstance(item, Mapping)
+        for item in iter_mappings(cast(Iterable[object], manifest.get("items") or ()))
     }
     resolved: dict[str, str] = {}
     for symbol in unique_report_symbols(symbols):

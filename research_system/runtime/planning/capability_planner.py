@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, TypedDict, cast
 
-from research_system.common.records import parse_required_record
+from research_system.common.records import parse_optional_record, parse_required_record
 from research_system.runtime.domain_packs.registry import DomainPackRegistry
 from research_system.schemas.artifacts import ArtifactRecord
 from research_system.schemas.domain_pack import (
@@ -1212,8 +1212,8 @@ class CapabilityDynamicPlanner:
         artifacts: list[ArtifactRecord],
     ) -> ExecutionGraphPatch | None:
         """Ask the capability catalog for a replacement when a required output is absent."""
-        payload = graph.metadata.get("planning_request")
-        if not isinstance(payload, dict):
+        payload = parse_optional_record(graph.metadata.get("planning_request"))
+        if payload is None:
             return None
         request = CapabilityPlanningRequest.model_validate(payload)
         request = request.model_copy(

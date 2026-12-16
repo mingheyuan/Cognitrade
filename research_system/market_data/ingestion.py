@@ -11,7 +11,7 @@ from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from research_system.common import isolate_optional_operation
-from research_system.common.records import iter_mappings, parse_mapping, parse_record, parse_values
+from research_system.common.records import iter_mappings, parse_mapping, parse_optional_list, parse_optional_record, parse_record, parse_values
 from research_system.market_data.contracts import (
     EvidenceGrade,
     EvidenceInput,
@@ -272,11 +272,12 @@ def _collection_length(value: object) -> int | None:
     return len(value) if isinstance(value, (list, tuple, dict)) else None
 
 
-def _query_window_days(query_window: Any) -> int | None:
-    if not isinstance(query_window, dict):
+def _query_window_days(query_window: object) -> int | None:
+    window = parse_optional_record(query_window)
+    if window is None:
         return None
-    start = _strict_date_value(query_window.get("start"))
-    end = _strict_date_value(query_window.get("end"))
+    start = _strict_date_value(window.get("start"))
+    end = _strict_date_value(window.get("end"))
     if start is None or end is None or end < start:
         return None
     return (end - start).days
@@ -358,7 +359,24 @@ def query_proof_errors(
     minimum_window_days: int = 0,
     allow_not_applicable: bool = False,
 ) -> list[str]:
-    if not isinstance(query, dict):
+    return query_record_errors(
+        parse_optional_record(query), label=label, expected_count=expected_count,
+        require_zero=require_zero, minimum_window_days=minimum_window_days,
+        allow_not_applicable=allow_not_applicable,
+    )
+
+
+def query_record_errors(
+    query: Mapping[str, Any] | None,
+    *,
+    label: str,
+    expected_count: int | None,
+    require_zero: bool,
+    minimum_window_days: int,
+    allow_not_applicable: bool,
+) -> list[str]:
+    """Validate the contents of a query proof already read from a snapshot."""
+    if query is None:
         return [f"{label} requires a query proof object"]
     if query.get("not_applicable") is True:
         return parse_exemption_errors(query, label, allow_not_applicable)
@@ -390,8 +408,7 @@ def query_proof_errors(
 
 def _field_query(query_manifest: Mapping[str, object], path: str) -> dict[str, object] | None:
     field_queries = parse_mapping(query_manifest.get("field_queries"))
-    query = field_queries.get(path)
-    return query if isinstance(query, dict) else None
+    return parse_optional_record(field_queries.get(path))
 
 
 def _coverage_claim_valid(
@@ -631,7 +648,7 @@ def _proof_errors(
     requirement: FieldQueryRequirement, proof: dict[str, object] | None, value: object
 ) -> list[str]:
     count = _collection_length(value)
-    return query_proof_errors(
+    return query_record_errors(
         proof,
         label=f"field {requirement.path}",
         expected_count=count if requirement.result_count_matches_payload else None,
@@ -760,8 +777,9 @@ def validate_available_snapshot_payload(
             continue
         query_errors: list[str] = ["query-window alternative is disabled"]
         if requirement.allow_query_window_alternative:
-            query_errors = query_proof_errors(
+            query_errors = query_record_errors(
                 _field_query(query_manifest, requirement.path),
+                require_zero=False, allow_not_applicable=False,
                 label=f"field {requirement.path} history",
                 expected_count=_collection_length(value),
                 minimum_window_days=requirement.minimum_days,
@@ -1378,10 +1396,11 @@ def _is_observed_current_day_availability(
 
 
 def _normalize_fund_lineage_for_conflict(value: Any) -> Any:
-    if not isinstance(value, list):
+    rows = parse_optional_list(value)
+    if rows is None:
         return value
-    normalized = []
-    for item in value:
+    normalized: list[object] = []
+    for item in rows:
         if (
             isinstance(item, Mapping)
             and item.get("publication_time_basis") == "observed_at_current_day"

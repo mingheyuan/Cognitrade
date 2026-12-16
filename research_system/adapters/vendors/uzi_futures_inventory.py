@@ -8,6 +8,7 @@ import json
 import time
 from zoneinfo import ZoneInfo
 
+from research_system.common.records import parse_record_field, parse_section
 from research_system.adapters.vendors.provider_execution import RESPONSE_ERRORS, record_source_failure
 from bs4 import ParserRejectedMarkup
 
@@ -87,11 +88,11 @@ def collect_99qh_receipts(product, target, *, deadline):
 
 def complete_futures_inventory_result(result, *, as_of_date=None, deadline=None, collect=None):
     result = normalize_futures_inventory_result(result, as_of_date=as_of_date)
-    if not isinstance(result, dict) or not isinstance(result.get("data"), dict):
+    data = parse_record_field(result, "data")
+    if data is None:
         return result
-    data = result["data"]
     contract = inventory_product(data.get("contract_code") or data.get("ts_code"))
-    if not contract or (data.get("inventory_status") or {}).get("status") == "observed":
+    if not contract or parse_section(data.get("inventory_status")).get("status") == "observed":
         return result
     target = as_of_date or datetime.now(ZoneInfo("Asia/Shanghai")).date()
     marker = {"version": POLICY_VERSION, "as_of_date": target.isoformat(), "product": contract}

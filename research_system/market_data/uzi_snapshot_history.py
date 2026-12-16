@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any, Literal, TypedDict, cast
 
+from research_system.common.records import parse_optional_list, parse_optional_mapping
 from research_system.market_data.contracts import SnapshotStatus
 from research_system.market_data.dimension_contracts import (
     DEFAULT_DIMENSION_REGISTRY,
@@ -125,9 +126,9 @@ class _Attempt:
 
 def _price_query(raw: Mapping[str, object], field: str) -> dict[str, object] | None:
     """An empty normalized list grants no proof of a dividend or factor query."""
-    queries = raw.get("field_queries")
-    proof = queries.get(field) if isinstance(queries, Mapping) else None
-    if not isinstance(raw.get(field), list) or not isinstance(proof, Mapping):
+    queries = parse_optional_mapping(raw.get("field_queries"))
+    proof = parse_optional_mapping(queries.get(field)) if queries is not None else None
+    if parse_optional_list(raw.get(field)) is None or proof is None:
         return None
     return {**deepcopy(dict(proof)), "query_scope": "field", "field": field}
 

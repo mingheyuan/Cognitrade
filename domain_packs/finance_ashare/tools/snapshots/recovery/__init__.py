@@ -7,7 +7,11 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import TYPE_CHECKING, Any, Literal, NotRequired, Protocol, TypedDict
 
-from research_system.common.records import parse_record, parse_values
+from research_system.common.records import (
+    parse_optional_mapping,
+    parse_record,
+    parse_values,
+)
 from research_system.common.timeutil import parse_digit_date, parse_optional_date
 
 from ..quality import missing_dimension_value
@@ -102,8 +106,9 @@ def parse_recovery_date(value: object) -> date | None:
 
 
 def parse_bar_rejection(name: str, rows: Sequence[object], day: date) -> str | None:
-    for row in rows:
-        if not isinstance(row, Mapping):
+    for value in rows:
+        row = parse_optional_mapping(value)
+        if row is None:
             return f"invalid_{name}_bar"
         bar_day = parse_recovery_date(row.get("date") or row.get("trade_date"))
         if bar_day is None or bar_day > day:

@@ -70,9 +70,7 @@ def read_turn(root: Path, run_id: str) -> TurnSnapshot:
 
 
 def parse_turn(payload: object, missing: str) -> TurnSnapshot:
-    if isinstance(payload, dict):
-        return TurnSnapshot.model_validate(payload)
-    raise ValueError(missing)
+    return TurnSnapshot.model_validate(parse_required_record(payload, lambda: ValueError(missing)))
 
 
 class TurnControl:

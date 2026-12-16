@@ -6,6 +6,7 @@ from datetime import date
 from typing import TypedDict
 
 from research_system.common.numbers import first_float, parse_non_boolean_float
+from research_system.common.records import parse_optional_list, parse_optional_record
 from research_system.contracts.report_sources import HoldingReportSource
 from research_system.strategies.contracts import (
     REGISTERED_HOLDING_FACTORS,
@@ -772,10 +773,9 @@ def _select_stock_result(record: dict[str, object]) -> dict[str, object]:
             return source.public_payload()
         if source.results:
             return source.results[0].model_dump(exclude_unset=True)
-    results = record.get("results")
-    if isinstance(results, list) and results and isinstance(results[0], dict):
-        return dict(results[0])
-    return record
+    results = parse_optional_list(record.get("results"))
+    first = parse_optional_record(results[0]) if results else None
+    return dict(first) if first is not None else record
 
 
 __all__ = [

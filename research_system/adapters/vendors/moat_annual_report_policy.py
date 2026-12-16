@@ -20,6 +20,7 @@ from research_system.adapters.vendors.provider_execution import (
     RESPONSE_ERRORS,
     record_source_failure,
 )
+from research_system.common.records import parse_optional_record
 
 POLICY = "moat-cninfo-annual-report-v1"
 
@@ -170,10 +171,11 @@ def build_moat_from_annual_report(report: dict[str, Any]) -> dict[str, Any]:
 
 def complete_moat_from_annual_report(result: Any, ticker: str, *, as_of_date=None) -> Any:
     """Enrich 14_moat from PIT-visible CNINFO annual report and guard against fake-5 scores."""
-    if not isinstance(result, dict) or result.get("error") or result.get("_timeout"):
+    envelope = parse_optional_record(result)
+    if envelope is None or envelope.get("error") or envelope.get("_timeout"):
         return result
-    data = result.get("data")
-    if not isinstance(data, dict):
+    data = parse_optional_record(envelope.get("data"))
+    if data is None:
         return result
 
     raw = str(ticker or "").strip().upper()

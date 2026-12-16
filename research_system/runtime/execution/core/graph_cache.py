@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from research_system.common.records import parse_optional_record
 from research_system.runtime.event_store import (
     record_runtime_failure,
 )
@@ -28,6 +29,15 @@ from research_system.schemas.execution_runtime import (
 )
 
 
+def _read_cache_entry(path: Path) -> tuple[dict[str, object], dict[str, object]] | None:
+    """Read the envelope first. Validate model fields only after checking freshness."""
+    payload = parse_optional_record(read_json(path))
+    if payload is None:
+        return None
+    output = parse_optional_record(payload.get("output"))
+    return (payload, output) if output is not None else None
+
+
 class GraphCache(GraphEvents):
     def _load_idempotency_output(
         self,
@@ -37,10 +47,11 @@ class GraphCache(GraphEvents):
         path = self._idempotency_path(snapshot, node)
         if path is None:
             return None
-        payload = read_json(path)
-        if not isinstance(payload, dict) or not isinstance(payload.get("output"), dict):
+        entry = _read_cache_entry(path)
+        if entry is None:
             return None
-        output = NodeExecutionOutput.model_validate(payload["output"])
+        _, raw_output = entry
+        output = NodeExecutionOutput.model_validate(raw_output)
         output.usage = ExecutionUsage()
         output.artifacts = [
             draft.model_copy(
@@ -135,9 +146,10 @@ class GraphCache(GraphEvents):
         path = self._cache_path(snapshot, node, inputs)
         if path is None:
             return None
-        payload = read_json(path)
-        if not isinstance(payload, dict) or not isinstance(payload.get("output"), dict):
+        entry = _read_cache_entry(path)
+        if entry is None:
             return None
+        payload, raw_output = entry
         expected_context = self._cache_context(snapshot, node, inputs)
         if payload.get("cache_context") != expected_context:
             self._emit(
@@ -174,7 +186,7 @@ class GraphCache(GraphEvents):
                     freshness_ttl_seconds=ttl,
                 )
                 return None
-        output = NodeExecutionOutput.model_validate(payload["output"])
+        output = NodeExecutionOutput.model_validate(raw_output)
         output.usage = ExecutionUsage()
         output.artifacts = [
             draft.model_copy(
@@ -302,7 +314,7 @@ class GraphCache(GraphEvents):
         snapshot: ExecutionRunSnapshot,
         node: ExecutionNode,
         inputs: list[ArtifactRecord],
-    ) -> dict[str, Any]:
+    ) -> dict[str, object]:
         input_payload = [
             {
                 "artifact_type": artifact.artifact_type,

@@ -7,7 +7,12 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from research_system.common.records import iter_mappings, parse_record, parse_values
+from research_system.common.records import (
+    iter_mappings,
+    parse_optional_mapping,
+    parse_record,
+    parse_values,
+)
 from research_system.market_data.historical import (
     capability_for_dimension,
     historical_provider_revision,
@@ -285,13 +290,13 @@ def _parse_proposal_gaps(
 
 
 def _parse_candidate(checkpoint: Mapping[str, Any]) -> _FundCandidate:
-    candidate = checkpoint.get("publication_candidate")
-    if not isinstance(candidate, Mapping):
+    candidate = parse_optional_mapping(checkpoint.get("publication_candidate"))
+    if candidate is None:
         return _FundCandidate(False, set(), {}, {})
     parsed = _FundCandidate(
         "bundles" in candidate or "missing_dimensions" in candidate, set(), {}, {},
     )
-    for proposal in iter_mappings(list(candidate.get("bundles") or candidate.get("scopes") or [])):
+    for proposal in iter_mappings(parse_values(candidate.get("bundles") or candidate.get("scopes"))):
         role = proposal.get("asset_role")
         symbol = str(proposal.get("symbol") or "").strip().upper()
         # Legacy item selection compares the original role, disclosure folds case.

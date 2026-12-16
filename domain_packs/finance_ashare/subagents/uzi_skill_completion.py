@@ -8,6 +8,12 @@ import re
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from research_system.common.records import (
+    parse_optional_list,
+    parse_optional_record,
+    parse_section,
+)
+
 
 def pending_native_warnings(review: dict, agent: dict | None) -> list[dict]:
     acknowledged = (agent or {}).get("review_acknowledged") or {}
@@ -29,13 +35,17 @@ def pending_native_warnings(review: dict, agent: dict | None) -> list[dict]:
 
 
 def full_skill_debate_complete(agent: dict | None) -> bool:
-    debate = (agent or {}).get("great_divide_override")
-    if not isinstance(debate, dict):
+    debate = parse_optional_record(parse_section(agent).get("great_divide_override"))
+    if debate is None:
         return False
-    return (isinstance(debate.get("punchline"), str) and len(debate["punchline"].strip()) >= 10
-            and all(isinstance(debate.get(side), list) and len(debate[side]) >= 3
-                    and all(isinstance(row, str) and row.strip() for row in debate[side])
-                    for side in ("bull_say_rounds", "bear_say_rounds")))
+    punchline = debate.get("punchline")
+    if not isinstance(punchline, str) or len(punchline.strip()) < 10:
+        return False
+    for side in ("bull_say_rounds", "bear_say_rounds"):
+        rounds = parse_optional_list(debate.get(side))
+        if rounds is None or len(rounds) < 3 or not all(isinstance(row, str) and row.strip() for row in rounds):
+            return False
+    return True
 
 
 class NativeWarningReason(BaseModel):

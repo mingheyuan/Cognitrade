@@ -14,15 +14,25 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from copy import deepcopy
-from typing import Any, cast
+from typing import Any, TypedDict, cast
 
 from research_system.common.numbers import to_float
-from research_system.common.records import iter_records
+from research_system.common.records import iter_records, parse_optional_record
 
 POLICY = "trap-quant-and-search-guard-v1"
 
 
-def evaluate_quant_trap_signals(supplementary_inputs: dict[str, Any] | None) -> dict[str, Any]:
+class _TrapSignals(TypedDict):
+    policy: str
+    quant_kline_checked: bool
+    quant_financials_checked: bool
+    quant_checks_complete: bool
+    metrics: dict[str, object]
+    pump_dump_signals: list[str]
+    warning_flags: list[str]
+
+
+def evaluate_quant_trap_signals(supplementary_inputs: object) -> _TrapSignals:
     """Deterministic PIT-safe quantitative pump-dump & fundamental-mismatch checks."""
     inputs = supplementary_inputs if isinstance(supplementary_inputs, dict) else {}
     bars = [r for r in (inputs.get("price_history") or []) if isinstance(r, dict)]
@@ -30,7 +40,7 @@ def evaluate_quant_trap_signals(supplementary_inputs: dict[str, Any] | None) -> 
 
     pump_signals: list[str] = []
     warning_flags: list[str] = []
-    metrics: dict[str, Any] = {
+    metrics: dict[str, object] = {
         "bars_count": len(bars),
         "financial_periods_count": len(fins),
     }
@@ -132,10 +142,11 @@ def _social_search_coverage(data: dict[str, Any]) -> tuple[int, list[str], list[
 
 def normalize_trap_result(result: Any, *, as_of_date=None) -> Any:
     """Align 18_trap output to native contract fields and prevent false-safe verdicts."""
-    if not isinstance(result, dict) or result.get("error") or result.get("_timeout"):
+    envelope = parse_optional_record(result)
+    if envelope is None or envelope.get("error") or envelope.get("_timeout"):
         return result
-    raw_data = result.get("data")
-    if not isinstance(raw_data, dict):
+    raw_data = parse_optional_record(envelope.get("data"))
+    if raw_data is None:
         return result
 
     data = deepcopy(raw_data)

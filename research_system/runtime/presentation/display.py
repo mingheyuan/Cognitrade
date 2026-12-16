@@ -4,7 +4,7 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
-from research_system.common.records import parse_mapping
+from research_system.common.records import parse_mapping, parse_optional_record
 
 _CHINESE_TEXT = re.compile(r"[\u3400-\u9fff]")
 _TECHNICAL_ERROR_TEXT = re.compile(
@@ -30,20 +30,15 @@ def build_display_summary(
     *, result_payload: dict | None, summary_payload: dict | None
 ) -> str | None:
     report_payload = _report_payload(result_payload)
-    review_summary = (
-        report_payload.get("review_summary")
-        if isinstance(report_payload, dict)
-        else None
-    )
-    if isinstance(review_summary, dict):
+    review_summary = parse_optional_record(report_payload.get("review_summary"))
+    if review_summary is not None:
         summary_text = str(review_summary.get("summary_text") or "").strip()
         if summary_text:
             return summary_text
 
-    if isinstance(report_payload, dict):
-        conclusion = str(report_payload.get("conclusion") or "").strip()
-        if conclusion:
-            return _compact_text(conclusion)
+    conclusion = str(report_payload.get("conclusion") or "").strip()
+    if conclusion:
+        return _compact_text(conclusion)
 
     message = str((summary_payload or {}).get("message") or "").strip()
     status = str(
@@ -60,13 +55,10 @@ def build_display_summary(
     return None
 
 
-def _report_payload(result_payload: dict | None) -> dict[str, Any]:
-    if not isinstance(result_payload, dict):
-        return {}
-    report = result_payload.get("report")
-    if isinstance(report, dict):
-        return report
-    return result_payload
+def _report_payload(result_payload: object) -> dict[str, object]:
+    payload = parse_mapping(result_payload)
+    report = parse_optional_record(payload.get("report"))
+    return report if report is not None else payload
 
 
 def _compact_text(text: str, limit: int = 160) -> str:

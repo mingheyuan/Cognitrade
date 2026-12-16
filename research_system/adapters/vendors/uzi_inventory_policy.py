@@ -10,6 +10,7 @@ from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from research_system.common.numbers import to_nonnegative_float
+from research_system.common.records import parse_record_field
 
 POLICY_VERSION = "registered-warehouse-inventory-v2"
 BASIS = "registered_warehouse_receipt_inventory"
@@ -93,9 +94,9 @@ def normalize_futures_inventory_result(result, *, as_of_date=None):
     with a warehouse subtotal, another contract, or an undated value. Never change prices
     or select another contract simply to obtain inventory.
     """
-    if not isinstance(result, dict) or not isinstance(result.get("data"), dict):
+    original = parse_record_field(result, "data")
+    if original is None:
         return result
-    original = result["data"]
     if not set(original).intersection({"linked_contract", "contract_code", "inventory", "inventory_detail"}):
         return result
     target = as_of_date or datetime.now(ZoneInfo("Asia/Shanghai")).date()

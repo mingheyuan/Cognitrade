@@ -31,7 +31,11 @@ from domain_packs.finance_ashare.subagents.uzi_skill_completion import (
 from domain_packs.finance_ashare.vendor.uzi_3_9_2.runtime import (
     UZI_SOURCE_COMMIT,
 )
-from research_system.common.records import iter_record_items
+from research_system.common.records import (
+    iter_record_items,
+    parse_optional_record,
+    parse_record_field,
+)
 from research_system.runtime.event_store import record_runtime_failure
 
 
@@ -196,26 +200,20 @@ def self_review_compatible_raw(raw: dict[str, object]) -> dict[str, object]:
     """
 
     compatible = deepcopy(raw)
-    dimensions = compatible.get("dimensions")
-    if not isinstance(dimensions, dict):
+    dimensions = parse_optional_record(compatible.get("dimensions"))
+    if dimensions is None:
         return compatible
-    basic = dimensions.get("0_basic")
-    if (
-        isinstance(basic, dict)
-        and isinstance(basic.get("data"), dict)
-        and basic["data"].get("industry") is None
-    ):
-        basic["data"]["industry"] = ""
-    industry = dimensions.get("7_industry")
-    if isinstance(industry, dict) and isinstance(industry.get("data"), dict):
-        metrics = industry["data"].get("cninfo_metrics")
-        if isinstance(metrics, dict) and metrics.get("industry_name_match") is None:
+    basic = parse_record_field(dimensions.get("0_basic"), "data")
+    if basic is not None and basic.get("industry") is None:
+        basic["industry"] = ""
+    industry = parse_record_field(dimensions.get("7_industry"), "data")
+    if industry is not None:
+        metrics = parse_optional_record(industry.get("cninfo_metrics"))
+        if metrics is not None and metrics.get("industry_name_match") is None:
             metrics["industry_name_match"] = ""
-    valuation_models = dimensions.get("20_valuation_models")
-    if isinstance(valuation_models, dict) and isinstance(
-        valuation_models.get("data"), dict
-    ):
-        dcf = valuation_models["data"].get("dcf")
+    valuation = parse_record_field(dimensions.get("20_valuation_models"), "data")
+    if valuation is not None:
+        dcf = valuation.get("dcf")
         if (
             isinstance(dcf, dict)
             and "intrinsic_value_per_share" not in dcf

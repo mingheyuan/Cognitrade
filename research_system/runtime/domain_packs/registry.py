@@ -14,6 +14,7 @@ from typing import Any
 
 import yaml
 
+from research_system.common.records import parse_optional_record
 from research_system.runtime.event_store import record_runtime_failure
 from research_system.schemas.domain_pack import (
     CapabilityDefinition,
@@ -142,8 +143,8 @@ class _PackCatalog:
             return []
         definitions: list[PackToolDefinition] = []
         for path in sorted((pack_root / "tools").glob("*.yaml")):
-            payload = _parse_pack_yaml(path)
-            if not isinstance(payload, dict) or not payload.get("name"):
+            payload = parse_optional_record(_parse_pack_yaml(path))
+            if payload is None or not payload.get("name"):
                 continue
             # Pack-owned tools use read-only/subagent defaults at the Registry boundary.
             payload = dict(payload)

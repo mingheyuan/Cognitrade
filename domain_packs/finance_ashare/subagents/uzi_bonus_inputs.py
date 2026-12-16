@@ -12,6 +12,8 @@ from collections.abc import Iterable, Mapping, Sequence
 from copy import deepcopy
 from typing import TYPE_CHECKING, cast
 
+from research_system.common.records import parse_optional_record
+
 if TYPE_CHECKING:
     from research_system.runtime.domain_packs.providers import BonusSelection
 
@@ -88,10 +90,10 @@ def read_owner_observation(row: Mapping[str, object], key: str) -> BonusSelectio
     data = raw.get("data")
     if isinstance(data, dict) and key in data:
         return _decision(True, data[key], reason="selected_owner_data", rows=[row])
-    spill = _parse_fields(facts.get("_uzi_top_level_fields")).get(key)
-    if isinstance(spill, dict) and isinstance(spill.get("present"), bool):
+    spill = parse_optional_record(_parse_fields(facts.get("_uzi_top_level_fields")).get(key))
+    if spill is not None and isinstance(present := spill.get("present"), bool):
         return _decision(
-            spill["present"], spill.get("value"), reason="selected_owner_transport", rows=[row]
+            present, spill.get("value"), reason="selected_owner_transport", rows=[row]
         )
     if raw.get("error") or raw.get("_timeout") or _parse_fields(raw.get("_pipeline")).get("error"):
         # A failed owner must not inherit a successful observation from a mirror.
@@ -104,8 +106,8 @@ def _select_mirrors(rows: Sequence[Mapping[str, object]], key: str) -> BonusSele
     mirrors: list[tuple[Mapping[str, object], object]] = []
     for row in rows:
         facts = _parse_fields(row.get("facts"))
-        spill = _parse_fields(facts.get("_uzi_top_level_fields")).get(key)
-        if not _blocked(facts) and isinstance(spill, dict) and spill.get("present") is True:
+        spill = parse_optional_record(_parse_fields(facts.get("_uzi_top_level_fields")).get(key))
+        if not _blocked(facts) and spill is not None and spill.get("present") is True:
             mirrors.append((row, spill.get("value")))
     sources = [row for row, _ in mirrors]
     if mirrors and all(value == mirrors[0][1] for _, value in mirrors):

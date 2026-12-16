@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 
 from research_system.adapters.tushare.mapping import tushare_code
 from research_system.common.numbers import to_positive_float
-from research_system.common.records import iter_records
+from research_system.common.records import iter_records, parse_optional_record
 from research_system.contracts.native_fields import (
     EVIDENCE_INSUFFICIENT,
     native_empty_value,
@@ -64,19 +64,20 @@ def macro_evidence_status(result: _Result, *, check_material: bool = True) -> _R
     Missing labels remain empty for source merging, coverage and telemetry.
     Unrelated envelopes and explicit provider failures are left unchanged.
     """
-    if not isinstance(result, dict) or result.get("error") or result.get("_timeout"):
+    envelope = parse_optional_record(result)
+    if envelope is None or envelope.get("error") or envelope.get("_timeout"):
         return result
-    data = result.get("data")
-    if not isinstance(data, dict) or not (
-        isinstance(data.get("web_search_snippets"), dict)
-        or "observations" in data
-        or any(field in data for field in MACRO_FIELDS)
+    material = parse_optional_record(envelope.get("data"))
+    if material is None or not (
+        isinstance(material.get("web_search_snippets"), dict)
+        or "observations" in material
+        or any(field in material for field in MACRO_FIELDS)
     ):
         return result
-    value = deepcopy(result)
-    data = value["data"]
+    value = deepcopy(envelope)
+    data = cast(_Raw, value["data"])
     snippets = data.get("web_search_snippets")
-    original_sources = value.get("field_sources")
+    original_sources = cast(_Raw | None, value.get("field_sources"))
     sources = dict(original_sources) if original_sources else {}
     groups = {field: field for field in MACRO_FIELDS}
     if "industry_macro_impact" in data:
@@ -99,12 +100,11 @@ def macro_evidence_status(result: _Result, *, check_material: bool = True) -> _R
             }
     if sources:
         value["field_sources"] = sources
-    pipeline = value.get("_pipeline")
+    pipeline = cast(_Raw | None, value.get("_pipeline"))
     if not pipeline or pipeline.get("quality") != "error":
         quality = native_field_quality("3_macro", {"raw": data})
-        value.setdefault("_pipeline", {})
-        value["_pipeline"].update(quality=quality["quality"], data_gaps=quality["data_gaps"])
-    return value
+        cast(_Raw, value.setdefault("_pipeline", {})).update(quality=quality["quality"], data_gaps=quality["data_gaps"])
+    return cast(_Result, value)
 
 
 @cache

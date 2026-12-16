@@ -8,7 +8,7 @@ from pathlib import Path
 from threading import get_ident
 from typing import Any, Callable, Iterator
 
-from research_system.common.records import parse_required_record
+from research_system.common.records import parse_optional_record, parse_required_record
 from research_system.runtime.core.id_utils import generate_ulid
 from research_system.runtime.storage.jsonl import read_json, write_json
 from research_system.schemas.turn_runtime import (
@@ -112,8 +112,8 @@ class FollowUpRuntime:
             return self._persist_unlocked()
 
     def _load(self) -> TaskSnapshot:
-        payload = read_json(self.path)
-        if isinstance(payload, dict):
+        payload = parse_optional_record(read_json(self.path))
+        if payload is not None:
             return TaskSnapshot.model_validate(payload)
         return TaskSnapshot()
 
@@ -135,8 +135,8 @@ class FollowUpRuntime:
         return self.state
 
     def _refresh_unlocked(self) -> None:
-        payload = read_json(self.path)
-        if isinstance(payload, dict):
+        payload = parse_optional_record(read_json(self.path))
+        if payload is not None:
             latest = TaskSnapshot.model_validate(payload)
             self.state = latest
             self._baseline = latest.model_copy(deep=True)

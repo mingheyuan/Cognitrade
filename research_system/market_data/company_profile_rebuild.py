@@ -16,7 +16,11 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
 
-from research_system.common.records import parse_record, parse_required_record
+from research_system.common.records import (
+    parse_record,
+    parse_record_field,
+    parse_required_record,
+)
 from research_system.market_data.company_profile_dependencies import (
     DEPENDENCY_RECEIPT_VERSION,
     check_company_profile_dependencies,
@@ -230,8 +234,8 @@ def _view(ingest):
 
 def _upstream_issues(native, basic):
     comparison = native.get("data", {}).get("global_peer_comparison")
-    target = comparison.get("target") if isinstance(comparison, dict) else None
-    if not isinstance(target, dict):
+    target = parse_record_field(comparison, "target")
+    if target is None:
         return []
     return [{"reason": "native_global_peer_cache_profile_mismatch", "field": f"global_peer_comparison.target.{field}"}
             for field, source in (("name", "name"), ("local_industry", "industry"))

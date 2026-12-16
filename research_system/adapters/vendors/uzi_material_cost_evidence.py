@@ -25,6 +25,7 @@ from research_system.adapters.vendors.provider_execution import (
     record_source_failure,
 )
 from research_system.common.numbers import parse_decimal_amount
+from research_system.common.records import parse_record_field
 
 _COST_SHARE_PARSE_CACHE_MAXSIZE = 256
 _COST_SHARE_PARSE_CACHE_TTL_SECONDS = 3600.0
@@ -334,9 +335,9 @@ def collect_cost_share(symbol, target, *, settings, deadline, notice_search=None
 
 
 def complete_materials_result(result, symbol, *, as_of_date=None, settings=None, deadline=None, collect=None):
-    if not isinstance(result, dict) or not isinstance(result.get("data"), dict):
+    data = parse_record_field(result, "data")
+    if data is None:
         return result
-    data = result["data"]
     if not any(field in data for field in ("core_material", "materials_detail", "cost_share")):
         return result
     target = as_of_date or datetime.now(ZoneInfo("Asia/Shanghai")).date()

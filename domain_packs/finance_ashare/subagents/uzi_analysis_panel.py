@@ -27,6 +27,7 @@ from domain_packs.finance_ashare.vendor.uzi_3_9_2.runtime import (
     Uzi392FetcherRuntime,
     uzi_snapshot_scoring_scope,
 )
+from research_system.common.records import parse_optional_record, parse_record_field
 
 _NATIVE_COMPUTATION_VERSION = "uzi-3.9.4-native-computation-v1"
 
@@ -139,14 +140,12 @@ def deep_methods_compatible_raw(raw: dict[str, object]) -> dict[str, object]:
     """
 
     compatible = deepcopy(raw)
-    dimensions = compatible.get("dimensions")
-    if not isinstance(dimensions, dict):
+    dimensions = parse_optional_record(compatible.get("dimensions"))
+    if dimensions is None:
         return compatible
-    moat = dimensions.get("14_moat")
-    if not isinstance(moat, dict) or not isinstance(moat.get("data"), dict):
-        return compatible
-    if moat["data"].get("scores") is None:
-        moat["data"]["scores"] = {}
+    data = parse_record_field(dimensions.get("14_moat"), "data")
+    if data is not None and data.get("scores") is None:
+        data["scores"] = {}
     return compatible
 
 
@@ -418,9 +417,10 @@ def native_panel_with_overrides(
         row.get("investor_id"): row
         for row in cast(list[dict[str, object]], parse_values(result.get("investors")))
     }
-    for investor_id, override in overrides.items():
-        row = by_id.get(investor_id)
-        if not isinstance(row, dict) or not isinstance(override, dict):
+    for investor_id, value in overrides.items():
+        row = parse_optional_record(by_id.get(investor_id))
+        override = parse_optional_record(value)
+        if row is None or override is None:
             continue
         for field in (
             "signal",

@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from datetime import date
 from typing import Any
 
-from research_system.common.records import parse_record
+from research_system.common.records import parse_optional_mapping, parse_record
 
 from ..quality import missing_dimension_value
 from . import (
@@ -101,8 +101,8 @@ def _parse_historical_rejection(
     violations = find_future_dated_paths(facts, as_of_date)
     if violations:
         return f"future_dated_field:{violations[0]}"
-    window = facts.get("query_window")
-    if not isinstance(window, Mapping):
+    window = parse_optional_mapping(facts.get("query_window"))
+    if window is None:
         return "missing_historical_query_window"
     end = parse_recovery_date(window.get("end"))
     if end is None or end > as_of_date:

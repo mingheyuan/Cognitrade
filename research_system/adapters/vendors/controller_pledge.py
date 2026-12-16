@@ -17,6 +17,7 @@ import math
 import re
 import unicodedata
 
+from research_system.common.records import parse_optional_record
 from research_system.common.timeutil import parse_date_object
 from research_system.common.numbers import parse_bounded_float
 
@@ -235,7 +236,8 @@ def _verified_record(row):
 
 def _statistic(row, ticker=None):
     """A typed company statistic; absent numeric cells never mean zero."""
-    if not isinstance(row, dict) or (ticker and not _same_ticker(row, ticker)):
+    row = parse_optional_record(row)
+    if row is None or (ticker and not _same_ticker(row, ticker)):
         return None
     day = parse_pledge_day(row.get("end_date"))
     code = str(row.get("ts_code") or "").strip().upper()

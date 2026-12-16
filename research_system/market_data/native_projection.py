@@ -11,7 +11,11 @@ from collections.abc import Mapping
 from copy import deepcopy
 from typing import Any
 
-from research_system.common.records import parse_record, parse_values
+from research_system.common.records import (
+    parse_optional_mapping,
+    parse_record,
+    parse_values,
+)
 from research_system.market_data.contracts import canonical_hash
 
 LEGACY_PROJECTION_VERSION = "legacy-v1"
@@ -62,7 +66,7 @@ def native_quality(snapshot: Any) -> str:
 
 def native_payload(
     snapshot: Any, *, version: str = PROJECTION_VERSION
-) -> dict[str, Any]:
+) -> dict[str, object]:
     if version not in PROJECTION_VERSIONS:
         raise ValueError(f"unsupported snapshot projection version: {version}")
     if version == V3_PROJECTION_VERSION:
@@ -90,11 +94,12 @@ def native_payload(
         )
     if outcome in {"retryable_failure", "unavailable"}:
         return {}
-    if isinstance(payload.get("raw"), Mapping):
-        return deepcopy(dict(payload["raw"]))
-    envelope = payload.get("_uzi_raw_result")
-    if isinstance(envelope, Mapping) and isinstance(envelope.get("data"), Mapping):
-        return deepcopy(dict(envelope["data"]))
+    raw = parse_optional_mapping(payload.get("raw"))
+    if raw is not None:
+        return deepcopy(dict(raw))
+    original = _parse_envelope_data(payload)
+    if original is not None:
+        return deepcopy(dict(original))
     if str(payload.get("availability") or "").lower() in {
         "historically_unavailable",
         "provider_unavailable",
@@ -103,6 +108,11 @@ def native_payload(
     return deepcopy(
         {str(k): v for k, v in payload.items() if not str(k).startswith("_")}
     )
+
+
+def _parse_envelope_data(payload: Mapping[str, object]) -> Mapping[str, object] | None:
+    envelope = parse_optional_mapping(payload.get("_uzi_raw_result"))
+    return parse_optional_mapping(envelope.get("data")) if envelope is not None else None
 
 
 def _pit_rejected(manifest: Mapping[str, Any]) -> bool:
@@ -134,7 +144,7 @@ def _disclosure_only(data: Mapping[str, Any]) -> bool:
     )
 
 
-def _historical_availability_payload(snapshot: Any) -> dict[str, Any]:
+def _historical_availability_payload(snapshot: Any) -> dict[str, object]:
     """Expose an owned, recorded availability decision as native-readable notes.
 
     Like UZI's no-login fetch result, a known limitation is not an unexplained
@@ -181,7 +191,7 @@ def _historical_availability_payload(snapshot: Any) -> dict[str, Any]:
     }
 
 
-def stored_native_payload(snapshot: Any, *, version: str = PROJECTION_VERSION) -> dict[str, Any]:
+def stored_native_payload(snapshot: Any, *, version: str = PROJECTION_VERSION) -> dict[str, object]:
     """Read the hash-bound source of a bounded-zero query, never its status.
 
     Verified-empty snapshots keep their strict empty payload contract. New
@@ -202,18 +212,18 @@ def stored_native_payload(snapshot: Any, *, version: str = PROJECTION_VERSION) -
     return dict(marker["payload"])
 
 
-def _native_payload_v3(snapshot: Any, *, payload=None, promote_verified_empty=True) -> dict[str, Any]:
+def _native_payload_v3(snapshot: Any, *, payload=None, promote_verified_empty=True) -> dict[str, object]:
     payload = parse_record(getattr(snapshot, "payload_json", None)) if payload is None else payload
     manifest = parse_record(getattr(snapshot, "query_manifest_json", None))
     if _pit_rejected(manifest):
         return {}
-    envelope = payload.get("_uzi_raw_result")
-    envelope_data = envelope.get("data") if isinstance(envelope, Mapping) else None
+    envelope_data = _parse_envelope_data(payload)
+    raw = parse_optional_mapping(payload.get("raw"))
     # raw contains the retained upstream data plus actual source recovery facts,
     # not the adapter's normalized audit fields. Keep those successful recoveries
     # while restoring a nonempty native envelope if an old raw copy is empty.
-    for data in (payload.get("raw"), envelope_data):
-        if isinstance(data, Mapping) and data and not _disclosure_only(data):
+    for data in (raw, envelope_data):
+        if data and not _disclosure_only(data):
             return deepcopy(dict(data))
     if promote_verified_empty and manifest.get("collection_outcome") == "verified_empty":
         observation = manifest.get("native_empty_observation")
@@ -222,7 +232,7 @@ def _native_payload_v3(snapshot: Any, *, payload=None, promote_verified_empty=Tr
             if isinstance(observation, Mapping)
             else {"observation_status": "verified_empty"}
         )
-    if isinstance(payload.get("raw"), Mapping) or isinstance(envelope_data, Mapping):
+    if raw is not None or envelope_data is not None:
         return {}
     if _disclosure_only(payload):
         return {}
@@ -236,7 +246,7 @@ def _native_payload_v3(snapshot: Any, *, payload=None, promote_verified_empty=Tr
     )
 
 
-def _gap_disclosure(snapshot: Any) -> dict[str, Any]:
+def _gap_disclosure(snapshot: Any) -> dict[str, object]:
     manifest = parse_record(getattr(snapshot, "query_manifest_json", None))
     payload = parse_record(getattr(snapshot, "payload_json", None))
     if _pit_rejected(manifest):
@@ -273,7 +283,7 @@ def _gap_disclosure(snapshot: Any) -> dict[str, Any]:
     }
 
 
-def _native_payload_v4(snapshot: Any, *, payload=None, promote_verified_empty=True) -> dict[str, Any]:
+def _native_payload_v4(snapshot: Any, *, payload=None, promote_verified_empty=True) -> dict[str, object]:
     """Separate collector display/replay mirrors from native report facts.
 
     The collector emits these exact aliases beside ``_uzi_raw_result`` for
@@ -286,17 +296,16 @@ def _native_payload_v4(snapshot: Any, *, payload=None, promote_verified_empty=Tr
     """
     payload = parse_record(getattr(snapshot, "payload_json", None)) if payload is None else payload
     data = _native_payload_v3(snapshot, payload=payload, promote_verified_empty=promote_verified_empty)
-    envelope = payload.get("_uzi_raw_result")
-    original = envelope.get("data") if isinstance(envelope, Mapping) else None
+    original = _parse_envelope_data(payload)
     alias = {
         "0_basic": "market_overview",
         "1_financials": "financial_abstract",
         "2_kline": "history",
     }.get(str(getattr(snapshot, "dimension", "")))
-    if alias and isinstance(original, Mapping) and alias not in original:
-        data.pop(alias, None)
-    if not isinstance(original, Mapping):
+    if original is None:
         return data
+    if alias and alias not in original:
+        data.pop(alias, None)
     dimension = str(getattr(snapshot, "dimension", ""))
     if dimension == "2_kline":
         _exclude_replay_price_sidecar(data, original)
@@ -311,7 +320,7 @@ def _native_payload_v4(snapshot: Any, *, payload=None, promote_verified_empty=Tr
     return data
 
 
-def _exclude_replay_price_sidecar(data: dict[str, Any], original: Mapping[str, Any]) -> None:
+def _exclude_replay_price_sidecar(data: dict[str, object], original: Mapping[str, Any]) -> None:
     sidecar = data.get("price_evidence")
     if (not isinstance(sidecar, Mapping)
             or sidecar.get("provider_version") != "baostock-price-evidence-v1"):
@@ -346,7 +355,7 @@ def _exclude_replay_price_sidecar(data: dict[str, Any], original: Mapping[str, A
 
 def project_native_result(
     snapshot: Any, *, version: str = PROJECTION_VERSION
-) -> dict[str, Any]:
+) -> dict[str, object]:
     if version not in PROJECTION_VERSIONS:
         raise ValueError(f"unsupported snapshot projection version: {version}")
     stored = stored_native_payload(snapshot, version=version)
@@ -407,7 +416,7 @@ def project_native_result(
     return result
 
 
-def pin_native_workflow(pins: Mapping[str, Any]) -> dict[str, Any]:
+def pin_native_workflow(pins: Mapping[str, Any]) -> dict[str, object]:
     resolved = dict(pins)
     version = str(
         resolved.setdefault("snapshot_projection_version", PROJECTION_VERSION)

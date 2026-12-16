@@ -23,6 +23,7 @@ from research_system.adapters.vendors.provider_execution import (
     RESPONSE_ERRORS,
     record_source_failure,
 )
+from research_system.common.records import iter_records, parse_record_field
 
 from .uzi_web_search_adapter import UziWebSearchAdapter
 
@@ -230,8 +231,8 @@ def _publisher_date(soup):
             continue
         nodes = payload if isinstance(payload, list) else [payload]
         nodes += payload.get("@graph", []) if isinstance(payload, dict) else []
-        for node in nodes:
-            if isinstance(node, dict) and node.get("datePublished"):
+        for node in iter_records(nodes):
+            if node.get("datePublished"):
                 return node["datePublished"]
     for tag in soup.find_all(["time", "span"]):
         if tag.name == "time" and tag.get("datetime"):
@@ -444,13 +445,14 @@ def collect_materials(industry, target, *, deadline, search=None, read=None, not
 
 
 def complete_industry_result(result, *, as_of_date=None, deadline=None, collect=None):
-    if not isinstance(result, dict) or not isinstance(result.get("data"), dict):
+    data = parse_record_field(result, "data")
+    if data is None:
         return result
-    industry = str(result["data"].get("industry") or "").strip()
+    industry = str(data.get("industry") or "").strip()
     if not industry:
         return result
     target = as_of_date or datetime.now(ZoneInfo("Asia/Shanghai")).date()
-    if result["data"].get("industry_evidence_policy") == {"version": POLICY_VERSION, "as_of_date": target.isoformat()}:
+    if data.get("industry_evidence_policy") == {"version": POLICY_VERSION, "as_of_date": target.isoformat()}:
         return result
     from .uzi_request_timeout import remaining_request_budget
     remaining = remaining_request_budget()

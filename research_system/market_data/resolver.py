@@ -5,7 +5,11 @@ from datetime import date, datetime, timezone
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo
 
-from research_system.common.records import parse_record
+from research_system.common.records import (
+    parse_optional_record,
+    parse_record,
+    parse_section,
+)
 from research_system.common.timeutil import as_aware_utc
 from research_system.market_data.commodity_pit import (
     commodity_empty_query_errors,
@@ -100,11 +104,11 @@ def _matches_profile_dependency(snapshot: MarketDataSnapshot, basic: MarketDataS
                                 materials: MarketDataSnapshot | None = None) -> bool:
     if basic is None:
         return False
-    receipt = (snapshot.query_manifest_json or {}).get("company_profile_dependency_receipt")
+    receipt = parse_optional_record(parse_section(snapshot.query_manifest_json).get("company_profile_dependency_receipt"))
     # Rows without a receipt cannot be preferred. Let the protocol authority
     # also recognize inherited per-consumer bindings after a later unrelated
     # identity edit; demanding the latest basic ID here would force re-fetches.
-    if not isinstance(receipt, dict):
+    if receipt is None:
         return False
     inputs = [basic, snapshot]
     if snapshot.dimension == "9_futures" and materials is not None:

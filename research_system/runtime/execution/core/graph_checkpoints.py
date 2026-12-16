@@ -9,6 +9,7 @@ from pathlib import Path
 from time import monotonic, perf_counter
 from typing import Any, cast
 
+from research_system.common.records import parse_optional_record
 from research_system.runtime.core.id_utils import generate_ulid
 from research_system.runtime.execution.core.execution_context import (
     GraphCancelledError,
@@ -71,11 +72,11 @@ class GraphCheckpoints(GraphEvents):
             )
         return replayed
 
-    def _snapshot_from_event(self, event: dict[str, Any]) -> ExecutionRunSnapshot:
+    def _snapshot_from_event(self, event: dict[str, object]) -> ExecutionRunSnapshot:
         """Load current reference receipts while retaining legacy event replay."""
 
-        legacy = event.get("snapshot")
-        if isinstance(legacy, dict):
+        legacy = parse_optional_record(event.get("snapshot"))
+        if legacy is not None:
             return ExecutionRunSnapshot.model_validate(legacy)
         relative_ref = str(event.get("snapshot_ref") or "").strip()
         expected_hash = str(event.get("snapshot_hash") or "").strip().lower()

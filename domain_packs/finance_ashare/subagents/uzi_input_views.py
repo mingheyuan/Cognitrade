@@ -2,6 +2,7 @@
 
 import json
 from typing import Any
+from research_system.common.records import parse_optional_record
 
 
 PROMPT_EVIDENCE_VIEW_VERSION = "uzi-prompt-evidence-v2-index-preserving"
@@ -117,13 +118,14 @@ def without_native_demo_holdings(raw: dict[str, Any]) -> dict[str, Any]:
     canonical result for native replay; this shallow copy-on-write view keeps
     the existing safety boundary without changing a score or a frozen input.
     """
-    dims = raw.get("dimensions")
-    if not isinstance(dims, dict):
+    dims = parse_optional_record(raw.get("dimensions"))
+    if dims is None:
         return raw
-    dim = dims.get("22_deep_methods")
-    if not isinstance(dim, dict) or not isinstance(dim.get("data"), dict):
+    dim = parse_optional_record(dims.get("22_deep_methods"))
+    if dim is None:
         return raw
-    if "portfolio_rebalance" not in dim["data"]:
+    data = parse_optional_record(dim.get("data"))
+    if data is None or "portfolio_rebalance" not in data:
         return raw
     return {
         **raw,
@@ -132,7 +134,7 @@ def without_native_demo_holdings(raw: dict[str, Any]) -> dict[str, Any]:
             "22_deep_methods": {
                 **dim,
                 "data": {
-                    **dim["data"],
+                    **data,
                     "portfolio_rebalance": {
                         "quality_status": "data_gap",
                         "data_gap": ["explicit_portfolio_positions_required"],

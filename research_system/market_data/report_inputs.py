@@ -20,7 +20,12 @@ from threading import RLock
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 from zoneinfo import ZoneInfo
 
-from research_system.common.records import iter_mappings, parse_record, parse_values
+from research_system.common.records import (
+    iter_mappings,
+    parse_optional_mapping,
+    parse_record,
+    parse_values,
+)
 from research_system.common.symbols import SIX_DIGIT_CODE
 from research_system.common.timeutil import as_aware_utc, parse_report_date
 from research_system.market_data.commodity_pit import (
@@ -1346,13 +1351,12 @@ def _weight_for_symbol(symbol: str, context: Mapping[str, Any]) -> float | None:
     return None
 
 
-def _item_context(symbol: str, context: Mapping[str, Any]) -> dict[str, Any]:
-    rows = context.get("item_context")
-    if isinstance(rows, Mapping):
-        value = rows.get(symbol, rows.get(report_symbol_key(symbol)))
-        if isinstance(value, Mapping):
-            return dict(value)
-    return {}
+def _item_context(symbol: str, context: Mapping[str, object]) -> dict[str, object]:
+    rows = parse_optional_mapping(context.get("item_context"))
+    if rows is None:
+        return {}
+    value = parse_optional_mapping(rows.get(symbol, rows.get(report_symbol_key(symbol))))
+    return dict(value) if value is not None else {}
 
 
 def _research_profile(request: RequestEnvelope) -> str | None:

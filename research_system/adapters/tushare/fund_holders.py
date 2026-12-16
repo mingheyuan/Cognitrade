@@ -36,6 +36,7 @@ from research_system.common.numbers import (
     to_nonnegative_float,
     to_positive_float,
 )
+from research_system.common.records import parse_optional_record
 from research_system.common.symbols import normalize_code
 from research_system.contracts.providers import ProviderError
 
@@ -635,8 +636,8 @@ def finalize_fund_holders(data: Row) -> Row:
     An outer priority merge may fill missing NAV/name fields from another
     endpoint. It must not append that endpoint's different candidate universe.
     """
-    details = data.get("fund_details_by_code")
-    if not isinstance(details, dict) or not isinstance(data.get("fund_managers"), list):
+    details = parse_optional_record(data.get("fund_details_by_code"))
+    if details is None or not isinstance(data.get("fund_managers"), list):
         return data
     result = deepcopy(data)
     rows = []
@@ -646,7 +647,7 @@ def finalize_fund_holders(data: Row) -> Row:
         if detail is None and "." not in code:
             matches = [value for key, value in details.items() if key.split(".")[0] == code]
             detail = matches[0] if len(matches) == 1 else None
-        row = {**original, **deepcopy(detail)} if detail else dict(original)
+        row = {**original, **deepcopy(cast(Row, detail))} if detail else dict(original)
         row["_row_type"] = "full" if to_float(row.get("return_5y")) is not None else "lite"
         if row["_row_type"] == "full":
             row.pop("_stats_note", None)

@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, cast
 
+from research_system.common.records import parse_required_record
 from research_system.runtime.storage.jsonl import read_json, write_json
 from research_system.runtime.storage.runs.run_store import (
     compact_persisted_request,
@@ -28,9 +29,7 @@ EventCallback = Callable[[dict[str, Any]], None]
 
 def parse_run_document(value: object, name: str, run_id: str) -> dict[str, object]:
     """Preserve the public missing-document error for legacy or incomplete runs."""
-    if isinstance(value, dict):
-        return value
-    raise ValueError(f"{name} is missing: {run_id}")
+    return parse_required_record(value, lambda: ValueError(f"{name} is missing: {run_id}"))
 
 
 def read_run_fields(path: Path) -> dict[str, object]:

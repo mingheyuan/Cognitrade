@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
 
+from research_system.common.records import parse_optional_record
 from research_system.runtime.core.id_utils import generate_ulid
 from research_system.runtime.presentation.display import build_display_summary
 from research_system.runtime.storage.jsonl import read_json, write_json
@@ -16,7 +16,7 @@ _COMPACT_MANIFEST_ITEM_DROP_KEYS = frozenset(
 _COMPACT_DEPENDENCY_DROP_KEYS = frozenset({"snapshots", "source_refs"})
 
 
-def _compact_manifest_for_persistence(manifest: Mapping[str, Any]) -> dict[str, Any]:
+def _compact_manifest_for_persistence(manifest: Mapping[str, object]) -> dict[str, object]:
     slim = dict(manifest)
     raw_items = manifest.get("items")
     if isinstance(raw_items, list):
@@ -49,7 +49,7 @@ def compact_persisted_request(
     request: RequestEnvelope,
     *,
     preserve_child_bundle_snapshots: bool = False,
-) -> dict[str, Any]:
+) -> dict[str, object]:
     """Serialize a RequestEnvelope without duplicating heavy DB-backed snapshots.
 
     When a request is pinned to an immutable DB report manifest
@@ -61,8 +61,6 @@ def compact_persisted_request(
     """
     constraints = request.constraints
     slots = request.slots
-    if not isinstance(constraints, Mapping) or not isinstance(slots, Mapping):
-        return request.model_dump(mode="json")
     if (
         preserve_child_bundle_snapshots
         and constraints.get("fund_holding_report_child") is True
@@ -135,11 +133,11 @@ class RunStore:
         if root.exists():
             if reuse_existing:
                 paths = RunPaths(root)
-                existing_request = read_json(paths.request)
-                if not isinstance(existing_request, dict) or existing_request.get("request_id") != request.request_id:
+                existing_request = parse_optional_record(read_json(paths.request))
+                if existing_request is None or existing_request.get("request_id") != request.request_id:
                     raise FileExistsError(f"run already exists with a different request: {run_id}")
-                existing_state = read_json(paths.run_state)
-                if isinstance(existing_state, dict):
+                existing_state = parse_optional_record(read_json(paths.run_state))
+                if existing_state is not None:
                     return run_id, paths, RunStateSnapshot.model_validate(existing_state)
             raise FileExistsError(f"run already exists: {run_id}")
         paths = RunPaths(root)
@@ -187,14 +185,14 @@ class RunStore:
             return run_state_payload
         return summary_payload or run_state_payload
 
-    def _is_transient_cancel_summary(self, summary_payload: dict | None, run_state_payload: dict | None) -> bool:
-        if not isinstance(summary_payload, dict) or not isinstance(run_state_payload, dict):
+    def _is_transient_cancel_summary(self, summary_payload: object, run_state_payload: object) -> bool:
+        summary = parse_optional_record(summary_payload)
+        if summary is None or summary.get("message") != "Cancellation requested.":
             return False
-        if summary_payload.get("message") != "Cancellation requested.":
+        if summary.get("status") != "cancelled":
             return False
-        if summary_payload.get("status") != "cancelled":
-            return False
-        return str(run_state_payload.get("status") or "") != "cancelled"
+        state = parse_optional_record(run_state_payload)
+        return state is not None and str(state.get("status") or "") != "cancelled"
 
     def load_run_paths(self, run_id: str) -> RunPaths:
         root = self.runs_root / run_id
