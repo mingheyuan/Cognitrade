@@ -207,7 +207,6 @@ max-statements = 60
 "research_system/strategies/legacy_index.py" = ["I001", "UP012", "UP035"]
 "research_system/strategies/migration_backup.py" = ["I001", "SIM117", "UP035"]
 "research_system/strategies/orchestration.py" = ["C901", "UP035"]
-"research_system/strategies/paper_execution.py" = ["C901", "PLR0912", "PLR0915"]
 "research_system/strategies/service.py" = ["I001"]
 "scripts/benchmark_uzi_llm_concurrency.py" = ["EXE001", "I001"]
 "scripts/migrate_workspace.py" = ["UP017"]

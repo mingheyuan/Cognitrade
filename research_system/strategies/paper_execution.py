@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
-from typing import Any, Literal, TypedDict, cast
+from typing import Literal, NotRequired, Protocol, TypedDict, Unpack, cast
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
@@ -58,13 +59,63 @@ class _Authorization(TypedDict):
     asset_type: Literal["stock", "otc_fund", "exchange_fund"]
     order_type: str | None
     target_weight: float
-    execution_profile:dict[str,object]
+    execution_profile: dict[str, object]
+
+
+class _OrderSnapshot(TypedDict):
+    binding_id: str
+    signal_id: str
+    side: str
+    quantity: int
+    technical_reason: str
+    trading_date: str
+    order_type: str
+    limit_price: float | None
+
+
+@dataclass(frozen=True)
+class _OrderRequest:
+    client_order_id: str
+    day: date
+    snapshot: _OrderSnapshot
+
+
+class _OrderParameters(TypedDict):
+    tenant_id: str
+    user_id: str
+    symbol: str
+    side: str
+    quantity: int
+    client_order_id: str
+    order_type: str
+    limit_price: float | None
+    execution_profile: dict[str, object]
+    asset_type: str
+    amount: NotRequired[float]
+    shares: NotRequired[float]
+
+
+class _Quotes(Protocol):
+    def get_live_quote(self, symbol: str, /, *, refresh: bool) -> Mapping[str, object]: ...
+
+
+class _PaperTrading(Protocol):
+    @property
+    def market_data(self) -> _Quotes: ...
+    def get_account(self, *, tenant_id: str, user_id: str) -> Mapping[str, object]: ...
+    def get_portfolio(self, *, tenant_id: str, user_id: str) -> Mapping[str, object]: ...
+    def place_order(self, **params: Unpack[_OrderParameters]) -> Mapping[str, object]: ...
+
+
+class _Portfolio(TypedDict, total=False):
+    summary: dict[str, str | float | None]
+    positions: list[dict[str, str | float | None]] | None
 
 
 class StrategyPaperExecutionService:
     """Authorize strategy-originated paper orders against an exact Promoted binding."""
 
-    def __init__(self, database: StrategyDatabase, *, paper_trading: Any) -> None:
+    def __init__(self, database: StrategyDatabase, *, paper_trading: _PaperTrading) -> None:
         self.database = database
         self.paper_trading = paper_trading
         self.repository = StrategyRepository()
@@ -82,57 +133,44 @@ class StrategyPaperExecutionService:
         trading_date: date | None = None,
         order_type: str = "market",
         limit_price: float | None = None,
-    ) -> dict[str, Any]:
-        day = trading_date or datetime.now(ZoneInfo("Asia/Shanghai")).date()
-        normalized_side = str(side or "").strip().lower()
-        normalized_reason = str(technical_reason or "").strip()
-        normalized_client_order_id = str(client_order_id or "").strip()
-        if normalized_side not in {"buy", "sell"}:
-            raise StrategyDomainError("invalid_order_side", "策略模拟委托方向只能是 buy 或 sell")
-        try:
-            normalized_quantity = int(quantity)
-        except (TypeError, ValueError) as exc:
-            raise StrategyDomainError("invalid_quantity", "策略模拟委托数量必须是正整数") from exc
-        if isinstance(quantity, bool) or normalized_quantity <= 0:
-            raise StrategyDomainError("invalid_quantity", "策略模拟委托数量必须是正整数")
-        if not normalized_reason or len(normalized_reason) > 128:
-            raise StrategyDomainError("technical_reason_required", "策略模拟委托必须提供可审计技术原因")
-        if not normalized_client_order_id or len(normalized_client_order_id) > 128:
-            raise StrategyDomainError("invalid_client_order_id", "client_order_id 不能为空且不能超过 128 字符")
-        if not is_trading_day(day):
-            raise StrategyConflict("paper_order_non_trading_day", "策略模拟委托日期必须是交易日")
-        request_snapshot = {
-            "binding_id": binding_id,
-            "signal_id": signal_id,
-            "side": normalized_side,
-            "quantity": normalized_quantity,
-            "technical_reason": normalized_reason,
-            "trading_date": day.isoformat(),
-            "order_type": str(order_type or "").strip().lower(),
-            "limit_price": None if limit_price is None else float(limit_price),
-        }
-
+    ) -> dict[str, object]:
+        request = _parse_order(
+            binding_id,
+            signal_id,
+            side,
+            quantity,
+            technical_reason,
+            client_order_id,
+            trading_date,
+            order_type,
+            limit_price,
+        )
         with self.database.session() as session:
-            existing = session.scalar(
-                select(StrategyPaperOrder).where(
-                    StrategyPaperOrder.tenant_id == scope.tenant_id,
-                    StrategyPaperOrder.user_id == scope.user_id,
-                    StrategyPaperOrder.client_order_id == normalized_client_order_id,
-                )
-            )
+            existing = _existing_order(session, scope, request.client_order_id)
             if existing is not None:
-                self._assert_idempotent_request(existing, request_snapshot)
-                return self._payload(existing, idempotent_replay=True)
+                return self._parse_payload(existing, request.snapshot)
             context = self._authorize(
                 session,
                 scope,
                 binding_id=binding_id,
                 signal_id=signal_id,
-                side=normalized_side,
-                technical_reason=normalized_reason,
-                trading_date=day,
+                side=request.snapshot["side"],
+                technical_reason=request.snapshot["technical_reason"],
+                trading_date=request.day,
             )
+        # The account service receives the original order type and limit. Only
+        # the idempotency comparison uses their normalized representation.
+        paper_order = self._place_order(scope, request, context, order_type, limit_price)
+        return self._save_order(scope, request, context, paper_order)
 
+    def _place_order(
+        self,
+        scope: OwnerScope,
+        request: _OrderRequest,
+        context: _Authorization,
+        order_type: str,
+        limit_price: float | None,
+    ) -> Mapping[str, object]:
         account = self.paper_trading.get_account(
             tenant_id=scope.tenant_id,
             user_id=scope.user_id,
@@ -146,80 +184,48 @@ class StrategyPaperExecutionService:
                     "active_account_id": account["account_id"],
                 },
             )
-        if context.get("asset_type") == "otc_fund" and normalized_side == "buy":
-            requested_value = float(normalized_quantity)
-            portfolio = self.paper_trading.get_portfolio(tenant_id=scope.tenant_id, user_id=scope.user_id)
-            equity = float(portfolio.get("summary", {}).get("equity") or 0.0)
-            if equity <= 0:
-                raise StrategyConflict("paper_account_equity_unavailable", "模拟账户净值不可用")
-            pos = next((row for row in portfolio.get("positions") or [] if str(row.get("symbol")) == context["signal"].subject_code), None)
-            current_value = float((pos or {}).get("market_value") or 0.0)
-            maximum_value = equity * float(context["target_weight"])
-            if current_value + requested_value > maximum_value + 0.01:
-                raise StrategyConflict(
-                    "paper_target_weight_exceeded",
-                    "策略模拟申购将超过单基金仓位上限",
-                    details={"target_weight": float(context["target_weight"]), "maximum_value": round(maximum_value, 2), "current_value": round(current_value, 2), "requested_value": round(requested_value, 2)},
-                )
-        elif normalized_side == "buy":
+        normalized_side = request.snapshot["side"]
+        normalized_quantity = request.snapshot["quantity"]
+        if normalized_side == "buy":
             self._enforce_position_cap(
                 scope,
                 symbol=context["signal"].subject_code,
                 quantity=normalized_quantity,
-                target_weight=float(context["target_weight"]),
+                target_weight=context["target_weight"],
+                asset_type=context["asset_type"],
             )
-
-        place_kwargs: dict[str, Any] = {
+        place_kwargs: _OrderParameters = {
             "tenant_id": scope.tenant_id,
             "user_id": scope.user_id,
             "symbol": context["signal"].subject_code,
             "side": normalized_side,
             "quantity": normalized_quantity,
-            "client_order_id": normalized_client_order_id,
-            "order_type": context.get("order_type") or order_type,
+            "client_order_id": request.client_order_id,
+            "order_type": context["order_type"] or order_type,
             "limit_price": limit_price,
             "execution_profile": context["execution_profile"],
+            "asset_type": context["asset_type"],
         }
-        if context.get("asset_type") is not None:
-            place_kwargs["asset_type"] = context["asset_type"]
-        if context.get("asset_type") == "otc_fund":
+        if context["asset_type"] == "otc_fund":
             if normalized_side == "buy":
                 place_kwargs["amount"] = float(normalized_quantity)
             else:
                 place_kwargs["shares"] = float(normalized_quantity)
-        paper_order = self.paper_trading.place_order(**place_kwargs)
+        return self.paper_trading.place_order(**place_kwargs)
 
+    def _save_order(
+        self,
+        scope: OwnerScope,
+        request: _OrderRequest,
+        context: _Authorization,
+        paper_order: Mapping[str, object],
+    ) -> dict[str, object]:
         try:
             with self.database.session() as session:
-                replay = session.scalar(
-                    select(StrategyPaperOrder).where(
-                        StrategyPaperOrder.tenant_id == scope.tenant_id,
-                        StrategyPaperOrder.user_id == scope.user_id,
-                        StrategyPaperOrder.client_order_id == normalized_client_order_id,
-                    )
-                )
+                replay = _existing_order(session, scope, request.client_order_id)
                 if replay is not None:
-                    self._assert_idempotent_request(replay, request_snapshot)
-                    return self._payload(replay, idempotent_replay=True)
-                row = StrategyPaperOrder(
-                    tenant_id=scope.tenant_id,
-                    user_id=scope.user_id,
-                    binding_id=context["binding"].id,
-                    strategy_version_id=context["version"].id,
-                    signal_id=context["signal"].id,
-                    source_report_set_id=context["signal"].source_report_set_id,
-                    client_order_id=normalized_client_order_id,
-                    paper_order_id=str(paper_order.get("order_id") or "") or None,
-                    symbol=context["signal"].subject_code,
-                    side=normalized_side,
-                    quantity=normalized_quantity,
-                    technical_reason=normalized_reason,
-                    status=str(paper_order.get("status") or "submitted"),
-                    order_payload_json={
-                        "strategy_request": request_snapshot,
-                        "paper_order": dict(paper_order),
-                    },
-                )
+                    return self._parse_payload(replay, request.snapshot)
+                row = _parse_paper_order(scope, request, context, paper_order)
                 session.add(row)
                 session.flush()
                 self.repository.append_event(
@@ -241,22 +247,15 @@ class StrategyPaperExecutionService:
                         "technical_reason": row.technical_reason,
                     },
                 )
-                return self._payload(row, idempotent_replay=False)
+                return self._parse_payload(row, None)
         except IntegrityError:
             with self.database.session() as session:
-                replay = session.scalar(
-                    select(StrategyPaperOrder).where(
-                        StrategyPaperOrder.tenant_id == scope.tenant_id,
-                        StrategyPaperOrder.user_id == scope.user_id,
-                        StrategyPaperOrder.client_order_id == normalized_client_order_id,
-                    )
-                )
+                replay = _existing_order(session, scope, request.client_order_id)
                 if replay is None:
                     raise
-                self._assert_idempotent_request(replay, request_snapshot)
-                return self._payload(replay, idempotent_replay=True)
+                return self._parse_payload(replay, request.snapshot)
 
-    def list(self, scope: OwnerScope, *, binding_id: str | None = None) -> dict[str, Any]:
+    def list(self, scope: OwnerScope, *, binding_id: str | None = None) -> dict[str, object]:
         with self.database.session() as session:
             query = select(StrategyPaperOrder).where(
                 StrategyPaperOrder.tenant_id == scope.tenant_id,
@@ -265,7 +264,7 @@ class StrategyPaperExecutionService:
             if binding_id:
                 query = query.where(StrategyPaperOrder.binding_id == binding_id)
             rows = list(session.scalars(query.order_by(StrategyPaperOrder.created_at.desc())))
-            return {"orders": [self._payload(row, idempotent_replay=False) for row in rows]}
+            return {"orders": [self._parse_payload(row, None) for row in rows]}
 
     def _authorize(
         self,
@@ -363,34 +362,23 @@ class StrategyPaperExecutionService:
         return row
 
     def _enforce_position_cap(
-        self,
-        scope: OwnerScope,
-        *,
-        symbol: str,
-        quantity: int,
-        target_weight: float,
+        self, scope: OwnerScope, *, symbol: str, quantity: int, target_weight: float, asset_type: str
     ) -> None:
-        portfolio = self.paper_trading.get_portfolio(
-            tenant_id=scope.tenant_id,
-            user_id=scope.user_id,
-        )
-        equity = float(portfolio.get("summary", {}).get("equity") or 0.0)
-        if equity <= 0:
-            raise StrategyConflict("paper_account_equity_unavailable", "模拟账户净值不可用")
-        position = next(
-            (row for row in portfolio.get("positions") or [] if str(row.get("symbol")) == symbol),
-            None,
-        )
-        current_value = float((position or {}).get("market_value") or 0.0)
-        # Strategy submission is an explicit execution path; unlike public
-        # quote GETs it deliberately acquires the current executable quote.
-        quote = self.paper_trading.market_data.get_live_quote(symbol, refresh=True)
-        requested_value = int(quantity) * float(quote["latest_price"])
+        portfolio = self.paper_trading.get_portfolio(tenant_id=scope.tenant_id, user_id=scope.user_id)
+        equity, current_value = _parse_position(cast(_Portfolio, portfolio), symbol)
+        if asset_type == "otc_fund":
+            requested_value = float(quantity)
+            message = "策略模拟申购将超过单基金仓位上限"
+        else:
+            # Only an explicit exchange order can request a live execution quote.
+            quote = self.paper_trading.market_data.get_live_quote(symbol, refresh=True)
+            requested_value = quantity * float(cast(float | str, quote["latest_price"]))
+            message = "策略模拟买入将超过披露权重或单票仓位上限"
         maximum_value = equity * target_weight
         if current_value + requested_value > maximum_value + 0.01:
             raise StrategyConflict(
                 "paper_target_weight_exceeded",
-                "策略模拟买入将超过披露权重或单票仓位上限",
+                message,
                 details={
                     "target_weight": target_weight,
                     "maximum_value": round(maximum_value, 2),
@@ -402,9 +390,9 @@ class StrategyPaperExecutionService:
     @staticmethod
     def _assert_idempotent_request(
         row: StrategyPaperOrder,
-        request_snapshot: dict[str, Any],
+        request_snapshot: Mapping[str, object],
+        stored: object,
     ) -> None:
-        stored = dict(row.order_payload_json or {}).get("strategy_request")
         if stored is None:
             stored = {
                 "binding_id": row.binding_id,
@@ -413,10 +401,7 @@ class StrategyPaperExecutionService:
                 "quantity": row.quantity,
                 "technical_reason": row.technical_reason,
             }
-            comparable = {
-                key: request_snapshot[key]
-                for key in stored
-            }
+            comparable: Mapping[str, object] = {key: request_snapshot[key] for key in stored}
         else:
             comparable = request_snapshot
         if stored != comparable:
@@ -425,9 +410,15 @@ class StrategyPaperExecutionService:
                 "同一 client_order_id 不能用于不同的策略模拟委托",
             )
 
-    @staticmethod
-    def _payload(row: StrategyPaperOrder, *, idempotent_replay: bool) -> dict[str, Any]:
+    @classmethod
+    def _parse_payload(
+        cls, row: StrategyPaperOrder, request_snapshot: _OrderSnapshot | None
+    ) -> dict[str, object]:
         stored_payload = dict(row.order_payload_json or {})
+        if request_snapshot is not None:
+            cls._assert_idempotent_request(
+                row, request_snapshot, stored_payload.get("strategy_request")
+            )
         paper_order = stored_payload.get("paper_order", stored_payload)
         return {
             "id": row.id,
@@ -444,8 +435,103 @@ class StrategyPaperExecutionService:
             "status": row.status,
             "paper_order": paper_order,
             "created_at": row.created_at,
-            "idempotent_replay": idempotent_replay,
+            "idempotent_replay": request_snapshot is not None,
         }
+
+
+def _parse_order(
+    binding_id: str,
+    signal_id: str,
+    side: str,
+    quantity: int,
+    technical_reason: str,
+    client_order_id: str,
+    trading_date: date | None,
+    order_type: str,
+    limit_price: float | None,
+) -> _OrderRequest:
+    day = trading_date or datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    normalized_side = str(side or "").strip().lower()
+    normalized_reason = str(technical_reason or "").strip()
+    normalized_client_order_id = str(client_order_id or "").strip()
+    if normalized_side not in {"buy", "sell"}:
+        raise StrategyDomainError("invalid_order_side", "策略模拟委托方向只能是 buy 或 sell")
+    try:
+        normalized_quantity = int(quantity)
+    except (TypeError, ValueError) as exc:
+        raise StrategyDomainError("invalid_quantity", "策略模拟委托数量必须是正整数") from exc
+    if isinstance(quantity, bool) or normalized_quantity <= 0:
+        raise StrategyDomainError("invalid_quantity", "策略模拟委托数量必须是正整数")
+    if not normalized_reason or len(normalized_reason) > 128:
+        raise StrategyDomainError("technical_reason_required", "策略模拟委托必须提供可审计技术原因")
+    if not normalized_client_order_id or len(normalized_client_order_id) > 128:
+        raise StrategyDomainError(
+            "invalid_client_order_id", "client_order_id 不能为空且不能超过 128 字符"
+        )
+    if not is_trading_day(day):
+        raise StrategyConflict("paper_order_non_trading_day", "策略模拟委托日期必须是交易日")
+    request_snapshot: _OrderSnapshot = {
+        "binding_id": binding_id,
+        "signal_id": signal_id,
+        "side": normalized_side,
+        "quantity": normalized_quantity,
+        "technical_reason": normalized_reason,
+        "trading_date": day.isoformat(),
+        "order_type": str(order_type or "").strip().lower(),
+        "limit_price": None if limit_price is None else float(limit_price),
+    }
+
+    return _OrderRequest(normalized_client_order_id, day, request_snapshot)
+
+
+def _existing_order(
+    session: Session, scope: OwnerScope, client_order_id: str
+) -> StrategyPaperOrder | None:
+    return session.scalar(
+        select(StrategyPaperOrder).where(
+            StrategyPaperOrder.tenant_id == scope.tenant_id,
+            StrategyPaperOrder.user_id == scope.user_id,
+            StrategyPaperOrder.client_order_id == client_order_id,
+        )
+    )
+
+
+def _parse_position(portfolio: _Portfolio, symbol: str) -> tuple[float, float]:
+    equity = float(portfolio.get("summary", {}).get("equity") or 0.0)
+    if equity <= 0:
+        raise StrategyConflict("paper_account_equity_unavailable", "模拟账户净值不可用")
+    position = next(
+        (row for row in portfolio.get("positions") or [] if str(row.get("symbol")) == symbol), None
+    )
+    current_value = float(position.get("market_value") or 0.0) if position else 0.0
+    return equity, current_value
+
+
+def _parse_paper_order(
+    scope: OwnerScope,
+    request: _OrderRequest,
+    context: _Authorization,
+    paper_order: Mapping[str, object],
+) -> StrategyPaperOrder:
+    return StrategyPaperOrder(
+        tenant_id=scope.tenant_id,
+        user_id=scope.user_id,
+        binding_id=context["binding"].id,
+        strategy_version_id=context["version"].id,
+        signal_id=context["signal"].id,
+        source_report_set_id=context["signal"].source_report_set_id,
+        client_order_id=request.client_order_id,
+        paper_order_id=str(paper_order.get("order_id") or "") or None,
+        symbol=context["signal"].subject_code,
+        side=request.snapshot["side"],
+        quantity=request.snapshot["quantity"],
+        technical_reason=request.snapshot["technical_reason"],
+        status=str(paper_order.get("status") or "submitted"),
+        order_payload_json={
+            "strategy_request": request.snapshot,
+            "paper_order": dict(paper_order),
+        },
+    )
 
 
 def _require_promotion(
