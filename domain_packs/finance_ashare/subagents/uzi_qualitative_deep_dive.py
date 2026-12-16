@@ -30,7 +30,7 @@ from pydantic import (
 )
 
 from domain_packs.finance_ashare import prompt_templates as prompts
-from domain_packs.finance_ashare.subagents import reader_hints
+from domain_packs.finance_ashare.subagents import reader_hints, uzi_llm_support
 from domain_packs.finance_ashare.subagents.report_scope import (
     parse_report_scope,
     symbol_identity,
@@ -239,6 +239,10 @@ class _DetailedRejection(Protocol):
     detail: object
 
 
+class _AuditedFailure(Protocol):
+    frozen_read_audit: object
+
+
 class _DimensionReport(TypedDict):
     dimension_id: str
     conclusion: str
@@ -301,8 +305,8 @@ def apply_qualitative_deep_dive(
     previous_failures: Sequence[Mapping[str, object]] | None = None,
 ) -> dict[str, Any]:
     result = deepcopy(deep_analysis)
-    provider_available = llm_provider is not None and bool(getattr(llm_provider, "available", True))
-    use_reader = getattr(llm_provider, "supports_frozen_reading", False) is True
+    available = uzi_llm_support.provider_available(llm_provider)
+    use_reader = uzi_llm_support.provider_reads_frozen(llm_provider)
     scoped_rows, company_context, stock_documents = fixed_report_inputs(
         snapshot_rows, deep_analysis, bounded_view=not use_reader,
     )
@@ -317,7 +321,7 @@ def apply_qualitative_deep_dive(
         from .uzi_frozen_research import READER_INSTRUCTIONS, research_documents
         corpus = research_documents(scoped_rows, company_context, stock_documents, evidence_bundle)
     wave = _QualitativeWave(llm_provider, evidence_bundle, progress_callback, analysis_cycle)
-    if not provider_available:
+    if not available:
         wave.errors.append("agent_os_llm_provider_unavailable")
         return wave.gap(result, "required_but_unavailable", {}, [])
     system_prompt = prompts.TEMPLATES["research_system"].format(
@@ -748,13 +752,13 @@ def _evaluate_group(
             uzi_stage=f"qualitative_{group_label}",
             **options,
         )
-        metadata = getattr(provider, "last_call_metadata", {})
+        metadata = uzi_llm_support.provider_metadata(provider)
         result._frozen_read_audit = metadata.get("frozen_read_audit", {}) if isinstance(metadata, dict) else {}
         result._citation_binding_audit = local_context["citation_binding_audit"]
     except (LLMProviderError, OSError, RuntimeError, ValueError, TypeError, LookupError) as exc:  # Attach frozen-read audit data to the model or validation failure.
-        metadata = getattr(provider, "last_call_metadata", {})
+        metadata = uzi_llm_support.provider_metadata(provider)
         if isinstance(metadata, dict) and metadata.get("frozen_read_audit"):
-            exc.frozen_read_audit = metadata["frozen_read_audit"]
+            cast(_AuditedFailure, exc).frozen_read_audit = metadata["frozen_read_audit"]
         _LOGGER.warning(
             "UZI qualitative stage failed: group=%s dimensions=%s elapsed=%.1fs failure=%s",
             group_label,
@@ -867,17 +871,15 @@ def _qualitative_stage_cache_path(
     system_prompt: str,
     user_prompt: str,
 ) -> Path | None:
-    settings = getattr(provider, "settings", None)
-    workspace_root = getattr(settings, "workspace_root", None)
-    if workspace_root is None:
+    if (cache := uzi_llm_support.model_cache_identity(provider)) is None:
         return None
     identity = {
         "schema_version": _QUALITATIVE_STAGE_CACHE_SCHEMA_VERSION,
         "uzi_source_commit": LATEST_UZI_SOURCE_COMMIT,
         "group_label": group_label,
-        "model_provider": str(getattr(settings, "provider_name", "")),
-        "model": str(getattr(settings, "default_model", "")),
-        "reasoning_effort": str(getattr(settings, "codex_reasoning_effort", "")),
+        "model_provider": cache.provider_name,
+        "model": cache.model,
+        "reasoning_effort": cache.reasoning_effort,
         "system_prompt": system_prompt,
         "user_prompt": user_prompt,
     }
@@ -888,7 +890,7 @@ def _qualitative_stage_cache_path(
         sort_keys=True,
     ).encode("utf-8")
     digest = sha256(encoded).hexdigest()
-    return Path(workspace_root) / "cache" / "uzi_qualitative_stages" / f"{digest}.json"
+    return Path(cache.workspace_root) / "cache" / "uzi_qualitative_stages" / f"{digest}.json"
 
 
 def _load_qualitative_stage_cache(path: Path | None) -> QualitativeGroupResult | None:

@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from functools import wraps
 from math import isfinite
+from pathlib import Path
 from random import random
 from threading import Condition, Event, Lock
 from time import monotonic, sleep
@@ -23,7 +24,9 @@ import httpx
 from pydantic import ValidationError
 from pydantic_core import ErrorDetails
 
+from research_system.configuration.settings import Settings
 from research_system.runtime.event_store import record_runtime_failure
+from research_system.runtime.providers.codex_provider import CodexProvider
 from research_system.runtime.providers.errors import (
     LLMCancelledError,
     LLMDeadlineError,
@@ -396,7 +399,7 @@ def _safe_validation_reasons(errors: list[ErrorDetails]) -> dict[tuple[str, str]
         if (
             code == "qualitative_factual_evidence_incomplete"
             and type(cause) is UziFactualEvidenceValidationError
-            and (fields := _safe_factual_missing_fields(getattr(cause, "missing_fields", None)))
+            and (fields := _safe_factual_missing_fields(cause.missing_fields))
         ):
             reason["missing_fields"] = list(fields)
     return reasons
@@ -538,13 +541,93 @@ class _RequestLimiter:
 class _ControlledProvider:
     def __init__(self, provider: Any, cancellation: Event | None, deadline_at: float | None, callback: Any) -> None:
         self._provider = provider
-        self._uzi_cancellation = cancellation or getattr(provider, "_uzi_cancellation", None)
-        self._uzi_deadline_at = _earliest_deadline(deadline_at, getattr(provider, "_uzi_deadline_at", None))
-        self._uzi_progress_callback = callback or getattr(provider, "_uzi_progress_callback", None)
+        self._uzi_cancellation = cancellation or provider_cancellation(provider)
+        self._uzi_deadline_at = _earliest_deadline(deadline_at, provider_deadline(provider))
+        self._uzi_progress_callback = callback or _provider_progress(provider)
         self._uzi_request_owner: object = provider._uzi_request_owner if isinstance(provider, _ControlledProvider) else object()
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._provider, name)
+
+
+def provider_settings(provider: object) -> object:
+    if isinstance(provider, CodexProvider):
+        return provider.settings
+    # The request control proxy forwards optional settings from an injected provider.
+    return getattr(provider, "settings", None)
+
+
+def provider_available(provider: object) -> bool:
+    if isinstance(provider, CodexProvider):
+        return provider.available
+    # A parse-only provider has no explicit availability flag.
+    return provider is not None and bool(getattr(provider, "available", True))
+
+
+
+def provider_reads_frozen(provider: object) -> bool:
+    # Standalone providers may implement structured parsing without a document reader.
+    value = provider.supports_frozen_reading if isinstance(provider, CodexProvider) else getattr(
+        provider, "supports_frozen_reading", False
+    )
+    return value is True
+
+
+def provider_metadata(provider: object) -> object:
+    # Transport metadata is optional and may be populated after each response.
+    return provider.last_call_metadata if isinstance(provider, CodexProvider) else getattr(
+        provider, "last_call_metadata", {}
+    )
+
+
+def provider_cancellation(provider: object) -> Event | None:
+    # Direct calls can bind request controls dynamically, even on a built-in provider.
+    return provider._uzi_cancellation if isinstance(provider, _ControlledProvider) else getattr(
+        provider, "_uzi_cancellation", None
+    )
+
+
+def provider_deadline(provider: object) -> float | None:
+    return provider._uzi_deadline_at if isinstance(provider, _ControlledProvider) else getattr(
+        provider, "_uzi_deadline_at", None
+    )
+
+
+def _provider_progress(provider: object) -> object:
+    return provider._uzi_progress_callback if isinstance(provider, _ControlledProvider) else getattr(
+        provider, "_uzi_progress_callback", None
+    )
+
+
+class ModelCacheIdentity(NamedTuple):
+    workspace_root: Path | str
+    provider_name: str
+    model: str
+    settings: object
+
+    @property
+    def reasoning_effort(self) -> str:
+        # Only qualitative cache keys include this optional field.
+        settings = self.settings
+        return str(settings.codex_reasoning_effort if isinstance(settings, Settings) else getattr(
+            settings, "codex_reasoning_effort", ""
+        ))
+
+
+def model_cache_identity(provider: object) -> ModelCacheIdentity | None:
+    settings = provider_settings(provider)
+    cache: ModelCacheIdentity | None
+    if isinstance(settings, Settings):
+        cache = ModelCacheIdentity(
+            settings.workspace_root, str(settings.provider_name), str(settings.default_model), settings
+        )
+    else:
+        # No disk cache for external providers without an explicit workspace.
+        root = getattr(settings, "workspace_root", None)
+        cache = None if root is None else ModelCacheIdentity(
+            root, str(getattr(settings, "provider_name", "")), str(getattr(settings, "default_model", "")), settings
+        )
+    return cache
 
 
 def _earliest_deadline(*deadlines: float | None) -> float | None:
@@ -561,8 +644,10 @@ def with_uzi_request_control(provider: Any, *, cancellation: Event | None = None
 
 def resolve_uzi_llm_worker_count(provider: Any, task_count: int, *, ceiling: int) -> int:
     """Bound one parallel UZI stage by tasks, stage policy, and provider settings."""
-    settings = getattr(provider, "settings", None)
-    configured = getattr(settings, "uzi_llm_max_concurrency", ceiling)
+    settings = provider_settings(provider)
+    configured = settings.uzi_llm_max_concurrency if isinstance(settings, Settings) else getattr(
+        settings, "uzi_llm_max_concurrency", ceiling
+    )
     try:
         limit = int(configured)
     except (TypeError, ValueError):
@@ -597,7 +682,27 @@ def resolve_uzi_llm_request_timeout(
 ) -> float:
     """Resolve the bounded request budget for one UZI model stage."""
 
-    settings = getattr(provider, "settings", None)
+    settings = provider_settings(provider)
+    if isinstance(settings, Settings):
+        timeout_seconds = float(settings.uzi_llm_request_timeout_seconds)
+        match str(research_profile or "").strip().lower():
+            case "lite":
+                timeout_seconds = float(settings.uzi_llm_lite_request_timeout_seconds)
+            case "medium":
+                timeout_seconds = float(settings.uzi_llm_medium_request_timeout_seconds)
+            case "deep":
+                timeout_seconds = float(settings.uzi_llm_deep_request_timeout_seconds)
+        if str(uzi_stage or "").startswith("buy_zone_"):
+            timeout_seconds = min(timeout_seconds, float(settings.uzi_llm_buy_zone_request_timeout_seconds))
+    else:
+        timeout_seconds = _external_timeout(settings, research_profile, uzi_stage)
+    if timeout_seconds <= 0:
+        raise ValueError("UZI LLM request timeout must be positive")
+    return timeout_seconds
+
+
+def _external_timeout(settings: object, research_profile: str | None, uzi_stage: str | None) -> float:
+    # An injected provider can supply only selected per-profile budgets.
     fallback = float(
         getattr(
             settings,
@@ -630,8 +735,6 @@ def resolve_uzi_llm_request_timeout(
             )
         )
         timeout_seconds = min(timeout_seconds, buy_zone_ceiling)
-    if timeout_seconds <= 0:
-        raise ValueError("UZI LLM request timeout must be positive")
     return timeout_seconds
 
 
@@ -645,37 +748,22 @@ class _RequestPolicy(NamedTuple):
 
 def _parse_request_policy(provider: Any, profile: str | None, stage: str | None) -> _RequestPolicy:
     # External model providers may supply only part of the request policy.
-    settings = getattr(provider, "settings", None)
+    settings = provider_settings(provider)
     timeout_seconds = resolve_uzi_llm_request_timeout(
         provider,
         research_profile=profile,
         uzi_stage=stage,
     )
-    max_concurrency = int(getattr(settings, "uzi_llm_max_concurrency", DEFAULT_UZI_LLM_MAX_CONCURRENCY))
-    transient_retries = min(
-        2,
-        int(
-            getattr(
-                settings,
-                "uzi_llm_transient_retries",
-                DEFAULT_UZI_LLM_TRANSIENT_RETRIES,
-            )
-        ),
-    )
-    retry_base_seconds = float(
-        getattr(
-            settings,
-            "uzi_llm_retry_base_seconds",
-            DEFAULT_UZI_LLM_RETRY_BASE_SECONDS,
-        )
-    )
-    retry_max_seconds = float(
-        getattr(
-            settings,
-            "uzi_llm_retry_max_seconds",
-            DEFAULT_UZI_LLM_RETRY_MAX_SECONDS,
-        )
-    )
+    if isinstance(settings, Settings):
+        max_concurrency = int(settings.uzi_llm_max_concurrency)
+        transient_retries = min(2, int(settings.uzi_llm_transient_retries))
+        retry_base_seconds = float(settings.uzi_llm_retry_base_seconds)
+        retry_max_seconds = float(settings.uzi_llm_retry_max_seconds)
+    else:
+        max_concurrency = int(getattr(settings, "uzi_llm_max_concurrency", DEFAULT_UZI_LLM_MAX_CONCURRENCY))
+        transient_retries = min(2, int(getattr(settings, "uzi_llm_transient_retries", DEFAULT_UZI_LLM_TRANSIENT_RETRIES)))
+        retry_base_seconds = float(getattr(settings, "uzi_llm_retry_base_seconds", DEFAULT_UZI_LLM_RETRY_BASE_SECONDS))
+        retry_max_seconds = float(getattr(settings, "uzi_llm_retry_max_seconds", DEFAULT_UZI_LLM_RETRY_MAX_SECONDS))
     if max_concurrency <= 0:
         raise ValueError("uzi_llm_max_concurrency must be positive")
     if transient_retries < 0:
@@ -715,7 +803,7 @@ def _set_provider_options(
 
 def _parse_execution_metadata(provider: object) -> dict[str, object]:
     # Providers can omit execution metadata. Only pass through the declared fields.
-    metadata = getattr(provider, "last_call_metadata", {})
+    metadata = provider_metadata(provider)
     result: dict[str, object] = {}
     if isinstance(metadata, dict):
         keys = (
@@ -760,9 +848,17 @@ class _StageRequest:
         self.callback = callback
         self.parse = parse
         self.options = options
-        parameters = _parse_call_parameters(parse)
-        self.supports_timeout = _supports(parameters, "timeout_seconds")
-        _set_provider_options(parameters, options, cancellation)
+        if type(provider) is CodexProvider:
+            self.supports_timeout = True
+            options["cancellation"] = cancellation
+            options["max_retries"] = 0
+            supports_deadline = True
+        else:
+            # Injected subclasses and proxies can expose a reduced call signature.
+            parameters = _parse_call_parameters(parse)
+            self.supports_timeout = _supports(parameters, "timeout_seconds")
+            _set_provider_options(parameters, options, cancellation)
+            supports_deadline = _supports(parameters, "deadline_at")
         self.started = monotonic()
         dispatch = _STAGE_DISPATCH.get()
         self.stage_started = dispatch[0] if dispatch is not None else self.started
@@ -773,7 +869,7 @@ class _StageRequest:
         self.queue_deadline = min(
             self.deadline, self.started + max(policy.timeout - self.executor_wait, 0)
         )
-        if _supports(parameters, "deadline_at"):
+        if supports_deadline:
             options["deadline_at"] = self.deadline
         self.semaphore = uzi_request_semaphore(policy.concurrency)
         self.owner = provider._uzi_request_owner if isinstance(provider, _ControlledProvider) else None
@@ -925,14 +1021,18 @@ def parse_uzi_structured(
     explicitly accepts it (or accepts arbitrary keyword arguments).
     """
 
-    cancellation = cancellation or getattr(provider, "_uzi_cancellation", None)
-    deadline_at = _earliest_deadline(deadline_at, getattr(provider, "_uzi_deadline_at", None))
-    progress_callback = progress_callback or getattr(provider, "_uzi_progress_callback", None)
+    cancellation = cancellation or provider_cancellation(provider)
+    deadline_at = _earliest_deadline(deadline_at, provider_deadline(provider))
+    progress_callback = progress_callback or _provider_progress(provider)
     # Every UZI call gets a stage deadline below, including direct data-center
     # calls with no parent control. Always use an owned, cancellable transport
     # when supported so that this deadline actually reaches the live request.
-    parse = getattr(provider, "parse_cancellable", None)
-    parse = parse if callable(parse) else provider.parse
+    if type(provider) is CodexProvider:
+        parse = provider.parse_cancellable
+    else:
+        # External providers and forwarding proxies can be parse-only.
+        cancellable = getattr(provider, "parse_cancellable", None)
+        parse = cancellable if callable(cancellable) else provider.parse
     policy = _parse_request_policy(provider, research_profile, uzi_stage)
     return _StageRequest(
         provider, policy, uzi_stage, cancellation, deadline_at, progress_callback, parse, kwargs

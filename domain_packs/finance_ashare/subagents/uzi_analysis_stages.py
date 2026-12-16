@@ -16,6 +16,7 @@ from typing import (
 from pydantic import BaseModel
 
 from domain_packs.finance_ashare import prompt_templates as prompts
+from domain_packs.finance_ashare.subagents import uzi_llm_support
 from domain_packs.finance_ashare.subagents.runtime_inputs import (
     parse_records,
     parse_section,
@@ -26,9 +27,11 @@ from domain_packs.finance_ashare.subagents.uzi_llm_support import (
     EXHAUSTED_MODEL_FAILURES,
     UziStageFailures,
     check_uzi_request_control,
+    model_cache_identity,
     model_failure_kind,
     model_failure_record,
     parse_uzi_structured,
+    provider_settings,
     resolve_uzi_llm_request_timeout,
     with_uzi_request_control,
 )
@@ -48,9 +51,9 @@ from domain_packs.finance_ashare.vendor.uzi_3_9_2.runtime import (
 )
 from research_system.configuration.settings import Settings
 from research_system.runtime.event_store import record_runtime_failure
-from research_system.runtime.providers.codex_provider import CodexProvider
 from research_system.runtime.providers.errors import LLMProviderError
 
+provider_available = uzi_llm_support.provider_available
 _STAGE_ERRORS = (
     LLMProviderError,
     OSError,
@@ -86,24 +89,10 @@ def compact_json(value: object) -> str:
     )
 
 
-def _provider_settings(provider: object) -> object:
-    if isinstance(provider, CodexProvider):
-        return provider.settings
-    # The request control proxy forwards optional settings from an injected provider.
-    return getattr(provider, "settings", None)
-
-
-def provider_available(provider: object) -> bool:
-    if isinstance(provider, CodexProvider):
-        return provider.available
-    # A parse-only provider has no explicit availability flag.
-    return provider is not None and bool(getattr(provider, "available", True))
-
-
 def resolve_analysis_reasoning_effort(provider: object, profile: str) -> str:
     default_effort = prompts.PROFILE_REASONING_EFFORT[profile]
     if profile == "medium":
-        settings = _provider_settings(provider)
+        settings = provider_settings(provider)
         # External settings can omit the per-profile reasoning override.
         value = (
             settings.uzi_medium_analysis_reasoning_effort
@@ -125,34 +114,20 @@ def agent_stage_cache_path(
     stage: str,
     system_prompt: str,
 ) -> Path | None:
-    settings = _provider_settings(llm_provider)
-    # Standalone providers can disable persistent stage caching by omitting their workspace.
-    workspace_root = (
-        settings.workspace_root
-        if isinstance(settings, Settings)
-        else getattr(settings, "workspace_root", None)
-    )
-    if workspace_root is None:
+    cache = model_cache_identity(llm_provider)
+    if cache is None:
         return None
     identity = {
         "schema_version": _AGENT_STAGE_CACHE_SCHEMA_VERSION,
         "uzi_source_commit": UZI_SOURCE_COMMIT,
         "profile": profile,
         "stage": stage,
-        "model_provider": str(
-            settings.provider_name
-            if isinstance(settings, Settings)
-            else getattr(settings, "provider_name", "")
-        ),
-        "model": str(
-            settings.default_model
-            if isinstance(settings, Settings)
-            else getattr(settings, "default_model", "")
-        ),
+        "model_provider": cache.provider_name,
+        "model": cache.model,
         "system_prompt": system_prompt,
     }
     digest = sha256(compact_json(identity).encode("utf-8")).hexdigest()
-    return Path(workspace_root) / "cache" / "uzi_agent_stages" / f"{digest}.json"
+    return Path(cache.workspace_root) / "cache" / "uzi_agent_stages" / f"{digest}.json"
 
 
 def load_agent_stage_cache(
@@ -333,7 +308,7 @@ def resolve_portfolio_stock_concurrency(
 ) -> int:
     """Resolve bounded symbol-level concurrency for multi-stock UZI runs."""
 
-    settings = _provider_settings(provider)
+    settings = provider_settings(provider)
     # External providers without a stock limit have always run serially.
     configured = (
         settings.uzi_portfolio_stock_concurrency

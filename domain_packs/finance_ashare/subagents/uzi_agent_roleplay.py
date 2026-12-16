@@ -29,8 +29,10 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from domain_packs.finance_ashare import prompt_templates as prompts
 from domain_packs.finance_ashare.subagents.uzi_llm_support import (
     EXHAUSTED_MODEL_FAILURES,
+    model_cache_identity,
     model_failure_record,
     parse_uzi_structured,
+    provider_available,
     resolve_uzi_llm_worker_count,
     submit_uzi_stage,
 )
@@ -540,8 +542,8 @@ def apply_deep_agent_roleplay(
     votes = _parse_votes(result.get("votes"))
     expected_ids = set(filter(None, _assigned_ids(votes)))
     # External parse-only providers may omit availability and runtime settings.
-    provider_available = llm_provider is not None and bool(getattr(llm_provider, "available", True))
-    if not provider_available:
+    available = provider_available(llm_provider)
+    if not available:
         return _roleplay_gap(
             result,
             status="required_but_unavailable",
@@ -684,17 +686,16 @@ def _roleplay_stage_cache_path(
     user_prompt: str,
 ) -> Path | None:
     # External providers can omit disk cache settings and model metadata.
-    settings = getattr(provider, "settings", None)
-    workspace_root = getattr(settings, "workspace_root", None)
-    if workspace_root is None:
+    cache = model_cache_identity(provider)
+    if cache is None:
         return None
     identity = {
         "schema_version": _ROLEPLAY_STAGE_CACHE_SCHEMA_VERSION,
         "uzi_source_commit": LATEST_UZI_SOURCE_COMMIT,
         "profile": profile,
         "group_label": group_label,
-        "model_provider": str(getattr(settings, "provider_name", "")),
-        "model": str(getattr(settings, "default_model", "")),
+        "model_provider": cache.provider_name,
+        "model": cache.model,
         "system_prompt": system_prompt,
         "user_prompt": user_prompt,
     }
@@ -706,7 +707,7 @@ def _roleplay_stage_cache_path(
             sort_keys=True,
         ).encode("utf-8")
     ).hexdigest()
-    return Path(workspace_root) / "cache" / "uzi_roleplay_stages" / f"{digest}.json"
+    return Path(cache.workspace_root) / "cache" / "uzi_roleplay_stages" / f"{digest}.json"
 
 
 def _load_roleplay_stage_cache(path: Path | None) -> AgentRoleplayBatch | None:

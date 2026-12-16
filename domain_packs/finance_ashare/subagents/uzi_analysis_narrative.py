@@ -61,6 +61,8 @@ from domain_packs.finance_ashare.subagents.uzi_llm_support import (
     UziStageFailures,
     check_uzi_request_control,
     model_failure_record,
+    provider_cancellation,
+    provider_deadline,
     resolve_uzi_llm_worker_count,
     submit_uzi_stage,
 )
@@ -586,12 +588,9 @@ def _generate_zones(
                         pending.cancel()
                     # A caller cancellation/deadline still aborts immediately;
                     # a local stage deadline must not hide a sibling's result.
-                    # Cancellation and deadline can be bound at dispatch by an external provider.
                     check_uzi_request_control(
-                        getattr(
-                            session.request.llm_provider, "_uzi_cancellation", None
-                        ),
-                        getattr(session.request.llm_provider, "_uzi_deadline_at", None),
+                        provider_cancellation(session.request.llm_provider),
+                        provider_deadline(session.request.llm_provider),
                     )
                     failures = (
                         exc.failures
