@@ -6,7 +6,7 @@ from typing import Any
 from domain_packs.finance_ashare.subagents.uzi_llm_support import (
     EXHAUSTED_MODEL_FAILURES,
 )
-from research_system.runtime.event_store import record_runtime_failure
+from research_system.common import isolate_optional_operation
 
 
 def notify_stage_progress(
@@ -14,10 +14,8 @@ def notify_stage_progress(
 ) -> None:
     """A display observer cannot change the native research result."""
     if callable(callback):
-        try:
+        with isolate_optional_operation("uzi.stage_progress"):
             callback(payload)
-        except Exception as exc:  # noqa: BLE001 - An optional stage display must not affect the research decision.
-            record_runtime_failure("uzi.stage_progress", exc)
 
 
 def failed_stage_next_action(failure: Mapping[str, object]) -> str:

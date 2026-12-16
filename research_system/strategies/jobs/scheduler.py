@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 
+from research_system.common import isolate_optional_operation
 from research_system.runtime.event_store import record_runtime_failure
 from research_system.strategies.database import StrategyDatabase
 from research_system.strategies.errors import StrategyDomainError
@@ -69,8 +70,6 @@ class ReportScheduler:
 
     def run_loop(self, recover: Callable[[], None], run_due: Callable[[], list[str]]) -> None:
         while not self.stopped.wait(30.0):
-            try:
+            with isolate_optional_operation("reports.schedule"):
                 recover()
                 run_due()
-            except Exception as exc:  # noqa: BLE001 - Keep the background scheduler alive after a failed tick.
-                record_runtime_failure("reports.schedule", exc)

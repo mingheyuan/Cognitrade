@@ -5,6 +5,7 @@ from __future__ import annotations
 from time import perf_counter
 from typing import cast
 
+from research_system.common import isolate_optional_operation
 from research_system.runtime.event_store import (
     record_runtime_failure,
 )
@@ -207,14 +208,12 @@ class ExecutionGraphRunner(GovernedGraph):
             # best-effort observer (for example episodic memory or final
             # event publication) must not retroactively turn a completed
             # research run into a failure.
-            try:
+            with isolate_optional_operation("graph.terminal_event"):
                 self._emit(
                     "graph_post_completion_error",
                     status=snapshot.status,
                     error=f"{type(error).__name__}: {str(error)[:500]}",
                 )
-            except Exception as delivery_error:  # noqa: BLE001 - An unavailable event sink cannot invalidate a committed graph.
-                record_runtime_failure("graph.terminal_event", delivery_error)
             return self._result(snapshot)
         if snapshot.status not in RUN_TERMINAL_STATUSES | {"paused"}:
             self._set_run_status(snapshot, "failed")

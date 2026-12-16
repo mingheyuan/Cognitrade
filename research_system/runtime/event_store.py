@@ -12,10 +12,11 @@ from functools import wraps
 from pathlib import Path
 from threading import RLock
 from time import monotonic
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
+from research_system.common import isolate_optional_operation
 from research_system.common.failures import record_runtime_failure
 from research_system.runtime.storage.jsonl import append_jsonl
 
@@ -137,26 +138,6 @@ _TOKEN_KEYS = {
 }
 
 
-_TelemetryOperation = Literal[
-    "telemetry.rollback_provider",
-    "telemetry.flush_provider",
-    "telemetry.emit",
-    "telemetry.start_span",
-    "telemetry.end_span",
-    "telemetry.detach",
-    "telemetry.project_fields",
-]
-
-
-@contextmanager
-def _isolate_telemetry(operation: _TelemetryOperation) -> Iterator[None]:
-    """Only the observation is optional. The observed job must run outside this scope."""
-    try:
-        yield
-    except Exception as exc:  # noqa: BLE001 - An exporter or field observation must not mask the job outcome.
-        record_runtime_failure(operation, exc)
-
-
 def configure_telemetry() -> bool:
     """Enable OTLP/HTTP via environment, without changing global OTel providers."""
     if _TELEMETRY:
@@ -191,7 +172,7 @@ def configure_telemetry() -> bool:
     except Exception as exc:  # noqa: BLE001 - The optional OTLP providers must not prevent application startup.
         record_runtime_failure("telemetry.configure", exc)
         for provider in providers:
-            with _isolate_telemetry("telemetry.rollback_provider"):
+            with isolate_optional_operation("telemetry.rollback_provider"):
                 provider.shutdown()
         return False
 
@@ -200,7 +181,7 @@ def shutdown_telemetry() -> None:
     state = dict(_TELEMETRY)
     _TELEMETRY.clear()
     for key in ("logs", "traces"):
-        with _isolate_telemetry("telemetry.flush_provider"):
+        with isolate_optional_operation("telemetry.flush_provider"):
             if key in state:
                 state[key].force_flush(timeout_millis=3000)
                 state[key].shutdown()
@@ -213,7 +194,7 @@ def telemetry_enabled() -> bool:
 def telemetry_event(name: str, *, attributes: Mapping[str, object] | None = None, body: dict[str, object] | None = None) -> None:
     if not _TELEMETRY:
         return
-    with _isolate_telemetry("telemetry.emit"):
+    with isolate_optional_operation("telemetry.emit"):
         from opentelemetry._logs import SeverityNumber
 
         attrs = {**_SCOPE.get(), **(attributes or {}), "event": name, "schema_version": "1"}
@@ -238,7 +219,7 @@ def telemetry_span(name: str, **attributes: Any) -> Iterator[dict[str, object]]:
     scope = _SCOPE.set({**_SCOPE.get(), **attributes})
     started = monotonic()
     try:
-        with _isolate_telemetry("telemetry.start_span"):
+        with isolate_optional_operation("telemetry.start_span"):
             span = _TELEMETRY["tracer"].start_span(name)
             token = context.attach(trace.set_span_in_context(span))
         telemetry_event(f"{name}.started")
@@ -253,7 +234,7 @@ def telemetry_span(name: str, **attributes: Any) -> Iterator[dict[str, object]]:
             result["duration_seconds"] = round(monotonic() - started, 6)
             telemetry_event(name, attributes=result)
             if span is not None:
-                with _isolate_telemetry("telemetry.end_span"):
+                with isolate_optional_operation("telemetry.end_span"):
                     span.set_attributes({f"cognitrade.{k}": v
                                          for k, v in {**_SCOPE.get(), **result}.items()
                                          if v is not None and isinstance(v, (str, bool, int, float))})
@@ -262,7 +243,7 @@ def telemetry_span(name: str, **attributes: Any) -> Iterator[dict[str, object]]:
                     span.end()
     finally:
         if token is not None:
-            with _isolate_telemetry("telemetry.detach"):
+            with isolate_optional_operation("telemetry.detach"):
                 context.detach(token)
         _SCOPE.reset(scope)
 
@@ -920,7 +901,7 @@ def observe_data_fields(
     """
     if not telemetry_enabled():
         return
-    with _isolate_telemetry("telemetry.project_fields"):
+    with isolate_optional_operation("telemetry.project_fields"):
         rules = _parse_field_rules(
             payload, attributes, required_fields, row_requirements, allowed_empty_fields
         )

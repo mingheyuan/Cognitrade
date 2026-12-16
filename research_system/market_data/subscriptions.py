@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import select, update
 
+from research_system.common import isolate_optional_operation
 from research_system.common.records import parse_record, parse_values
 from research_system.common.timeutil import timestamp_iso
 from research_system.market_data.collection import (
@@ -440,10 +441,8 @@ class MarketDataSubscriptionScheduler:
 
     def _run(self) -> None:
         while not self._stop.is_set():
-            try:
+            with isolate_optional_operation("subscriptions.tick"):
                 self.service.tick()
-            except Exception as exc:  # noqa: BLE001 - The scheduler must survive a failed subscription scan.
-                record_runtime_failure("subscriptions.tick", exc)
             self._stop.wait(self.interval_seconds)
 
 

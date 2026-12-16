@@ -12,6 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from research_system.common import isolate_optional_operation
 from research_system.runtime.core.id_utils import generate_ulid
 from research_system.runtime.event_store import record_runtime_failure
 from research_system.strategies.backtesting import lineage
@@ -948,19 +949,16 @@ class StrategyBacktestService:
 
     def _heartbeat_loop(self, backtest_id: str, stop: Event) -> None:
         while not stop.wait(self._heartbeat_interval):
-            try:
-                with self.database.session() as session:
-                    row = session.get(BacktestRun, backtest_id)
-                    if (
-                        row is None
-                        or row.status != "running"
-                        or row.lease_owner != self._worker_id
-                        or row.cancel_requested
-                    ):
-                        return
-                    row.lease_until = datetime.now(UTC) + timedelta(seconds=self._lease_seconds)
-            except Exception as exc:  # noqa: BLE001 - Lease renewal must survive a failed tick.
-                record_runtime_failure("backtest.heartbeat", exc)
+            with isolate_optional_operation("backtest.heartbeat"), self.database.session() as session:
+                row = session.get(BacktestRun, backtest_id)
+                if (
+                    row is None
+                    or row.status != "running"
+                    or row.lease_owner != self._worker_id
+                    or row.cancel_requested
+                ):
+                    return
+                row.lease_until = datetime.now(UTC) + timedelta(seconds=self._lease_seconds)
 
     def _check_control(self, backtest_id: str) -> None:
         with self.database.session() as session:
@@ -1068,7 +1066,7 @@ class StrategyBacktestService:
 
     def _recover(self) -> None:
         now = datetime.now(UTC)
-        try:
+        with isolate_optional_operation("backtest.recovery"):
             with self.database.session() as session:
                 rows = list(
                     session.scalars(
@@ -1086,8 +1084,6 @@ class StrategyBacktestService:
                     recover.append(row.id)
             for backtest_id in recover:
                 self._submit(backtest_id)
-        except Exception as exc:  # noqa: BLE001 - Startup recovery runs independently of new submissions.
-            record_runtime_failure("backtest.recovery", exc)
 
     @staticmethod
     def _payload(row: BacktestRun) -> dict[str, Any]:

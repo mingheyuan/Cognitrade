@@ -21,7 +21,7 @@ from research_system.api.holding_report_delivery import (
     invalidate_delivery,
 )
 from research_system.api.holding_report_execution import HoldingReportExecution
-from research_system.common import utc_now_iso
+from research_system.common import isolate_optional_operation, utc_now_iso
 from research_system.market_data import (
     DatabaseReportInputGateway,
     ReportInputError,
@@ -457,14 +457,12 @@ class FundHoldingReportService(HoldingReportExecution, HoldingBatchRecovery):
             self._refresh_parent_status(state)
             self._write_batch(state, event_type="fund_holding_batch_cancel_requested")
         for child_run_id in running_ids:
-            try:
+            with isolate_optional_operation("holdings.cancel_child"):
                 self.run_service.cancel(
                     child_run_id,
                     user_id=user_id,
                     tenant_id=tenant_id,
                 )
-            except Exception as exc:  # noqa: BLE001 - Each child must receive its own cancellation request.
-                record_runtime_failure("holdings.cancel_child", exc)
         return self.detail(batch_id, user_id=user_id, tenant_id=tenant_id)
 
     def retry(

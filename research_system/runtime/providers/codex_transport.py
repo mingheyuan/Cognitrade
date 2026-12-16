@@ -23,6 +23,7 @@ import tomllib
 from openai_codex import ApprovalMode, AsyncCodex, CodexConfig, Sandbox
 from openai_codex.generated.v2_all import ReasoningEffort
 
+from research_system.common import isolate_optional_operation
 from .errors import (
     CodexTurnError,
     LLMCancelledError,
@@ -352,11 +353,9 @@ async def _execute(*, model: str, instructions: str, prompt: str,
             raise error from None
         finally:
             if task is not None and not task.done() and handle is not None:
-                try:
+                with isolate_optional_operation("codex.interrupt"):
                     await asyncio.wait_for(handle.interrupt(), timeout=2)
                     await asyncio.wait({task}, timeout=2)
-                except Exception as exc:  # noqa: BLE001 - An unacknowledged SDK interrupt must not prevent process cleanup.
-                    record_runtime_failure("codex.interrupt", exc)
             # Closing the owned runtime precedes task cancellation: SDK stream
             # readers blocked in to_thread must see EOF, not leak indefinitely.
             try:

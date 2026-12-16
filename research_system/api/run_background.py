@@ -14,6 +14,7 @@ from threading import RLock
 from typing import Literal, Protocol, cast
 
 from research_system.api.run_access import RunAccess
+from research_system.common import isolate_optional_operation
 from research_system.runtime import (
     localize_runtime_error,
     parse_utc_datetime,
@@ -176,13 +177,11 @@ class BackgroundRuns(RunAccess, ABC):
         callback = self._chat_completion_callback
         if callback is None or response.status == "running":
             return
-        try:
+        with isolate_optional_operation("runs.notify_chat"):
             root = self.agent_os.run_store.load_run_paths(str(response.run_id)).root
             thread_id = _parse_chat_thread(read_json(root / "request.json"))
             if thread_id:
                 callback(thread_id=thread_id, response=response)
-        except Exception as exc:  # noqa: BLE001 - Chat transport cannot invalidate a committed response.
-            record_runtime_failure("runs.notify_chat", exc)
 
     def _background_root(self, run_id: str) -> Path | None:
         try:

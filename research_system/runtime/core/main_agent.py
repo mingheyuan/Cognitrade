@@ -9,6 +9,7 @@ from pathlib import Path
 from threading import RLock
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
+from research_system.common import isolate_optional_operation
 from research_system.configuration import Settings
 from research_system.runtime.core.artifact_board import ArtifactBoard
 from research_system.runtime.core.main_agent_planner import MainAgentPlanRole
@@ -698,7 +699,7 @@ class MainAgent:
     ) -> str:
         provider = self.llm_provider
         if provider is not None and provider_available(provider):
-            try:
+            with isolate_optional_operation("agent.clarification"):
                 response = provider.complete(
                     system_prompt=(
                         "You are the single Main Agent of Cognitrade Agent OS. "
@@ -726,8 +727,6 @@ class MainAgent:
                 ).strip()
                 if response:
                     return response
-            except Exception as exc:  # noqa: BLE001 - An unavailable provider must not prevent the existing clarification.
-                record_runtime_failure("agent.clarification", exc)
         return self._fallback_intake_clarification(request=request, decision=decision)
 
     @staticmethod
@@ -1045,7 +1044,7 @@ class MainAgent:
                 return context_answer
         if self.llm_provider is not None and provider_available(self.llm_provider):
             prompt = self._prompt(request=request, decision=decision)
-            try:
+            with isolate_optional_operation("agent.answer"):
                 return self.llm_provider.complete(
                     system_prompt=(
                         "You are the single Main Agent of Cognitrade Agent OS. "
@@ -1055,8 +1054,6 @@ class MainAgent:
                     user_prompt=prompt,
                     temperature=0.2,
                 ).strip()
-            except Exception as exc:  # noqa: BLE001 - Keep the existing user-visible response to provider failure.
-                record_runtime_failure("agent.answer", exc)
         return (
             "Agent OS Core 已接收这个请求，但当前没有可用的 LLM Provider 或匹配的专业 DomainPack。"
             "你可以继续提供更具体的任务，或安装对应的 DomainPack。"

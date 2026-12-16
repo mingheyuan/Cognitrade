@@ -10,6 +10,7 @@ from typing import Any
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
+from research_system.common import isolate_optional_operation
 from research_system.common.records import iter_mappings, parse_record, parse_values
 from research_system.market_data.contracts import (
     EvidenceGrade,
@@ -36,7 +37,7 @@ from research_system.market_data.models import (
     MarketDataSnapshot,
 )
 from research_system.market_data.repository import MarketDataRepository
-from research_system.runtime.event_store import record_runtime_failure, observe_data_fields, telemetry_enabled, telemetry_event
+from research_system.runtime.event_store import observe_data_fields, telemetry_enabled, telemetry_event
 
 from research_system.common.timeutil import as_aware_utc
 
@@ -49,7 +50,7 @@ def observe_snapshot(snapshot, *, registry=DEFAULT_DIMENSION_REGISTRY, evidence=
     """Project provenance for telemetry only; never mutate snapshots or hashes."""
     if not telemetry_enabled():
         return
-    try:
+    with isolate_optional_operation("snapshots.observe"):
         contract = registry.get(snapshot.dimension)
         manifest = snapshot.query_manifest_json or {}
         payload = snapshot.payload_json or {}
@@ -137,8 +138,6 @@ def observe_snapshot(snapshot, *, registry=DEFAULT_DIMENSION_REGISTRY, evidence=
                         "derivation_version": derivation.get("version"),
                         "input_snapshot_id": source.get("snapshot_id"),
                         "input_snapshot_hash": source.get("content_hash") or source.get("snapshot_hash")})
-    except Exception as exc:  # noqa: BLE001 - Telemetry is independent of the committed snapshot and its identity.
-        record_runtime_failure("snapshots.observe", exc)
 
 
 def evidence_insert_if_absent(dialect_name: str, values: dict[str, Any]):

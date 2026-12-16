@@ -24,6 +24,7 @@ import httpx
 from pydantic import ValidationError
 from pydantic_core import ErrorDetails
 
+from research_system.common import isolate_optional_operation
 from research_system.configuration.settings import Settings
 from research_system.runtime.event_store import record_runtime_failure
 from research_system.runtime.providers.codex_provider import CodexProvider
@@ -901,7 +902,7 @@ class _StageRequest:
             timing,
         )
         if callable(self.callback):
-            try:
+            with isolate_optional_operation("uzi.request_progress"):
                 self.callback(
                     {
                         "stage": self.stage,
@@ -910,8 +911,6 @@ class _StageRequest:
                         "request_timing": timing,
                     }
                 )
-            except Exception as exc:  # noqa: BLE001 - Observer failure cannot consume the request retry budget.
-                record_runtime_failure("uzi.request_progress", exc)
 
     def _admit(self, attempt: int) -> None:
         try:

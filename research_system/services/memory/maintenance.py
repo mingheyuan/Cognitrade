@@ -3,7 +3,7 @@ from __future__ import annotations
 from threading import Event, Thread
 from typing import Any
 
-from research_system.common.failures import record_runtime_failure
+from research_system.common import isolate_optional_operation
 
 
 class MemoryExpirationScheduler:
@@ -39,10 +39,8 @@ class MemoryExpirationScheduler:
 
     def _run(self) -> None:
         while not self._stop.wait(self.interval_seconds):
-            try:
+            with isolate_optional_operation("memory.expire"):
                 self.run_once()
-            except Exception as exc:  # noqa: BLE001 - The background scheduler must continue after one failed expiration scan.
-                record_runtime_failure("memory.expire", exc)
 
 
 __all__ = ["MemoryExpirationScheduler"]
