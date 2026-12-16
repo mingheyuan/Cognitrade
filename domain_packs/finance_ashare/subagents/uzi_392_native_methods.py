@@ -12,7 +12,7 @@ import importlib
 import math
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from domain_packs.finance_ashare.subagents.uzi_bonus_inputs import (
     select_bonus_inputs,
@@ -351,10 +351,13 @@ def _missing_positive_observation(value: object) -> bool:
     if isinstance(value, bool) or _missing_native_value(value):
         return True
     try:
-        number = float(value)
+        number = float(cast(float | str, value))
     except (TypeError, ValueError):
-        return True
-    return not math.isfinite(number) or number <= 0
+        # Native placeholders are not observations of a positive amount.
+        missing = True
+    else:
+        missing = not math.isfinite(number) or number <= 0
+    return missing
 
 
 def _has_numeric_observation(value: object) -> bool:
@@ -363,14 +366,16 @@ def _has_numeric_observation(value: object) -> bool:
     try:
         number = float(str(value).replace("%", "").replace(",", "").strip())
     except (TypeError, ValueError):
-        return False
-    return math.isfinite(number)
+        # Malformed observations do not count toward the history requirement.
+        numeric = False
+    else:
+        numeric = math.isfinite(number)
+    return numeric
 
 
 def _numeric_observation_count(value: object) -> int:
-    if not isinstance(value, list):
-        return 0
-    return sum(1 for item in value if _has_numeric_observation(item))
+    observations = value if isinstance(value, list) else ()
+    return sum(1 for item in observations if _has_numeric_observation(item))
 
 
 _SCREEN_REQUIRED_DIMENSIONS: dict[str, tuple[str, ...]] = {
@@ -382,144 +387,107 @@ _SCREEN_REQUIRED_DIMENSIONS: dict[str, tuple[str, ...]] = {
 }
 
 
-def _dimension_data(
-    dimensions: Mapping[str, object],
-    dimension: str,
-) -> Mapping[str, Any]:
-    value = dimensions.get(dimension)
-    if isinstance(value, Mapping) and isinstance(value.get("data"), Mapping):
-        return value["data"]
-    return {}
+def _parse_observations(value: object) -> Mapping[str, object]:
+    return value if isinstance(value, Mapping) else {}
 
 
-def _method_quality_gaps(
-    method_id: str,
-    dimensions: Mapping[str, object],
-    assumptions: Mapping[str, Any],
-) -> list[str]:
-    required = _REQUIRED_DIMENSIONS.get(method_id, ())
-    if method_id == "quantitative_screen":
-        style = str(assumptions.get("style") or "quality")
-        required = _SCREEN_REQUIRED_DIMENSIONS.get(style, ())
-    gaps = [
-        f"dimension_missing:{dimension}"
-        for dimension in required
-        if not _dimension_available(dimensions.get(dimension))
-    ]
+def _parse_native_fields(value: object) -> Mapping[str, object]:
+    # Several native methods only read concrete dict payloads, unlike generic screens.
+    return value if isinstance(value, dict) else {}
 
-    needs_pe_source = method_id in {"comps", "thesis_tracker", "morning_note"} or (
-        method_id == "model_update" and "target_pe" in assumptions
-    ) or (
-        method_id == "quantitative_screen"
-        and str(assumptions.get("style") or "quality") in {"value", "gulp", "short"}
-    )
-    basic = dimensions.get("0_basic")
-    valuation = dimensions.get("10_valuation")
-    basic_data = (
-        basic.get("data")
-        if isinstance(basic, Mapping) and isinstance(basic.get("data"), dict)
-        else {}
-    )
-    valuation_data = (
-        valuation.get("data")
-        if isinstance(valuation, Mapping) and isinstance(valuation.get("data"), dict)
-        else {}
-    )
 
-    if method_id in {"earnings_review", "initiation_report", "ic_memo"}:
-        financial_data = _dimension_data(dimensions, "1_financials")
-        if not _numeric_observation_count(financial_data.get("revenue_history")):
-            gaps.append("observation_missing:1_financials.revenue_history")
-        if not _numeric_observation_count(financial_data.get("net_profit_history")):
-            gaps.append("observation_missing:1_financials.net_profit_history")
-        if method_id in {"initiation_report", "ic_memo"} and not _numeric_observation_count(
-            financial_data.get("roe_history")
-        ):
-            gaps.append("observation_missing:1_financials.roe_history")
-    if needs_pe_source and _missing_positive_observation(
-        basic_data.get("pe_ttm")
-    ) and _missing_positive_observation(valuation_data.get("pe")):
-        gaps.append("observation_missing:pe")
-    if (
-        method_id == "morning_note"
-        and _missing_positive_observation(basic_data.get("pe_ttm"))
-        and not _missing_positive_observation(valuation_data.get("pe"))
-    ):
-        gaps.append("native_source_limitation:morning_note.basic_pe_display")
+class _MethodEvidence:
+    def __init__(self, dimensions: Mapping[str, object]) -> None:
+        self.dimensions = dimensions
+        self.basic = self.native_data("0_basic")
+        self.valuation = self.native_data("10_valuation")
 
-    needs_pb_source = method_id == "quantitative_screen" and str(
-        assumptions.get("style") or "quality"
-    ) == "value"
-    if needs_pb_source and _missing_positive_observation(
-        basic_data.get("pb")
-    ) and _missing_positive_observation(valuation_data.get("pb")):
-        gaps.append("observation_missing:pb")
+    def _payload(self, dimension: str) -> object:
+        row = self.dimensions.get(dimension)
+        return row.get("data") if isinstance(row, Mapping) else None
 
-    if method_id == "quantitative_screen":
-        style = str(assumptions.get("style") or "quality")
-        financial_data = _dimension_data(dimensions, "1_financials")
-        health = (
-            financial_data.get("financial_health")
-            if isinstance(financial_data.get("financial_health"), Mapping)
-            else {}
+    def native_data(self, dimension: str) -> Mapping[str, object]:
+        return _parse_native_fields(self._payload(dimension))
+
+    def observations(self, dimension: str) -> Mapping[str, object]:
+        return _parse_observations(self._payload(dimension))
+
+    def valuation_gaps(
+        self, method_id: str, assumptions: Mapping[str, object], style: str | None
+    ) -> list[str]:
+        gaps: list[str] = []
+        needs_pe = (
+            method_id in {"comps", "thesis_tracker", "morning_note"}
+            or method_id == "model_update"
+            and "target_pe" in assumptions
+            or style in {"value", "gulp", "short"}
         )
-        moat_data = _dimension_data(dimensions, "14_moat")
-        moat_scores = (
-            moat_data.get("scores")
-            if isinstance(moat_data.get("scores"), Mapping)
-            else {}
-        )
-        if style in {"growth", "gulp", "short"} and _numeric_observation_count(
-            financial_data.get("revenue_history")
-        ) < 4:
-            gaps.append("observation_missing:1_financials.revenue_history_4y")
-        if style in {"growth", "gulp", "short"} and not _numeric_observation_count(
-            financial_data.get("roe_history")
+        if needs_pe and _missing_positive_observation(self.basic.get("pe_ttm")):
+            if _missing_positive_observation(self.valuation.get("pe")):
+                gaps.append("observation_missing:pe")
+            elif method_id == "morning_note":
+                gaps.append("native_source_limitation:morning_note.basic_pe_display")
+        if (
+            style == "value"
+            and _missing_positive_observation(self.basic.get("pb"))
+            and _missing_positive_observation(self.valuation.get("pb"))
         ):
-            gaps.append("observation_missing:1_financials.roe_history")
+            gaps.append("observation_missing:pb")
+        return gaps
+
+    def screen_gaps(self, style: str) -> list[str]:
+        gaps: list[str] = []
+        financial_data = self.observations("1_financials")
+        health = _parse_observations(financial_data.get("financial_health"))
+        if style in {"growth", "gulp", "short"}:
+            gaps.extend(_growth_history_gaps(financial_data))
         if style == "growth":
             if not _numeric_observation_count(financial_data.get("net_profit_history")):
                 gaps.append("observation_missing:1_financials.net_profit_history")
-            gaps.append(
-                "native_source_limitation:gross_margin_expanding_unimplemented"
-            )
+            gaps.append("native_source_limitation:gross_margin_expanding_unimplemented")
         if style in {"value", "quality"}:
-            if not _has_numeric_observation(
-                financial_data.get("operating_cash_flow_yi")
-            ):
+            if not _has_numeric_observation(financial_data.get("operating_cash_flow_yi")):
                 gaps.append("observation_missing:1_financials.operating_cash_flow_yi")
             if not _has_numeric_observation(health.get("debt_ratio")):
                 gaps.append("observation_missing:1_financials.financial_health.debt_ratio")
         if style == "value" and (
-            not _has_numeric_observation(basic_data.get("dividend_yield_ttm"))
-            and not _has_numeric_observation(valuation_data.get("dividend_yield"))
+            not _has_numeric_observation(self.basic.get("dividend_yield_ttm"))
+            and not _has_numeric_observation(self.valuation.get("dividend_yield"))
         ):
             gaps.append("observation_missing:dividend_yield")
         if style == "quality":
-            if _numeric_observation_count(financial_data.get("roe_history")) < 5:
-                gaps.append("observation_missing:1_financials.roe_history_5y")
-            if not _numeric_observation_count(
-                financial_data.get("revenue_history")
-            ) or not _numeric_observation_count(financial_data.get("net_profit_history")):
-                gaps.append("observation_missing:1_financials.net_margin_inputs")
-            for key in ("intangible", "switching", "network", "scale"):
-                if not _has_numeric_observation(moat_scores.get(key)):
-                    gaps.append(f"observation_missing:14_moat.scores.{key}")
+            gaps.extend(self._quality_screen_gaps(financial_data))
         if style == "gulp":
-            kline_data = _dimension_data(dimensions, "2_kline")
+            kline_data = self.observations("2_kline")
             if _missing_native_value(kline_data.get("stage")):
                 gaps.append("observation_missing:2_kline.stage")
         if style == "short" and not _has_numeric_observation(health.get("debt_ratio")):
             gaps.append("observation_missing:1_financials.financial_health.debt_ratio")
+        return gaps
 
-    if method_id == "ai_readiness":
-        financial_data = _dimension_data(dimensions, "1_financials")
+    def _quality_screen_gaps(self, financial_data: Mapping[str, object]) -> list[str]:
+        gaps: list[str] = []
+        moat_scores = _parse_observations(self.observations("14_moat").get("scores"))
+        if _numeric_observation_count(financial_data.get("roe_history")) < 5:
+            gaps.append("observation_missing:1_financials.roe_history_5y")
+        if not _numeric_observation_count(
+            financial_data.get("revenue_history")
+        ) or not _numeric_observation_count(financial_data.get("net_profit_history")):
+            gaps.append("observation_missing:1_financials.net_margin_inputs")
+        for key in ("intangible", "switching", "network", "scale"):
+            if not _has_numeric_observation(moat_scores.get(key)):
+                gaps.append(f"observation_missing:14_moat.scores.{key}")
+        return gaps
+
+    def ai_readiness_gaps(self) -> list[str]:
+        gaps: list[str] = []
+        financial_data = self.observations("1_financials")
         if _missing_positive_observation(
-            basic_data.get("market_cap_yi") or basic_data.get("market_cap")
+            self.basic.get("market_cap_yi") or self.basic.get("market_cap")
         ):
             gaps.append("observation_missing:0_basic.market_cap")
-        if _missing_native_value(basic_data.get("industry")) and _missing_native_value(
-            basic_data.get("name")
+        if _missing_native_value(self.basic.get("industry")) and _missing_native_value(
+            self.basic.get("name")
         ):
             gaps.append("observation_missing:0_basic.company_identity")
         if not _numeric_observation_count(
@@ -537,152 +505,88 @@ def _method_quality_gaps(
             "18_trap": ("trap_level", "signals"),
         }
         for dimension, keys in required_observations.items():
-            data = _dimension_data(dimensions, dimension)
+            data = self.observations(dimension)
             if dimension in {"11_governance", "15_events", "18_trap"}:
                 available = any(key in data for key in keys)
             elif dimension == "14_moat":
-                scores = data.get("scores") if isinstance(data.get("scores"), Mapping) else {}
-                available = any(
-                    _has_numeric_observation(value) for value in scores.values()
-                )
+                scores = _parse_observations(data.get("scores"))
+                available = any(_has_numeric_observation(value) for value in scores.values())
             else:
-                available = any(
-                    not _missing_native_value(data.get(key)) for key in keys
-                )
+                available = any(not _missing_native_value(data.get(key)) for key in keys)
             if not available:
                 gaps.append(f"observation_missing:{dimension}.semantic_fields")
+        return gaps
 
-    if method_id in {"dcf", "initiation_report", "ic_memo", "model_update"}:
-        financial = dimensions.get("1_financials")
-        financial_data = (
-            financial.get("data")
-            if isinstance(financial, Mapping)
-            and isinstance(financial.get("data"), dict)
-            else {}
-        )
-        if _missing_positive_observation(financial_data.get("operating_cash_flow_yi")):
-            gaps.append("native_proxy_used:dcf.fcf_from_net_income")
+    def forecast_gaps(self, method_id: str, assumptions: Mapping[str, object]) -> list[str]:
+        gaps: list[str] = []
+        if method_id in {"dcf", "initiation_report", "ic_memo", "model_update"}:
+            financial = self.native_data("1_financials")
+            if _missing_positive_observation(financial.get("operating_cash_flow_yi")):
+                gaps.append("native_proxy_used:dcf.fcf_from_net_income")
+        if method_id == "earnings_review" and "consensus" not in assumptions:
+            research = self.native_data("6_research")
+            if _missing_positive_observation(
+                research.get("consensus_rev_yi")
+            ) or _missing_positive_observation(research.get("consensus_ni_yi")):
+                gaps.append("native_fallback_used:earnings_review.consensus")
+        if method_id == "earnings_preview":
+            if not _dimension_available(self.dimensions.get("6_research")):
+                gaps.append("native_fallback_used:earnings_preview.consensus")
+            gaps.extend(_earnings_history_gaps(self.native_data("1_financials"), method_id))
+        return gaps
 
-    if method_id == "earnings_review" and "consensus" not in assumptions:
-        research = dimensions.get("6_research")
-        research_data = (
-            research.get("data")
-            if isinstance(research, Mapping) and isinstance(research.get("data"), dict)
-            else {}
-        )
-        if _missing_positive_observation(
-            research_data.get("consensus_rev_yi")
-        ) or _missing_positive_observation(research_data.get("consensus_ni_yi")):
-            gaps.append("native_fallback_used:earnings_review.consensus")
-
-    if method_id == "earnings_preview" and not _dimension_available(
-        dimensions.get("6_research")
-    ):
-        gaps.append("native_fallback_used:earnings_preview.consensus")
-
-    if method_id == "earnings_preview":
-        financial = dimensions.get("1_financials")
-        financial_data = (
-            financial.get("data")
-            if isinstance(financial, Mapping)
-            and isinstance(financial.get("data"), dict)
-            else {}
-        )
-        if not _numeric_observation_count(financial_data.get("revenue_history")):
-            gaps.append("observation_missing:1_financials.revenue_history")
-        if not _numeric_observation_count(financial_data.get("net_profit_history")):
-            gaps.append("observation_missing:1_financials.net_profit_history")
-
-    if method_id == "morning_note":
-        if _missing_positive_observation(basic_data.get("price")):
+    def morning_note_gaps(self) -> list[str]:
+        gaps: list[str] = []
+        if _missing_positive_observation(self.basic.get("price")):
             gaps.append("observation_missing:0_basic.price")
-        kline = dimensions.get("2_kline")
-        kline_data = (
-            kline.get("data")
-            if isinstance(kline, Mapping) and isinstance(kline.get("data"), dict)
-            else {}
-        )
+        kline_data = self.native_data("2_kline")
         if _missing_native_value(kline_data.get("stage")):
             gaps.append("observation_missing:2_kline.stage")
-        capital = dimensions.get("12_capital_flow")
-        capital_data = (
-            capital.get("data")
-            if isinstance(capital, Mapping) and isinstance(capital.get("data"), dict)
-            else {}
-        )
+        capital_data = self.native_data("12_capital_flow")
         if _missing_native_value(capital_data.get("main_5d")) and _missing_native_value(
             capital_data.get("main_fund_flow_20d")
         ):
             gaps.append("observation_missing:12_capital_flow.main_flow")
-        lhb = dimensions.get("16_lhb")
-        lhb_data = (
-            lhb.get("data")
-            if isinstance(lhb, Mapping) and isinstance(lhb.get("data"), dict)
-            else {}
-        )
+        lhb_data = self.native_data("16_lhb")
         if "lhb_count_30d" not in lhb_data and "events" not in lhb_data:
             gaps.append("observation_missing:16_lhb.activity")
-        sentiment = dimensions.get("17_sentiment")
-        sentiment_data = (
-            sentiment.get("data")
-            if isinstance(sentiment, Mapping)
-            and isinstance(sentiment.get("data"), dict)
-            else {}
-        )
-        if _missing_native_value(
-            sentiment_data.get("thermometer_value")
-        ) and _missing_native_value(sentiment_data.get("sentiment_label")):
+        sentiment_data = self.native_data("17_sentiment")
+        if _missing_native_value(sentiment_data.get("thermometer_value")) and _missing_native_value(
+            sentiment_data.get("sentiment_label")
+        ):
             gaps.append("observation_missing:17_sentiment.heat")
+        return gaps
 
-    if method_id == "sector_review":
-        industry = dimensions.get("7_industry")
-        industry_data = (
-            industry.get("data")
-            if isinstance(industry, Mapping) and isinstance(industry.get("data"), dict)
-            else {}
-        )
+    def sector_gaps(self) -> list[str]:
+        gaps: list[str] = []
+        industry_data = self.native_data("7_industry")
         if all(
             _missing_native_value(industry_data.get(key))
             for key in ("industry", "tam", "growth", "lifecycle")
         ):
             gaps.append("observation_missing:7_industry.overview")
-        peers = dimensions.get("4_peers")
-        peers_data = (
-            peers.get("data")
-            if isinstance(peers, Mapping) and isinstance(peers.get("data"), dict)
-            else {}
-        )
+        peers_data = self.native_data("4_peers")
         if _missing_native_value(peers_data.get("peer_table")) and _missing_native_value(
             peers_data.get("peer_comparison")
         ):
             gaps.append("observation_missing:4_peers.competitive_map")
-        chain = dimensions.get("5_chain")
-        chain_data = (
-            chain.get("data")
-            if isinstance(chain, Mapping) and isinstance(chain.get("data"), dict)
-            else {}
-        )
+        chain_data = self.native_data("5_chain")
         if all(
             _missing_native_value(chain_data.get(key))
             for key in ("upstream", "main_business_breakdown", "downstream")
         ):
             gaps.append("observation_missing:5_chain.value_chain")
+        return gaps
 
-    if method_id == "model_update" and assumptions:
-        financial = dimensions.get("1_financials")
-        financial_data = (
-            financial.get("data")
-            if isinstance(financial, Mapping)
-            and isinstance(financial.get("data"), dict)
-            else {}
-        )
-        if "rev_growth" in assumptions and _numeric_observation_count(
-            financial_data.get("revenue_history")
-        ) < 2:
-            gaps.append("observation_missing:model_update.rev_growth_baseline")
-        if "gross_margin" in assumptions and _missing_native_value(
-            financial_data.get("gross_margin")
+    def model_update_gaps(self, assumptions: Mapping[str, object]) -> list[str]:
+        gaps: list[str] = []
+        financial_data = self.native_data("1_financials")
+        if (
+            "rev_growth" in assumptions
+            and _numeric_observation_count(financial_data.get("revenue_history")) < 2
         ):
+            gaps.append("observation_missing:model_update.rev_growth_baseline")
+        if "gross_margin" in assumptions and _missing_native_value(financial_data.get("gross_margin")):
             gaps.append("observation_missing:model_update.gross_margin_baseline")
         if "net_margin" in assumptions and (
             not _numeric_observation_count(financial_data.get("revenue_history"))
@@ -692,98 +596,99 @@ def _method_quality_gaps(
         for key in ("capex_pct", "stage1_growth", "terminal_g", "beta"):
             if key in assumptions:
                 gaps.append(f"native_source_limitation:model_update.{key}_baseline")
+        return gaps
 
-    if method_id == "three_statement":
-        financial = dimensions.get("1_financials")
-        financial_data = (
-            financial.get("data")
-            if isinstance(financial, Mapping)
-            and isinstance(financial.get("data"), dict)
-            else {}
-        )
-        health = (
-            financial_data.get("financial_health")
-            if isinstance(financial_data.get("financial_health"), dict)
-            else {}
-        )
+    def equity_gaps(self) -> list[str]:
+        gaps: list[str] = []
+        health = _parse_native_fields(self.native_data("1_financials").get("financial_health"))
         has_equity = not _missing_positive_observation(health.get("equity"))
         has_market_cap = not _missing_positive_observation(
-            basic_data.get("market_cap_yi") or basic_data.get("market_cap")
+            self.basic.get("market_cap_yi") or self.basic.get("market_cap")
         )
-        has_pb = not _missing_positive_observation(
-            basic_data.get("pb") or valuation_data.get("pb")
-        )
+        has_pb = not _missing_positive_observation(self.basic.get("pb") or self.valuation.get("pb"))
         if not has_equity and not (has_market_cap and has_pb):
             gaps.append("observation_missing:equity_or_market_cap_and_pb")
+        return gaps
 
-    if method_id == "porter_bcg":
-        gaps.append("native_defaults_used:porter_bcg.supplier_buyer_power")
-        moat = dimensions.get("14_moat")
-        moat_data = (
-            moat.get("data")
-            if isinstance(moat, Mapping) and isinstance(moat.get("data"), dict)
-            else {}
-        )
-        scores = moat_data.get("scores") if isinstance(moat_data.get("scores"), dict) else {}
+    def porter_gaps(self) -> list[str]:
+        gaps = ["native_defaults_used:porter_bcg.supplier_buyer_power"]
+        scores = _parse_native_fields(self.native_data("14_moat").get("scores"))
         for key in ("intangible", "switching", "scale"):
             if _missing_native_value(scores.get(key)):
                 gaps.append(f"observation_missing:14_moat.scores.{key}")
-        industry = dimensions.get("7_industry")
-        industry_data = (
-            industry.get("data")
-            if isinstance(industry, Mapping)
-            and isinstance(industry.get("data"), dict)
-            else {}
-        )
+        industry_data = self.native_data("7_industry")
         if _missing_native_value(industry_data.get("growth")):
             gaps.append("observation_missing:7_industry.growth")
-        cninfo = (
-            industry_data.get("cninfo_metrics")
-            if isinstance(industry_data.get("cninfo_metrics"), dict)
-            else {}
-        )
+        cninfo = _parse_native_fields(industry_data.get("cninfo_metrics"))
         if _missing_native_value(cninfo.get("total_mcap_yi")):
             gaps.append("observation_missing:7_industry.cninfo_metrics.total_mcap_yi")
+        return gaps
 
-    if method_id == "thesis_tracker":
-        financial = dimensions.get("1_financials")
-        financial_data = (
-            financial.get("data")
-            if isinstance(financial, Mapping)
-            and isinstance(financial.get("data"), dict)
-            else {}
-        )
-        if _numeric_observation_count(financial_data.get("revenue_history")) < 4:
-            gaps.append("observation_missing:1_financials.revenue_history_4y")
-        if not _numeric_observation_count(financial_data.get("roe_history")):
-            gaps.append("observation_missing:1_financials.roe_history")
-        kline = dimensions.get("2_kline")
-        kline_data = (
-            kline.get("data")
-            if isinstance(kline, Mapping) and isinstance(kline.get("data"), dict)
-            else {}
-        )
+    def thesis_gaps(self) -> list[str]:
+        financial_data = self.native_data("1_financials")
+        gaps = _growth_history_gaps(financial_data)
+        kline_data = self.native_data("2_kline")
         if _missing_native_value(kline_data.get("stage")):
             gaps.append("observation_missing:2_kline.stage")
         if _missing_native_value(financial_data.get("operating_cash_flow_yi")):
             gaps.append("native_proxy_used:thesis_tracker.fcf")
+        return gaps
 
+
+def _growth_history_gaps(financial_data: Mapping[str, object]) -> list[str]:
+    gaps: list[str] = []
+    if _numeric_observation_count(financial_data.get("revenue_history")) < 4:
+        gaps.append("observation_missing:1_financials.revenue_history_4y")
+    if not _numeric_observation_count(financial_data.get("roe_history")):
+        gaps.append("observation_missing:1_financials.roe_history")
+    return gaps
+
+
+def _earnings_history_gaps(financial_data: Mapping[str, object], method_id: str) -> list[str]:
+    gaps: list[str] = []
+    if not _numeric_observation_count(financial_data.get("revenue_history")):
+        gaps.append("observation_missing:1_financials.revenue_history")
+    if not _numeric_observation_count(financial_data.get("net_profit_history")):
+        gaps.append("observation_missing:1_financials.net_profit_history")
+    if method_id in {"initiation_report", "ic_memo"} and not _numeric_observation_count(
+        financial_data.get("roe_history")
+    ):
+        gaps.append("observation_missing:1_financials.roe_history")
+    return gaps
+
+
+def _assumption_gaps(method_id: str, assumptions: Mapping[str, object]) -> list[str]:
+    gaps: list[str] = []
     if method_id == "catalyst_calendar":
         gaps.append("native_defaults_used:catalyst_calendar.standard_events")
 
     default_fields = {
         "three_statement": {
-            "revenue_growth_y1", "revenue_growth_y2", "revenue_growth_y3",
-            "revenue_growth_y4", "revenue_growth_y5", "gross_margin",
-            "opex_pct_revenue", "tax_rate", "capex_pct_revenue",
-            "dep_pct_revenue", "nwc_pct_revenue",
+            "revenue_growth_y1",
+            "revenue_growth_y2",
+            "revenue_growth_y3",
+            "revenue_growth_y4",
+            "revenue_growth_y5",
+            "gross_margin",
+            "opex_pct_revenue",
+            "tax_rate",
+            "capex_pct_revenue",
+            "dep_pct_revenue",
+            "nwc_pct_revenue",
         },
         "quick_lbo": {
-            "entry_multiple", "debt_multiple", "exit_multiple", "hold_years",
-            "ebitda_growth", "interest_rate",
+            "entry_multiple",
+            "debt_multiple",
+            "exit_multiple",
+            "hold_years",
+            "ebitda_growth",
+            "interest_rate",
         },
         "accretion_dilution": {
-            "premium_pct", "cash_pct", "synergies_yi", "new_debt_rate",
+            "premium_pct",
+            "cash_pct",
+            "synergies_yi",
+            "new_debt_rate",
         },
     }
     if method_id in default_fields and not default_fields[method_id].issubset(assumptions):
@@ -792,6 +697,46 @@ def _method_quality_gaps(
         gaps.append("native_defaults_used:model_update.demo_mode")
     if method_id in {"unit_economics", "value_creation_plan"}:
         gaps.append(f"native_defaults_used:{method_id}")
+    return gaps
+
+
+def _method_quality_gaps(
+    method_id: str,
+    dimensions: Mapping[str, object],
+    assumptions: Mapping[str, object],
+) -> list[str]:
+    required = _REQUIRED_DIMENSIONS.get(method_id, ())
+    style = None
+    if method_id == "quantitative_screen":
+        style = str(assumptions.get("style") or "quality")
+        required = _SCREEN_REQUIRED_DIMENSIONS.get(style, ())
+    gaps = [
+        f"dimension_missing:{dimension}"
+        for dimension in required
+        if not _dimension_available(dimensions.get(dimension))
+    ]
+    evidence = _MethodEvidence(dimensions)
+    if method_id in {"earnings_review", "initiation_report", "ic_memo"}:
+        gaps.extend(_earnings_history_gaps(evidence.observations("1_financials"), method_id))
+    gaps.extend(evidence.valuation_gaps(method_id, assumptions, style))
+    if style is not None:
+        gaps.extend(evidence.screen_gaps(style))
+    if method_id == "ai_readiness":
+        gaps.extend(evidence.ai_readiness_gaps())
+    gaps.extend(evidence.forecast_gaps(method_id, assumptions))
+    if method_id == "morning_note":
+        gaps.extend(evidence.morning_note_gaps())
+    if method_id == "sector_review":
+        gaps.extend(evidence.sector_gaps())
+    if method_id == "model_update" and assumptions:
+        gaps.extend(evidence.model_update_gaps(assumptions))
+    if method_id == "three_statement":
+        gaps.extend(evidence.equity_gaps())
+    if method_id == "porter_bcg":
+        gaps.extend(evidence.porter_gaps())
+    if method_id == "thesis_tracker":
+        gaps.extend(evidence.thesis_gaps())
+    gaps.extend(_assumption_gaps(method_id, assumptions))
     return list(dict.fromkeys(gaps))
 
 
