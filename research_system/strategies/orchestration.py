@@ -5,13 +5,17 @@ from collections.abc import Iterable, Mapping
 from datetime import UTC, date, datetime
 from pathlib import Path
 from threading import Event, RLock, Thread
-from typing import Any, Literal, Protocol, TypedDict, cast
+from typing import Any, Literal, NamedTuple, Protocol, TypedDict, cast
 
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from research_system.common import hashing
+from research_system.contracts.holding_reports import (
+    HoldingReportInputs,
+    has_fund_report_lineage,
+)
 from research_system.contracts.report_jobs import (
     ManifestReference,
     ReportJobProgress,
@@ -107,6 +111,39 @@ class _HoldingReports(BatchGateway, Protocol):
         user_id: str | None,
         tenant_id: str | None,
     ) -> dict[str, object]: ...
+
+
+class _BundleEstimate(NamedTuple):
+    symbols: list[str]
+    available: bool
+    bundle_id: str | None
+    error: str | None
+
+
+def _estimate_bundle(
+    service: _HoldingReports, scope: OwnerScope, fund_code: str, start_date: date, bundle_id: str | None,
+) -> _BundleEstimate:
+    # Run-only providers need not resolve database snapshots.
+    if isinstance(service, HoldingReportInputs):
+        resolve = service.resolve_fund_input
+    else:
+        candidate = getattr(service, "resolve_fund_input", None)
+        if not callable(candidate):
+            return _BundleEstimate([], False, bundle_id, None)
+        resolve = candidate
+    try:
+        resolved = resolve(
+            fund_code=fund_code, as_of_date=start_date, fund_bundle_id=bundle_id, **runtime_scope(scope),
+        )
+        if resolved is None:
+            return _BundleEstimate([], False, bundle_id, None)
+        symbols = [str(row["symbol"]) for row in resolved["frozen"]["holdings"]]
+        pinned = str(resolved["frozen"].get("fund_bundle_id") or bundle_id or "") or None
+    except ValueError as exc:
+        if bundle_id:
+            raise
+        return _BundleEstimate([], False, bundle_id, str(exc))
+    return _BundleEstimate(symbols, True, pinned, None)
 
 
 class _AnalysisItem(TypedDict, total=False):
@@ -257,28 +294,11 @@ class ReportOrchestrationService:
                 assignment_id,
                 strategy_version_id=strategy_version_id,
             )
-        symbols: list[str] = []
+        has_bundle_boundary = has_fund_report_lineage(self.holding_report_service)
+        symbols, bundle_available, fund_bundle_id, input_error = _estimate_bundle(
+            self.holding_report_service, scope, assignment.fund_code, start_date, fund_bundle_id,
+        )
         source_available = False
-        bundle_available = False
-        input_error = None
-        has_bundle_boundary = bool(getattr(self.holding_report_service, "_has_fund_report_lineage", lambda: False)())
-        resolve_fund_input = getattr(self.holding_report_service, "resolve_fund_input", None)
-        if callable(resolve_fund_input):
-            try:
-                resolved = resolve_fund_input(
-                    fund_code=assignment.fund_code,
-                    as_of_date=start_date,
-                    fund_bundle_id=fund_bundle_id,
-                    **runtime_scope(scope),
-                )
-                if resolved is not None:
-                    symbols = [str(row["symbol"]) for row in resolved["frozen"]["holdings"]]
-                    bundle_available = True
-                    fund_bundle_id = str(resolved["frozen"].get("fund_bundle_id") or fund_bundle_id or "") or None
-            except ValueError as exc:
-                if fund_bundle_id:
-                    raise
-                input_error = str(exc)
         if source_run_id and not bundle_available and not has_bundle_boundary:
             try:
                 artifacts = self._run_artifacts(source_run_id, scope, artifact_type="fund_snapshot")
@@ -532,9 +552,15 @@ class ReportOrchestrationService:
             # Resuming this attempt cannot select a newer Bundle again.
             input_revisions: dict[str, ManifestReference] = {}
             if refresh_inputs:
-                revise = getattr(self.holding_report_service, "revise_report_inputs", None)
-                if not callable(revise):
-                    raise StrategyConflict("report_input_revision_unsupported", "当前报告服务不支持输入修订")
+                # Injected services may not support input revisions.
+                service = self.holding_report_service
+                if isinstance(service, HoldingReportInputs):
+                    revise = service.revise_report_inputs
+                else:
+                    candidate = getattr(service, "revise_report_inputs", None)
+                    if not callable(candidate):
+                        raise StrategyConflict("report_input_revision_unsupported", "当前报告服务不支持输入修订")
+                    revise = candidate
                 from research_system.market_data.report_inputs import ReportInputError
                 for day in request.dates:
                     batch_id = progress.batches.get(day)
@@ -644,9 +670,7 @@ class ReportOrchestrationService:
     ) -> PreparedDay | DayResult:
         scope = self.jobs.job_scope(job_id)
         version_id = (request.strategy_version_id.strip() or None) if request.strategy_version_id is not None else None
-        has_bundle_boundary = bool(
-            getattr(self.holding_report_service, "_has_fund_report_lineage", lambda: False)()
-        )
+        has_bundle_boundary = has_fund_report_lineage(self.holding_report_service)
         with self.database.session() as session:
             assignment, version, document = self._assignment_contract(
                 session, scope, request.assignment_id, strategy_version_id=version_id,
@@ -713,49 +737,46 @@ class ReportOrchestrationService:
                 symbols=supported_holding_symbols,
                 **runtime_scope(scope),
             )
-        load_frozen_manifest = getattr(
-            self.holding_report_service,
-            "frozen_report_manifest",
-            None,
+        # Retry the same manifest on node failure. A full rerun has no previous
+        # batch and may freeze repaired evidence unless a revision is pinned.
+        service = self.holding_report_service
+        if isinstance(service, HoldingReportInputs):
+            if report_manifest is not None:
+                return report_manifest
+            if previous_batch_id:
+                return service.frozen_report_manifest(previous_batch_id, **runtime_scope(scope))
+            freeze_report_inputs = service.freeze_report_inputs
+        else:
+            # External loaders can install a freeze hook while reading the prior batch.
+            load = getattr(service, "frozen_report_manifest", None)
+            if previous_batch_id and report_manifest is None and callable(load):
+                report_manifest = load(previous_batch_id, **runtime_scope(scope))
+            freeze = getattr(service, "freeze_report_inputs", None)
+            if previous_batch_id or report_manifest is not None or not callable(freeze):
+                return report_manifest
+            freeze_report_inputs = freeze
+        report_manifest = freeze_report_inputs(
+            supported_holding_symbols,
+            as_of_date=as_of,
+            profile=document.report_inputs.research_profile,
+            pin_set_hash=day.uzi_pin_hash,
+            **runtime_scope(scope),
+            context={
+                "orchestration_job_id": day.job_id,
+                "assignment_id": assignment.id,
+                "fund_code": assignment.fund_code,
+                "source_run_id": fund.source_run_id,
+                "fund_bundle_id": fund.bundle_id,
+                "holdings": list(fund.frozen["holdings"]),
+                "published_workflow_pins": ({
+                    "workflow_commit": document.pins.uzi_source_commit,
+                    "skill_version": document.pins.uzi_methodology_version,
+                    "model_id": document.pins.model_id,
+                    "model_parameters": document.pins.model_parameters,
+                    "prompt_hash": document.pins.prompt_hash,
+                } if is_report_conditions(document) else {}),
+            },
         )
-        # A node-level retry must stay bound to the original immutable
-        # manifest.  A confirmed full rerun has different semantics: resolve
-        # and freeze the newest eligible Bundles, otherwise repaired market
-        # data can never enter the replacement report and the rerun merely
-        # repeats the old failure forever.
-        if (
-            previous_batch_id
-            and report_manifest is None
-            and callable(load_frozen_manifest)
-        ):
-            report_manifest = load_frozen_manifest(
-                previous_batch_id,
-                **runtime_scope(scope),
-            )
-        freeze_report_inputs = getattr(self.holding_report_service, "freeze_report_inputs", None)
-        if not previous_batch_id and report_manifest is None and callable(freeze_report_inputs):
-            report_manifest = freeze_report_inputs(
-                supported_holding_symbols,
-                as_of_date=as_of,
-                profile=document.report_inputs.research_profile,
-                pin_set_hash=day.uzi_pin_hash,
-                **runtime_scope(scope),
-                context={
-                    "orchestration_job_id": day.job_id,
-                    "assignment_id": assignment.id,
-                    "fund_code": assignment.fund_code,
-                    "source_run_id": fund.source_run_id,
-                    "fund_bundle_id": fund.bundle_id,
-                    "holdings": list(fund.frozen["holdings"]),
-                    "published_workflow_pins": ({
-                        "workflow_commit": document.pins.uzi_source_commit,
-                        "skill_version": document.pins.uzi_methodology_version,
-                        "model_id": document.pins.model_id,
-                        "model_parameters": document.pins.model_parameters,
-                        "prompt_hash": document.pins.prompt_hash,
-                    } if is_report_conditions(document) else {}),
-                },
-            )
         return report_manifest
 
     def _finish_day(self, prepared: PreparedDay, batch: ChildBatch) -> list[str]:

@@ -16,6 +16,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from research_system.contracts.holding_reports import FundInputResolver, FundInputs
 from research_system.contracts.report_jobs import (
     BatchWindow,
     ReportJobProgress,
@@ -56,11 +57,6 @@ def runtime_scope(scope: OwnerScope) -> RuntimeScope:
     return {"user_id": scope.user_id, "tenant_id": scope.tenant_id}
 
 
-class FundInputs(TypedDict):
-    frozen: dict[str, Any]
-    fund_payload: dict[str, Any]
-
-
 class BundleOptions(TypedDict, total=False):
     fund_bundle_id: str
 
@@ -73,12 +69,7 @@ class BeginReport(Protocol):
     ) -> str: ...
 
 
-class BatchGateway(Protocol):
-    def resolve_fund_input(
-        self, *, fund_code: str, as_of_date: date, fund_bundle_id: str | None,
-        user_id: str | None, tenant_id: str | None,
-    ) -> FundInputs: ...
-
+class BatchGateway(FundInputResolver, Protocol):
     def create_batch(
         self, source_run_id: str | None, *, fund_code: str, profile: str, source_artifact_id: str | None,
         confirm_stale: bool, force: bool, top_n: int, as_of_date: date, pin_set_hash: str,
@@ -300,12 +291,15 @@ class ReportBatchRunner:
             return report_set.id
 
     def resolve_bundle(self, day: ReportDay, bundle_id: str | None) -> FundInput:
-        resolved = self.gateway.resolve_fund_input(
+        # Only the database-backed lineage path enters this method. Run-only
+        # providers can return None during estimation and use fund_from_run.
+        inputs = self.gateway.resolve_fund_input(
             fund_code=day.assignment.fund_code,
             as_of_date=day.as_of,
             fund_bundle_id=bundle_id,
             **runtime_scope(day.scope),
         )
+        resolved = cast(FundInputs, inputs)
         frozen = resolved["frozen"]
         pinned_id = frozen["fund_bundle_id"]
         with self.jobs.database.session() as session:

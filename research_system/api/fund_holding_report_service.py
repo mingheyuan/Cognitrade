@@ -14,6 +14,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from research_system.common import utc_now_iso
+from research_system.contracts import FundInputs, HoldingReportInputs
 from research_system.market_data import (
     ReportInputError,
     bundle_hashes_for_symbols,
@@ -61,7 +62,7 @@ class FundHoldingReportsUnavailable(ValueError):
     pass
 
 
-class FundHoldingReportService:
+class FundHoldingReportService(HoldingReportInputs):
     """Persist and supervise one fund-to-stock-report fan-out outside Pack logic."""
 
     def __init__(self, *, settings, agent_os, run_service) -> None:
@@ -128,7 +129,7 @@ class FundHoldingReportService:
         fund_bundle_id: str | None = None,
         user_id: str | None = None,
         tenant_id: str | None = None,
-    ) -> dict[str, Any] | None:
+    ) -> FundInputs | None:
         """Read the authoritative fund disclosure without acquiring any data.
 
         Non-database test/legacy gateways retain their old run-based entry.
