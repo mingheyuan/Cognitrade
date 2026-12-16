@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import date
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import ColumnElement, and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from research_system.strategies.models import (
@@ -19,10 +20,20 @@ from research_system.strategies.models import (
     TradeSignal,
 )
 
+_OwnerModel = type[
+    Strategy
+    | StrategyEvent
+    | StrategyAssignment
+    | OrchestrationJob
+    | DailyReportSet
+    | TradeSignal
+    | BacktestRun
+]
+
 
 class StrategyRepository:
     @staticmethod
-    def owner_filter(model, *, tenant_id: str, user_id: str):
+    def owner_filter(model: _OwnerModel, *, tenant_id: str, user_id: str) -> ColumnElement[bool]:
         return and_(model.tenant_id == tenant_id, model.user_id == user_id)
 
     def list_strategies(
@@ -119,7 +130,7 @@ class StrategyRepository:
         user_id: str,
         actor_id: str,
         event_type: str,
-        payload: dict | None = None,
+        payload: Mapping[str, object] | None = None,
     ) -> StrategyEvent:
         event = StrategyEvent(
             strategy_id=strategy_id,
@@ -127,7 +138,7 @@ class StrategyRepository:
             user_id=user_id,
             actor_id=actor_id,
             event_type=event_type,
-            payload_json=dict(payload or {}),
+            payload_json={} if payload is None else dict(payload),
         )
         session.add(event)
         return event

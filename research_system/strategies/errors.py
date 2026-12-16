@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Mapping
 
 
 class StrategyDomainError(RuntimeError):
@@ -10,13 +10,13 @@ class StrategyDomainError(RuntimeError):
         message: str,
         *,
         status_code: int = 422,
-        details: dict[str, Any] | None = None,
+        details: Mapping[str, object] | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
         self.status_code = status_code
-        self.details = dict(details or {})
+        self.details = {} if details is None else dict(details)
 
 
 class StrategyNotFound(StrategyDomainError):
@@ -25,7 +25,7 @@ class StrategyNotFound(StrategyDomainError):
 
 
 class StrategyConflict(StrategyDomainError):
-    def __init__(self, code: str, message: str, *, details: dict[str, Any] | None = None) -> None:
+    def __init__(self, code: str, message: str, *, details: Mapping[str, object] | None = None) -> None:
         super().__init__(code, message, status_code=409, details=details)
 
 
