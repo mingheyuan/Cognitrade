@@ -14,7 +14,7 @@ from domain_packs.finance_ashare.skills.fund_snapshot.fields import (
 )
 
 
-class _Report(TypedDict):
+class PeriodicReport(TypedDict):
     report_id: str
     title: str
     published_at: str
@@ -99,8 +99,8 @@ class FundDisclosures(FundFields):
         code: str,
         *,
         as_of_date: date,
-    ) -> list[_Report]:
-        reports: list[_Report] = []
+    ) -> list[PeriodicReport]:
+        reports: list[PeriodicReport] = []
         for row in self._rows(self.announcement_loader(code)):
             report_id = str(row.get("报告ID") or "").strip()
             title = str(row.get("公告标题") or "").strip()
