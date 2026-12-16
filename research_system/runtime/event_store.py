@@ -12,7 +12,7 @@ from functools import wraps
 from pathlib import Path
 from threading import RLock
 from time import monotonic
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
@@ -137,13 +137,33 @@ _TOKEN_KEYS = {
 }
 
 
+_TelemetryOperation = Literal[
+    "telemetry.rollback_provider",
+    "telemetry.flush_provider",
+    "telemetry.emit",
+    "telemetry.start_span",
+    "telemetry.end_span",
+    "telemetry.detach",
+    "telemetry.project_fields",
+]
+
+
+@contextmanager
+def _isolate_telemetry(operation: _TelemetryOperation) -> Iterator[None]:
+    """Only the observation is optional. The observed job must run outside this scope."""
+    try:
+        yield
+    except Exception as exc:  # noqa: BLE001 - An exporter or field observation must not mask the job outcome.
+        record_runtime_failure(operation, exc)
+
+
 def configure_telemetry() -> bool:
     """Enable OTLP/HTTP via environment, without changing global OTel providers."""
     if _TELEMETRY:
         return True
     if os.getenv("COGNITRADE_OTEL_ENABLED", "").lower() not in {"1", "true", "yes"}:
         return False
-    providers = []
+    providers: list[TracerProvider | LoggerProvider] = []
     try:
         from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
         from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
@@ -171,10 +191,8 @@ def configure_telemetry() -> bool:
     except Exception as exc:  # noqa: BLE001 - The optional OTLP providers must not prevent application startup.
         record_runtime_failure("telemetry.configure", exc)
         for provider in providers:
-            try:
+            with _isolate_telemetry("telemetry.rollback_provider"):
                 provider.shutdown()
-            except Exception as cleanup_error:  # noqa: BLE001 - Each partially configured exporter owns its own shutdown.
-                record_runtime_failure("telemetry.rollback_provider", cleanup_error)
         return False
 
 
@@ -182,22 +200,20 @@ def shutdown_telemetry() -> None:
     state = dict(_TELEMETRY)
     _TELEMETRY.clear()
     for key in ("logs", "traces"):
-        try:
+        with _isolate_telemetry("telemetry.flush_provider"):
             if key in state:
                 state[key].force_flush(timeout_millis=3000)
                 state[key].shutdown()
-        except Exception as exc:  # noqa: BLE001 - One failed exporter must not prevent the other from flushing.
-            record_runtime_failure("telemetry.flush_provider", exc)
 
 
 def telemetry_enabled() -> bool:
     return bool(_TELEMETRY)
 
 
-def telemetry_event(name: str, *, attributes: dict | None = None, body: dict | None = None) -> None:
+def telemetry_event(name: str, *, attributes: Mapping[str, object] | None = None, body: dict[str, object] | None = None) -> None:
     if not _TELEMETRY:
         return
-    try:
+    with _isolate_telemetry("telemetry.emit"):
         from opentelemetry._logs import SeverityNumber
 
         attrs = {**_SCOPE.get(), **(attributes or {}), "event": name, "schema_version": "1"}
@@ -207,13 +223,11 @@ def telemetry_event(name: str, *, attributes: dict | None = None, body: dict | N
             event_name=name, severity_number=SeverityNumber.INFO,
             attributes=attrs, body=json.dumps(body or {}, ensure_ascii=False, default=str),
         )
-    except Exception as exc:  # noqa: BLE001 - Exporter I/O must not change a successful collection or report.
-        record_runtime_failure("telemetry.emit", exc)
 
 
 @contextmanager
-def telemetry_span(name: str, **attributes: Any) -> Iterator[dict]:
-    result: dict[str, Any] = {}
+def telemetry_span(name: str, **attributes: Any) -> Iterator[dict[str, object]]:
+    result: dict[str, object] = {}
     if not _TELEMETRY:
         yield result
         return
@@ -224,11 +238,9 @@ def telemetry_span(name: str, **attributes: Any) -> Iterator[dict]:
     scope = _SCOPE.set({**_SCOPE.get(), **attributes})
     started = monotonic()
     try:
-        try:
+        with _isolate_telemetry("telemetry.start_span"):
             span = _TELEMETRY["tracer"].start_span(name)
             token = context.attach(trace.set_span_in_context(span))
-        except Exception as exc:  # noqa: BLE001 - Starting a provider span is independent of the observed task.
-            record_runtime_failure("telemetry.start_span", exc)
         telemetry_event(f"{name}.started")
         completed = False
         try:
@@ -241,21 +253,17 @@ def telemetry_span(name: str, **attributes: Any) -> Iterator[dict]:
             result["duration_seconds"] = round(monotonic() - started, 6)
             telemetry_event(name, attributes=result)
             if span is not None:
-                try:
+                with _isolate_telemetry("telemetry.end_span"):
                     span.set_attributes({f"cognitrade.{k}": v
                                          for k, v in {**_SCOPE.get(), **result}.items()
                                          if v is not None and isinstance(v, (str, bool, int, float))})
                     if result.get("outcome") == "failed":
                         span.set_status(trace.StatusCode.ERROR)
                     span.end()
-                except Exception as exc:  # noqa: BLE001 - Exporter finalization cannot replace a business exception.
-                    record_runtime_failure("telemetry.end_span", exc)
     finally:
         if token is not None:
-            try:
+            with _isolate_telemetry("telemetry.detach"):
                 context.detach(token)
-            except Exception as exc:  # noqa: BLE001 - A broken provider must not prevent restoration of the caller scope.
-                record_runtime_failure("telemetry.detach", exc)
         _SCOPE.reset(scope)
 
 
@@ -912,15 +920,13 @@ def observe_data_fields(
     """
     if not telemetry_enabled():
         return
-    try:
+    with _isolate_telemetry("telemetry.project_fields"):
         rules = _parse_field_rules(
             payload, attributes, required_fields, row_requirements, allowed_empty_fields
         )
         observation = _FieldObservation(rules, field_sources)
         observation.collect()
         observation.emit(evidence)
-    except Exception as exc:  # noqa: BLE001 - Field observation is isolated from snapshot persistence.
-        record_runtime_failure("telemetry.project_fields", exc)
 
 
 def observe_report_inputs(request: Any) -> None:
