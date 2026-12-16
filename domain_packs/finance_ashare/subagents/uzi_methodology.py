@@ -11,10 +11,9 @@ from datetime import date
 from typing import Any, cast
 
 from domain_packs.finance_ashare.subagents.uzi_financial_features import (
+    FinancialFeatures,
     FinancialFields,
-    parse_financial_amount,
     parse_financial_section,
-    read_financial_history,
 )
 from domain_packs.finance_ashare.subagents.uzi_kline_features import (
     derive_kline_features,
@@ -372,13 +371,19 @@ def _snapshot_identity(snapshots: list[dict[str, Any]], symbol: str) -> tuple[st
     return name, max(dates) if dates else ""
 
 
+def _parse_market_source(snapshot: dict[str,object] | None) -> bool:
+    if snapshot is None:
+        return False
+    return bool(dict(cast(dict[str,object],snapshot.get("source") or {})))
+
+
 def build_features(snapshot_rows: list[dict[str, Any]], symbol: str) -> dict[str, Any]:
     grouped = _snapshot_for_symbol(snapshot_rows, symbol)
     name, data_period = _snapshot_identity(snapshot_rows, symbol)
     market_facts = _facts(grouped.get("market"))
     fundamental_facts = _facts(grouped.get("fundamental"))
     fields = FinancialFields(market_facts, fundamental_facts, _facts(grouped.get("valuation")))
-    market, financial, info, banking = fields.market, fields.financial, fields.info, fields.banking
+    info = fields.info
     notices = _facts(grouped.get("notice"))
     capital = _facts(grouped.get("capital_flow"))
     sentiment = _facts(grouped.get("sentiment"))
@@ -389,251 +394,10 @@ def build_features(snapshot_rows: list[dict[str, Any]], symbol: str) -> dict[str
     industry_facts = _facts(grouped.get("industry"))
     chain_facts = _facts(grouped.get("chain"))
     fund_holders = _facts(grouped.get("fund_holders"))
-    price = read_quote_metric(market, ("latest_price", "price", "spot", "收盘", "close"))
-    market_cap = parse_financial_amount(read_quote_metric(market, ("market_cap", "market_cap_yi", "总市值")))
-    shares = read_quote_metric(market, ("shares_outstanding_yi", "shares", "total_shares", "总股本"))
-    if shares is not None and abs(shares) >= 1_000_000:
-        shares /= 100_000_000
-    revenue, revenue_source = fields.amount(
-        (
-            "revenue",
-            "revenue_latest_yi",
-            "营业收入",
-            "营业总收入",
-            "主营业务收入",
-            "operating_revenue",
-            "operating_income_total",
-        )
-    )
-    net_profit, net_profit_source = fields.amount(
-        ("net_profit", "net_profit_latest_yi", "归母净利润", "净利润", "net_income")
-    )
-    fcf, fcf_source = fields.amount(
-        (
-            "fcf_latest_yi",
-            "free_cash_flow",
-            "free_cash_flow_yi",
-            "自由现金流",
-        )
-    )
-    operating_cash_flow, operating_cash_flow_source = fields.amount(
-        (
-            "operating_cash_flow_yi",
-            "operating_cash_flow",
-            "ocf",
-            "经营活动现金流净额",
-            "经营活动产生的现金流量净额",
-            "act_cash_flow_net",
-        )
-    )
-    ocf_to_net_income_ratio, ocf_ratio_source = fields.number(
-        (
-            "ocf_to_net_income_ratio",
-            "经营现金流净额/净利润",
-            "经营现金净流量与净利润的比率(%)",
-        )
-    )
-    ocf_ratio_derivation = None
-    if (
-        ocf_to_net_income_ratio is None
-        and operating_cash_flow is not None
-        and net_profit not in (None, 0)
-    ):
-        ocf_to_net_income_ratio = operating_cash_flow / net_profit
-        ocf_ratio_source = "+".join(
-            item for item in (operating_cash_flow_source, net_profit_source) if item
-        )
-        ocf_ratio_derivation = "operating_cash_flow_yi / net_profit_latest_yi"
-    total_assets, total_assets_source = fields.amount(
-        ("total_assets_yi", "total_assets", "assets_total", "debt_and_equity_total", "资产总计", "资产总额")
-    )
-    total_liabilities, total_liabilities_source = fields.amount(
-        ("total_liabilities_yi", "total_liabilities", "负债合计", "负债总额")
-    )
-    cash, cash_source = fields.amount(
-        ("cash_yi", "cash", "货币资金", "现金及现金等价物", "cash_and_equivalents")
-    )
-    equity, equity_source = fields.amount(
-        ("equity_yi", "equity", "total_parent_equity", "归属母公司股东权益", "所有者权益合计")
-    )
-    direct_debt, debt_source = fields.amount(
-        ("total_debt_yi", "total_debt", "interest_bearing_debt", "有息负债", "债务合计")
-    )
-    short_debt, short_debt_source = fields.amount(
-        ("short_term_debt", "short_term_borrowings", "short_term_loan", "短期借款")
-    )
-    long_debt, long_debt_source = fields.amount(
-        ("long_term_debt", "long_term_borrowings", "long_term_loan", "长期借款")
-    )
-    current_long_debt, current_long_debt_source = fields.amount(
-        ("year_non_current_debt", "current_portion_long_term_debt", "一年内到期的非流动负债")
-    )
-    bonds_debt, bonds_debt_source = fields.amount(
-        ("bonds_payable", "payable_short_term_bonds", "应付债券")
-    )
-    lease_debt, lease_debt_source = fields.amount(("lease_debt", "lease_liabilities", "租赁负债"))
-    debt_derivation = None
-    if direct_debt is not None:
-        total_debt = direct_debt
-    elif any(item is not None for item in (short_debt, long_debt, current_long_debt, bonds_debt, lease_debt)):
-        total_debt = sum(item or 0.0 for item in (short_debt, long_debt, current_long_debt, bonds_debt, lease_debt))
-        debt_source = "+".join(
-            dict.fromkeys(
-                item
-                for item in (
-                    short_debt_source,
-                    long_debt_source,
-                    current_long_debt_source,
-                    bonds_debt_source,
-                    lease_debt_source,
-                )
-                if item
-            )
-        )
-        debt_derivation = "short_term_debt + long_term_debt + current_portion + bonds + lease_liabilities"
-    else:
-        total_debt = None
-    ebitda, ebitda_source = fields.amount(
-        ("ebitda_yi", "ebitda", "EBITDA", "息税折旧摊销前利润")
-    )
-    eps, eps_source = fields.number(("eps", "EPS", "每股收益", "基本每股收益"))
-    if shares is None and market_cap is not None and price and price > 0:
-        shares = market_cap / price
-    net_margin_source = "financial_abstract" if read_quote_metric(financial, ("net_margin", "净利率")) is not None else None
-    net_margin = read_quote_metric(financial, ("net_margin", "净利率"))
-    if net_margin is None:
-        net_margin, net_margin_source = fields.number(
-            ("net_margin", "净利率", "销售净利率", "销售净利率(%)", "sale_net_interest_ratio")
-        )
-    if net_margin is None and revenue and revenue != 0 and net_profit is not None:
-        net_margin = net_profit / revenue * 100
-        net_margin_source = "+".join(item for item in (net_profit_source, revenue_source) if item)
-    elif net_margin is not None and abs(net_margin) <= 1:
-        net_margin *= 100
-    pe = read_quote_metric(market, ("pe_ttm", "pe", "市盈率"))
-    pb = read_quote_metric(market, ("pb", "市净率"))
-    ps = read_quote_metric(market, ("ps", "市销率"))
-    peg = read_quote_metric(market, ("peg", "PEG值", "PEG"))
-    dividend_yield, dividend_yield_source = fields.number(
-        ("dividend_yield", "dividend_yield_ttm", "股息率", "股息率TTM")
-    )
-    if dividend_yield is not None and 0 < abs(dividend_yield) <= 1:
-        dividend_yield *= 100
-    roe = read_quote_metric(banking, ("roe",))
-    if roe is None:
-        roe = read_quote_metric(financial, ("roe", "ROE"))
-    roe_source = "banking_metrics" if read_quote_metric(banking, ("roe",)) is not None else "financial_abstract" if read_quote_metric(financial, ("roe", "ROE")) is not None else None
-    if roe is None:
-        roe, roe_source = fields.number(
-            (
-                "roe",
-                "ROE",
-                "净资产收益率",
-                "净资产收益率(%)",
-                "加权净资产收益率(%)",
-                "index_weighted_avg_roe",
-                "index_full_diluted_roe",
-            )
-        )
-    debt_ratio = read_quote_metric(
-        financial,
-        ("debt_ratio", "asset_liability_ratio", "debt_to_assets", "资产负债率"),
-    )
-    if debt_ratio is None:
-        debt_ratio, debt_ratio_source = fields.number(
-            ("debt_ratio", "asset_liability_ratio", "assets_debt_ratio", "资产负债率", "资产负债率(%)")
-        )
-    else:
-        debt_ratio_source = "financial_abstract"
-    if roe is not None and abs(roe) <= 1:
-        roe *= 100
-    if debt_ratio is not None and abs(debt_ratio) <= 1:
-        debt_ratio *= 100
-    pct_change = read_quote_metric(market, ("pct_change", "change_pct", "涨跌幅"))
-    revenue_growth = read_quote_metric(
-        financial,
-        ("revenue_growth_yoy", "revenue_growth", "revenue_yoy", "营收同比"),
-    )
-    revenue_growth_source = (
-        str(financial.get("revenue_growth_source") or "financial_abstract")
-        if revenue_growth is not None
-        else None
-    )
-    revenue_growth_period = (
-        str(financial.get("revenue_growth_period") or "").strip() or None
-    )
-    revenue_growth_basis = (
-        str(financial.get("revenue_growth_basis") or "").strip() or None
-    )
-    if revenue_growth is None:
-        revenue_growth, revenue_growth_source = fields.number(
-            (
-                "revenue_growth",
-                "revenue_yoy",
-                "营收同比",
-                "营业总收入同比增长率",
-                "主营业务收入增长率(%)",
-                "calculate_operating_income_total_yoy_growth_ratio",
-            )
-        )
-    profit_growth = read_quote_metric(financial, ("profit_growth", "net_profit_yoy", "净利润同比"))
-    profit_growth_source = "financial_abstract" if profit_growth is not None else None
-    if profit_growth is None:
-        profit_growth, profit_growth_source = fields.number(
-            (
-                "profit_growth",
-                "net_profit_yoy",
-                "净利润同比",
-                "净利润同比增长率",
-                "净利润增长率(%)",
-                "calculate_parent_holder_net_profit_yoy_growth_ratio",
-            )
-        )
-    amount = read_quote_metric(market, ("amount", "成交额"))
-    if revenue_growth is not None and abs(revenue_growth) <= 1:
-        revenue_growth *= 100
-    if profit_growth is not None and abs(profit_growth) <= 1:
-        profit_growth *= 100
-    gross_margin, gross_margin_source = fields.number(
-        ("gross_margin", "销售毛利率", "销售毛利率(%)", "主营业务利润率(%)", "sale_gross_margin")
-    )
-    if gross_margin is not None and abs(gross_margin) <= 1:
-        gross_margin *= 100
-    current_ratio, current_ratio_source = fields.number(("current_ratio", "流动比率"))
-
-    latest_period_revenue, latest_period_revenue_source = fields.amount(("operating_income_total",))
-    research_expense, research_expense_source = fields.amount(
-        ("research_and_development_expenses", "research_expense", "研发费用")
-    )
-    rd_intensity = (
-        research_expense / latest_period_revenue * 100
-        if research_expense is not None and latest_period_revenue not in (None, 0)
-        else None
-    )
-    capital_expenditure, capital_expenditure_source = fields.amount(
-        ("pay_fixed_assets_etc_cash", "capital_expenditure", "capex", "购建固定资产支付的现金")
-    )
-    panel_fcf = (
-        operating_cash_flow - capital_expenditure
-        if operating_cash_flow is not None and capital_expenditure is not None
-        else fcf
-    )
-    panel_fcf_source = (
-        "+".join(item for item in (operating_cash_flow_source, capital_expenditure_source) if item)
-        if operating_cash_flow is not None and capital_expenditure is not None
-        else fcf_source
-    )
-    fcf_margin = (
-        panel_fcf / latest_period_revenue * 100
-        if panel_fcf is not None and latest_period_revenue not in (None, 0)
-        else None
-    )
-
-    history = read_financial_history(fields, pe)
-    segments = financial.get("segments") or financial.get("segment_revenue")
-    if not isinstance(segments, list):
-        segments = None
-
+    metrics = FinancialFeatures(fields)
+    eps = metrics.eps.value
+    market_cap = metrics.market_cap
+    history = metrics.history
     reports = [row for row in list(research.get("reports") or []) if isinstance(row, dict)]
     if name == symbol:
         reported_name = next(
@@ -776,11 +540,6 @@ def build_features(snapshot_rows: list[dict[str, Any]], symbol: str) -> dict[str
     fund_managers = fund_holders.get("fund_managers")
     fund_manager_count = float(len(fund_managers)) if isinstance(fund_managers, list) else None
 
-    pe_x_pb = pe * pb if pe is not None and pb is not None else None
-    if ps is None and market_cap is not None and revenue not in (None, 0):
-        ps = market_cap / revenue
-    revenue_b = revenue / 10 if revenue is not None else None
-    cash_to_marketcap_ratio = cash / market_cap if cash is not None and market_cap not in (None, 0) else None
     market_route = MarketRouter().classify(symbol=symbol, query=name)
     normalized_market = market_route.market_code or None
     country = str(
@@ -814,53 +573,7 @@ def build_features(snapshot_rows: list[dict[str, Any]], symbol: str) -> dict[str
     ai_chain_hit = bool(ai_chain_keywords) if ai_evidence_text.strip() else None
     ai_smallcap = 0 < market_cap < 300 if market_cap is not None else None
     values = {
-        "price": price,
-        "market_cap_yi": market_cap,
-        "market_cap": market_cap * 100_000_000 if market_cap is not None else None,
-        "shares_outstanding_yi": shares,
-        "revenue_latest_yi": revenue,
-        "net_profit_latest_yi": net_profit,
-        "fcf_latest_yi": fcf,
-        "operating_cash_flow_yi": operating_cash_flow,
-        "ocf_to_net_income_ratio": ocf_to_net_income_ratio,
-        "total_assets_yi": total_assets,
-        "total_liabilities_yi": total_liabilities,
-        "cash_yi": cash,
-        "equity_yi": equity,
-        "total_debt_yi": total_debt,
-        "ebitda_yi": ebitda,
-        "eps": eps,
-        "net_margin": net_margin,
-        "pe": pe,
-        "pe_ttm": pe,
-        "pb": pb,
-        "ps": ps,
-        "peg": peg,
-        "dividend_yield": dividend_yield,
-        "pe_x_pb": pe_x_pb,
-        "roe": roe,
-        "roe_latest": roe,
-        "debt_ratio": debt_ratio,
-        "revenue_growth": revenue_growth,
-        "revenue_growth_latest": revenue_growth,
-        "rev_growth_yoy": revenue_growth,
-        "revenue_growth_period": revenue_growth_period,
-        "revenue_growth_basis": revenue_growth_basis,
-        "revenue_growth_source": revenue_growth_source,
-        "revenue_growth_3y_cagr": history.revenue_growth_3y_cagr,
-        "rev_growth_3y": history.revenue_growth_3y_cagr,
-        "rev_growth_3y_pct": history.revenue_growth_3y_cagr,
-        "profit_growth": profit_growth,
-        "net_profit_growth_latest": profit_growth,
-        "net_profit_growth_3y": history.net_profit_growth_3y,
-        "gross_margin": gross_margin,
-        "current_ratio": current_ratio,
-        "rd_intensity": rd_intensity,
-        "fcf_margin": fcf_margin,
-        "fcf_positive": panel_fcf > 0 if panel_fcf is not None else None,
-        "revenue_b": revenue_b,
-        "rev": revenue_b,
-        "cash_to_marketcap_ratio": cash_to_marketcap_ratio,
+        **metrics.values(),
         "industry": industry or None,
         "research_coverage": research_coverage,
         "buy_rating_pct": buy_rating_pct,
@@ -898,68 +611,7 @@ def build_features(snapshot_rows: list[dict[str, Any]], symbol: str) -> dict[str
         "btc_holdings_b": None,
         **technical_values,
     }
-    market_source = (
-        dict(grouped.get("market", {}).get("source") or {})
-        if isinstance(grouped.get("market"), dict)
-        else {}
-    )
-    field_sources = {
-        key: source
-        for key, source in {
-            "revenue_latest_yi": revenue_source,
-            "net_profit_latest_yi": net_profit_source,
-            "fcf_latest_yi": fcf_source,
-            "operating_cash_flow_yi": operating_cash_flow_source,
-            "ocf_to_net_income_ratio": ocf_ratio_source,
-            "total_assets_yi": total_assets_source,
-            "total_liabilities_yi": total_liabilities_source,
-            "cash_yi": cash_source,
-            "equity_yi": equity_source,
-            "total_debt_yi": debt_source,
-            "ebitda_yi": ebitda_source,
-            "eps": eps_source,
-            "net_margin": net_margin_source,
-            "roe": roe_source,
-            "roe_latest": roe_source,
-            "debt_ratio": debt_ratio_source,
-            "revenue_growth": revenue_growth_source,
-            "revenue_growth_latest": revenue_growth_source,
-            "rev_growth_yoy": revenue_growth_source,
-            "revenue_growth_period": revenue_growth_source,
-            "revenue_growth_basis": revenue_growth_source,
-            "revenue_growth_source": revenue_growth_source,
-            "profit_growth": profit_growth_source,
-            "net_profit_growth_latest": profit_growth_source,
-            "gross_margin": gross_margin_source,
-            "current_ratio": current_ratio_source,
-            "rd_intensity": "+".join(item for item in (research_expense_source, latest_period_revenue_source) if item),
-            "fcf_margin": panel_fcf_source,
-            "fcf_positive": panel_fcf_source,
-            "revenue_growth_3y_cagr": "financial_abstract_history" if history.revenue_growth_3y_cagr is not None else None,
-            "rev_growth_3y": "financial_abstract_history" if history.revenue_growth_3y_cagr is not None else None,
-            "rev_growth_3y_pct": "financial_abstract_history" if history.revenue_growth_3y_cagr is not None else None,
-            "net_profit_growth_3y": "financial_abstract_history" if history.net_profit_growth_3y is not None else None,
-            "roe_5y_min": "financial_abstract_history" if history.roe_5y_min is not None else None,
-            "roe_5y_above_15": "financial_abstract_history" if history.roe_5y_above_15 is not None else None,
-            "consecutive_profit_years": "financial_abstract_history" if history.consecutive_profit_years is not None else None,
-            "pe_quantile_5y": "market_snapshot.market_overview.valuation_history" if history.pe_quantile_5y is not None else None,
-            "dividend_yield": dividend_yield_source,
-        }.items()
-        if source
-    }
-    if market_source:
-        field_sources.update({
-            "price": "market_snapshot",
-            "pe": "market_snapshot",
-            "pb": "market_snapshot",
-            "market_cap_yi": "market_snapshot",
-            "pct_change": "market_snapshot",
-            "pe_ttm": "market_snapshot",
-            "ps": "market_snapshot" if read_quote_metric(market, ("ps", "市销率")) is not None else "+".join(item for item in ("market_snapshot", revenue_source) if item),
-            "peg": "market_snapshot",
-            "pe_x_pb": "market_snapshot",
-            "cash_to_marketcap_ratio": "+".join(item for item in (cash_source, "market_snapshot") if item),
-        })
+    field_sources = metrics.sources(_parse_market_source(grouped.get("market")))
     field_sources.update(technical_sources)
     field_sources.update({
         key: source
@@ -978,19 +630,14 @@ def build_features(snapshot_rows: list[dict[str, Any]], symbol: str) -> dict[str
         "country": "symbol_identity" if normalized_market else None,
         "currency": "market_snapshot+fundamental_snapshot+symbol_identity" if currency else None,
         "currency_symbol": "currency_mapping" if currency_symbol else None,
-        "revenue_b": revenue_source,
-        "rev": revenue_source,
+        "revenue_b": metrics.revenue.source,
+        "rev": metrics.revenue.source,
         "ai_chain_hit": "industry_snapshot+chain_snapshot+events_snapshot" if ai_chain_hit is not None else None,
         "ai_chain_keywords": "industry_snapshot+chain_snapshot+events_snapshot" if ai_chain_hit is not None else None,
         "ai_smallcap": "market_snapshot" if ai_smallcap is not None else None,
         }.items()
         if source
     })
-    assumptions = [
-        item
-        for item in (debt_derivation, ocf_ratio_derivation)
-        if item
-    ]
     feature_derivations = [
         *technical_derivations,
         *(
@@ -998,22 +645,7 @@ def build_features(snapshot_rows: list[dict[str, Any]], symbol: str) -> dict[str
             if sentiment_heat is not None
             else []
         ),
-        *(
-            ["fcf_margin=(operating_cash_flow-capital_expenditure)/same_period_revenue*100"]
-            if fcf_margin is not None and capital_expenditure is not None
-            else []
-        ),
-        *(
-            ["rd_intensity=research_and_development_expenses/same_period_revenue*100"]
-            if rd_intensity is not None
-            else []
-        ),
-        *(["pe_x_pb=pe_ttm*pb"] if pe_x_pb is not None else []),
-        *(["ps=market_cap/revenue"] if ps is not None and read_quote_metric(market, ("ps", "市销率")) is None else []),
-        *(["cash_to_marketcap_ratio=cash/market_cap"] if cash_to_marketcap_ratio is not None else []),
-        *(["revenue_growth_3y_cagr=(revenue_t/revenue_t_minus_3)^(1/3)-1"] if history.revenue_growth_3y_cagr is not None else []),
-        *(["net_profit_growth_3y=(profit_t/profit_t_minus_3)^(1/3)-1"] if history.net_profit_growth_3y is not None else []),
-        *(["pe_quantile_5y=empirical_percentile_of_positive_daily_pe_ttm"] if history.pe_quantile_5y is not None else []),
+        *metrics.derivations(),
         *(["ai_chain_hit=keyword_matches_in_verified_industry_chain_and_event_evidence"] if ai_chain_hit is not None else []),
     ]
     return {
@@ -1022,15 +654,15 @@ def build_features(snapshot_rows: list[dict[str, Any]], symbol: str) -> dict[str
         "name": name,
         "data_period": data_period,
         **values,
-        "pct_change": pct_change,
-        "amount": amount,
+        "pct_change": metrics.pct_change,
+        "amount": metrics.amount,
         "notice_count": read_quote_metric(notices, ("notice_count", "disclosures_count")),
         "capital_flow": capital,
         "sentiment": sentiment,
-        "segments": segments,
+        "segments": metrics.segments,
         "field_sources": field_sources,
         "feature_derivations": feature_derivations,
-        "assumptions": assumptions,
+        "assumptions": metrics.assumptions(),
         "data_gap": [key for key, value in values.items() if value is None],
         "sector": str(
             _facts(grouped.get("sector")).get("sector")
