@@ -3,11 +3,10 @@ from __future__ import annotations
 import builtins
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from threading import Event, RLock, Thread
-from typing import Any, TypedDict
+from typing import Any, TypedDict, cast
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -26,6 +25,13 @@ from research_system.strategies.backtesting.benchmarks import (
     index_benchmark,
     parse_benchmark_config,
     static_holdings_benchmark,
+)
+from research_system.strategies.backtesting.inputs import (
+    BacktestInputs,
+    ModeRequest,
+    ModeResult,
+    build_report_schedule,
+    holding_name,
 )
 from research_system.strategies.backtesting.instruments import (
     AssetType,
@@ -79,7 +85,6 @@ from research_system.strategies.models import (
     Strategy,
     StrategyAssignment,
     StrategyVersion,
-    TradeSignal,
 )
 from research_system.strategies.repository import StrategyRepository
 from research_system.strategies.service import OwnerScope
@@ -91,38 +96,6 @@ prune_dominated_signals = lineage.prune_dominated_signals
 
 class _BacktestControlRequested(RuntimeError):
     pass
-
-
-@dataclass(frozen=True)
-class _BacktestInputs:
-    request: dict[str, Any]
-    start_date: date
-    end_date: date
-    mode: BacktestMode
-    strategy: Strategy
-    version: StrategyVersion
-    assignment: StrategyAssignment
-    document: StrategyDocument
-    signals: list[TradeSignal]
-    reports: list[DailyReportSet]
-    nodes_by_report: dict[str, list[DailyReportNode]]
-
-    @property
-    def initial_cash(self) -> float:
-        return float(self.request["initial_cash"])
-
-    @property
-    def warmup_start(self) -> date:
-        if is_report_conditions(self.document):
-            return self.start_date
-        return self.start_date - timedelta(days=self.document.execution.slow_period * 3)
-
-
-@dataclass(frozen=True)
-class _ModeResult:
-    ledger: dict[str, Any]
-    benchmarks: dict[str, Any]
-    instruments: list[dict[str, Any]]
 
 
 class _FundSource(TypedDict):
@@ -641,7 +614,7 @@ class StrategyBacktestService:
                 market_hashes=market_hashes,
             )
         traced_trades = enrich_trade_lineage(
-            mode_result.ledger["trades"],
+            cast(builtins.list[dict[str, object]], mode_result.ledger["trades"]),
             strategy=strategy,
             version=version,
             assignment=assignment,
@@ -684,13 +657,13 @@ class StrategyBacktestService:
         return result, input_hash, links
 
     def _run_report_conditions(
-        self, inputs: _BacktestInputs, *, signal_payloads: list[dict[str, Any]],
+        self, inputs: BacktestInputs, *, signal_payloads: list[dict[str, Any]],
         benchmark_config: dict[str, Any], market_hashes: dict[str, str], control: Callable[[], None],
-    ) -> _ModeResult:
-        schedule = _report_schedule(inputs.reports, inputs.nodes_by_report, include_unavailable=True)
+    ) -> ModeResult:
+        schedule = build_report_schedule(inputs.reports, inputs.nodes_by_report, include_unavailable=True)
         symbols = sorted({node.subject_code for nodes in inputs.nodes_by_report.values()
                           for node in nodes if node.node_type == "holding_uzi"})
-        instruments = {symbol: InstrumentResolver.resolve_stock(symbol.split(".")[0], _holding_name(symbol, inputs.nodes_by_report))
+        instruments = {symbol: InstrumentResolver.resolve_stock(symbol.split(".")[0], holding_name(symbol, inputs.nodes_by_report))
                        for symbol in symbols}
         stock_signals = {symbol: [row for row in signal_payloads if row["kind"] == "holding_stock"
                                  and row["subject_code"] == symbol] for symbol in symbols}
@@ -783,7 +756,7 @@ class StrategyBacktestService:
             row["id"]: row["execution_plan"].public_payload()
             for rows in stock_signals.values() for row in rows
         }
-        return _ModeResult(ledger=ledger, benchmarks=benchmarks, instruments=[row.payload() for row in instruments.values()])
+        return ModeResult(ledger=ledger, benchmarks=benchmarks, instruments=[row.payload() for row in instruments.values()])
 
     def _read_market_manifest(
         self, content_hash: str, *, tenant_id: str, user_id: str, start_date: date, end_date: date,
@@ -808,13 +781,13 @@ class StrategyBacktestService:
 
     def _run_fund_only(
         self,
-        inputs: _BacktestInputs,
+        inputs: BacktestInputs,
         *,
         fund_signals: list[dict[str, Any]],
         benchmark_config: dict[str, Any],
         market_hashes: dict[str, str],
         control: Callable[[], None],
-    ) -> _ModeResult:
+    ) -> ModeResult:
         fund_sources: list[_FundSource] = [
             {
                 "report_as_of": report.as_of_date,
@@ -910,7 +883,7 @@ class StrategyBacktestService:
                 end_date=inputs.end_date,
                 market_hashes=market_hashes,
             )
-        return _ModeResult(
+        return ModeResult(
             ledger=ledger,
             benchmarks=benchmarks,
             instruments=[instrument.payload()],
@@ -918,26 +891,26 @@ class StrategyBacktestService:
 
     def _run_holdings_portfolio(
         self,
-        inputs: _BacktestInputs,
+        inputs: BacktestInputs,
         *,
         signal_payloads: list[dict[str, Any]],
         fund_signals: list[dict[str, Any]],
         benchmark_config: dict[str, Any],
         market_hashes: dict[str, str],
         control: Callable[[], None],
-    ) -> _ModeResult:
-        report_schedule = _report_schedule(inputs.reports, inputs.nodes_by_report)
+    ) -> ModeResult:
+        report_schedule = build_report_schedule(inputs.reports, inputs.nodes_by_report)
         symbols = sorted(
             {
                 symbol
                 for report in report_schedule
-                for symbol in report["target_weights"]
+                for symbol in cast(dict[str, float], report["target_weights"])
             }
         )
         instruments = {
             symbol: InstrumentResolver.resolve_stock(
                 symbol,
-                _holding_name(symbol, inputs.nodes_by_report),
+                holding_name(symbol, inputs.nodes_by_report),
             )
             for symbol in symbols
         }
@@ -1009,7 +982,7 @@ class StrategyBacktestService:
                 end_date=inputs.end_date,
                 market_hashes=market_hashes,
             )
-        return _ModeResult(
+        return ModeResult(
             ledger=ledger,
             benchmarks=benchmarks,
             instruments=[value.payload() for value in instruments.values()],
@@ -1019,7 +992,7 @@ class StrategyBacktestService:
         self,
         scope: OwnerScope,
         request: dict[str, Any],
-    ) -> _BacktestInputs:
+    ) -> BacktestInputs:
         start_date = date.fromisoformat(str(request["start_date"]))
         end_date = date.fromisoformat(str(request["end_date"]))
         mode = BacktestMode(str(request["mode"]))
@@ -1062,8 +1035,8 @@ class StrategyBacktestService:
                 )
                 for report in reports
             }
-        return _BacktestInputs(
-            request=request,
+        return BacktestInputs(
+            request=cast(ModeRequest, request),
             start_date=start_date,
             end_date=end_date,
             mode=mode,
@@ -1267,39 +1240,6 @@ class StrategyBacktestService:
             "created_at": row.created_at,
             "completed_at": row.completed_at,
         }
-
-
-def _report_schedule(
-    reports: list[DailyReportSet],
-    nodes_by_report: dict[str, list[DailyReportNode]],
-    *, include_unavailable: bool = False,
-) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    for report in reports:
-        targets = {
-            node.subject_code: max(0.0, float((node.disclosed_weight_pct if include_unavailable else
-                                             node.effective_weight_pct or node.disclosed_weight_pct) or 0.0)) / 100.0
-            for node in nodes_by_report[report.id]
-            if node.node_type == "holding_uzi" and (include_unavailable or node.status == "completed")
-        }
-        rows.append(
-            {
-                "id": report.id,
-                "as_of_date": report.as_of_date.isoformat(),
-                "effective_date": report.effective_date.isoformat(),
-                "revision": report.revision,
-                "target_weights": targets,
-            }
-        )
-    return rows
-
-
-def _holding_name(symbol: str, nodes_by_report: dict[str, list[DailyReportNode]]) -> str:
-    for nodes in reversed(list(nodes_by_report.values())):
-        for node in nodes:
-            if node.subject_code == symbol and node.subject_name:
-                return node.subject_name
-    return symbol
 
 
 def _trading_dates(start: date, end: date) -> list[date]:
