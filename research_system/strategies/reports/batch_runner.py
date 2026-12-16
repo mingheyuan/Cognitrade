@@ -26,7 +26,7 @@ from research_system.runtime.event_store import record_runtime_failure
 from research_system.strategies.contracts import (
     JobStatus,
     ReportSetStatus,
-    StrategyDocumentV1,
+    StrategyDocument,
 )
 from research_system.strategies.errors import StrategyDomainError
 from research_system.strategies.factors import point_in_time_available
@@ -99,7 +99,7 @@ class ReportDay:
     scope: OwnerScope
     assignment: StrategyAssignment
     version: StrategyVersion
-    document: StrategyDocumentV1
+    document: StrategyDocument
     pin_hash: str
     uzi_pin_hash: str
     building_id: str | None

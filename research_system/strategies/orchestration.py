@@ -1,14 +1,15 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from datetime import UTC, date, datetime
 from pathlib import Path
 from threading import Event, RLock, Thread
-from typing import Any, Iterable, Literal
+from typing import Any, Literal, Protocol, TypedDict, cast
 
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 
 from research_system.common import hashing
 from research_system.contracts.report_jobs import (
@@ -22,7 +23,7 @@ from research_system.runtime.domain_packs.finance import finance
 from research_system.runtime.event_store import record_runtime_failure
 from research_system.strategies.contracts import (
     JobStatus,
-    StrategyDocumentV1,
+    StrategyDocument,
     is_report_conditions,
     parse_strategy_document,
 )
@@ -33,6 +34,7 @@ from research_system.strategies.jobs.scheduler import ReportScheduler
 from research_system.strategies.jobs.store import ReportJobStore
 from research_system.strategies.jobs.worker import (
     ReportJobWorker,
+    SignalEngine,
     carry_or_recompute,
     recompute_signal,
 )
@@ -45,11 +47,13 @@ from research_system.strategies.models import (
     StrategyVersion,
 )
 from research_system.strategies.reports.batch_runner import (
+    BatchGateway,
     DayResult,
     FundInput,
     PreparedDay,
     ReportBatchRunner,
     ReportDay,
+    RunHistory,
     find_day_reports,
     fund_from_run,
     pinned_fund_bundle,
@@ -81,7 +85,55 @@ from research_system.strategies.service import OwnerScope
 freeze_fund_holdings = finance.holdings.freeze_fund_holdings
 
 
-def frozen_analysis_input_hashes(manifest: dict | None, symbols: Iterable[str]) -> dict[str, str]:
+class _ReportRuns(RunHistory, Protocol):
+    def artifacts(
+        self,
+        run_id: str,
+        *,
+        artifact_type: str | None,
+        status: str,
+        user_id: str | None,
+        tenant_id: str | None,
+    ) -> Mapping[str, Iterable[object] | None]: ...
+
+
+class _HoldingReports(BatchGateway, Protocol):
+    def load_revised_report_inputs(
+        self,
+        reference: dict[str, object],
+        *,
+        fund_code: str,
+        symbols: list[str],
+        user_id: str | None,
+        tenant_id: str | None,
+    ) -> dict[str, object]: ...
+
+
+class _AnalysisItem(TypedDict, total=False):
+    symbol: str
+    context: Mapping[str, object] | None
+
+
+class _AnalysisManifest(TypedDict, total=False):
+    workflow_pins: Mapping[str, object] | None
+    items: list[_AnalysisItem] | None
+
+
+def _parse_frozen_inputs(
+    manifest: _AnalysisManifest,
+) -> tuple[dict[str, object], dict[str, _AnalysisItem]]:
+    # The empty pin map is part of the historical hash for unpinned manifests.
+    pins = dict(manifest.get("workflow_pins") or {})
+    rows = manifest.get("items")
+    if not rows:
+        return pins, {}
+    return pins, {str(row.get("symbol") or "").split(".")[0]: row for row in rows}
+
+
+def frozen_analysis_input_hashes(
+    manifest: Mapping[str, object] | None,
+    symbols: Iterable[str],
+) -> dict[str, str]:
     """Cache the actual fixed research input, not just its structural Bundle.
 
     Evidence may be appended to an unchanged snapshot before a new Manifest is
@@ -92,16 +144,19 @@ def frozen_analysis_input_hashes(manifest: dict | None, symbols: Iterable[str]) 
     hashes = bundle_hashes_for_symbols(manifest, symbols)
     if not manifest:
         return hashes
-    pins = dict(manifest.get("workflow_pins") or {})
-    items = {str(item.get("symbol") or "").split(".")[0]: item for item in manifest.get("items") or []}
+    pins, items = _parse_frozen_inputs(cast(_AnalysisManifest, manifest))
     for symbol, bundle_hash in list(hashes.items()):
-        context = dict(items.get(symbol.split(".")[0], {}).get("context") or {})
-        if "evidence_bindings" not in context:
+        item = items.get(symbol.split(".")[0])
+        context = item.get("context") if item is not None else None
+        if not context:
+            continue
+        fields = dict(context)
+        if "evidence_bindings" not in fields:
             continue  # Legacy cache namespace retains its original semantics.
         payload = {
             "version": "frozen-analysis-input-v2",
             "bundle_manifest_hash": bundle_hash,
-            "evidence_bindings": context["evidence_bindings"],
+            "evidence_bindings": fields["evidence_bindings"],
             "workflow_pins": pins,
         }
         hashes[symbol] = hashing.content_hash(payload)
@@ -118,12 +173,12 @@ class ReportOrchestrationService:
         self,
         database: StrategyDatabase,
         *,
-        run_service,
-        holding_report_service,
+        run_service: _ReportRuns,
+        holding_report_service: _HoldingReports,
         workspace_root: Path,
         max_workers: int = 2,
         start_scheduler: bool = True,
-        signal_engine=None,
+        signal_engine: SignalEngine | None = None,
         historical_backfill_batch_timeout_seconds: int = 6 * 60 * 60,
     ) -> None:
         self.database = database
@@ -234,7 +289,7 @@ class ReportOrchestrationService:
                 )
                 symbols = [
                     str(row["symbol"])
-                    for row in frozen["holdings"]
+                    for row in cast(Iterable[Mapping[str, object]], frozen["holdings"])
                     if bool(row.get("supported"))
                 ]
                 source_available = True
@@ -749,16 +804,19 @@ class ReportOrchestrationService:
             status="active",
             **runtime_scope(scope),
         )
-        return [dict(row) for row in payload.get("artifacts") or [] if isinstance(row, dict)]
+        artifacts = payload.get("artifacts")
+        if not artifacts:
+            return []
+        return [dict(row) for row in artifacts if isinstance(row, dict)]
 
     def _assignment_contract(
         self,
-        session,
+        session: Session,
         scope: OwnerScope,
         assignment_id: str,
         *,
         strategy_version_id: str | None = None,
-    ) -> tuple[StrategyAssignment, StrategyVersion, StrategyDocumentV1]:
+    ) -> tuple[StrategyAssignment, StrategyVersion, StrategyDocument]:
         assignment = self.repository.get_assignment(
             session,
             assignment_id,

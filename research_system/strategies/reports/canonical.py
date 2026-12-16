@@ -17,7 +17,7 @@ from research_system.common import hashing
 from research_system.common.timeutil import optional_timestamp_utc
 from research_system.contracts.report_sources import HoldingReportSource
 from research_system.runtime.event_store import record_runtime_failure
-from research_system.strategies.contracts import JobStatus, StrategyDocumentV1
+from research_system.strategies.contracts import JobStatus, StrategyDocument
 from research_system.strategies.factors import extract_uzi_score
 from research_system.strategies.jobs.recovery import ChildBatch
 from research_system.strategies.jobs.store import ReportJobStore
@@ -187,7 +187,7 @@ def slim_holding_uzi_source(source: dict[str, Any]) -> dict[str, Any]:
     return slim
 
 
-def uzi_pin_hash(document: StrategyDocumentV1) -> str:
+def uzi_pin_hash(document: StrategyDocument) -> str:
     return hashing.content_hash(
         {
             "uzi_methodology_version": document.pins.uzi_methodology_version,
