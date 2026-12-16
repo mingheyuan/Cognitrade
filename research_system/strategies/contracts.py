@@ -34,6 +34,7 @@ class SignalState(StrEnum):
 class BacktestMode(StrEnum):
     FUND_ONLY = "fund_only"
     HOLDINGS_PORTFOLIO = "holdings_portfolio"
+    SINGLE_STOCK = "single_stock"
 
 
 class JobStatus(StrEnum):
@@ -546,8 +547,9 @@ class StrategyDocumentV2(BaseModel):
 
     @model_validator(mode="after")
     def holdings_only(self) -> "StrategyDocumentV2":
-        if self.report_inputs.enabled_backtest_modes != [BacktestMode.HOLDINGS_PORTFOLIO]:
-            raise ValueError("原生报告条件回放仅支持持仓组合，不生成自定义基金交易信号")
+        modes = set(self.report_inputs.enabled_backtest_modes)
+        if not modes or not modes.issubset({BacktestMode.HOLDINGS_PORTFOLIO, BacktestMode.SINGLE_STOCK}):
+            raise ValueError("原生报告条件回放须启用持仓组合或单股回测，不支持基金净值择时")
         return self
 
     @property

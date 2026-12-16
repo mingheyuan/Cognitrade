@@ -90,7 +90,7 @@ from research_system.strategies.models import (
     TradeSignal,
 )
 from research_system.strategies.repository import StrategyRepository
-from research_system.strategies.service import OwnerScope
+from research_system.strategies.service import OwnerScope, normalize_strategy_code
 from research_system.strategies.trading_calendar import trading_dates
 
 native_plan_readiness = lineage.native_plan_readiness
@@ -356,6 +356,7 @@ class StrategyBacktestService:
                 fund_code=fund_code,
                 mode=mode,
             )
+            fund_code = assignment.fund_code
             native_conditions = is_report_conditions(document)
             signals, available_reports, native_symbols = _preflight_sources(
                 session, scope, assignment=assignment, version=version, fund_code=fund_code,
@@ -474,7 +475,8 @@ class StrategyBacktestService:
             end_date=end_date,
             market_data_manifest_hash=market_data_manifest_hash,
         )
-        _require_run_coverage(preflight,report_policy)
+        _require_run_coverage(preflight, report_policy)
+        fund_code = preflight["fund_code"]
         request: _RunRequest = {
             "strategy_version_id": strategy_version_id,
             "fund_code": fund_code,
@@ -525,6 +527,8 @@ class StrategyBacktestService:
         status: str | None = None,
         limit: int = 100,
     ) -> dict[str, Any]:
+        if fund_code is not None and mode is not None:
+            fund_code = normalize_strategy_code(fund_code, mode)
         with self.database.session() as session:
             rows = self.repository.list_backtests(
                 session,
@@ -720,9 +724,11 @@ class StrategyBacktestService:
         reports = inputs.reports
         signal_payloads = [signal_payload(row) for row in signals]
         control()
-        fund_signals = [row for row in signal_payloads if row["kind"] == "fund"]
+        # A single-stock V1 portfolio uses its only stock signal as the portfolio gate.
+        gate_kind = "holding_stock" if mode == BacktestMode.SINGLE_STOCK else "fund"
+        gate_signals = [row for row in signal_payloads if row["kind"] == gate_kind]
         native_conditions = is_report_conditions(inputs.document)
-        if not fund_signals and not native_conditions:
+        if not gate_signals and not native_conditions:
             raise StrategyConflict("fund_signal_missing", "回测区间没有基金总门禁信号")
         market_hashes: dict[str, str] = {}
         benchmark_config = dict(request.get("benchmark") or {})
@@ -739,7 +745,7 @@ class StrategyBacktestService:
                 inputs=inputs,
                 market_data_gateway=self.market_data_gateway,
                 signal_core=self.signal_core,
-                fund_signals=fund_signals,
+                fund_signals=gate_signals,
                 benchmark_config=benchmark_config,
                 market_hashes=market_hashes,
                 control=control,
@@ -1041,12 +1047,12 @@ class StrategyBacktestService:
                 StrategyAssignment.tenant_id == scope.tenant_id,
                 StrategyAssignment.user_id == scope.user_id,
                 StrategyAssignment.strategy_id == strategy.id,
-                StrategyAssignment.fund_code == fund_code,
+                StrategyAssignment.fund_code == normalize_strategy_code(fund_code, mode),
                 StrategyAssignment.mode == mode.value,
             )
         )
         if assignment is None:
-            raise StrategyConflict("strategy_assignment_missing", "该基金和模式没有策略 Assignment")
+            raise StrategyConflict("strategy_assignment_missing", "该标的和模式没有策略 Assignment")
         document = parse_strategy_document(version.document_json)
         if mode not in document.report_inputs.enabled_backtest_modes:
             raise StrategyConflict("backtest_mode_disabled", "策略版本未启用该回测模式")

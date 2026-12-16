@@ -26,6 +26,7 @@ from research_system.contracts.report_jobs import (
 )
 from research_system.runtime.event_store import record_runtime_failure
 from research_system.strategies.contracts import (
+    BacktestMode,
     JobStatus,
     ReportSetStatus,
     StrategyDocument,
@@ -60,6 +61,8 @@ def runtime_scope(scope: OwnerScope) -> RuntimeScope:
 
 class BundleOptions(TypedDict, total=False):
     fund_bundle_id: str
+    single_stock: bool
+    stock_name: str | None
 
 
 class BeginReport(Protocol):
@@ -71,6 +74,11 @@ class BeginReport(Protocol):
 
 
 class BatchGateway(FundInputResolver, Protocol):
+    def resolve_single_stock_input(
+        self, *, symbol: str, as_of_date: date, stock_name: str | None,
+        user_id: str | None, tenant_id: str | None,
+    ) -> FundInputs: ...
+
     def create_batch(
         self, source_run_id: str | None, *, fund_code: str, profile: str, source_artifact_id: str | None,
         confirm_stale: bool, force: bool, top_n: int, as_of_date: date, pin_set_hash: str,
@@ -97,6 +105,14 @@ class ReportDay:
     building_id: str | None
     source_run_id: str | None
     previous_batch_id: str | None
+
+    @property
+    def single_stock(self) -> bool:
+        return self.assignment.mode == BacktestMode.SINGLE_STOCK.value
+
+    @property
+    def top_n(self) -> int:
+        return 1 if self.single_stock else self.document.report_inputs.top_n
 
 
 @dataclass(frozen=True, slots=True)
@@ -253,7 +269,7 @@ class ReportBatchRunner:
             return begin(
                 day.scope, assignment=day.assignment, version=day.version, as_of=day.as_of, pin_hash=day.pin_hash,
                 source_run_id=fund.source_run_id, source_artifact_id=fund.source_artifact_id,
-                fund_payload=fund.payload, top_n=day.document.report_inputs.top_n,
+                fund_payload=fund.payload, top_n=day.top_n,
                 initial_gaps=[] if fund.verified else ["point_in_time_unverified"],
                 effective_date_policy=day.request.effective_date_policy,
             )
@@ -292,6 +308,13 @@ class ReportBatchRunner:
             return report_set.id
 
     def resolve_bundle(self, day: ReportDay, bundle_id: str | None) -> FundInput:
+        if day.single_stock:
+            equity = self.gateway.resolve_single_stock_input(
+                symbol=day.assignment.fund_code, as_of_date=day.as_of,
+                stock_name=day.assignment.fund_name, **runtime_scope(day.scope),
+            )
+            return FundInput(equity["frozen"], equity["fund_payload"], None, None, None, True)
+
         # Only the database-backed lineage path enters this method. Run-only
         # providers can return None during estimation and use fund_from_run.
         inputs = self.gateway.resolve_fund_input(
@@ -367,6 +390,9 @@ class ReportBatchRunner:
     ) -> ChildBatch:
         day, fund = prepared.day, prepared.fund
         options: BundleOptions = {"fund_bundle_id": fund.bundle_id} if fund.bundle_id else {}
+        if day.single_stock:
+            options["single_stock"] = True
+            options["stock_name"] = day.assignment.fund_name
         submitted = self.gateway.create_batch(
             fund.source_run_id,
             fund_code=day.assignment.fund_code,
@@ -374,7 +400,7 @@ class ReportBatchRunner:
             source_artifact_id=fund.source_artifact_id,
             confirm_stale=True,
             force=bool(day.request.retry or selected),
-            top_n=day.document.report_inputs.top_n,
+            top_n=day.top_n,
             as_of_date=day.as_of,
             pin_set_hash=day.uzi_pin_hash,
             canonical_reuse=reuse,

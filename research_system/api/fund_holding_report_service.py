@@ -27,6 +27,7 @@ from research_system.market_data import (
     ReportInputError,
     ReportInputService,
     bundle_hashes_for_symbols,
+    normalize_manifest,
     slots_for_manifest,
 )
 from research_system.runtime import (
@@ -85,6 +86,21 @@ def _reference_validator(service: object) -> _ReferenceValidator | None:
     return cast(_ReferenceValidator, validator) if callable(validator) and supports_references else None
 
 
+class _EquityReferenceValidator(Protocol):
+    def __call__(
+        self, *, manifest_id: str, manifest_hash: str, user_id: str | None, tenant_id: str | None,
+    ) -> Mapping[str, object]: ...
+
+
+def _equity_reference_validator(service: object) -> _EquityReferenceValidator | None:
+    if type(service) is ReportInputService and type(service.gateway) is DatabaseReportInputGateway:
+        return service.gateway.validate_frozen_report_manifest_reference
+    # Injected gateways can support full manifests only.
+    gateway = getattr(service, "gateway", None)
+    validate = getattr(gateway, "validate_frozen_report_manifest_reference", None)
+    return cast(_EquityReferenceValidator, validate) if callable(validate) else None
+
+
 class _BatchSource(NamedTuple):
     frozen: dict[str, Any]
     source_run_id: str | None
@@ -94,6 +110,7 @@ class _BatchSource(NamedTuple):
     pin_set_hash: str
     user_id: str | None
     tenant_id: str | None
+    single_stock: bool
 
 
 class _BatchManifest(NamedTuple):
@@ -179,11 +196,13 @@ class FundHoldingReportService(HoldingReportExecution, HoldingBatchRecovery):
         selected_symbols: Iterable[str] | None = None,
         report_manifest: dict[str, Any] | None = None,
         fund_bundle_id: str | None = None,
+        single_stock: bool = False,
+        stock_name: str | None = None,
         user_id: str | None = None,
         tenant_id: str | None = None,
     ) -> dict[str, Any]:
         normalized_profile = self._profile(profile)
-        if self._has_fund_report_lineage() and int(top_n) != 10:
+        if not single_stock and self._has_fund_report_lineage() and int(top_n) != 10:
             raise ReportInputError(
                 "fund_top_ten_required",
                 "数据库基金报告路径必须且只能分析前十大持仓",
@@ -192,7 +211,8 @@ class FundHoldingReportService(HoldingReportExecution, HoldingBatchRecovery):
             source_run_id=source_run_id, fund_code=fund_code, source_artifact_id=source_artifact_id,
             top_n=top_n, profile=normalized_profile,
             as_of_date=str(as_of_date or datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat())[:10],
-            fund_bundle_id=_parse_parent_bundle(report_manifest, fund_bundle_id),
+            fund_bundle_id=None if single_stock else _parse_parent_bundle(report_manifest, fund_bundle_id),
+            single_stock=single_stock, stock_name=stock_name,
             confirm_stale=confirm_stale, pin_set_hash=pin_set_hash, user_id=user_id, tenant_id=tenant_id,
         )
         manifest = self._resolve_batch_manifest(source, report_manifest)
@@ -208,8 +228,9 @@ class FundHoldingReportService(HoldingReportExecution, HoldingBatchRecovery):
         with self._lock:
             frozen = source.frozen
             existing = self._find_existing(
-                source_run_id=source_run_id,
+                source_run_id=source.source_run_id,
                 source_artifact_id=str(frozen["source_artifact_id"]),
+                single_stock=single_stock,
                 fund_code=str(frozen["fund_code"]),
                 profile=source.profile,
                 top_n=int(frozen["top_n"]),
@@ -227,6 +248,9 @@ class FundHoldingReportService(HoldingReportExecution, HoldingBatchRecovery):
             now = utc_now_iso()
             holdings: list[dict[str, object]] = []
             state = self._initial_batch(batch_id, request.request_id, source, manifest, now, holdings)
+            if source.single_stock:
+                items = cast(list[dict[str, object]], cast(dict[str, object], manifest.document)["items"])
+                state["equity_bundle_id"] = items[0]["bundle_id"]
             self._externalize_batch_manifest(state)
             for holding in list(frozen["holdings"]):
                 holdings.append(self._initial_item(state, holding, reusable, selected, now))
@@ -241,14 +265,22 @@ class FundHoldingReportService(HoldingReportExecution, HoldingBatchRecovery):
         self, *, source_run_id: str | None, fund_code: str, source_artifact_id: str | None,
         top_n: int, profile: str, as_of_date: str, fund_bundle_id: str | None,
         confirm_stale: bool, pin_set_hash: str | None, user_id: str | None, tenant_id: str | None,
+        single_stock: bool, stock_name: str | None,
     ) -> _BatchSource:
-        bundle_input = self.resolve_fund_input(
-            fund_code=fund_code,
-            as_of_date=as_of_date,
-            fund_bundle_id=fund_bundle_id,
-            user_id=user_id,
-            tenant_id=tenant_id,
-        )
+        if single_stock:
+            source_run_id = None
+            bundle_input = self.resolve_single_stock_input(
+                symbol=fund_code, as_of_date=as_of_date, stock_name=stock_name,
+                user_id=user_id, tenant_id=tenant_id,
+            )
+        else:
+            bundle_input = self.resolve_fund_input(
+                fund_code=fund_code,
+                as_of_date=as_of_date,
+                fund_bundle_id=fund_bundle_id,
+                user_id=user_id,
+                tenant_id=tenant_id,
+            )
         if bundle_input is not None:
             frozen = bundle_input["frozen"]
             fund_bundle_id = frozen["fund_bundle_id"]
@@ -272,7 +304,7 @@ class FundHoldingReportService(HoldingReportExecution, HoldingBatchRecovery):
         require_stale_confirmation(frozen, confirmed=confirm_stale)
         return _BatchSource(
             frozen, source_run_id, fund_bundle_id, as_of_date, profile,
-            str(pin_set_hash or "legacy-unpinned"), user_id, tenant_id,
+            str(pin_set_hash or "legacy-unpinned"), user_id, tenant_id, single_stock,
         )
 
     def _resolve_batch_manifest(
@@ -281,30 +313,33 @@ class FundHoldingReportService(HoldingReportExecution, HoldingBatchRecovery):
         frozen = source.frozen
         supported_symbols = self._supported_symbols(frozen)
         if report_manifest is None and self.report_input_service is not None:
+            source_context = {"market": "CN_EQUITY"} if source.single_stock else {
+                "source_run_id": source.source_run_id,
+                "source_fund_artifact_id": frozen["source_artifact_id"],
+                "fund_code": frozen["fund_code"],
+                "fund_bundle_id": source.fund_bundle_id,
+            }
             report_manifest = self.freeze_report_inputs(
-                supported_symbols,
+                [frozen["fund_code"]] if source.single_stock else supported_symbols,
                 as_of_date=source.as_of_date,
                 profile=source.profile,
                 pin_set_hash=source.pin_set_hash,
                 user_id=source.user_id,
                 tenant_id=source.tenant_id,
-                context={
-                    "source_run_id": source.source_run_id,
-                    "source_fund_artifact_id": frozen["source_artifact_id"],
-                    "fund_code": frozen["fund_code"],
-                    "fund_bundle_id": source.fund_bundle_id,
-                    "holdings": list(frozen["holdings"]),
-                },
+                context={**source_context, "holdings": frozen["holdings"]},
             )
+        if source.single_stock and report_manifest is None:
+            raise ReportInputError("report_manifest_missing", "单股报告需要已冻结的股票 Bundle")
         if report_manifest is not None:
             report_manifest = self._trusted_fund_manifest(
                 report_manifest,
                 fund_code=str(frozen["fund_code"]),
                 symbols=supported_symbols,
+                single_stock=source.single_stock,
                 user_id=source.user_id,
                 tenant_id=source.tenant_id,
             )
-            if self._has_fund_report_lineage():
+            if not source.single_stock and self._has_fund_report_lineage():
                 self._assert_source_matches_fund_manifest(frozen, report_manifest)
         manifest_hash = report_manifest.get("manifest_hash") if report_manifest else None
         return _BatchManifest(
@@ -320,6 +355,8 @@ class FundHoldingReportService(HoldingReportExecution, HoldingBatchRecovery):
         request = RequestEnvelope(
             intent="fund_holding_research",
             user_query=(
+                f"为股票 {frozen['fund_code']} 生成 {source.profile} 档股票报告"
+                if source.single_stock else
                 f"为基金 {frozen['fund_name']}（{frozen['fund_code']}）的最新披露前 {frozen['top_n']} 大持仓"
                 f"生成 {source.profile} 档股票报告"
             ),
@@ -356,6 +393,7 @@ class FundHoldingReportService(HoldingReportExecution, HoldingBatchRecovery):
             "request_id": request_id,
             "source_run_id": source.source_run_id,
             "source_artifact_id": frozen["source_artifact_id"],
+            "single_stock": source.single_stock,
             "fund_bundle_id": source.fund_bundle_id,
             "fund_bundle_manifest_hash": frozen.get("fund_bundle_manifest_hash"),
             "fund_code": frozen["fund_code"],
@@ -485,6 +523,7 @@ class FundHoldingReportService(HoldingReportExecution, HoldingBatchRecovery):
                     frozen_manifest,
                     fund_code=str(state.get("fund_code") or ""),
                     symbols=self._supported_symbols(state),
+                    single_stock=bool(state.get("single_stock")),
                     user_id=user_id,
                     tenant_id=tenant_id,
                 )
@@ -737,7 +776,7 @@ class FundHoldingReportService(HoldingReportExecution, HoldingBatchRecovery):
         """Expose no deliverable after its parent lineage stops validating."""
 
         should_verify = bool(
-            self._has_fund_report_lineage()
+            (state.get("single_stock") or self._has_fund_report_lineage())
             and self._has_manifest(state)
             and (
                 force_verify or str(state.get("status") or "") != "running"
@@ -755,8 +794,14 @@ class FundHoldingReportService(HoldingReportExecution, HoldingBatchRecovery):
         )
         try:
             service = self.report_input_service
-            validator = _reference_validator(service)
-            if validator is not None:
+            single_stock = bool(state.get("single_stock"))
+            if single_stock and (validate := _equity_reference_validator(service)) is not None:
+                reference = validate(
+                    manifest_id=state["report_manifest_id"], manifest_hash=state["report_manifest_hash"],
+                    user_id=resolved_user, tenant_id=resolved_tenant,
+                )
+                normalize_manifest(reference, expected_symbols=[state["fund_code"]])
+            elif not single_stock and (validator := _reference_validator(service)) is not None:
                 validator(
                     {"manifest_id": state.get("report_manifest_id"), "manifest_hash": state.get("report_manifest_hash")},
                     fund_code=str(state.get("fund_code") or ""),
@@ -768,6 +813,7 @@ class FundHoldingReportService(HoldingReportExecution, HoldingBatchRecovery):
                     self._manifest_for_state(state) or {},
                     fund_code=str(state.get("fund_code") or ""),
                     symbols=self._supported_symbols(state),
+                    single_stock=single_stock,
                     user_id=resolved_user,
                     tenant_id=resolved_tenant,
                 )

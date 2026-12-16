@@ -6,6 +6,7 @@ Every read method is side-effect free. External acquisition is reachable only
 through an explicit collection job or an explicitly enabled subscription tick.
 """
 
+import os
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
@@ -102,8 +103,10 @@ class MarketDataCenterService(MarketDataQueries):
         self.database = database
         self.settings = settings
         self.registry = registry
+        raw_bg = os.environ.get("COGNITRADE_MARKET_DATA_MAX_BACKGROUND_JOBS")
+        bg_jobs = max(1, min(int(raw_bg), 4)) if raw_bg and raw_bg.strip() else 1
         self.collection = collection or MarketDataCollectionCoordinator(
-            database, registry=registry, settings=settings
+            database, registry=registry, settings=settings, max_background_jobs=bg_jobs
         )
         self.fund_registry = FUND_TOP_HOLDINGS_REGISTRY
         self.fund_collection = fund_collection or FundHoldingCollectionCoordinator(

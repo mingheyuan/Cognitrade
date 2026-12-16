@@ -3,7 +3,7 @@ import { AnimatePresence, motion } from 'motion/react'
 import { Archive, ChevronDown, ChevronRight, Copy, GitCompare, Plus, Rocket, Save, Trash2, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { cognitradeApi } from '../../lib/api'
-import type { StrategyRecord, StrategyVersionRecord, UziFactorCatalogItem } from '../../types/quant'
+import type { BacktestMode, StrategyRecord, StrategyVersionRecord, UziFactorCatalogItem } from '../../types/quant'
 import { SegmentedTabs } from '../motion/SegmentedTabs'
 import { TactileButton, type ButtonMorphState } from '../motion/TactileButton'
 import { CustomSelect } from '../ui/CustomSelect'
@@ -47,13 +47,16 @@ const STUDIO_TABS = [
   { value: 'create' as const, label: '新建 / 克隆策略' },
 ]
 
+const V2_MODES = [
+  { value: 'holdings_portfolio', label: '持仓穿透' },
+  { value: 'single_stock', label: '单股回测' },
+] as const
+
 const SAMPLE_DOC = JSON.stringify(
   {
-    schema_version: '2',
-    signal_model: 'report_conditions_v1',
-    research_profile: 'medium',
-    entry_rules: { min_uzi_score: 72, max_critical_count: 0 },
-    risk_limits: { max_single_weight_pct: 12.0 },
+    metadata: { schema_version: '2' },
+    report_inputs: { research_profile: 'medium', enabled_backtest_modes: ['holdings_portfolio'] },
+    execution: { max_single_stock_pct: 20 },
   },
   null,
   2,
@@ -105,6 +108,18 @@ export function StrategyStudioDrawer({
     const meta = parsedDraft?.metadata as Record<string, unknown> | undefined
     return meta?.schema_version === '2'
   }, [parsedDraft])
+
+  const reportInputs = parsedDraft?.report_inputs as { enabled_backtest_modes?: BacktestMode[] } | undefined
+  const enabledModes = reportInputs?.enabled_backtest_modes ?? ['holdings_portfolio']
+  const execution = parsedDraft?.execution as { max_single_stock_pct?: number } | undefined
+
+  const toggleMode = (mode: BacktestMode, checked: boolean) => {
+    const modes = checked ? [...enabledModes, mode] : enabledModes.filter((m) => m !== mode)
+    setDraftJson(JSON.stringify({
+      ...parsedDraft,
+      report_inputs: { ...reportInputs, enabled_backtest_modes: modes },
+    }, null, 2))
+  }
 
   const factorPolicy: FactorPolicyForm = useMemo(() => {
     const rs = (parsedDraft?.report_signal as Record<string, unknown> | undefined) ?? {}
@@ -161,7 +176,7 @@ export function StrategyStudioDrawer({
   }
 
   const activeStrategy = strategies.find((s) => s.id === strategyId) || strategies[0]
-  const effectiveId = activeStrategy?.id || strategyId || ''
+  const effectiveId = strategyId || activeStrategy?.id || ''
 
   useEffect(() => {
     if (!open) return
@@ -199,32 +214,20 @@ export function StrategyStudioDrawer({
     let cancelled = false
     ;(async () => {
       try {
-        const [detail, versRes] = await Promise.allSettled([
-          cognitradeApi.getStrategy(effectiveId),
-          cognitradeApi.listStrategyVersions(effectiveId),
-        ])
+        const detail = await cognitradeApi.getStrategy(effectiveId)
+        const document = detail.draft
+          ? detail.draft.document
+          : (await cognitradeApi.getStrategyVersion(effectiveId, detail.latest_version!.id)).document
         if (cancelled) return
-        if (detail.status === 'fulfilled') {
-          setDraftName(detail.value.strategy?.name || activeStrategy?.name || '')
-          setLifecycle(detail.value.strategy?.lifecycle || 'published')
-          setDraftRevision(detail.value.draft_revision ?? 0)
-          if (detail.value.draft) {
-            setDraftJson(JSON.stringify(detail.value.draft, null, 2))
-          }
-        }
-        if (versRes.status === 'fulfilled') {
-          const vList = versRes.value.versions || []
-          setVersions(vList)
-          if (vList.length >= 2) {
-            setFromVerId(vList[vList.length - 1].id)
-            setToVerId(vList[0].id)
-          } else if (vList.length === 1) {
-            setFromVerId(vList[0].id)
-            setToVerId(vList[0].id)
-          }
-        }
+        setDraftName(detail.name)
+        setLifecycle(detail.lifecycle)
+        setDraftRevision(detail.draft_revision)
+        setDraftJson(JSON.stringify(document, null, 2))
+        setVersions(detail.versions)
+        setFromVerId(detail.versions.at(-1)?.id ?? '')
+        setToVerId(detail.versions[0]?.id ?? '')
       } catch {
-        // ignore transient fetch errors
+        if (!cancelled) toast.error('读取策略规则失败')
       }
     })()
     return () => {
@@ -252,7 +255,7 @@ export function StrategyStudioDrawer({
         document: parsed,
         name: draftName.trim() || undefined,
       })
-      setDraftRevision(updated.draft_revision ?? draftRevision + 1)
+      setDraftRevision(updated.draft_revision)
       setSaveState('success')
       onChanged(effectiveId)
       toast.success('策略草稿已保存', { description: `Revision #${updated.draft_revision ?? draftRevision + 1}` })
@@ -289,7 +292,7 @@ export function StrategyStudioDrawer({
     try {
       if (isClone && effectiveId) {
         const res = await cognitradeApi.cloneStrategy(effectiveId, newName.trim() || undefined)
-        const nextId = res.strategy?.id
+        const nextId = res.id
         onChanged(nextId)
         toast.success('策略已克隆')
         if (nextId) setTab('draft')
@@ -304,7 +307,7 @@ export function StrategyStudioDrawer({
         description: newDesc.trim(),
         from_strategy_id: templateId || undefined,
       })
-      const nextId = res.strategy?.id
+      const nextId = res.id
       onChanged(nextId)
       toast.success(`新策略「${newName.trim()}」已创建`)
       setNewName('')
@@ -396,6 +399,42 @@ export function StrategyStudioDrawer({
                       className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs text-[var(--fg)] outline-none focus:border-[var(--primary)]"
                     />
                   </div>
+
+                  {isV2Draft && (
+                    <fieldset className="flex flex-wrap items-center gap-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
+                      <legend className="px-1 font-medium text-[var(--fg)]">回测模式与仓位</legend>
+                      {V2_MODES.map(({ value, label }) => (
+                        <label key={value} className="flex items-center gap-1.5">
+                          <input
+                            type="checkbox"
+                            checked={enabledModes.includes(value)}
+                            disabled={enabledModes.length === 1 && enabledModes.includes(value)}
+                            onChange={(e) => toggleMode(value, e.target.checked)}
+                            className="accent-[var(--primary)]"
+                          />
+                          {label}
+                        </label>
+                      ))}
+                      <label className="flex items-center gap-2">
+                        单股仓位上限 (%)
+                        <input
+                          type="number"
+                          min={0.01}
+                          max={100}
+                          step="any"
+                          value={execution?.max_single_stock_pct ?? 20}
+                          onChange={(e) => {
+                            const pct = e.target.value === '' ? '' : Math.min(100, e.target.valueAsNumber)
+                            setDraftJson(JSON.stringify({
+                              ...parsedDraft,
+                              execution: { ...execution, max_single_stock_pct: pct },
+                            }, null, 2))
+                          }}
+                          className="w-20 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2 py-1.5 tabular-mono"
+                        />
+                      </label>
+                    </fieldset>
+                  )}
 
                   {isV2Draft && (
                     <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">

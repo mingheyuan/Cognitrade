@@ -17,6 +17,7 @@ from research_system.market_data import (
     normalize_manifest,
 )
 from research_system.runtime import Settings
+from research_system.strategies import BacktestMode, normalize_strategy_code
 
 
 class HoldingPreflight(TypedDict):
@@ -165,6 +166,52 @@ class FundReportInputReader(HoldingReportInputs):
         )
         return _project_disclosure(resolved, as_of_date)
 
+    def resolve_single_stock_input(
+        self,
+        symbol: str,
+        as_of_date: date | str,
+        user_id: str | None = None,
+        tenant_id: str | None = None,
+        stock_name: str | None = None,
+    ) -> FundInputs:
+        canonical = normalize_strategy_code(symbol, BacktestMode.SINGLE_STOCK)
+        code = canonical.split(".")[0]
+        frozen = {
+            "fund_code": canonical,
+            "fund_name": stock_name or canonical,
+            "disclosure_date": str(as_of_date)[:10],
+            "holding_source": "single_stock_equity_bundle",
+            "is_fund_of_funds": False,
+            "source_artifact_id": "",
+            "fund_bundle_id": None,
+            "fund_bundle_manifest_hash": None,
+            "top_n": 1,
+            "disclosure_age_days": 0,
+            "stale_level": "current",
+            "data_gap": [],
+            "holdings": [{
+                "rank": 1,
+                "symbol": code,
+                "canonical_symbol": canonical,
+                "name": stock_name or code,
+                "market": "A",
+                "supported": True,
+                "status": "queued",
+                "disclosed_weight_pct": 100.0,
+                "fund_weight_pct": 100.0,
+                "target_security_weight_pct": 100.0,
+            }],
+        }
+        return {
+            "frozen": frozen,
+            "fund_payload": {
+                **frozen,
+                "report_allowed": True,
+                "critical_count": 0,
+                "point_in_time_verified": True,
+            },
+        }
+
     def _trusted_fund_manifest(
         self,
         manifest: dict[str, object],
@@ -173,7 +220,10 @@ class FundReportInputReader(HoldingReportInputs):
         symbols: Iterable[str],
         user_id: str | None,
         tenant_id: str | None,
+        single_stock: bool = False,
     ) -> dict[str, object]:
+        if single_stock:
+            return normalize_manifest(manifest, expected_symbols=[fund_code])
         service = self.report_input_service
         if type(service) is ReportInputService:
             loader = service.load_fund_report_manifest
@@ -321,6 +371,7 @@ class FundReportInputReader(HoldingReportInputs):
         self._trusted_fund_manifest(
             manifest,
             fund_code=str(state.get("fund_code") or ""),
+            single_stock=bool(state.get("single_stock")),
             symbols=self._supported_symbols(state),
             user_id=user_id,
             tenant_id=tenant_id,
@@ -362,6 +413,7 @@ class FundReportInputReader(HoldingReportInputs):
         *,
         fund_code: str,
         symbols: list[str],
+        single_stock: bool = False,
         user_id: str | None = None,
         tenant_id: str | None = None,
     ) -> dict[str, object]:
@@ -375,6 +427,7 @@ class FundReportInputReader(HoldingReportInputs):
         )
         return self._trusted_fund_manifest(
             manifest,
+            single_stock=single_stock,
             fund_code=fund_code,
             symbols=symbols,
             tenant_id=tenant_id,

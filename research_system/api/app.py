@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import re
 from collections.abc import AsyncIterator, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -287,6 +288,13 @@ def _strategy_service(settings: Settings) -> StrategyService:
     )
 
 
+def _report_max_workers(database: StrategyDatabase) -> int:
+    raw = os.environ.get("COGNITRADE_REPORT_ORCHESTRATION_MAX_WORKERS")
+    if raw is not None and raw.strip():
+        return max(1, min(int(raw), 4))
+    return 1 if database.is_sqlite else 4
+
+
 def _report_orchestration(
     settings: Settings,
     database: StrategyDatabase,
@@ -299,7 +307,7 @@ def _report_orchestration(
         run_service=run_service,
         holding_report_service=holding_reports,
         workspace_root=settings.workspace_root,
-        max_workers=1 if database.is_sqlite else 4,
+        max_workers=_report_max_workers(database),
         signal_engine=signal_engine,
         historical_backfill_batch_timeout_seconds=settings.strategy_backfill_batch_timeout_seconds,
     )

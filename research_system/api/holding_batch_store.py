@@ -112,6 +112,21 @@ class HoldingBatchStore:
             if key not in {"request_id", "source_data_gap"}
             and not key.startswith("_report_data_manifest")
         }
+        if state.get("single_stock"):
+            source = {
+                "type": "market_data_bundle", "id": state["equity_bundle_id"],
+                "locator": state["report_manifest_id"],
+            }
+        elif state.get("source_run_id"):
+            source = {
+                "type": "fund_snapshot_artifact", "id": state["source_artifact_id"],
+                "locator": state["source_run_id"],
+            }
+        else:
+            source = {
+                "type": "market_data_bundle", "id": state.get("fund_bundle_id"),
+                "locator": state.get("fund_bundle_id"),
+            }
         board.add(
             ArtifactRecord(
                 artifact_type="fund_holding_report_batch",
@@ -131,18 +146,7 @@ class HoldingBatchStore:
                     domain_id="finance_ashare",
                 ),
                 content=artifact_content,
-                source_refs=[
-                    {
-                        "type": "fund_snapshot_artifact"
-                        if state.get("source_run_id")
-                        else "market_data_bundle",
-                        "id": state["source_artifact_id"]
-                        if state.get("source_run_id")
-                        else state.get("fund_bundle_id"),
-                        "locator": state.get("source_run_id")
-                        or state.get("fund_bundle_id"),
-                    }
-                ],
+                source_refs=[source],
                 confidence=(
                     1.0
                     if state["status"] == "completed"

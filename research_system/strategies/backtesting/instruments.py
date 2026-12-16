@@ -79,8 +79,8 @@ class InstrumentResolver:
         normalized = str(code or "").strip()
         if len(normalized) != 6 or not normalized.isdigit():
             raise StrategyDomainError("unsupported_holding_instrument", f"不支持的持仓证券代码：{code}")
-        exchange = "SH" if normalized.startswith(("5", "6", "9")) else (
-            "BJ" if normalized.startswith(("4", "8", "92")) else "SZ"
+        exchange = "BJ" if normalized.startswith(("4", "8", "92")) else (
+            "SH" if normalized.startswith(("5", "6", "9")) else "SZ"
         )
         return TradableInstrument(
             instrument_id=f"{exchange}:{normalized}",

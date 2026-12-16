@@ -75,6 +75,18 @@ const ALPHA_SUBTABS = [
   { value: 'governance' as const, label: '门禁核验与上线' },
 ]
 
+const BACKTEST_MODES = [
+  { value: 'holdings_portfolio', label: 'holdings_portfolio · 持仓穿透' },
+  { value: 'single_stock', label: 'single_stock · 单股回测' },
+  { value: 'fund_only', label: 'fund_only · 净值择时' },
+]
+
+function useTargetCode(mode: BacktestMode, initialFund: string) {
+  const fund = useState(initialFund)
+  const stock = useState('')
+  return mode === 'single_stock' ? stock : fund
+}
+
 const BENCHMARK_LABELS: Record<string, string> = {
   initial_disclosed_weights_static: '初始持仓静态基准',
   hs300: '沪深300基准',
@@ -167,8 +179,8 @@ export function AlphaStrategyLab({
   const publishedStrategies = strategies.filter((s) => s.latest_version?.id)
   const defaultVerId = publishedStrategies[0]?.latest_version?.id || '01M3W404J33V3SPFJX1GGNTCG3'
   const [btVersionId, setBtVersionId] = useState(defaultVerId)
-  const [btFundCode, setBtFundCode] = useState('020464')
   const [btMode, setBtMode] = useState<BacktestMode>('holdings_portfolio')
+  const [btCode, setBtCode] = useTargetCode(btMode, '020464')
   const [btStart, setBtStart] = useState('2026-09-28')
   const [btEnd, setBtEnd] = useState('2026-11-29')
   const [preflightInfo, setPreflightInfo] = useState<string>('')
@@ -184,8 +196,8 @@ export function AlphaStrategyLab({
 
   // Assignment Form state
   const [assignStrategyId, setAssignStrategyId] = useState(strategies[0]?.id || '01M3RSV7WWBKPA9PH4RDSE69NB')
-  const [assignFundCode, setAssignFundCode] = useState('005827')
   const [assignMode, setAssignMode] = useState<BacktestMode>('holdings_portfolio')
+  const [assignCode, setAssignCode] = useTargetCode(assignMode, '005827')
 
   // Report & Signal state
   const [repAssignId, setRepAssignId] = useState(assignments[0]?.id || '01M3W3SB45VDEZ66PDNR3X3PJF')
@@ -197,7 +209,7 @@ export function AlphaStrategyLab({
   // Verification / Promote state
   const [verBacktestId, setVerBacktestId] = useState(backtests[0]?.id || '01M3WVX8EQPRTR1XD0Y2T3B33D')
   const [promoteStrategyId, setPromoteStrategyId] = useState(strategies[0]?.id || '01M3RSV7WWBKPA9PH4RDSE69NB')
-  const [promoteFund, setPromoteFund] = useState('020464')
+  const [promoteFund, setPromoteFund] = useTargetCode(btMode, '020464')
 
   const requireLive = () => {
     if (connectionMode !== 'live') {
@@ -252,7 +264,7 @@ export function AlphaStrategyLab({
             04 · Alpha 策略版本化与回测验证
           </h1>
           <p className="mt-0.5 text-xs text-[var(--muted)]">
-            策略草稿与版本 Diff · 基金指派 · 真实回测预检/运行 · 日报编排与信号重算 · 门禁上线绑定
+            策略草稿与版本 Diff · 基金与股票指派 · 真实回测预检/运行 · 日报编排与信号重算 · 门禁上线绑定
           </p>
         </div>
 
@@ -721,11 +733,15 @@ export function AlphaStrategyLab({
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-[var(--muted)]">基金代码</label>
+                  <label htmlFor="bt-code" className="mb-1 block text-[var(--muted)]">
+                    {btMode === 'single_stock' ? '股票代码' : '基金代码'}
+                  </label>
                   <input
+                    id="bt-code"
                     type="text"
-                    value={btFundCode}
-                    onChange={(e) => setBtFundCode(e.target.value)}
+                    value={btCode}
+                    placeholder={btMode === 'single_stock' ? '688256.SH' : '020464'}
+                    onChange={(e) => setBtCode(e.target.value)}
                     className="w-full rounded-xl border border-[var(--card-border)] bg-[var(--surface)] px-3 py-2 text-xs text-[var(--fg)] tabular-mono outline-none"
                   />
                 </div>
@@ -735,12 +751,12 @@ export function AlphaStrategyLab({
                     id="bt-mode-select"
                     ariaLabel="回测模式"
                     value={btMode}
-                    onChange={(v) => setBtMode(v as BacktestMode)}
+                    onChange={(v) => {
+                      setBtMode(v as BacktestMode)
+                      setPreflightInfo('')
+                    }}
                     className="w-full"
-                    options={[
-                      { value: 'holdings_portfolio', label: 'holdings_portfolio · 持仓穿透' },
-                      { value: 'fund_only', label: 'fund_only · 净值择时' },
-                    ]}
+                    options={BACKTEST_MODES}
                   />
                 </div>
                 <div>
@@ -772,7 +788,7 @@ export function AlphaStrategyLab({
                     try {
                       const res = await cognitradeApi.preflightBacktest({
                         strategy_version_id: btVersionId,
-                        fund_code: btFundCode.trim(),
+                        fund_code: btCode.trim(),
                         mode: btMode,
                         start_date: btStart,
                         end_date: btEnd,
@@ -796,7 +812,7 @@ export function AlphaStrategyLab({
                     try {
                       const bt = await cognitradeApi.createBacktest({
                         strategy_version_id: btVersionId,
-                        fund_code: btFundCode.trim(),
+                        fund_code: btCode.trim(),
                         mode: btMode,
                         start_date: btStart,
                         end_date: btEnd,
@@ -867,8 +883,8 @@ export function AlphaStrategyLab({
             </div>
 
             <div className="space-y-3 rounded-xl border border-[var(--border)] p-3.5">
-              <div className="font-semibold text-[var(--fg)]">策略指派至任意基金 (/strategy-assignments)</div>
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+              <div className="font-semibold text-[var(--fg)]">策略指派至任意基金或股票 (/strategy-assignments)</div>
+              <div className="grid grid-cols-1 items-end gap-2 sm:grid-cols-3">
                 <CustomSelect
                   id="assign-strategy-select"
                   ariaLabel="指派策略"
@@ -880,22 +896,22 @@ export function AlphaStrategyLab({
                       : [{ value: assignStrategyId, label: '原生 UZI 策略 V2' }]
                   }
                 />
-                <input
-                  type="text"
-                  value={assignFundCode}
-                  onChange={(e) => setAssignFundCode(e.target.value)}
-                  placeholder="基金代码 (如 005827)"
-                  className="rounded-xl border border-[var(--card-border)] bg-[var(--surface)] px-3 py-2 text-xs text-[var(--fg)] tabular-mono outline-none"
-                />
+                <label className="text-[var(--muted)]">
+                  {assignMode === 'single_stock' ? '股票代码' : '基金代码'}
+                  <input
+                    type="text"
+                    value={assignCode}
+                    onChange={(e) => setAssignCode(e.target.value)}
+                    placeholder={assignMode === 'single_stock' ? '688256.SH' : '005827'}
+                    className="mt-1 w-full rounded-xl border border-[var(--card-border)] bg-[var(--surface)] px-3 py-2 text-xs text-[var(--fg)] tabular-mono outline-none"
+                  />
+                </label>
                 <CustomSelect
                   id="assign-mode-select"
                   ariaLabel="指派模式"
                   value={assignMode}
                   onChange={(v) => setAssignMode(v as BacktestMode)}
-                  options={[
-                    { value: 'holdings_portfolio', label: 'holdings_portfolio' },
-                    { value: 'fund_only', label: 'fund_only' },
-                  ]}
+                  options={BACKTEST_MODES}
                 />
               </div>
               <TactileButton
@@ -904,13 +920,14 @@ export function AlphaStrategyLab({
                 onClick={async () => {
                   if (!requireLive()) return
                   try {
-                    await cognitradeApi.createAssignment({
+                    const assignment = await cognitradeApi.createAssignment({
                       strategy_id: assignStrategyId,
-                      fund_code: assignFundCode.trim(),
+                      fund_code: assignCode.trim(),
                       mode: assignMode,
                     })
                     onRefresh()
-                    toast.success(`已指派基金 ${assignFundCode.trim()}`)
+                    setRepAssignId(assignment.id)
+                    toast.success(`已指派${assignMode === 'single_stock' ? '股票' : '基金'} ${assignment.fund_code}`)
                   } catch (err) {
                     toast.error('创建指派失败', { description: err instanceof Error ? err.message : '' })
                   }
@@ -927,7 +944,7 @@ export function AlphaStrategyLab({
                   >
                     <div>
                       <div className="font-semibold text-[var(--fg)] tabular-mono">
-                        基金 {a.fund_code} · {a.mode}
+                        {a.mode === 'single_stock' ? '股票' : '基金'} {a.fund_code} · {a.mode}
                       </div>
                       <div className="text-[var(--muted)] tabular-mono">
                         {a.paused ? '已暂停' : a.enabled ? '运行中' : '已停用'} · {a.id.slice(0, 10)}
@@ -989,7 +1006,7 @@ export function AlphaStrategyLab({
                   onChange={setRepAssignId}
                   options={
                     assignments.length > 0
-                      ? assignments.map((a) => ({ value: a.id, label: `基金 ${a.fund_code}`, sublabel: a.id.slice(0, 8) }))
+                      ? assignments.map((a) => ({ value: a.id, label: `${a.mode === 'single_stock' ? '股票' : '基金'} ${a.fund_code}`, sublabel: a.id.slice(0, 8) }))
                       : [{ value: repAssignId, label: '020464 指派' }]
                   }
                 />
@@ -1263,7 +1280,7 @@ export function AlphaStrategyLab({
                   type="text"
                   value={promoteFund}
                   onChange={(e) => setPromoteFund(e.target.value)}
-                  placeholder="绑定基金代码"
+                  placeholder={btMode === 'single_stock' ? '688256.SH' : '绑定基金代码'}
                   className="rounded-xl border border-[var(--card-border)] bg-[var(--surface)] px-3 py-2 text-xs text-[var(--fg)] tabular-mono outline-none"
                 />
               </div>

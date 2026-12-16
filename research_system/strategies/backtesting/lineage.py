@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from research_system.contracts.execution_plan import ExecutionPlan
 from research_system.strategies.backtesting.report_condition_ledger import select_signal
+from research_system.strategies.contracts import BacktestMode
 from research_system.strategies.errors import StrategyDomainError
 from research_system.strategies.models import (
     DailyReportSet,
@@ -73,7 +74,10 @@ def select_backtest_signals(
         )
         .order_by(TradeSignal.effective_from, TradeSignal.revision)
     )
-    if native_conditions:
+    single_stock = assignment.mode == BacktestMode.SINGLE_STOCK.value
+    if single_stock:
+        query = query.where(TradeSignal.subject_code == assignment.fund_code.split(".")[0])
+    if native_conditions or single_stock:
         query = query.where(
             TradeSignal.kind == "holding_stock", TradeSignal.expires_after >= start_date
         )

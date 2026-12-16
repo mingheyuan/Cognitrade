@@ -36,7 +36,7 @@ class _MarketData:
         return self.get_quote(symbol, refresh=refresh)
 
 
-class _PaperTrading:
+class PaperTrading:
     def __init__(self) -> None:
         self.market_data = _MarketData()
         self.calls: list[dict] = []
@@ -85,7 +85,7 @@ class StrategyPaperExecutionTests(unittest.TestCase):
             mode=BacktestMode.HOLDINGS_PORTFOLIO,
         )
         self.report_id, self.fund_signal_id, self.stock_signal_id = self._seed_report_and_signals()
-        self.paper = _PaperTrading()
+        self.paper = PaperTrading()
         self.execution = StrategyPaperExecutionService(self.database, paper_trading=self.paper)
 
     def tearDown(self) -> None:

@@ -16,6 +16,7 @@ from research_system.contracts.report_sources import HoldingReportSource
 from research_system.strategies.contracts import (
     BacktestMode,
     SignalState,
+    StrategyDocument,
     StrategyDocumentV1,
     StrategyDocumentV2,
     is_report_conditions,
@@ -195,7 +196,7 @@ class SignalEngineService:
             document = parse_strategy_document(version.document_json)
             nodes = self.repository.list_report_nodes(session, report_set.id)
             identity = self._identity(assignment, version, report_set)
-            if isinstance(document, StrategyDocumentV2):
+            if isinstance(document, StrategyDocumentV2) or assignment.mode == BacktestMode.SINGLE_STOCK.value:
                 stocks = self._report_signals(report_set, nodes, document)
                 writer = _SignalWriter(
                     session,
@@ -203,13 +204,15 @@ class SignalEngineService:
                     assignment,
                     version,
                     report_set,
-                    document.report_signal.entry_valid_trading_days - 1,
+                    document.report_signal.entry_valid_trading_days - 1
+                    if isinstance(document, StrategyDocumentV2)
+                    else document.signal_thresholds.missing_report_carry_days,
                 )
                 saved = writer.persist_stocks(stocks)
                 session.flush()
                 return {
                     **identity,
-                    "signal_model": document.report_signal.model,
+                    **({"signal_model": document.report_signal.model} if is_report_conditions(document) else {}),
                     "fund_signal": None,
                     "factor_snapshot": None,
                     "holding_signals": [self._signal_payload(stock) for stock in saved],
@@ -356,7 +359,7 @@ class SignalEngineService:
                 document = parse_strategy_document(version.document_json)
             nodes = self.repository.list_report_nodes(session, report_set.id)
             result: _ReportCalculation | _FundCalculation
-            if isinstance(document, StrategyDocumentV2):
+            if isinstance(document, StrategyDocumentV2) or assignment.mode == BacktestMode.SINGLE_STOCK.value:
                 result = {
                     "fund_signal": None,
                     "composite": None,
@@ -507,11 +510,51 @@ class SignalEngineService:
         return previous, root
 
     @staticmethod
+    def _signal_inputs(
+        nodes: list[DailyReportNode],
+    ) -> tuple[
+        DailyReportNode | None, HoldingReportSource | None,
+        list[tuple[DailyReportNode, HoldingReportSource]], int | None,
+    ]:
+        fund_node = next((node for node in nodes if node.node_type == "fund_report"), None)
+        holding_nodes = [
+            (node, HoldingReportSource.from_db(node.source_json))
+            for node in nodes
+            if node.node_type == "holding_uzi"
+        ]
+        fund = HoldingReportSource.from_db(fund_node.source_json) if fund_node is not None else None
+        disclosure_age_days = (
+            _parse_report_count(fund.disclosure_age_days) if fund is not None else None
+        )
+        return fund_node, fund, holding_nodes, disclosure_age_days
+
+    def _score_holdings(
+        self, report_set: DailyReportSet, document: StrategyDocumentV1,
+        holding_nodes: list[tuple[DailyReportNode, HoldingReportSource]],
+        disclosure_age_days: int | None, hard_reasons: list[str],
+    ) -> list[_ScoredHolding]:
+        return [
+            self._stock_calculation(
+                node,
+                source=source,
+                document=document,
+                report_set=report_set,
+                disclosure_age_days=disclosure_age_days,
+                parent_hard_reasons=hard_reasons,
+            )
+            for node, source in holding_nodes[: document.report_inputs.top_n]
+        ]
+
     def _report_signals(
+        self,
         report_set: DailyReportSet,
         nodes: list[DailyReportNode],
-        document: StrategyDocumentV2,
+        document: StrategyDocument,
     ) -> list[HoldingSignalValues]:
+        if isinstance(document, StrategyDocumentV1):
+            fund_node, fund, holdings, age = self._signal_inputs(nodes)
+            reasons = self._hard_reasons(report_set, fund_node, fund)
+            return list(self._score_holdings(report_set, document, holdings, age, reasons))
         return [
             report_condition_calculation(node, report_set, document)
             for node in nodes
@@ -524,18 +567,9 @@ class SignalEngineService:
         nodes: list[DailyReportNode],
         document: StrategyDocumentV1,
     ) -> _FundCalculation:
-        fund_node = next((node for node in nodes if node.node_type == "fund_report"), None)
-        holding_nodes = [
-            (node, HoldingReportSource.from_db(node.source_json))
-            for node in nodes
-            if node.node_type == "holding_uzi"
-        ]
-        fund = HoldingReportSource.from_db(fund_node.source_json) if fund_node is not None else None
+        fund_node, fund, holding_nodes, disclosure_age_days = self._signal_inputs(nodes)
         holdings = [self._holding_input(node, source) for node, source in holding_nodes]
         expected_count = max(1, int(report_set.max_top_n))
-        disclosure_age_days = (
-            _parse_report_count(fund.disclosure_age_days) if fund is not None else None
-        )
         is_lookthrough = fund is not None and bool(
             fund.is_fund_of_funds or fund.holding_source == "target_etf_lookthrough"
         )
@@ -558,17 +592,9 @@ class SignalEngineService:
             hard_reasons=hard_reasons,
             document=document,
         )
-        stock_signals = [
-            self._stock_calculation(
-                node,
-                source=source,
-                document=document,
-                report_set=report_set,
-                disclosure_age_days=disclosure_age_days,
-                parent_hard_reasons=hard_reasons,
-            )
-            for node, source in holding_nodes[: document.report_inputs.top_n]
-        ]
+        stock_signals = self._score_holdings(
+            report_set, document, holding_nodes, disclosure_age_days, hard_reasons
+        )
         holding_factor_summary = summarize_uzi_factor_collection(holdings[: document.report_inputs.top_n])
         return {
             "composite": composite.payload(),

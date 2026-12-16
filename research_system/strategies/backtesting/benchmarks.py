@@ -18,7 +18,7 @@ def parse_benchmark_config(
 ) -> dict[str, bool | str]:
     defaults: dict[str, bool] = {
         "fund_buy_and_hold": mode == BacktestMode.FUND_ONLY,
-        "initial_disclosed_weights_static": mode == BacktestMode.HOLDINGS_PORTFOLIO,
+        "initial_disclosed_weights_static": mode in {BacktestMode.HOLDINGS_PORTFOLIO, BacktestMode.SINGLE_STOCK},
         "category_index": mode == BacktestMode.FUND_ONLY,
         "hs300": mode == BacktestMode.HOLDINGS_PORTFOLIO,
     }

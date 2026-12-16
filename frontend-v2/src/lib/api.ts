@@ -443,6 +443,10 @@ export const cognitradeApi = {
     }),
   getStrategy: (strategyId: string) =>
     requestJson<StrategyDetailResponse>(`/api/v2/finance/strategies/${encodeURIComponent(strategyId)}`),
+  getStrategyVersion: (strategyId: string, versionId: string) =>
+    requestJson<StrategyVersionRecord & { document: Record<string, unknown> }>(
+      `/api/v2/finance/strategies/${encodeURIComponent(strategyId)}/versions/${encodeURIComponent(versionId)}`,
+    ),
   updateStrategyDraft: (
     strategyId: string,
     payload: { expected_revision: number; document: Record<string, unknown>; name?: string | null },
@@ -458,7 +462,7 @@ export const cognitradeApi = {
       body: JSON.stringify({ name: name || null }),
     }),
   publishStrategy: (strategyId: string) =>
-    requestJson<StrategyDetailResponse>(`/api/v2/finance/strategies/${encodeURIComponent(strategyId)}/publish`, {
+    requestJson<StrategyVersionRecord>(`/api/v2/finance/strategies/${encodeURIComponent(strategyId)}/publish`, {
       method: 'POST',
     }),
   archiveStrategy: (strategyId: string) =>

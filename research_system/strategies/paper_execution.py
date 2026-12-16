@@ -313,14 +313,15 @@ class StrategyPaperExecutionService:
                 )
             if context.signal.state != SignalState.ALLOW_BUY.value:
                 raise StrategyConflict("paper_buy_not_allowed", "个股信号未授予新增买入许可")
-            fund_gate = self._latest_fund_gate(
-                session,
-                assignment_id=context.assignment.id,
-                strategy_version_id=context.version.id,
-                trading_date=trading_date,
-            )
-            if fund_gate is None or fund_gate.state != SignalState.ALLOW_BUY.value:
-                raise StrategyConflict("paper_fund_gate_not_allowed", "基金总门禁未授予新增买入许可")
+            if context.binding.mode != BacktestMode.SINGLE_STOCK.value:
+                fund_gate = self._latest_fund_gate(
+                    session,
+                    assignment_id=context.assignment.id,
+                    strategy_version_id=context.version.id,
+                    trading_date=trading_date,
+                )
+                if fund_gate is None or fund_gate.state != SignalState.ALLOW_BUY.value:
+                    raise StrategyConflict("paper_fund_gate_not_allowed", "基金总门禁未授予新增买入许可")
         elif not _is_technical_exit(technical_reason, document=context.document):
             raise StrategyConflict(
                 "paper_sell_reason_invalid", "卖出必须由已登记的技术、风险或报告退出事件触发"
@@ -571,11 +572,12 @@ def _require_promotion(
         raise StrategyConflict("strategy_version_not_verified", "Promoted 版本缺少有效人工确认记录")
     if binding.mode not in {
         BacktestMode.HOLDINGS_PORTFOLIO.value,
+        BacktestMode.SINGLE_STOCK.value,
         BacktestMode.FUND_ONLY.value,
     }:
         raise StrategyConflict(
             "paper_mode_not_supported",
-            "当前模拟盘执行适配器仅支持 fund_only 或 holdings_portfolio 模式",
+            "当前模拟盘执行适配器不支持该回测模式",
         )
     return binding, version, strategy
 
@@ -609,7 +611,10 @@ def _require_latest_signal(
         )
     )
     expected_kind = "fund" if binding.mode == BacktestMode.FUND_ONLY.value else "holding_stock"
-    if assignment is None or signal.kind != expected_kind:
+    if assignment is None or signal.kind != expected_kind or (
+        binding.mode == BacktestMode.SINGLE_STOCK.value
+        and signal.subject_code != binding.fund_code.split(".")[0]
+    ):
         raise StrategyConflict("paper_signal_binding_mismatch", "信号不属于当前 Promoted 策略绑定")
     latest_signal = session.scalar(
         select(TradeSignal)

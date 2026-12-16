@@ -584,7 +584,7 @@ export interface PlacePaperOrderPayload {
 }
 
 // Phase 2 (P1): Strategy Lifecycle, Assignments, Backtests, Reports, Signals & Verifications
-export type BacktestMode = 'fund_only' | 'holdings_portfolio'
+export type BacktestMode = 'fund_only' | 'holdings_portfolio' | 'single_stock'
 
 export interface StrategyVersionRecord {
   id: string
@@ -598,11 +598,10 @@ export interface StrategyVersionRecord {
   published_by?: string
 }
 
-export interface StrategyDetailResponse {
-  strategy: StrategyRecord
-  draft?: Record<string, unknown> | null
-  draft_revision?: number
-  versions?: StrategyVersionRecord[]
+export interface StrategyDetailResponse extends StrategyRecord {
+  draft: { document: Record<string, unknown> } | null
+  draft_revision: number
+  versions: StrategyVersionRecord[]
 }
 
 export interface StrategyEventRecord {

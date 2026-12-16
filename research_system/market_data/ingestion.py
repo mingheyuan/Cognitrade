@@ -1181,6 +1181,7 @@ class SnapshotIngestionService:
             symbol=snapshot.symbol,
             market=snapshot.market,
             dimension=snapshot.dimension,
+            as_of_date=snapshot.as_of_date,
             include_revoked=False,
             limit=200,
         )

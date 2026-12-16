@@ -43,7 +43,10 @@ def invalidate_delivery(state: Mapping[str, Any], code: str) -> dict[str, object
             item["status"] = "failed"
             item["failure_reason_code"] = code
             item["report_available"] = False
-            item["error"] = "父基金 PIT Bundle 或冻结报告 manifest 已失效"
+            item["error"] = (
+                "股票 Bundle 或冻结报告 manifest 已失效"
+                if state.get("single_stock") else "父基金 PIT Bundle 或冻结报告 manifest 已失效"
+            )
             item["data_gap"] = _parse_invalidated_gaps(item.get("data_gap"))
         holdings.append(item)
     invalidated["holdings"] = holdings

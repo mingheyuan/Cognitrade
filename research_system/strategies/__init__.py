@@ -16,7 +16,12 @@ from research_system.strategies.idempotency import (
     MutationReplay,
     MutationReservation,
 )
-from research_system.strategies.service import OwnerScope, StrategyService, owner_scope
+from research_system.strategies.service import (
+    OwnerScope,
+    StrategyService,
+    normalize_strategy_code,
+    owner_scope,
+)
 
 if TYPE_CHECKING:
     from research_system.strategies.backtesting.market_data_gateway import (
@@ -49,6 +54,7 @@ __all__ = [
     "StrategyService",
     "StrategyVerificationService",
     "deployed_workflow_pins",
+    "normalize_strategy_code",
     "owner_scope",
     "resolve_database_url",
     "strategy_content_hash",

@@ -10,6 +10,10 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from research_system.contracts.instruments import (
+    SecurityIdentityError,
+    StockIdentityResolver,
+)
 from research_system.runtime.core.artifact_board import ArtifactBoard
 from research_system.runtime.core.id_utils import generate_ulid
 from research_system.schemas.artifacts import ArtifactProducer, ArtifactRecord
@@ -59,6 +63,18 @@ class OwnerScope:
 
 
 SYSTEM_OWNER = OwnerScope("__system__", "__system__", "system_seed")
+
+
+def normalize_strategy_code(code: str, mode: BacktestMode) -> str:
+    if mode != BacktestMode.SINGLE_STOCK:
+        return code.strip()
+    try:
+        stock = StockIdentityResolver().resolve_stock(code)
+    except SecurityIdentityError as exc:
+        raise StrategyDomainError(exc.code, exc.message) from exc
+    if stock.market != "CN_EQUITY":
+        raise StrategyDomainError("invalid_stock_symbol", "单股回测仅支持 A 股股票代码")
+    return stock.symbol
 
 
 def owner_scope(*, tenant_id: str | None, user_id: str | None, actor_id: str | None) -> OwnerScope:
@@ -409,7 +425,7 @@ class _PaperPromotion:
         cls, scope: OwnerScope, strategy_id: str, account_id: str, fund_code: str, mode: BacktestMode
     ) -> _PaperPromotion:
         normalized_account_id = str(account_id or "").strip()
-        normalized_fund_code = str(fund_code or "").strip()
+        normalized_fund_code = normalize_strategy_code(fund_code, mode)
         if not normalized_account_id or len(normalized_account_id) > 128:
             raise StrategyDomainError(
                 "invalid_paper_account", "模拟账户 ID 不能为空且不能超过 128 字符"
@@ -905,14 +921,14 @@ class StrategyService(_StrategyQueries):
         with self.database.session() as session:
             strategy = self._require_mutable_strategy(session, strategy_id, scope)
             if strategy.lifecycle != StrategyLifecycle.PUBLISHED.value:
-                raise StrategyConflict("strategy_not_published", "只有已发布策略可以绑定基金")
+                raise StrategyConflict("strategy_not_published", "只有已发布策略可以绑定标的")
             version = self.repository.latest_version(session, strategy.id)
             if version is None:
                 raise StrategyConflict("strategy_not_published", "策略尚无已发布版本")
             document = parse_strategy_document(version.document_json)
             if mode not in document.report_inputs.enabled_backtest_modes:
                 raise StrategyDomainError("backtest_mode_disabled", "策略版本未启用该回测模式")
-            normalized_fund_code = str(fund_code or "").strip()
+            normalized_fund_code = normalize_strategy_code(fund_code, mode)
             if not normalized_fund_code:
                 raise StrategyDomainError("fund_code_required", "基金代码不能为空")
             schedule_payload = document.schedule_defaults.model_dump(mode="json")
@@ -936,7 +952,7 @@ class StrategyService(_StrategyQueries):
             try:
                 session.flush()
             except IntegrityError as exc:
-                raise StrategyConflict("assignment_exists", "该基金、策略和模式已存在 Assignment") from exc
+                raise StrategyConflict("assignment_exists", "该标的、策略和模式已存在 Assignment") from exc
             self.repository.append_event(
                 session,
                 strategy_id=strategy.id,

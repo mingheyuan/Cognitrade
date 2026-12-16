@@ -26,6 +26,7 @@ from research_system.runtime.core.id_utils import generate_ulid
 from research_system.runtime.domain_packs.finance import finance
 from research_system.runtime.event_store import record_runtime_failure
 from research_system.strategies.contracts import (
+    BacktestMode,
     JobStatus,
     StrategyDocument,
     is_report_conditions,
@@ -108,6 +109,7 @@ class _HoldingReports(BatchGateway, Protocol):
         *,
         fund_code: str,
         symbols: list[str],
+        single_stock: bool = False,
         user_id: str | None,
         tenant_id: str | None,
     ) -> dict[str, object]: ...
@@ -294,10 +296,15 @@ class ReportOrchestrationService:
                 assignment_id,
                 strategy_version_id=strategy_version_id,
             )
-        has_bundle_boundary = has_fund_report_lineage(self.holding_report_service)
-        symbols, bundle_available, fund_bundle_id, input_error = _estimate_bundle(
-            self.holding_report_service, scope, assignment.fund_code, start_date, fund_bundle_id,
-        )
+        single_stock = assignment.mode == BacktestMode.SINGLE_STOCK.value
+        has_bundle_boundary = single_stock or has_fund_report_lineage(self.holding_report_service)
+        if single_stock:
+            symbols = [assignment.fund_code.split(".")[0]]
+            bundle_available, input_error = False, None
+        else:
+            symbols, bundle_available, fund_bundle_id, input_error = _estimate_bundle(
+                self.holding_report_service, scope, assignment.fund_code, start_date, fund_bundle_id,
+            )
         source_available = False
         if source_run_id and not bundle_available and not has_bundle_boundary:
             try:
@@ -335,7 +342,7 @@ class ReportOrchestrationService:
             "start_date": start_date,
             "end_date": end_date,
             "trading_day_count": len(dates),
-            "fund_report_count": len(dates),
+            "fund_report_count": 0 if single_stock else len(dates),
             "unique_stock_analysis_upper_bound": total,
             "cache_hit_count": hits,
             "model_call_upper_bound": max(0, total - hits),
@@ -420,7 +427,7 @@ class ReportOrchestrationService:
                 fund_bundle_id=fund_bundle_id,
                 effective_date_policy=effective_date_policy,
                 manual=manual,
-                top_n=document.report_inputs.top_n,
+                top_n=1 if assignment.mode == BacktestMode.SINGLE_STOCK.value else document.report_inputs.top_n,
                 research_profile=document.report_inputs.research_profile,
                 pin_set_hash=report_pin_hash(document),
             )
@@ -670,10 +677,13 @@ class ReportOrchestrationService:
     ) -> PreparedDay | DayResult:
         scope = self.jobs.job_scope(job_id)
         version_id = (request.strategy_version_id.strip() or None) if request.strategy_version_id is not None else None
-        has_bundle_boundary = has_fund_report_lineage(self.holding_report_service)
         with self.database.session() as session:
             assignment, version, document = self._assignment_contract(
                 session, scope, request.assignment_id, strategy_version_id=version_id,
+            )
+            has_bundle_boundary = (
+                assignment.mode == BacktestMode.SINGLE_STOCK.value
+                or has_fund_report_lineage(self.holding_report_service)
             )
             pin_hash = report_pin_hash(document)
             uzi_hash = uzi_pin_hash(document)
@@ -735,6 +745,7 @@ class ReportOrchestrationService:
             report_manifest = self.holding_report_service.load_revised_report_inputs(
                 revision.model_dump(exclude_unset=True), fund_code=assignment.fund_code,
                 symbols=supported_holding_symbols,
+                single_stock=day.single_stock,
                 **runtime_scope(scope),
             )
         # Retry the same manifest on node failure. A full rerun has no previous
@@ -755,8 +766,13 @@ class ReportOrchestrationService:
             if previous_batch_id or report_manifest is not None or not callable(freeze):
                 return report_manifest
             freeze_report_inputs = freeze
+        source_context = {"market": "CN_EQUITY"} if day.single_stock else {
+            "fund_code": assignment.fund_code,
+            "source_run_id": fund.source_run_id,
+            "fund_bundle_id": fund.bundle_id,
+        }
         report_manifest = freeze_report_inputs(
-            supported_holding_symbols,
+            [assignment.fund_code] if day.single_stock else supported_holding_symbols,
             as_of_date=as_of,
             profile=document.report_inputs.research_profile,
             pin_set_hash=day.uzi_pin_hash,
@@ -764,9 +780,7 @@ class ReportOrchestrationService:
             context={
                 "orchestration_job_id": day.job_id,
                 "assignment_id": assignment.id,
-                "fund_code": assignment.fund_code,
-                "source_run_id": fund.source_run_id,
-                "fund_bundle_id": fund.bundle_id,
+                **source_context,
                 "holdings": list(fund.frozen["holdings"]),
                 "published_workflow_pins": ({
                     "workflow_commit": document.pins.uzi_source_commit,
