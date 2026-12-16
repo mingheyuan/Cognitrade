@@ -10,9 +10,9 @@ from __future__ import annotations
 
 import importlib
 import math
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Protocol, TypedDict, cast
+from typing import Any, Literal, Protocol, TypedDict, cast
 
 from domain_packs.finance_ashare.subagents.uzi_bonus_inputs import (
     select_bonus_inputs,
@@ -1035,6 +1035,21 @@ class _StockComputation:
         return workflow.build_sector_overview(features, raw)
 
 
+def _run_native_calculation(
+    operation: Literal["uzi.native_stock", "uzi.native_portfolio"],
+    gaps: list[str],
+    calculate: Callable[[], object],
+) -> object:
+    try:
+        _initialize_native_imports()
+        result = calculate()
+    except Exception as exc:  # noqa: BLE001 - A native calculation failure belongs only to its own stock or portfolio.
+        record_runtime_failure(operation, exc)
+        gaps.append(f"native_exception:{type(exc).__name__}")
+        result = None
+    return result
+
+
 def _execute_stock_method(
     method_id: str,
     snapshot_rows: Sequence[object],
@@ -1049,19 +1064,12 @@ def _execute_stock_method(
         return {"symbol": symbol, "result": None, "data_gap": hard_gaps}, False
     quality_gaps = _method_quality_gaps(method_id, dimensions, assumptions)
 
-    try:
-        _initialize_native_imports()
+    def calculate_stock() -> object:
         features = importlib.import_module("lib.stock_features").extract_features(raw, {})
         quality_gaps.extend(_feature_quality_gaps(method_id, features, assumptions))
+        return _StockComputation(raw, features, assumptions).calculate(method_id, quality_gaps)
 
-        result = _StockComputation(raw, features, assumptions).calculate(method_id, quality_gaps)
-    except Exception as exc:  # noqa: BLE001 - One native stock method can fail without invalidating other methods.
-        record_runtime_failure("uzi.native_stock", exc)
-        return {
-            "symbol": symbol,
-            "result": None,
-            "data_gap": list(dict.fromkeys([*quality_gaps, f"native_exception:{type(exc).__name__}"])),
-        }, False
+    result = _run_native_calculation("uzi.native_stock", quality_gaps, calculate_stock)
     completed = False
     if isinstance(result, dict):
         completed = not result.get("error")
@@ -1140,13 +1148,9 @@ def _execute_portfolio_method(method_id: str, inputs: Mapping[str, object]) -> d
         gaps.append("portfolio_holdings_missing")
         result = None
     else:
-        try:
-            _initialize_native_imports()
-            result = _calculate_portfolio(method_id, inputs, holdings, gaps)
-        except Exception as exc:  # noqa: BLE001 - Each native portfolio computation has an independent gap record.
-            record_runtime_failure("uzi.native_portfolio", exc)
-            result = None
-            gaps.append(f"native_exception:{type(exc).__name__}")
+        result = _run_native_calculation(
+            "uzi.native_portfolio", gaps, lambda: _calculate_portfolio(method_id, inputs, holdings, gaps)
+        )
 
     successful = False
     if isinstance(result, dict):
