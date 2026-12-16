@@ -9,7 +9,6 @@ from threading import RLock
 from typing import Any
 
 from research_system.api.finance_market_data_service import (
-    FinanceMarketDataError,
     FinanceMarketDataService,
 )
 from research_system.api.paper_accounts import (
@@ -27,9 +26,10 @@ from research_system.api.paper_orders import (
     ExecutionProfile,
     PaperOrderLedger,
 )
+from research_system.api.paper_portfolio import PaperPortfolio
 from research_system.api.trading_calendar import AShareTradingCalendar
 from research_system.api.veighna_paper_adapter import VeighNaPaperAdapter
-from research_system.common import parse_bounded_float, timestamp_iso
+from research_system.common import timestamp_iso
 from research_system.runtime import (
     generate_ulid,
     localize_runtime_error,
@@ -37,7 +37,7 @@ from research_system.runtime import (
 )
 
 
-class PaperTradingService(PaperOrderLedger):
+class PaperTradingService(PaperOrderLedger, PaperPortfolio):
     """Persistent server-side A-share paper ledger with FIFO lots and T+1 sells."""
 
     def __init__(
@@ -417,177 +417,15 @@ class PaperTradingService(PaperOrderLedger):
         user_id: str,
         refresh_quotes: bool = False,
     ) -> dict[str, Any]:
-        with self._lock, self._connection() as connection:
-            account = self._active_account(connection, tenant_id=tenant_id, user_id=user_id)
-            lots = connection.execute(
-                """
-                SELECT * FROM paper_position_lots
-                WHERE account_id = ?
-                  AND (remaining_quantity > 0 OR COALESCE(remaining_shares_micros, 0) > 0)
-                ORDER BY symbol, acquired_at, lot_id
-                """,
-                (account["account_id"],),
-            ).fetchall()
-            reserved_sell_rows = connection.execute(
-                """
-                SELECT symbol,
-                       COALESCE(SUM(reserved_quantity), 0) AS reserved_quantity,
-                       COALESCE(SUM(reserved_shares_micros), 0) AS reserved_shares_micros
-                FROM paper_orders
-                WHERE account_id = ? AND status IN ('pending', 'pending_nav') AND side = 'sell'
-                GROUP BY symbol
-                """,
-                (account["account_id"],),
-            ).fetchall()
-            reserved_sells = {
-                str(row["symbol"]): int(row["reserved_quantity"])
-                for row in reserved_sell_rows
-            }
-            reserved_sell_shares = {
-                str(row["symbol"]): int(row["reserved_shares_micros"] or 0)
-                for row in reserved_sell_rows
-            }
-            frozen_cash_cents = self._frozen_cash_cents(
-                connection,
-                account_id=str(account["account_id"]),
-            )
-            open_order_count = int(
-                connection.execute(
-                    "SELECT COUNT(*) AS count FROM paper_orders WHERE account_id = ? AND status IN ('pending', 'pending_nav')",
-                    (account["account_id"],),
-                ).fetchone()["count"]
-            )
-            pending_otc_count = int(
-                connection.execute(
-                    "SELECT COUNT(*) AS count FROM paper_orders WHERE account_id = ? AND status = 'pending_nav'",
-                    (account["account_id"],),
-                ).fetchone()["count"]
-            )
-            realized_row = connection.execute(
-                """
-                SELECT COALESCE(SUM(realized_pnl_cents), 0) AS realized_cents
-                FROM paper_orders
-                WHERE account_id = ? AND status = 'filled' AND realized_pnl_cents IS NOT NULL
-                """,
-                (account["account_id"],),
-            ).fetchone()
-            realized_pnl_cents = int(realized_row["realized_cents"] or 0)
-
-        positions_by_symbol: dict[str, dict[str, Any]] = {}
+        book = self._portfolio_book(tenant_id, user_id)
+        account = book.account
         today = self.trading_calendar.trading_date(self.clock()).isoformat()
-        for lot in lots:
-            symbol = str(lot["symbol"])
-            lot_keys = set(lot.keys())
-            asset_type = str(lot["asset_type"] or "stock") if "asset_type" in lot_keys else "stock"
-            raw_shares_micros = (
-                int(lot["remaining_shares_micros"])
-                if ("remaining_shares_micros" in lot_keys and lot["remaining_shares_micros"] is not None)
-                else int(lot["remaining_quantity"]) * 1_000_000
-            )
-            if raw_shares_micros <= 0:
-                continue
-            position = positions_by_symbol.setdefault(
-                symbol,
-                {
-                    "symbol": symbol,
-                    "name": str(lot["security_name"]),
-                    "asset_type": asset_type,
-                    "shares_micros": 0,
-                    "available_shares_micros": 0,
-                    "cost_basis_micros": 0,
-                },
-            )
-            position["shares_micros"] += raw_shares_micros
-            if str(lot["available_date"]) <= today:
-                position["available_shares_micros"] += raw_shares_micros
-            # Compute cost_basis in micros (price_micros * shares)
-            position["cost_basis_micros"] += (
-                int(lot["unit_cost_micros"]) * raw_shares_micros
-            ) // 1_000_000
-
-        positions: list[dict[str, Any]] = []
-        total_market_value_cents = 0
-        total_cost_basis_cents = 0
-        total_day_pnl_cents = 0
-        for position in positions_by_symbol.values():
-            shares_micros = int(position["shares_micros"])
-            shares_decimal = Decimal(shares_micros) / Decimal("1000000")
-            asset_type = str(position["asset_type"])
-            quote: dict[str, Any]
-            try:
-                quote = self._acquire_realtime_quote(
-                    position["symbol"],
-                    asset_type=asset_type,
-                    refresh=refresh_quotes,
-                )
-                mark_price = self._decimal(quote["latest_price"])
-                quote_stale = False
-            except (FinanceMarketDataError, PaperTradingError, OSError, KeyError) as exc:
-                # The existing stale flag distinguishes cost valuation from a fresh quote.
-                record_runtime_failure("paper.mark", exc)
-                mark_price = (
-                    Decimal(position["cost_basis_micros"]) / Decimal(shares_micros)
-                ) if shares_micros > 0 else Decimal("0")
-                quote = {"as_of": None, "source": {}}
-                quote_stale = True
-            market_value_cents = self._to_cents(mark_price * shares_decimal)
-            cost_basis_cents = self._to_cents(
-                Decimal(position["cost_basis_micros"]) / Decimal("1000000")
-            )
-            pnl_cents = market_value_cents - cost_basis_cents
-            pct_change = self._optional_float(quote.get("pct_change"))
-            day_pnl_cents = 0
-            if pct_change is not None and (100.0 + pct_change) > 0:
-                prev_mv = Decimal(market_value_cents) / (Decimal("1") + Decimal(str(pct_change)) / Decimal("100"))
-                day_pnl_cents = int((Decimal(market_value_cents) - prev_mv).to_integral_value(rounding=ROUND_HALF_UP))
-            total_market_value_cents += market_value_cents
-            total_cost_basis_cents += cost_basis_cents
-            total_day_pnl_cents += day_pnl_cents
-
-            avg_cost_micros = (
-                (int(position["cost_basis_micros"]) * 1_000_000) // shares_micros
-                if shares_micros > 0
-                else 0
-            )
-            if asset_type == "otc_fund":
-                avail_micros = max(
-                    int(position["available_shares_micros"]) - reserved_sell_shares.get(position["symbol"], 0),
-                    0,
-                )
-                qty_value: float | int = self._from_micros(shares_micros)
-                avail_value: float | int = self._from_micros(avail_micros)
-            else:
-                qty_value = int(shares_micros // 1_000_000)
-                avail_int = int(position["available_shares_micros"] // 1_000_000)
-                avail_value = max(avail_int - reserved_sells.get(position["symbol"], 0), 0)
-
-            positions.append(
-                {
-                    "symbol": position["symbol"],
-                    "name": position["name"],
-                    "asset_type": asset_type,
-                    "quantity": qty_value,
-                    "shares": self._from_micros(shares_micros),
-                    "available_quantity": avail_value,
-                    "average_cost": self._from_micros(avg_cost_micros),
-                    "latest_price": float(mark_price),
-                    "pct_change": pct_change,
-                    "market_value": self._from_cents(market_value_cents),
-                    "cost_basis": self._from_cents(cost_basis_cents),
-                    "unrealized_pnl": self._from_cents(pnl_cents),
-                    "unrealized_pnl_pct": self._percentage(pnl_cents, cost_basis_cents),
-                    "day_pnl": self._from_cents(day_pnl_cents),
-                    "quote_as_of": quote.get("as_of"),
-                    "quote_stale": quote_stale,
-                }
-            )
-
+        value = self._value_positions(book, today, self._acquire_realtime_quote, refresh_quotes)
         cash_cents = int(account["cash_cents"])
-        # Note: cash_cents stays untouched on pending buys (only reserved_cash_cents tracks pending buys),
-        # so equity is cash_cents + total_market_value_cents; subtract realized+unrealized nicely reconciles with initial_cash.
-        equity_cents = cash_cents + total_market_value_cents
+        # Reserved buy amounts remain in cash until a fill, so equity uses the full balance.
+        equity_cents = cash_cents + value.market_value_cents
         initial_cash_cents = int(account["initial_cash_cents"])
-        unrealized_pnl_cents = total_market_value_cents - total_cost_basis_cents
+        unrealized_pnl_cents = value.market_value_cents - value.cost_basis_cents
         total_pnl_cents = equity_cents - initial_cash_cents
         total_return_pct = self._percentage(total_pnl_cents, initial_cash_cents)
         now_iso = timestamp_iso(self.clock())
@@ -597,31 +435,31 @@ class PaperTradingService(PaperOrderLedger):
             as_of=now_iso,
             equity_cents=equity_cents,
             cash_cents=cash_cents,
-            market_value_cents=total_market_value_cents,
+            market_value_cents=value.market_value_cents,
             total_pnl_cents=total_pnl_cents,
             total_return_pct=float(total_return_pct or 0.0),
-            record=refresh_quotes or bool(positions),
+            record=refresh_quotes or bool(value.positions),
         )
 
         return {
             "account": self._account_payload(account),
             "summary": {
-                "cash": self._from_cents(cash_cents - frozen_cash_cents),
+                "cash": self._from_cents(cash_cents - book.frozen_cash_cents),
                 "cash_balance": self._from_cents(cash_cents),
-                "frozen_cash": self._from_cents(frozen_cash_cents),
-                "market_value": self._from_cents(total_market_value_cents),
+                "frozen_cash": self._from_cents(book.frozen_cash_cents),
+                "market_value": self._from_cents(value.market_value_cents),
                 "equity": self._from_cents(equity_cents),
-                "cost_basis": self._from_cents(total_cost_basis_cents),
+                "cost_basis": self._from_cents(value.cost_basis_cents),
                 "unrealized_pnl": self._from_cents(unrealized_pnl_cents),
-                "realized_pnl": self._from_cents(realized_pnl_cents),
-                "day_pnl": self._from_cents(total_day_pnl_cents),
+                "realized_pnl": self._from_cents(book.realized_pnl_cents),
+                "day_pnl": self._from_cents(value.day_pnl_cents),
                 "total_pnl": self._from_cents(total_pnl_cents),
                 "total_return_pct": total_return_pct,
-                "position_count": len(positions),
-                "open_order_count": open_order_count,
-                "pending_otc_count": pending_otc_count,
+                "position_count": len(value.positions),
+                "open_order_count": book.open_order_count,
+                "pending_otc_count": book.pending_otc_count,
             },
-            "positions": positions,
+            "positions": value.positions,
             "equity_curve": equity_curve,
             "as_of": now_iso,
         }
@@ -1476,84 +1314,6 @@ class PaperTradingService(PaperOrderLedger):
             ).fetchone()
             connection.commit()
             return self._order_payload(updated)
-
-    def _record_and_list_equity_curve(
-        self,
-        *,
-        account_id: str,
-        as_of: str,
-        equity_cents: int,
-        cash_cents: int,
-        market_value_cents: int,
-        total_pnl_cents: int,
-        total_return_pct: float,
-        record: bool,
-    ) -> list[dict[str, Any]]:
-        with self._lock, self._connection() as connection:
-            latest = connection.execute(
-                """
-                SELECT * FROM paper_equity_snapshots
-                WHERE account_id = ?
-                ORDER BY created_at DESC LIMIT 1
-                """,
-                (account_id,),
-            ).fetchone()
-            should_insert = latest is None
-            if latest is not None and record:
-                try:
-                    prev_dt = datetime.fromisoformat(str(latest["created_at"]))
-                    cur_dt = datetime.fromisoformat(as_of)
-                    elapsed = abs((cur_dt - prev_dt).total_seconds())
-                except (TypeError, ValueError) as exc:
-                    # A malformed historical timestamp cannot suppress the next equity sample.
-                    record_runtime_failure("paper.equity_time", exc)
-                    should_insert = True
-                else:
-                    should_insert = int(latest["equity_cents"]) != equity_cents or elapsed >= 60.0
-            if should_insert:
-                connection.execute(
-                    """
-                    INSERT INTO paper_equity_snapshots (
-                        snapshot_id, account_id, as_of, equity_cents, cash_cents,
-                        market_value_cents, total_pnl_cents, total_return_pct, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        generate_ulid(),
-                        account_id,
-                        as_of,
-                        equity_cents,
-                        cash_cents,
-                        market_value_cents,
-                        total_pnl_cents,
-                        total_return_pct,
-                        as_of,
-                    ),
-                )
-            rows = connection.execute(
-                """
-                SELECT as_of, equity_cents, cash_cents, market_value_cents, total_pnl_cents, total_return_pct
-                FROM paper_equity_snapshots
-                WHERE account_id = ?
-                ORDER BY created_at DESC LIMIT 60
-                """,
-                (account_id,),
-            ).fetchall()
-        return [
-            {
-                "as_of": str(row["as_of"]),
-                "equity": self._from_cents(int(row["equity_cents"])),
-                "cash": self._from_cents(int(row["cash_cents"])),
-                "market_value": self._from_cents(int(row["market_value_cents"])),
-                "total_pnl": self._from_cents(int(row["total_pnl_cents"])),
-                "total_return_pct": float(row["total_return_pct"]),
-            }
-            for row in reversed(rows)
-        ]
-
-    @staticmethod
-    def _optional_float(value: Any) -> float | None:
-        return parse_bounded_float(value)
 
     def _validate_tradable_quote(self, quote: dict[str, Any], *, side: str) -> None:
         if quote.get("tradable") is False or quote.get("suspended") is True:
