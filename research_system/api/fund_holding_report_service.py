@@ -10,7 +10,10 @@ from pathlib import Path
 from typing import Any, Protocol, cast
 from zoneinfo import ZoneInfo
 
-from research_system.api.agent_os_run_service import AgentOSRunService
+from research_system.api.agent_os_run_service import (
+    AgentOSRunService,
+    HoldingBatchRecovery,
+)
 from research_system.api.holding_batch_store import (
     BATCH_FILE,
     FundHoldingBatchNotFound,
@@ -96,7 +99,7 @@ def _reference_validator(service: object) -> _ReferenceValidator | None:
     return cast(_ReferenceValidator, validator) if callable(validator) and supports_references else None
 
 
-class FundHoldingReportService(HoldingBatchStore, FundReportInputReader):
+class FundHoldingReportService(HoldingBatchStore, FundReportInputReader, HoldingBatchRecovery):
     """Persist and supervise one fund-to-stock-report fan-out outside Pack logic."""
 
     def __init__(

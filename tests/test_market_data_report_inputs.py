@@ -235,6 +235,7 @@ class ReportInputServiceTests(unittest.TestCase):
         run_service.agent_os = agent_os
         run_service._report_inputs = None
         run_service._fund_holding_reports = holding_reports
+        run_service._deferred_report_recovery = False
 
         run_service.bind_report_inputs(boundary)
 

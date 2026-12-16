@@ -3,14 +3,18 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+from abc import ABC, abstractmethod
 from collections import Counter, OrderedDict
+from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from threading import RLock
-from typing import Any
+from typing import Any, Protocol, TypedDict, cast
 
+from research_system.market_data import ReportInputService
 from research_system.runtime import (
     AgentOS,
+    Settings,
     generate_ulid,
     localize_runtime_error,
     localize_runtime_event,
@@ -29,6 +33,51 @@ from research_system.schemas import (
     RequestEnvelope,
     ResponseEnvelope,
 )
+
+
+class HoldingBatchRecovery(ABC):
+    """Resume pending fund reports only once the preflight service is ready."""
+
+    @abstractmethod
+    def recover_pending_batches(self) -> None: ...
+
+
+class _ReportFreezer(Protocol):
+    def freeze_request(self, request: RequestEnvelope) -> RequestEnvelope: ...
+
+
+class _ChatCompletion(Protocol):
+    def __call__(self, *, thread_id: str, response: ResponseEnvelope) -> object: ...
+
+
+class _ResumableBatch(TypedDict):
+    status: str
+    holdings: list[Mapping[str, object]]
+
+
+class _BatchViews(Protocol):
+    def is_batch(self, run_id: str) -> bool: ...
+    def is_hidden_child(self, run_id: str) -> bool: ...
+    def require_child_report_lineage(
+        self, child_run_id: str, *, user_id: str | None, tenant_id: str | None,
+    ) -> None: ...
+    def history_row(self, batch_id: str) -> dict[str, object]: ...
+    def detail(
+        self, batch_id: str, *, user_id: str | None, tenant_id: str | None,
+    ) -> dict[str, object]: ...
+    def run_detail(
+        self, batch_id: str, *, user_id: str | None, tenant_id: str | None,
+    ) -> dict[str, object]: ...
+    def artifacts(
+        self, batch_id: str, *, artifact_type: str | None = ..., status: str | None,
+        user_id: str | None, tenant_id: str | None,
+    ) -> dict[str, object]: ...
+    def trace(self, batch_id: str, **scope: str | None) -> dict[str, object]: ...
+    def steps(self, batch_id: str, **scope: str | None) -> dict[str, object]: ...
+    def metrics(self, batch_id: str, **scope: str | None) -> dict[str, object]: ...
+    def cancel(
+        self, batch_id: str, *, user_id: str | None, tenant_id: str | None,
+    ) -> dict[str, object]: ...
 
 
 class AgentOSRunService:
@@ -53,55 +102,72 @@ class AgentOSRunService:
 
     def __init__(self, agent_os: AgentOS) -> None:
         self.agent_os = agent_os
-        self._background_executor = ThreadPoolExecutor(
-            max_workers=max(1, int(getattr(agent_os.settings, "max_child_threads_per_turn", 4)))
+        # Embedded runtimes can omit either of the two scheduling limits.
+        settings = agent_os.settings
+        workers = settings.max_child_threads_per_turn if type(settings) is Settings else getattr(
+            settings, "max_child_threads_per_turn", 4,
         )
+        self._background_executor = ThreadPoolExecutor(max_workers=max(1, int(workers)))
         self._background_futures: dict[str, Future] = {}
         self._background_lock = RLock()
         self._replay_cache: OrderedDict[str, tuple[tuple[Any, ...], dict[str, Any]]] = OrderedDict()
         self._replay_cache_lock = RLock()
         self._worker_id = f"api-worker:{generate_ulid()}"
-        self._chat_completion_callback = None
-        self._fund_holding_reports = None
-        self._report_inputs = None
+        self._chat_completion_callback: _ChatCompletion | None = None
+        self._fund_holding_reports: _BatchViews | None = None
+        self._report_inputs: _ReportFreezer | None = None
         self._deferred_report_recovery = False
-        self._lease_seconds = max(
-            float(getattr(agent_os.settings, "run_timeout_seconds", 300.0)) * 2.0,
-            60.0,
+        settings = agent_os.settings
+        timeout = settings.run_timeout_seconds if type(settings) is Settings else getattr(
+            settings, "run_timeout_seconds", 300.0,
         )
+        self._lease_seconds = max(float(timeout) * 2.0, 60.0)
         self._recover_pending_runs()
 
-    def bind_chat_completion(self, callback) -> None:
+    def bind_chat_completion(self, callback: _ChatCompletion | None) -> None:
         """Bind an optional transport callback for completed background runs."""
         self._chat_completion_callback = callback
 
-    def bind_fund_holding_reports(self, service) -> None:
+    def bind_fund_holding_reports(self, service: _BatchViews | None) -> None:
         """Bind the Pack-specific batch facade without changing Agent OS execution."""
         self._fund_holding_reports = service
 
-    def bind_report_inputs(self, service) -> None:
+    def bind_report_inputs(self, service: _ReportFreezer) -> None:
         """Bind the DB-backed formal-report Bundle preflight boundary."""
         self._report_inputs = service
-        binder = getattr(self.agent_os, "bind_resolved_request_preflight", None)
-        if callable(binder):
+        if type(self.agent_os) is AgentOS:
+            self.agent_os.bind_resolved_request_preflight(service.freeze_request)
+        elif callable(binder := getattr(self.agent_os, "bind_resolved_request_preflight", None)):
             binder(service.freeze_request)
-        continuation_binder = getattr(self.agent_os, "bind_continuation_preflight", None)
-        validator = getattr(service, "validate_continuation_request", None)
-        if callable(continuation_binder) and callable(validator):
-            continuation_binder(validator)
-        if getattr(self, "_deferred_report_recovery", False):
+        # Plugins may expose only initial admission or only continuation.
+        # Resolve both continuation hooks before deciding whether to bind.
+        continuation: Callable[[Callable[[RequestEnvelope], None]], None] | None
+        validator: Callable[[RequestEnvelope], None] | None
+        if type(self.agent_os) is AgentOS:
+            continuation = self.agent_os.bind_continuation_preflight
+        else:
+            bind = getattr(self.agent_os, "bind_continuation_preflight", None)
+            continuation = bind if callable(bind) else None
+        if type(service) is ReportInputService:
+            validator = service.validate_continuation_request
+        else:
+            validate = getattr(service, "validate_continuation_request", None)
+            validator = validate if callable(validate) else None
+        if continuation is not None and validator is not None:
+            continuation(validator)
+        if self._deferred_report_recovery:
             self._deferred_report_recovery = False
             self._recover_pending_runs()
-        recover = getattr(self._fund_holding_reports, "recover_pending_batches", None)
-        if callable(recover):
-            # FundHoldingReportService is constructed before the strategy DB in
-            # the API lifespan.  DB-backed child recovery must start only after
-            # this trust boundary is available, otherwise an old projected
-            # request could bypass parent-Bundle revocation checks.
+        # Resolve after single-run recovery because an embedded host may bind
+        # its batch coordinator while those runs are being adopted.
+        reports = self._fund_holding_reports
+        if isinstance(reports, HoldingBatchRecovery):
+            reports.recover_pending_batches()
+        elif reports is not None and callable(recover := getattr(reports, "recover_pending_batches", None)):
             recover()
 
     @property
-    def report_input_service(self):
+    def report_input_service(self) -> _ReportFreezer | None:
         return self._report_inputs
 
     def _require_fund_child_lineage(
@@ -172,9 +238,14 @@ class AgentOSRunService:
         service = self._report_inputs
         if service is None:
             return request
-        validator = getattr(service, "validate_pinned_manifest_reference", None)
-        if callable(validator) and validator(request):
-            return request
+        if type(service) is ReportInputService:
+            if service.validate_pinned_manifest_reference(request):
+                return request
+        else:
+            # A freeze-only extension need not support compact pinned references.
+            validator = getattr(service, "validate_pinned_manifest_reference", None)
+            if callable(validator) and validator(request):
+                return request
         return service.freeze_request(request)
 
     def _freeze_report_inputs(self, request: RequestEnvelope) -> RequestEnvelope:
@@ -650,7 +721,7 @@ class AgentOSRunService:
                 user_id=user_id,
                 tenant_id=tenant_id,
             )
-            return list(payload.get("artifacts") or [])
+            return list(cast(Iterable[dict[str, object]], payload.get("artifacts") or []))
         self._require_fund_child_lineage(
             run_id,
             user_id=user_id,
@@ -719,12 +790,12 @@ class AgentOSRunService:
         self._assert_run_scope(run_id, user_id=user_id, tenant_id=tenant_id)
         holding_reports = self._fund_holding_reports
         if holding_reports is not None and holding_reports.is_batch(run_id):
-            state = holding_reports.detail(run_id, user_id=user_id, tenant_id=tenant_id)
+            batch = holding_reports.detail(run_id, user_id=user_id, tenant_id=tenant_id)
             events = self._execution_events(run_id)
             return {
                 "run_id": run_id,
                 "mode": "fund_holding_batch",
-                "status": state["status"],
+                "status": batch["status"],
                 "turn": None,
                 "task_selection": {},
                 "events": events,
@@ -1059,14 +1130,14 @@ class AgentOSRunService:
         self._assert_run_scope(run_id, user_id=user_id, tenant_id=tenant_id)
         holding_reports = self._fund_holding_reports
         if holding_reports is not None and holding_reports.is_batch(run_id):
-            state = holding_reports.detail(run_id, user_id=user_id, tenant_id=tenant_id)
+            batch = holding_reports.detail(run_id, user_id=user_id, tenant_id=tenant_id)
             return {
                 "run_id": run_id,
                 "thread_id": thread_id,
                 "mode": "fund_holding_batch",
                 "scope": "fund_holding_batch",
                 "scope_thread_ids": [thread_id],
-                "snapshot": state,
+                "snapshot": batch,
             }
         self._require_fund_child_lineage(
             run_id,
@@ -1213,16 +1284,16 @@ class AgentOSRunService:
         self._assert_run_scope(run_id, user_id=user_id, tenant_id=tenant_id)
         holding_reports = self._fund_holding_reports
         if holding_reports is not None and holding_reports.is_batch(run_id):
-            state = holding_reports.detail(run_id, user_id=user_id, tenant_id=tenant_id)
+            batch = cast(_ResumableBatch, holding_reports.detail(run_id, user_id=user_id, tenant_id=tenant_id))
             return {
                 "run_id": run_id,
                 "mode": "fund_holding_batch",
-                "status": state["status"],
-                "resumable": any(item["status"] in {"failed", "cancelled"} for item in state["holdings"]),
+                "status": batch["status"],
+                "resumable": any(item["status"] in {"failed", "cancelled"} for item in batch["holdings"]),
                 "resume_from": {
                     "child_run_ids": [
                         item.get("child_run_id")
-                        for item in state["holdings"]
+                        for item in batch["holdings"]
                         if item["status"] in {"failed", "cancelled"}
                     ]
                 },
@@ -1303,11 +1374,11 @@ class AgentOSRunService:
         self._assert_run_scope(run_id, user_id=user_id, tenant_id=tenant_id)
         holding_reports = self._fund_holding_reports
         if holding_reports is not None and holding_reports.is_batch(run_id):
-            state = holding_reports.cancel(run_id, user_id=user_id, tenant_id=tenant_id)
+            batch = holding_reports.cancel(run_id, user_id=user_id, tenant_id=tenant_id)
             return {
                 "run_id": run_id,
                 "mode": "fund_holding_batch",
-                "status": state["status"],
+                "status": batch["status"],
                 "message": "已请求取消运行",
                 "cancellation_requested": True,
             }
