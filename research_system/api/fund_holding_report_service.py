@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import zipfile
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import date, datetime
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Protocol, cast
+from typing import Any, NamedTuple, Protocol, cast
 from zoneinfo import ZoneInfo
 
 from research_system.api.agent_os_run_service import (
@@ -85,6 +85,38 @@ def _reference_validator(service: object) -> _ReferenceValidator | None:
     return cast(_ReferenceValidator, validator) if callable(validator) and supports_references else None
 
 
+class _BatchSource(NamedTuple):
+    frozen: dict[str, Any]
+    source_run_id: str | None
+    fund_bundle_id: str | None
+    as_of_date: str
+    profile: str
+    pin_set_hash: str
+    user_id: str | None
+    tenant_id: str | None
+
+
+class _BatchManifest(NamedTuple):
+    document: dict[str, object] | None
+    manifest_id: object
+    manifest_hash: str
+    bundle_hashes: dict[str, str]
+
+
+def _parse_parent_bundle(
+    manifest: Mapping[str, Any] | None, bundle_id: str | None,
+) -> str | None:
+    if manifest is None:
+        return bundle_id
+    for dependency in list(manifest.get("dependencies") or []):
+        if dependency.get("dependency_kind") == "fund_top_holdings":
+            pinned_parent = str(dependency.get("bundle_id") or "")
+            if bundle_id and pinned_parent != bundle_id:
+                raise ReportInputError("fund_bundle_manifest_mismatch", "基金 Bundle 与冻结 Manifest 不一致")
+            bundle_id = pinned_parent or bundle_id
+    return bundle_id
+
+
 class FundHoldingReportService(HoldingReportExecution, HoldingBatchRecovery):
     """Persist and supervise one fund-to-stock-report fan-out outside Pack logic."""
 
@@ -156,20 +188,63 @@ class FundHoldingReportService(HoldingReportExecution, HoldingBatchRecovery):
                 "fund_top_ten_required",
                 "数据库基金报告路径必须且只能分析前十大持仓",
             )
-        normalized_as_of_date = str(
-            as_of_date or datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
-        )[:10]
-        if report_manifest is not None:
-            parent_dependencies = list(report_manifest.get("dependencies") or [])
-            for dependency in parent_dependencies:
-                if dependency.get("dependency_kind") == "fund_top_holdings":
-                    pinned_parent = str(dependency.get("bundle_id") or "")
-                    if fund_bundle_id and pinned_parent != fund_bundle_id:
-                        raise ReportInputError("fund_bundle_manifest_mismatch", "基金 Bundle 与冻结 Manifest 不一致")
-                    fund_bundle_id = pinned_parent or fund_bundle_id
+        source = self._parse_batch_source(
+            source_run_id=source_run_id, fund_code=fund_code, source_artifact_id=source_artifact_id,
+            top_n=top_n, profile=normalized_profile,
+            as_of_date=str(as_of_date or datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat())[:10],
+            fund_bundle_id=_parse_parent_bundle(report_manifest, fund_bundle_id),
+            confirm_stale=confirm_stale, pin_set_hash=pin_set_hash, user_id=user_id, tenant_id=tenant_id,
+        )
+        manifest = self._resolve_batch_manifest(source, report_manifest)
+        reusable = {
+            str(symbol): dict(payload)
+            for symbol, payload in canonical_reuse.items()
+        } if canonical_reuse else {}
+        selected = (
+            {str(symbol).strip() for symbol in selected_symbols if str(symbol).strip()}
+            if selected_symbols is not None
+            else None
+        )
+        with self._lock:
+            frozen = source.frozen
+            existing = self._find_existing(
+                source_run_id=source_run_id,
+                source_artifact_id=str(frozen["source_artifact_id"]),
+                fund_code=str(frozen["fund_code"]),
+                profile=source.profile,
+                top_n=int(frozen["top_n"]),
+                as_of_date=source.as_of_date,
+                pin_set_hash=source.pin_set_hash,
+                report_manifest_hash=manifest.manifest_hash,
+                user_id=user_id,
+                tenant_id=tenant_id,
+            )
+            # Regeneration may create history only after the matching batch is terminal.
+            if existing is not None and (existing.get("status") == "running" or not force):
+                return existing
+            batch_id = generate_ulid()
+            request = self._create_parent_run(batch_id, source, manifest)
+            now = utc_now_iso()
+            holdings: list[dict[str, object]] = []
+            state = self._initial_batch(batch_id, request.request_id, source, manifest, now, holdings)
+            self._externalize_batch_manifest(state)
+            for holding in list(frozen["holdings"]):
+                holdings.append(self._initial_item(state, holding, reusable, selected, now))
+            self._refresh_parent_status(state)
+            self._write_batch(state, event_type="fund_holding_batch_created")
+            for item in holdings:
+                if item["status"] == "queued":
+                    self._submit_item(batch_id, str(item["symbol"]), str(item["child_run_id"]))
+            return self._public(state)
+
+    def _parse_batch_source(
+        self, *, source_run_id: str | None, fund_code: str, source_artifact_id: str | None,
+        top_n: int, profile: str, as_of_date: str, fund_bundle_id: str | None,
+        confirm_stale: bool, pin_set_hash: str | None, user_id: str | None, tenant_id: str | None,
+    ) -> _BatchSource:
         bundle_input = self.resolve_fund_input(
             fund_code=fund_code,
-            as_of_date=normalized_as_of_date,
+            as_of_date=as_of_date,
             fund_bundle_id=fund_bundle_id,
             user_id=user_id,
             tenant_id=tenant_id,
@@ -192,29 +267,33 @@ class FundHoldingReportService(HoldingReportExecution, HoldingBatchRecovery):
                 fund_code=fund_code,
                 source_artifact_id=source_artifact_id,
                 top_n=top_n,
-                now=date.fromisoformat(normalized_as_of_date),
+                now=date.fromisoformat(as_of_date),
             )
         require_stale_confirmation(frozen, confirmed=confirm_stale)
-        normalized_pin_set_hash = str(pin_set_hash or "legacy-unpinned")
-        supported_symbols = [
-            str(row.get("symbol") or "").strip()
-            for row in frozen.get("holdings") or []
-            if bool(row.get("supported")) and str(row.get("symbol") or "").strip()
-        ]
+        return _BatchSource(
+            frozen, source_run_id, fund_bundle_id, as_of_date, profile,
+            str(pin_set_hash or "legacy-unpinned"), user_id, tenant_id,
+        )
+
+    def _resolve_batch_manifest(
+        self, source: _BatchSource, report_manifest: dict[str, object] | None,
+    ) -> _BatchManifest:
+        frozen = source.frozen
+        supported_symbols = self._supported_symbols(frozen)
         if report_manifest is None and self.report_input_service is not None:
             report_manifest = self.freeze_report_inputs(
                 supported_symbols,
-                as_of_date=normalized_as_of_date,
-                profile=normalized_profile,
-                pin_set_hash=normalized_pin_set_hash,
-                user_id=user_id,
-                tenant_id=tenant_id,
+                as_of_date=source.as_of_date,
+                profile=source.profile,
+                pin_set_hash=source.pin_set_hash,
+                user_id=source.user_id,
+                tenant_id=source.tenant_id,
                 context={
-                    "source_run_id": source_run_id,
+                    "source_run_id": source.source_run_id,
                     "source_fund_artifact_id": frozen["source_artifact_id"],
                     "fund_code": frozen["fund_code"],
-                    "fund_bundle_id": fund_bundle_id,
-                    "holdings": list(frozen.get("holdings") or []),
+                    "fund_bundle_id": source.fund_bundle_id,
+                    "holdings": list(frozen["holdings"]),
                 },
             )
         if report_manifest is not None:
@@ -222,160 +301,138 @@ class FundHoldingReportService(HoldingReportExecution, HoldingBatchRecovery):
                 report_manifest,
                 fund_code=str(frozen["fund_code"]),
                 symbols=supported_symbols,
-                user_id=user_id,
-                tenant_id=tenant_id,
+                user_id=source.user_id,
+                tenant_id=source.tenant_id,
             )
             if self._has_fund_report_lineage():
                 self._assert_source_matches_fund_manifest(frozen, report_manifest)
-        report_manifest_hash = str((report_manifest or {}).get("manifest_hash") or "legacy-unverified")
-        bundle_manifest_hashes = bundle_hashes_for_symbols(
-            report_manifest,
-            supported_symbols,
+        manifest_hash = report_manifest.get("manifest_hash") if report_manifest else None
+        return _BatchManifest(
+            report_manifest, report_manifest.get("manifest_id") if report_manifest else None,
+            str(manifest_hash or "legacy-unverified"),
+            bundle_hashes_for_symbols(report_manifest, supported_symbols),
         )
-        reusable = {
-            str(symbol): dict(payload)
-            for symbol, payload in (canonical_reuse or {}).items()
-            if isinstance(payload, dict)
-        }
-        selected = (
-            {str(symbol).strip() for symbol in selected_symbols if str(symbol).strip()}
-            if selected_symbols is not None
-            else None
-        )
-        with self._lock:
-            existing = self._find_existing(
-                source_run_id=source_run_id,
-                source_artifact_id=str(frozen["source_artifact_id"]),
-                fund_code=str(frozen["fund_code"]),
-                profile=normalized_profile,
-                top_n=int(frozen["top_n"]),
-                as_of_date=normalized_as_of_date,
-                pin_set_hash=normalized_pin_set_hash,
-                report_manifest_hash=report_manifest_hash,
-                user_id=user_id,
-                tenant_id=tenant_id,
-            )
-            # Explicit regeneration creates history only after the matching
-            # batch is terminal; it must never duplicate active stock work.
-            if existing is not None and (
-                existing.get("status") == "running" or not force
-            ):
-                return existing
 
-            batch_id = generate_ulid()
-            request = RequestEnvelope(
-                intent="fund_holding_research",
-                user_query=(
-                    f"为基金 {frozen['fund_name']}（{frozen['fund_code']}）的最新披露前 {frozen['top_n']} 大持仓"
-                    f"生成 {normalized_profile} 档股票报告"
-                ),
-                user_id=user_id,
-                tenant_id=tenant_id,
-                idempotency_key=f"fund-holding-batch:{batch_id}",
-                slots={
-                    "source_fund_run_id": source_run_id,
-                    "source_fund_artifact_id": frozen["source_artifact_id"],
-                    "fund_code": frozen["fund_code"],
-                    "research_profile": normalized_profile,
-                    "top_n": int(frozen["top_n"]),
-                    "as_of_date": normalized_as_of_date,
-                    "pin_set_hash": normalized_pin_set_hash,
-                    "report_manifest_id": (report_manifest or {}).get("manifest_id"),
-                    "report_manifest_hash": report_manifest_hash,
-                },
-                constraints={"managed_fund_holding_batch": True},
-            )
-            self.agent_os.run_store.create_run(
-                request,
-                "fund_holding_research",
-                run_id=batch_id,
-            )
-            now = utc_now_iso()
-            state: dict[str, Any] = {
-                "batch_id": batch_id,
-                "request_id": request.request_id,
-                "source_run_id": source_run_id,
-                "source_artifact_id": frozen["source_artifact_id"],
-                "fund_bundle_id": fund_bundle_id,
-                "fund_bundle_manifest_hash": frozen.get("fund_bundle_manifest_hash"),
+    def _create_parent_run(
+        self, batch_id: str, source: _BatchSource, manifest: _BatchManifest,
+    ) -> RequestEnvelope:
+        frozen = source.frozen
+        request = RequestEnvelope(
+            intent="fund_holding_research",
+            user_query=(
+                f"为基金 {frozen['fund_name']}（{frozen['fund_code']}）的最新披露前 {frozen['top_n']} 大持仓"
+                f"生成 {source.profile} 档股票报告"
+            ),
+            user_id=source.user_id,
+            tenant_id=source.tenant_id,
+            idempotency_key=f"fund-holding-batch:{batch_id}",
+            slots={
+                "source_fund_run_id": source.source_run_id,
+                "source_fund_artifact_id": frozen["source_artifact_id"],
                 "fund_code": frozen["fund_code"],
-                "fund_name": frozen["fund_name"],
-                "fund_type": frozen.get("fund_type"),
-                "profile": normalized_profile,
+                "research_profile": source.profile,
                 "top_n": int(frozen["top_n"]),
-                "as_of_date": normalized_as_of_date,
-                "pin_set_hash": normalized_pin_set_hash,
-                "report_manifest_id": (report_manifest or {}).get("manifest_id"),
-                "report_manifest_hash": report_manifest_hash,
-                "bundle_manifest_hashes": bundle_manifest_hashes,
-                "_report_data_manifest": report_manifest,
-                "status": "running",
-                "concurrency": self.max_concurrency,
-                "llm_concurrency": self.llm_max_concurrency,
-                "max_auto_retries": self.max_auto_retries,
-                "holding_source": frozen["holding_source"],
-                "is_fund_of_funds": bool(frozen.get("is_fund_of_funds")),
-                "disclosure_date": frozen.get("disclosure_date"),
-                "disclosure_age_days": frozen.get("disclosure_age_days"),
-                "stale_level": frozen.get("stale_level") or "unknown",
-                "cancel_requested": False,
-                "source_data_gap": list(frozen.get("data_gap") or []),
-                "data_gap": list(frozen.get("data_gap") or []),
-                "holdings": [],
-                "counts": {},
-                "created_at": now,
-                "updated_at": now,
-                "completed_at": None,
-            }
-            self._externalize_batch_manifest(state)
-            for holding in list(frozen.get("holdings") or []):
-                item = {
-                    **dict(holding),
-                    "child_run_id": None,
-                    "attempt_run_ids": [],
-                    "report_available": False,
-                    "retry_count": 0,
-                    "data_gap": [],
-                    "error": None,
-                    "started_at": None,
-                    "completed_at": None,
-                }
-                if item.get("supported"):
-                    cached = reusable.get(str(item["symbol"]))
-                    if cached and cached.get("run_id"):
-                        child_run_id = str(cached["run_id"])
-                        item["child_run_id"] = child_run_id
-                        item["attempt_run_ids"] = [child_run_id]
-                        item["status"] = "completed"
-                        item["report_available"] = True
-                        item["canonical_reused"] = True
-                        item["canonical_artifact_id"] = cached.get("artifact_id")
-                        item["canonical_content_hash"] = cached.get("content_hash")
-                        item["confidence"] = cached.get("confidence")
-                        item["completed_at"] = now
-                    elif selected is not None and str(item["symbol"]) not in selected:
-                        item["status"] = "failed"
-                        item["failure_reason_code"] = "not_selected_for_retry"
-                        item["canonical_reused"] = False
-                        item["data_gap"] = ["not_selected_for_retry"]
-                        item["error"] = "该节点未包含在本次手动重试范围内"
-                        item["completed_at"] = now
-                    else:
-                        child_run_id = self._prepare_child(state, item)
-                        item["child_run_id"] = child_run_id
-                        item["attempt_run_ids"] = [child_run_id]
-                        item["status"] = "queued"
-                        item["canonical_reused"] = False
-                else:
-                    item["status"] = "unsupported"
-                    item["data_gap"] = ["holding_market_not_supported"]
-                state["holdings"].append(item)
-            self._refresh_parent_status(state)
-            self._write_batch(state, event_type="fund_holding_batch_created")
-            for item in state["holdings"]:
-                if item["status"] == "queued":
-                    self._submit_item(batch_id, str(item["symbol"]), str(item["child_run_id"]))
-            return self._public(state)
+                "as_of_date": source.as_of_date,
+                "pin_set_hash": source.pin_set_hash,
+                "report_manifest_id": manifest.manifest_id,
+                "report_manifest_hash": manifest.manifest_hash,
+            },
+            constraints={"managed_fund_holding_batch": True},
+        )
+        self.agent_os.run_store.create_run(
+            request,
+            "fund_holding_research",
+            run_id=batch_id,
+        )
+        return request
+
+    def _initial_batch(
+        self, batch_id: str, request_id: str, source: _BatchSource,
+        manifest: _BatchManifest, now: str, holdings: list[dict[str, object]],
+    ) -> dict[str, object]:
+        frozen = source.frozen
+        return {
+            "batch_id": batch_id,
+            "request_id": request_id,
+            "source_run_id": source.source_run_id,
+            "source_artifact_id": frozen["source_artifact_id"],
+            "fund_bundle_id": source.fund_bundle_id,
+            "fund_bundle_manifest_hash": frozen.get("fund_bundle_manifest_hash"),
+            "fund_code": frozen["fund_code"],
+            "fund_name": frozen["fund_name"],
+            "fund_type": frozen.get("fund_type"),
+            "profile": source.profile,
+            "top_n": int(frozen["top_n"]),
+            "as_of_date": source.as_of_date,
+            "pin_set_hash": source.pin_set_hash,
+            "report_manifest_id": manifest.manifest_id,
+            "report_manifest_hash": manifest.manifest_hash,
+            "bundle_manifest_hashes": manifest.bundle_hashes,
+            "_report_data_manifest": manifest.document,
+            "status": "running",
+            "concurrency": self.max_concurrency,
+            "llm_concurrency": self.llm_max_concurrency,
+            "max_auto_retries": self.max_auto_retries,
+            "holding_source": frozen["holding_source"],
+            "is_fund_of_funds": bool(frozen.get("is_fund_of_funds")),
+            "disclosure_date": frozen.get("disclosure_date"),
+            "disclosure_age_days": frozen.get("disclosure_age_days"),
+            "stale_level": frozen.get("stale_level") or "unknown",
+            "cancel_requested": False,
+            "source_data_gap": list(frozen["data_gap"]),
+            "data_gap": list(frozen["data_gap"]),
+            "holdings": holdings,
+            "counts": {},
+            "created_at": now,
+            "updated_at": now,
+            "completed_at": None,
+        }
+
+    def _initial_item(
+        self, state: dict[str, object], holding: Mapping[str, object],
+        reusable: Mapping[str, Mapping[str, object]], selected: set[str] | None, now: str,
+    ) -> dict[str, object]:
+        item: dict[str, object] = {
+            **dict(holding),
+            "child_run_id": None,
+            "attempt_run_ids": [],
+            "report_available": False,
+            "retry_count": 0,
+            "data_gap": [],
+            "error": None,
+            "started_at": None,
+            "completed_at": None,
+        }
+        if item.get("supported"):
+            cached = reusable.get(str(item["symbol"]))
+            if cached and cached.get("run_id"):
+                child_run_id = str(cached["run_id"])
+                item["child_run_id"] = child_run_id
+                item["attempt_run_ids"] = [child_run_id]
+                item["status"] = "completed"
+                item["report_available"] = True
+                item["canonical_reused"] = True
+                item["canonical_artifact_id"] = cached.get("artifact_id")
+                item["canonical_content_hash"] = cached.get("content_hash")
+                item["confidence"] = cached.get("confidence")
+                item["completed_at"] = now
+            elif selected is not None and str(item["symbol"]) not in selected:
+                item["status"] = "failed"
+                item["failure_reason_code"] = "not_selected_for_retry"
+                item["canonical_reused"] = False
+                item["data_gap"] = ["not_selected_for_retry"]
+                item["error"] = "该节点未包含在本次手动重试范围内"
+                item["completed_at"] = now
+            else:
+                child_run_id = self._prepare_child(state, item)
+                item["child_run_id"] = child_run_id
+                item["attempt_run_ids"] = [child_run_id]
+                item["status"] = "queued"
+                item["canonical_reused"] = False
+        else:
+            item["status"] = "unsupported"
+            item["data_gap"] = ["holding_market_not_supported"]
+        return item
 
     def cancel(
         self,
