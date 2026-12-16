@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from threading import Event, RLock, Thread
-from typing import Any, Callable
+from typing import Any, TypedDict
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -17,6 +18,13 @@ from research_system.runtime.event_store import record_runtime_failure
 from research_system.strategies.backtesting.adapters import (
     ExchangeExecutionAdapter,
     OTCExecutionAdapter,
+)
+from research_system.strategies.backtesting.benchmarks import (
+    buy_hold_benchmark,
+    category_benchmark,
+    index_benchmark,
+    parse_benchmark_config,
+    static_holdings_benchmark,
 )
 from research_system.strategies.backtesting.instruments import (
     AssetType,
@@ -106,6 +114,11 @@ class _ModeResult:
     ledger: dict[str, Any]
     benchmarks: dict[str, Any]
     instruments: list[dict[str, Any]]
+
+
+class _FundSource(TypedDict):
+    report_as_of: date
+    source: dict[str, object]
 
 
 class StrategyBacktestService:
@@ -280,7 +293,7 @@ class StrategyBacktestService:
             raise StrategyDomainError("invalid_initial_cash", "回测初始资金不能低于 1 万元")
         if report_policy not in {"existing_only", "require_complete"}:
             raise StrategyDomainError("invalid_report_policy", "不支持的报告使用策略")
-        benchmark_config = _benchmark_config(mode, benchmark)
+        benchmark_config = parse_benchmark_config(mode, benchmark)
         preflight = self.preflight(
             scope,
             strategy_version_id=strategy_version_id,
@@ -610,7 +623,8 @@ class StrategyBacktestService:
             )
         custom_code = str(benchmark_config.get("custom_code") or "").strip()
         if custom_code and not native_conditions:
-            mode_result.benchmarks["custom"] = self._index_benchmark(
+            mode_result.benchmarks["custom"] = index_benchmark(
+                self.market_data_gateway,
                 code=custom_code,
                 name=str(benchmark_config.get("custom_name") or custom_code),
                 start_date=start_date,
@@ -727,7 +741,7 @@ class StrategyBacktestService:
         ledger["report_plan_readiness"] = plan_readiness
         benchmarks = {}
         if benchmark_config.get("initial_disclosed_weights_static", True):
-            benchmarks["initial_disclosed_weights_static"] = _static_holdings_benchmark(
+            benchmarks["initial_disclosed_weights_static"] = static_holdings_benchmark(
                 schedule, bars, inputs.start_date, inputs.end_date,
             )
         requested_indexes = []
@@ -744,7 +758,7 @@ class StrategyBacktestService:
                 benchmark_bars = frozen_series(InstrumentResolver.resolve_index(code, name))
                 if benchmark_bars and benchmark_bars[0].get("open") is None:
                     raise StrategyConflict("benchmark_open_unavailable", "基准首日缺少真实开盘价")
-                benchmarks[key] = _buy_hold_benchmark(benchmark_bars, inputs.start_date, inputs.end_date)
+                benchmarks[key] = buy_hold_benchmark(benchmark_bars, inputs.start_date, inputs.end_date)
             except StrategyDomainError as exc:
                 benchmarks[key] = {"status": "unavailable", "reason": exc.code, "details": exc.details}
                 benchmark_failures[key] = benchmarks[key]
@@ -792,7 +806,7 @@ class StrategyBacktestService:
         market_hashes: dict[str, str],
         control: Callable[[], None],
     ) -> _ModeResult:
-        fund_sources = [
+        fund_sources: list[_FundSource] = [
             {
                 "report_as_of": report.as_of_date,
                 "source": next(
@@ -856,15 +870,16 @@ class StrategyBacktestService:
             )
         benchmarks: dict[str, Any] = {}
         if benchmark_config.get("fund_buy_and_hold", True):
-            benchmarks["fund_buy_and_hold"] = _buy_hold_benchmark(
+            benchmarks["fund_buy_and_hold"] = buy_hold_benchmark(
                 bars,
                 inputs.start_date,
                 inputs.end_date,
             )
         if benchmark_config.get("category_index"):
-            category_code, category_name = _category_benchmark(latest_fund_payload)
+            category_code, category_name = category_benchmark(latest_fund_payload)
             benchmarks["category_index"] = (
-                self._index_benchmark(
+                index_benchmark(
+                    self.market_data_gateway,
                     code=category_code,
                     name=category_name,
                     start_date=inputs.start_date,
@@ -878,7 +893,8 @@ class StrategyBacktestService:
                 }
             )
         if benchmark_config.get("hs300"):
-            benchmarks["hs300"] = self._index_benchmark(
+            benchmarks["hs300"] = index_benchmark(
+                self.market_data_gateway,
                 code="000300",
                 name="沪深300",
                 start_date=inputs.start_date,
@@ -968,7 +984,7 @@ class StrategyBacktestService:
         benchmarks: dict[str, Any] = {}
         if benchmark_config.get("initial_disclosed_weights_static", True):
             benchmarks["initial_disclosed_weights_static"] = (
-                _static_holdings_benchmark(
+                static_holdings_benchmark(
                     report_schedule,
                     bars_by_symbol,
                     inputs.start_date,
@@ -976,7 +992,8 @@ class StrategyBacktestService:
                 )
             )
         if benchmark_config.get("hs300", True):
-            benchmarks["hs300"] = self._index_benchmark(
+            benchmarks["hs300"] = index_benchmark(
+                self.market_data_gateway,
                 code="000300",
                 name="沪深300",
                 start_date=inputs.start_date,
@@ -1141,38 +1158,6 @@ class StrategyBacktestService:
                 raise
             object_ref.reference_count += 1
 
-    def _index_benchmark(
-        self,
-        *,
-        code: str,
-        name: str,
-        start_date: date,
-        end_date: date,
-        market_hashes: dict[str, str],
-    ) -> dict[str, Any]:
-        instrument = InstrumentResolver.resolve_index(code, name)
-        try:
-            series = self.market_data_gateway.get_series(
-                instrument,
-                start_date=start_date,
-                end_date=end_date,
-                as_of_date=end_date,
-            )
-        except StrategyDomainError as exc:
-            return {
-                "status": "unavailable",
-                "symbol": instrument.code,
-                "name": instrument.name,
-                "reason": exc.code,
-            }
-        market_hashes[instrument.instrument_id] = series.content_hash
-        return {
-            **_buy_hold_benchmark(list(series.bars), start_date, end_date),
-            "symbol": instrument.code,
-            "name": instrument.name,
-            "content_hash": series.content_hash,
-        }
-
     def _context(
         self,
         session,
@@ -1273,65 +1258,6 @@ class StrategyBacktestService:
             "created_at": row.created_at,
             "completed_at": row.completed_at,
         }
-
-
-def _benchmark_config(mode: BacktestMode, payload: dict[str, Any] | None) -> dict[str, Any]:
-    defaults: dict[str, Any] = {
-        "fund_buy_and_hold": mode == BacktestMode.FUND_ONLY,
-        "initial_disclosed_weights_static": mode == BacktestMode.HOLDINGS_PORTFOLIO,
-        "category_index": mode == BacktestMode.FUND_ONLY,
-        "hs300": mode == BacktestMode.HOLDINGS_PORTFOLIO,
-    }
-    supplied = dict(payload or {})
-    allowed = {*defaults, "custom_code", "custom_name"}
-    unknown = set(supplied) - allowed
-    if unknown:
-        raise StrategyDomainError(
-            "invalid_benchmark_config",
-            f"包含不支持的基准字段：{', '.join(sorted(unknown))}",
-        )
-    for key in defaults:
-        if key in supplied and not isinstance(supplied[key], bool):
-            raise StrategyDomainError("invalid_benchmark_config", f"基准字段 {key} 必须是布尔值")
-    custom_code = str(supplied.get("custom_code") or "").strip()
-    if custom_code:
-        InstrumentResolver.resolve_index(custom_code, str(supplied.get("custom_name") or custom_code))
-    return {
-        **defaults,
-        **{key: supplied[key] for key in defaults if key in supplied},
-        **({"custom_code": custom_code} if custom_code else {}),
-        **(
-            {"custom_name": str(supplied.get("custom_name") or custom_code).strip()}
-            if custom_code
-            else {}
-        ),
-    }
-
-
-def _category_benchmark(payload: dict[str, Any]) -> tuple[str | None, str]:
-    name = str(
-        payload.get("benchmark_name")
-        or payload.get("tracking_index_name")
-        or payload.get("underlying_index_name")
-        or payload.get("benchmark")
-        or "类别指数"
-    ).strip()
-    for key in ("benchmark_code", "tracking_index_code", "underlying_index_code", "index_code"):
-        raw = str(payload.get(key) or "").strip().lower()
-        normalized = raw.removeprefix("sh").removeprefix("sz").split(".", 1)[0]
-        if len(normalized) == 6 and normalized.isdigit():
-            return normalized, name or normalized
-    joined = " ".join(str(value or "") for value in payload.values() if isinstance(value, (str, int, float)))
-    for marker, code in (
-        ("沪深300", "000300"),
-        ("中证500", "000905"),
-        ("中证1000", "000852"),
-        ("上证50", "000016"),
-        ("创业板", "399006"),
-    ):
-        if marker in joined:
-            return code, marker
-    return None, name or "类别指数"
 
 
 def prune_dominated_signals(signals: list[TradeSignal]) -> list[TradeSignal]:
@@ -1473,55 +1399,6 @@ def _holding_name(symbol: str, nodes_by_report: dict[str, list[DailyReportNode]]
             if node.subject_code == symbol and node.subject_name:
                 return node.subject_name
     return symbol
-
-
-def _buy_hold_benchmark(bars: list[dict[str, Any]], start: date, end: date) -> dict[str, Any]:
-    rows = [row for row in bars if start.isoformat() <= str(row["date"]) <= end.isoformat()]
-    if len(rows) < 2:
-        return {"status": "unavailable"}
-    initial_value = float(rows[0]["open"])
-    curve = [
-        {
-            "date": str(row["date"]),
-            "value": round(float(row["close"]) / initial_value * 100, 6),
-            "return_pct": round((float(row["close"]) / initial_value - 1) * 100, 6),
-        }
-        for row in rows
-    ]
-    return {
-        "status": "available",
-        "start": rows[0]["date"],
-        "end": rows[-1]["date"],
-        "return_pct": round((float(rows[-1]["close"]) / float(rows[0]["open"]) - 1) * 100, 6),
-        "equity_curve": curve,
-    }
-
-
-def _static_holdings_benchmark(
-    report_schedule: list[dict[str, Any]],
-    bars_by_symbol: dict[str, list[dict[str, Any]]],
-    start: date,
-    end: date,
-) -> dict[str, Any]:
-    if not report_schedule:
-        return {"status": "unavailable"}
-    weights = report_schedule[0]["target_weights"]
-    weighted_return = 0.0
-    invested_weight = 0.0
-    for symbol, weight in weights.items():
-        rows = [row for row in bars_by_symbol.get(symbol, []) if start.isoformat() <= str(row["date"]) <= end.isoformat()]
-        if len(rows) < 2:
-            continue
-        if rows[0].get("open") is None:
-            continue
-        weighted_return += float(weight) * (float(rows[-1]["close"]) / float(rows[0]["open"]) - 1)
-        invested_weight += float(weight)
-    return {
-        "status": "available" if invested_weight else "unavailable",
-        "return_pct": round(weighted_return * 100, 6),
-        "invested_weight": round(invested_weight, 6),
-        "cash_weight": round(max(0.0, 1.0 - invested_weight), 6),
-    }
 
 
 def _enrich_trade_lineage(
