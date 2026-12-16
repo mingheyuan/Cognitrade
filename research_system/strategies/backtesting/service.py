@@ -59,6 +59,8 @@ from research_system.strategies.backtesting.report_replay import (
 from research_system.strategies.backtesting.result_store import (
     ContentAddressedResultStore,
     StoredObject,
+    StoredReference,
+    StoredResultFields,
     json_content_hash,
 )
 from research_system.strategies.backtesting.signal_core import (
@@ -241,12 +243,6 @@ def _reserve_run(
     session.add(row)
     session.flush()
     return row
-
-
-class _ManifestReference(TypedDict):
-    content_hash: str
-    uri: str
-    size_bytes: int
 
 
 def _assemble_result(
@@ -558,8 +554,9 @@ class StrategyBacktestService:
                 raise StrategyConflict("backtest_still_running", "回测仍在运行")
             request = dict(row.request_json or {})
             if row.result_object_uri:
-                result = self.result_store.get_json(row.result_object_uri)
-                frozen_hash = (result.get("market_data_manifest") or {}).get("content_hash")
+                result = cast(StoredResultFields, self.result_store.get_json(row.result_object_uri))
+                manifest = result.get("market_data_manifest")
+                frozen_hash = manifest.get("content_hash") if manifest else None
                 if frozen_hash:
                     request["market_data_manifest_hash"] = frozen_hash
         return self.create(
@@ -623,7 +620,9 @@ class StrategyBacktestService:
             control()
             stored = self.result_store.put_json(result)
             control()
-            self._save_completion(backtest_id, result, stored, input_hash, signal_links)
+            self._save_completion(
+                backtest_id, cast(StoredResultFields, result), stored, input_hash, signal_links
+            )
         except _BacktestControlRequested:
             with self.database.session() as session:
                 row = session.get(BacktestRun, backtest_id)
@@ -652,7 +651,7 @@ class StrategyBacktestService:
     def _save_completion(
         self,
         backtest_id: str,
-        result: Mapping[str, object],
+        result: StoredResultFields,
         stored: StoredObject,
         input_hash: str,
         signal_links: Sequence[LineageLink],
@@ -669,7 +668,7 @@ class StrategyBacktestService:
                 return
             row.status = "completed"
             row.input_snapshot_hash = input_hash
-            row.metrics_json = dict(cast(Mapping[str, object], result["metrics"]))
+            row.metrics_json = dict(result["metrics"])
             row.result_object_uri = stored.uri
             row.result_content_hash = stored.content_hash
             row.completed_at = datetime.now(UTC)
@@ -691,7 +690,7 @@ class StrategyBacktestService:
                 uri=stored.uri,
                 size_bytes=stored.size_bytes,
             )
-            manifest = cast(_ManifestReference | None, result.get("market_data_manifest"))
+            manifest = result.get("market_data_manifest")
             if manifest:
                 self._retain_result_object(
                     session,
@@ -834,11 +833,9 @@ class StrategyBacktestService:
         ledger["report_plan_readiness"] = signals.readiness
         benchmarks = prices.benchmarks(benchmark_config, schedule, bars)
         manifest = prices.store_manifest(self.result_store, inputs.assignment)
-        ledger["market_data_manifest"] = {
-            "uri": manifest.uri,
-            "content_hash": manifest.content_hash,
-            "size_bytes": manifest.size_bytes,
-        }
+        ledger["market_data_manifest"] = StoredReference(
+            uri=manifest.uri, content_hash=manifest.content_hash, size_bytes=manifest.size_bytes
+        )
         ledger["report_execution_plans"] = {key: plan.public_payload() for key, plan in signals.plans}
         return ModeResult(
             ledger=ledger,

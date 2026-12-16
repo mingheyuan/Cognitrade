@@ -4,7 +4,7 @@ import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NotRequired, TypedDict
 
 
 def canonical_json_bytes(payload: Any) -> bytes:
@@ -20,6 +20,19 @@ def canonical_json_bytes(payload: Any) -> bytes:
 
 def json_content_hash(payload: Any) -> str:
     return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
+
+
+class StoredReference(TypedDict):
+    content_hash: str
+    uri: str
+    size_bytes: int
+
+
+class StoredResultFields(TypedDict):
+    """Fields consumed when recording a completed result or retrying it."""
+
+    metrics: dict[str, object]
+    market_data_manifest: NotRequired[StoredReference | None]
 
 
 @dataclass(frozen=True)
@@ -53,12 +66,15 @@ class ContentAddressedResultStore:
     @staticmethod
     def get_json(uri: str) -> dict[str, Any]:
         path = Path(uri)
-        return json.loads(path.read_text(encoding="utf-8"))
+        payload: dict[str, object] = json.loads(path.read_text(encoding="utf-8"))
+        return payload
 
 
 __all__ = [
     "ContentAddressedResultStore",
     "StoredObject",
+    "StoredReference",
+    "StoredResultFields",
     "canonical_json_bytes",
     "json_content_hash",
 ]
