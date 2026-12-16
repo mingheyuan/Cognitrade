@@ -5,9 +5,11 @@ import asyncio
 import json
 import re
 from threading import Event, local
-from typing import Any, TypeVar
+from typing import Any, Protocol, TypeVar, cast
 
 from pydantic import BaseModel, ValidationError
+
+from research_system.configuration import Settings
 
 from . import codex_transport
 from .errors import LLMProviderError, LLMUnavailableError, StructuredOutputError
@@ -71,12 +73,30 @@ def _is_json_invalid_error(exc: ValidationError) -> bool:
     return any(err.get("type") == "json_invalid" for err in exc.errors())
 
 
+class _ProviderSettings(Protocol):
+    @property
+    def llm_request_timeout_seconds(self) -> float: ...
+
+    @property
+    def default_model(self) -> str: ...
+
+    @property
+    def codex_reasoning_effort(self) -> str | None: ...
+
+
+def _configured_model_provider(settings: _ProviderSettings) -> str:
+    # Standalone clients may supply credentials without explicit routing.
+    return settings.codex_model_provider if isinstance(settings, Settings) else cast(
+        str, getattr(settings, "codex_model_provider", "openai")
+    )
+
+
 class CodexProvider:
     deterministic_core_routing = True
     supports_embeddings = False
     supports_frozen_reading = True
 
-    def __init__(self, settings):
+    def __init__(self, settings: _ProviderSettings) -> None:
         self.settings = settings
         self.request_timeout_seconds = float(settings.llm_request_timeout_seconds)
         self._calls = local()
@@ -85,14 +105,18 @@ class CodexProvider:
     def available(self) -> bool:
         # Runtime presence is cheap; authentication is checked before every
         # turn and by explicit health, not a paid probe during application boot.
-        return bool(getattr(self.settings, "codex_enabled", True))
+        settings = self.settings
+        return settings.codex_enabled if isinstance(settings, Settings) else bool(
+            getattr(settings, "codex_enabled", True)
+        )
 
     @property
     def last_call_metadata(self) -> dict:
+        # The thread-local receipt is created on the first call in each thread.
         return dict(getattr(self._calls, "metadata", {}))
 
     def health(self) -> dict:
-        model_provider = getattr(self.settings, "codex_model_provider", "openai")
+        model_provider = _configured_model_provider(self.settings)
         return asyncio.run(asyncio.wait_for(codex_transport.health(model_provider=model_provider), timeout=20))
 
     async def execute_async(self, *, system_prompt: str, user_prompt: str,
@@ -101,7 +125,7 @@ class CodexProvider:
                             deadline_at: float | None = None, frozen_corpus=None) -> dict:
         if not self.available:
             raise LLMUnavailableError("llm_provider_unavailable: codex_explicitly_disabled")
-        model_provider = getattr(self.settings, "codex_model_provider", "openai")
+        model_provider = _configured_model_provider(self.settings)
         return await codex_transport.execute(model=self.settings.default_model,
             instructions=system_prompt, prompt=user_prompt, output_schema=output_schema,
             effort=reasoning_effort or self.settings.codex_reasoning_effort,
@@ -115,6 +139,7 @@ class CodexProvider:
         try:
             result = asyncio.run(self.execute_async(**kwargs))
         except LLMProviderError as exc:  # Only provider failures carry usage and frozen-read metadata.
+            # The transport attaches receipts only after receiving SDK events.
             self._calls.metadata = dict(getattr(exc, "codex_metadata", {}))
             if audit := getattr(exc, "frozen_read_audit", None):
                 self._calls.metadata["frozen_read_audit"] = audit

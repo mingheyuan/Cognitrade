@@ -9,6 +9,7 @@ from pathlib import Path
 from threading import RLock
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
+from research_system.configuration import Settings
 from research_system.runtime.core.artifact_board import ArtifactBoard
 from research_system.runtime.core.main_agent_planner import MainAgentPlanRole
 from research_system.runtime.core.tool_registry import (
@@ -23,6 +24,7 @@ from research_system.runtime.event_store import (
 from research_system.runtime.follow_up import FollowUpRuntime
 from research_system.runtime.hooks import HookRuntime, StopHookInput, StopHookOutcome
 from research_system.runtime.presentation.display import localize_runtime_error
+from research_system.runtime.providers.codex_provider import CodexProvider
 from research_system.runtime.storage.jsonl import read_json, write_json
 from research_system.runtime.storage.runs.run_store import RunStore
 from research_system.schemas.artifacts import ArtifactProducer, ArtifactRecord
@@ -40,7 +42,6 @@ from research_system.schemas.tools import ToolDefinition
 from research_system.schemas.turn_runtime import TurnConfig
 
 if TYPE_CHECKING:
-    from research_system.configuration import Settings
     from research_system.services.memory.layers import LayeredMemoryStore
 
 
@@ -49,6 +50,24 @@ _EventCallback = Callable[[dict[str, Any]], None]
 
 class _CompletionProvider(Protocol):
     def complete(self, *, system_prompt: str, user_prompt: str, temperature: float) -> str: ...
+
+
+def provider_available(provider: object) -> bool:
+    """Injected providers can be attached before their completion service is ready."""
+    return provider.available if isinstance(provider, CodexProvider) else bool(
+        provider is not None and getattr(provider, "available", False)
+    )
+
+
+def _completion_method(provider: object) -> Callable[..., str] | None:
+    method: Callable[..., str] | None
+    if isinstance(provider, CodexProvider):
+        method = provider.complete
+    else:
+        # Progress and synthesis also support external tool-only providers.
+        external = getattr(provider, "complete", None)
+        method = external if callable(external) else None
+    return method
 
 
 def utc_now() -> datetime:
@@ -527,10 +546,10 @@ class MainAgent:
     def observe_graph_progress(self, facts: dict[str, object]) -> dict[str, str] | None:
         """Ask the Main Agent for a short Chinese status update from runtime facts."""
         provider = self.llm_provider
-        if provider is None or not bool(getattr(provider, "available", False)):
+        if not provider_available(provider):
             return None
-        complete = getattr(provider, "complete", None)
-        if not callable(complete):
+        complete = _completion_method(provider)
+        if complete is None:
             return None
         prompt = json.dumps(facts, ensure_ascii=False, default=str)[:24_000]
         try:
@@ -612,12 +631,12 @@ class MainAgent:
     ) -> dict[str, object] | None:
         """Create a user-facing Chinese synthesis without changing source facts."""
         provider = self.llm_provider
-        if provider is None or not bool(getattr(provider, "available", False)):
+        if not provider_available(provider):
             if raise_on_error:
                 raise RuntimeError("research_synthesis_provider_unavailable")
             return None
-        complete = getattr(provider, "complete", None)
-        if not callable(complete):
+        complete = _completion_method(provider)
+        if complete is None:
             if raise_on_error:
                 raise RuntimeError("research_synthesis_provider_missing_complete")
             return None
@@ -678,7 +697,7 @@ class MainAgent:
         decision: RequestIntakeDecision,
     ) -> str:
         provider = self.llm_provider
-        if provider is not None and bool(getattr(provider, "available", False)):
+        if provider is not None and provider_available(provider):
             try:
                 response = provider.complete(
                     system_prompt=(
@@ -780,7 +799,12 @@ class MainAgent:
         )
 
     def _tool_loop_limit(self) -> int:
-        return max(1, min(int(getattr(self.settings, "max_agent_tool_loop_turns", 4)), 32))
+        # Minimal external hosts can omit the tool-loop configuration.
+        settings = self.settings
+        limit = settings.max_agent_tool_loop_turns if isinstance(settings, Settings) else getattr(
+            settings, "max_agent_tool_loop_turns", 4
+        )
+        return max(1, min(int(limit), 32))
 
     def _apply_stop_hook_candidate(
         self,
@@ -1019,7 +1043,7 @@ class MainAgent:
             context_answer = self._context_recall_answer(request)
             if context_answer:
                 return context_answer
-        if self.llm_provider is not None and bool(getattr(self.llm_provider, "available", False)):
+        if self.llm_provider is not None and provider_available(self.llm_provider):
             prompt = self._prompt(request=request, decision=decision)
             try:
                 return self.llm_provider.complete(

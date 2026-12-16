@@ -7,16 +7,18 @@ from datetime import UTC, datetime
 from pathlib import Path
 from threading import Event
 from time import monotonic
-from typing import TYPE_CHECKING, Any, TypedDict, cast
+from typing import Any, TypedDict, cast
 
 from pydantic import ValidationError
 
 from research_system.runtime.core.approvals import HumanApprovalStore
 from research_system.runtime.core.artifact_board import ArtifactBoard
+from research_system.runtime.core.main_agent import MainAgent, provider_available
 from research_system.runtime.core.tool_registry import CoreToolContext
 from research_system.runtime.event_store import record_runtime_failure
 from research_system.runtime.follow_up import FollowUpRuntime
 from research_system.runtime.presentation.display import localize_runtime_error
+from research_system.runtime.providers.codex_provider import CodexProvider
 from research_system.runtime.storage.jsonl import read_json, write_json
 from research_system.runtime.turn_context import TurnContext
 from research_system.schemas.core_runtime import (
@@ -28,9 +30,6 @@ from research_system.schemas.core_runtime import (
 )
 from research_system.schemas.state_machine import RunStatus
 from research_system.schemas.turn_runtime import PendingInputItem, TaskOutcome
-
-if TYPE_CHECKING:
-    from research_system.runtime.core.main_agent import MainAgent
 
 
 @dataclass
@@ -178,8 +177,9 @@ def _build_tool_context(
         actor=actor,
         turn_id=context.turn.turn_id,
         artifact_board=board,
-        memory_store=getattr(agent, "memory_store", None),
-        settings=getattr(agent, "settings", None),
+        # Directly injected agents may only implement the incremental turn interface.
+        memory_store=agent.memory_store if isinstance(agent, MainAgent) else getattr(agent, "memory_store", None),
+        settings=agent.settings if isinstance(agent, MainAgent) else getattr(agent, "settings", None),
         cancellation=cancellation,
         event_callback=context.event_callback,
         allowed_tools=allowed_tools,
@@ -232,14 +232,14 @@ class CoreLoopExecutor:
             return self._failed(context, session, exc)
 
     def _supports_incremental_main_agent(self) -> bool:
-        return all(
-            callable(getattr(self.main_agent, name, None))
-            for name in (
-                "_provider_tool_turn",
-                "_trim_transcript",
-                "_assistant_artifact",
+        # Only external agents can supply an incomplete incremental contract.
+        return isinstance(self.main_agent, MainAgent) or (
+            all(
+                callable(getattr(self.main_agent, name, None))
+                for name in ("_provider_tool_turn", "_trim_transcript", "_assistant_artifact")
             )
-        ) and hasattr(self.main_agent, "tools")
+            and hasattr(self.main_agent, "tools")
+        )
 
     def _prepare(self, context: TurnContext) -> _CoreLoopSession:
         root = context.root
@@ -307,14 +307,19 @@ class CoreLoopExecutor:
             return compacted
 
         provider = self.main_agent.llm_provider
-        native_turn = getattr(provider, "complete_with_tools", None) if provider is not None else None
-        available = bool(provider is not None and getattr(provider, "available", False))
-        deterministic = (
-            provider is not None
-            and getattr(provider, "deterministic_core_routing", False)
-            and self.main_agent._has_deterministic_core_route(context.request.user_query)
-        )
-        if deterministic or not callable(native_turn) or not available:
+        native_turn: Callable[..., object] | None
+        if isinstance(provider, CodexProvider):
+            native_turn = provider.complete_with_tools
+            available = provider.available
+            prefer_core = provider.deterministic_core_routing
+        else:
+            # External clients can implement text completion without a tool loop.
+            external = getattr(provider, "complete_with_tools", None) if provider is not None else None
+            available = provider_available(provider)
+            prefer_core = provider is not None and getattr(provider, "deterministic_core_routing", False)
+            native_turn = external if callable(external) else None
+        deterministic = prefer_core and self.main_agent._has_deterministic_core_route(context.request.user_query)
+        if deterministic or native_turn is None or not available:
             self._emit_progress(
                 context,
                 phase="core_route",

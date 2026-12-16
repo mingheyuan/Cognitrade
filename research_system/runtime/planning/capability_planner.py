@@ -4,7 +4,7 @@ import logging
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import TypedDict, cast
+from typing import Any, TypedDict, cast
 
 from research_system.runtime.domain_packs.registry import DomainPackRegistry
 from research_system.schemas.artifacts import ArtifactRecord
@@ -22,6 +22,15 @@ from research_system.schemas.execution_graph import (
     ExecutionGraphPatchOperation,
     ExecutionNode,
 )
+
+
+def _artifact_content(artifact: Any) -> Mapping[str, Any]:
+    """External planning callers may provide only a board reference."""
+    if isinstance(artifact, ArtifactRecord):
+        content = artifact.content
+    else:
+        content = artifact.content if isinstance(getattr(artifact, "content", None), dict) else {}
+    return content
 
 
 class CapabilityPlanningError(RuntimeError):
@@ -749,7 +758,7 @@ class CapabilityPlanner:
 
     @staticmethod
     def usable_artifact_types(
-        artifacts: list,
+        artifacts: Iterable[ArtifactRecord],
         *,
         allow_degraded: bool = False,
         allow_assumption_only: bool = False,
@@ -767,7 +776,7 @@ class CapabilityPlanner:
 
     @staticmethod
     def usable_artifact_refs(
-        artifacts: list,
+        artifacts: Iterable[ArtifactRecord],
         *,
         allow_degraded: bool = False,
         allow_assumption_only: bool = False,
@@ -782,7 +791,7 @@ class CapabilityPlanner:
                 allow_assumption_only=allow_assumption_only,
             ):
                 continue
-            content = artifact.content if isinstance(getattr(artifact, "content", None), dict) else {}
+            content = _artifact_content(artifact)
             refs.append(
                 {
                     "artifact_id": str(artifact.artifact_id),
@@ -819,18 +828,24 @@ class CapabilityPlanner:
 
     @staticmethod
     def _artifact_is_usable(
-        artifact,
+        artifact: object,
         *,
         allow_degraded: bool,
         allow_assumption_only: bool,
     ) -> bool:
-        if getattr(artifact, "status", None) != "active":
+        # External references can omit status, metadata or time. Reject inactive ones before reading content.
+        status = artifact.status if isinstance(artifact, ArtifactRecord) else getattr(artifact, "status", None)
+        if status != "active":
             return False
-        content = artifact.content if isinstance(getattr(artifact, "content", None), dict) else {}
+        content = _artifact_content(artifact)
+        if isinstance(artifact, ArtifactRecord):
+            artifact_type = artifact.artifact_type
+            metadata = artifact.metadata
+        else:
+            artifact_type = str(getattr(artifact, "artifact_type", ""))
+            metadata = getattr(artifact, "metadata", {}) or {}
         quality_status = CapabilityPlanner._artifact_quality_status(
-            artifact_type=str(getattr(artifact, "artifact_type", "")),
-            content=content,
-            metadata=(getattr(artifact, "metadata", {}) or {}),
+            artifact_type=artifact_type, content=content, metadata=metadata,
         )
         if quality_status in {"data_gap", "degraded"} and not allow_degraded:
             return False
@@ -838,7 +853,10 @@ class CapabilityPlanner:
             return False
         if list(content.get("data_gap") or []) and not allow_degraded:
             return False
-        ttl_value = (getattr(artifact, "metadata", {}) or {}).get("freshness_ttl_seconds")
+        if not isinstance(artifact, ArtifactRecord):
+            # External metadata may be supplied lazily after the quality decision.
+            metadata = getattr(artifact, "metadata", {}) or {}
+        ttl_value = metadata.get("freshness_ttl_seconds")
         try:
             ttl = int(ttl_value) if ttl_value is not None else None
         except (TypeError, ValueError):
@@ -846,14 +864,17 @@ class CapabilityPlanner:
         if ttl == 0:
             return False
         if ttl is not None:
-            created_at = getattr(artifact, "created_at", None)
+            created_at = (
+                artifact.created_at if isinstance(artifact, ArtifactRecord)
+                else getattr(artifact, "created_at", None)
+            )
             if created_at is None or (created_at + timedelta(seconds=ttl)) <= datetime.now(timezone.utc):
                 return False
         return True
 
     @staticmethod
     def _artifact_quality_status(
-        *, artifact_type: str, content: dict, metadata: dict | None = None
+        *, artifact_type: str, content: Mapping[str, Any], metadata: Mapping[str, Any] | None = None
     ) -> str:
         """Collapse nested Pack quality without losing per-dimension gaps."""
 
@@ -867,7 +888,8 @@ class CapabilityPlanner:
         if declared in {"data_gap", "degraded", "assumption_only"}:
             return declared
         if artifact_type == "stock_snapshot_bundle":
-            collection = content.get("collection") if isinstance(content.get("collection"), dict) else {}
+            supplied = content.get("collection")
+            collection = supplied if isinstance(supplied, dict) else {}
             collection_status = str(
                 collection.get("quality_status")
                 or ("degraded" if collection.get("degraded") else "")
