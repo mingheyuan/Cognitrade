@@ -32,6 +32,7 @@ from research_system.strategies.backtesting.inputs import (
 )
 from research_system.strategies.backtesting.instruments import (
     InstrumentResolver,
+    TradableInstrument,
 )
 from research_system.strategies.backtesting.lineage import (
     FINAL_REPORT_STATUSES,
@@ -42,8 +43,11 @@ from research_system.strategies.backtesting.lineage import (
     signal_payload,
 )
 from research_system.strategies.backtesting.market_data_gateway import (
+    FrozenSeriesLoader,
+    MarketBar,
     MarketDataGateway,
     MarketSeries,
+    frozen_series_loader,
 )
 from research_system.strategies.backtesting.report_condition_ledger import (
     ENGINE_VERSION as REPORT_CONDITION_ENGINE,
@@ -232,10 +236,15 @@ class StrategyBacktestService:
                     if not source:
                         raise StrategyConflict("market_manifest_symbol_missing", "冻结清单缺少证券行情")
                 else:
-                    loader = getattr(self.market_data_gateway, "get_frozen_series", None)
-                    if not callable(loader):
+                    loader = frozen_series_loader(self.market_data_gateway)
+                    if loader is None:
                         raise StrategyConflict("frozen_market_gateway_unavailable", "缺少数据中心只读行情入口")
-                    source = loader(instrument, start_date=price_basis_date or start_date, end_date=end_date, as_of_date=end_date).source
+                    source = loader(
+                        instrument,
+                        start_date=price_basis_date or start_date,
+                        end_date=end_date,
+                        as_of_date=end_date,
+                    ).source
                 _validate_report_price_basis(source, price_basis_date or start_date, end_date)
             except StrategyDomainError as exc:
                 missing.append({"symbol": symbol, "code": exc.code, "message": exc.message, **exc.details})
@@ -670,8 +679,8 @@ class StrategyBacktestService:
             for rows in stock_signals.values() for row in rows
         ):
             raise StrategyConflict("native_execution_plan_missing", "原生回放需要冻结的报告条件，不能使用旧四态信号")
-        loader = getattr(self.market_data_gateway, "get_frozen_series", None)
-        if not callable(loader) and not inputs.request.get("market_data_manifest_hash"):
+        loader = frozen_series_loader(self.market_data_gateway)
+        if loader is None and not inputs.request.get("market_data_manifest_hash"):
             raise StrategyConflict("frozen_market_gateway_unavailable", "原生条件回测需要数据中心只读行情入口")
         observations: dict[str, dict[str, Any]] = {}
         replay_hash = inputs.request.get("market_data_manifest_hash")
@@ -681,7 +690,7 @@ class StrategyBacktestService:
         ) if replay_hash else None
         benchmark_failures: dict[str, dict[str, Any]] = {}
 
-        def frozen_series(instrument):
+        def frozen_series(instrument: TradableInstrument) -> builtins.list[MarketBar]:
             control()
             if replay_manifest is not None:
                 observation = replay_manifest["observations"].get(instrument.instrument_id)
@@ -693,7 +702,13 @@ class StrategyBacktestService:
                 series = MarketSeries(instrument, tuple(observation["bars"]), observation["content_hash"],
                                       observation["source"], tuple(observation.get("degraded_reasons") or []))
             else:
-                series = loader(instrument, start_date=price_basis_date, end_date=inputs.end_date, as_of_date=inputs.end_date)
+                # A missing loader is allowed only when replaying a manifest.
+                series = cast(FrozenSeriesLoader, loader)(
+                    instrument,
+                    start_date=price_basis_date,
+                    end_date=inputs.end_date,
+                    as_of_date=inputs.end_date,
+                )
             _validate_report_price_basis(series.source, price_basis_date, inputs.end_date)
             market_hashes[instrument.instrument_id] = series.content_hash
             observations[instrument.instrument_id] = series.payload()

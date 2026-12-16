@@ -63,6 +63,26 @@ class MarketSeries:
         }
 
 
+class FrozenSeriesLoader(Protocol):
+    def __call__(
+        self,
+        instrument: TradableInstrument,
+        /,
+        *,
+        start_date: date,
+        end_date: date,
+        as_of_date: date,
+    ) -> MarketSeries: ...
+
+
+def frozen_series_loader(gateway: object) -> FrozenSeriesLoader | None:
+    if type(gateway) is MarketDataGateway:
+        return gateway.get_frozen_series
+    # Injected gateways may support only manifests or ordinary market history.
+    loader = getattr(gateway, "get_frozen_series", None)
+    return cast(FrozenSeriesLoader, loader) if callable(loader) else None
+
+
 class MarketDataGateway:
     def __init__(
         self,
