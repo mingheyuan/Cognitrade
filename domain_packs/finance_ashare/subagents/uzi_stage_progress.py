@@ -1,4 +1,5 @@
 """Run-local counts for parallel, validated UZI analysis stages."""
+from collections.abc import Callable, Mapping
 from threading import RLock
 
 from domain_packs.finance_ashare.subagents.uzi_llm_support import (
@@ -7,7 +8,9 @@ from domain_packs.finance_ashare.subagents.uzi_llm_support import (
 from research_system.runtime.event_store import record_runtime_failure
 
 
-def notify_stage_progress(callback, payload):
+def notify_stage_progress(
+    callback: Callable[[dict[str, object]], object] | None, payload: dict[str, object],
+) -> None:
     """A display observer cannot change the native research result."""
     if callable(callback):
         try:
@@ -16,7 +19,7 @@ def notify_stage_progress(callback, payload):
             record_runtime_failure("uzi.stage_progress", exc)
 
 
-def failed_stage_next_action(failure):
+def failed_stage_next_action(failure: Mapping[str, object]) -> str:
     """Describe recovery eligibility, never promise a retry that is not queued."""
     kind = failure.get("kind")
     if kind == "llm_cancelled":
