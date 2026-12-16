@@ -25,6 +25,7 @@ from research_system.api.paper_orders import (
     DEFAULT_STOCK_EXECUTION_PROFILE,
 )
 from research_system.api.paper_portfolio import PaperPortfolio
+from research_system.api.paper_quotes import PaperQuotes
 from research_system.api.trading_calendar import AShareTradingCalendar
 from research_system.api.veighna_paper_adapter import VeighNaPaperAdapter
 from research_system.common import timestamp_iso
@@ -35,7 +36,7 @@ from research_system.runtime import (
 )
 
 
-class PaperTradingService(PaperFills, PaperPortfolio):
+class PaperTradingService(PaperFills, PaperPortfolio, PaperQuotes):
     """Persistent server-side A-share paper ledger with FIFO lots and T+1 sells."""
 
     def __init__(
@@ -385,43 +386,6 @@ class PaperTradingService(PaperFills, PaperPortfolio):
                 **self.trading_calendar.rule_summary(),
             },
         }
-
-    def _resolve_asset_type(
-        self,
-        *,
-        symbol: str,
-        asset_type: str | None,
-        execution_profile: dict[str, Any] | None,
-    ) -> str:
-        if execution_profile and execution_profile.get("asset_type"):
-            return str(execution_profile["asset_type"]).strip().lower()
-        if asset_type is not None:
-            normalized = str(asset_type).strip().lower()
-            if normalized not in {"stock", "exchange_fund", "otc_fund"}:
-                raise PaperTradingError("invalid_asset_type", "不支持的模拟交易资产类型")
-            return normalized
-        inferrer = getattr(self.market_data, "infer_asset_type", None)
-        if callable(inferrer):
-            return str(inferrer(symbol))
-        return "stock"
-
-    def _acquire_quote(self, symbol: str, *, refresh: bool, asset_type: str) -> dict[str, Any]:
-        fn = getattr(self.market_data, "get_live_quote", None)
-        if fn is None:
-            raise PaperTradingError("quote_unavailable", "行情服务不可用", status_code=503)
-        try:
-            return fn(symbol, refresh=refresh, asset_type=asset_type)
-        except TypeError:
-            return fn(symbol, refresh=refresh)
-
-    def _acquire_realtime_quote(self, symbol: str, *, asset_type: str, refresh: bool) -> dict[str, Any]:
-        rt_fn = getattr(self.market_data, "get_realtime_quote", None)
-        if callable(rt_fn):
-            try:
-                return rt_fn(symbol, asset_type=asset_type, refresh=refresh)
-            except TypeError:
-                return rt_fn(symbol, refresh=refresh)
-        return self.market_data.get_quote(symbol, refresh=False)
 
     def _add_trading_days(self, start: date, count: int) -> date:
         current = start
