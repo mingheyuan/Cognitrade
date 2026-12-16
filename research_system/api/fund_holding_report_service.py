@@ -13,6 +13,16 @@ from threading import RLock
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from research_system.api.holding_report_recovery import (
+    detail_status,
+    recovery_decision,
+    recovery_fingerprint,
+    report_state,
+    terminal_report_error,
+)
+from research_system.api.holding_report_recovery import (
+    failure_reason_code as derive_failure_code,
+)
 from research_system.common import utc_now_iso
 from research_system.contracts import FundInputs, HoldingReportInputs
 from research_system.market_data import (
@@ -1220,7 +1230,7 @@ class FundHoldingReportService(HoldingReportInputs):
             while True:
                 detail = self.agent_os.inspect_run(child_run_id)
                 mode = str(detail.get("mode") or "")
-                current = self._detail_status(detail)
+                current = detail_status(detail)
                 retry_budget_exhausted = retry_count >= max_auto_retries and (
                     current in _RECOVERABLE_RUN_STATUSES
                     or (mode == "pending" and retry_count > 0)
@@ -1253,7 +1263,7 @@ class FundHoldingReportService(HoldingReportInputs):
                     break
                 detail = self.agent_os.inspect_run(child_run_id)
                 terminal_detail = detail
-                final_status = self._detail_status(detail) or "failed"
+                final_status = detail_status(detail) or "failed"
                 report_available, data_gap = self._report_state(detail)
                 if report_available and final_status in {"completed", "completed_partial"}:
                     break
@@ -1287,7 +1297,7 @@ class FundHoldingReportService(HoldingReportInputs):
                     item["retry_count"] = retry_count
                     item.setdefault("retry_history", []).append({
                         "child_run_id": child_run_id, "retry_count": retry_count,
-                        "failure_reason_code": self._failure_reason_code(detail, recovery),
+                        "failure_reason_code": derive_failure_code(detail, recovery),
                     })
                     self._write_batch(state, event_type="fund_holding_child_auto_retry")
         except Exception as exc:  # noqa: BLE001 - Each holding worker owns its terminal batch item.
@@ -1315,7 +1325,7 @@ class FundHoldingReportService(HoldingReportInputs):
                     complete, gaps = self._report_state(terminal_detail)
                     snapshot = terminal_detail.get("snapshot")
                     graph_complete = snapshot is not None and snapshot.get("status") == "completed"
-                    if complete and (graph_complete or self._detail_status(terminal_detail) == "completed"):
+                    if complete and (graph_complete or detail_status(terminal_detail) == "completed"):
                         final_status = "completed"
                         report_available = True
                         data_gap = gaps
@@ -1350,7 +1360,7 @@ class FundHoldingReportService(HoldingReportInputs):
                 item["status"] = "cancelled"
             else:
                 item["status"] = "failed"
-                item["failure_reason_code"] = failure_reason_code or self._failure_reason_code(
+                item["failure_reason_code"] = failure_reason_code or derive_failure_code(
                     terminal_detail, item["recovery"]
                 )
                 item["error"] = item["error"] or f"子运行以 {final_status} 状态结束，未生成完整报告"
@@ -1559,224 +1569,11 @@ class FundHoldingReportService(HoldingReportInputs):
         write_json(root / _BATCH_FILE, state)
 
     def _report_state(self, detail: dict[str, Any]) -> tuple[bool, list[str]]:
-        active = [
-            row
-            for row in list(detail.get("artifacts") or [])
-            if isinstance(row, dict) and str(row.get("status") or "active") == "active"
-        ]
-        native = next(
-            (row for row in reversed(active) if row.get("artifact_type") == "uzi_native_analysis"),
-            None,
-        )
-        report = next(
-            (row for row in reversed(active) if row.get("artifact_type") == "research_report"),
-            None,
-        )
-        gaps: list[str] = []
-        for row in active:
-            if row.get("artifact_type") not in {"uzi_native_analysis", "research_report"}:
-                continue
-            gaps.extend(str(item) for item in list(row.get("risk_flags") or []) if str(item).strip())
-            content = row.get("content") if isinstance(row.get("content"), dict) else {}
-            gaps.extend(str(item) for item in list(content.get("data_gap") or []) if str(item).strip())
-            if row.get("artifact_type") == "uzi_native_analysis":
-                for result in list(content.get("results") or []):
-                    if not isinstance(result, dict):
-                        continue
-                    gaps.extend(
-                        str(issue.get("issue") or issue.get("dim") or "uzi_self_review_issue")
-                        for issue in list((result.get("self_review") or {}).get("issues") or [])
-                        if isinstance(issue, dict) and issue.get("severity") in {"critical", "warning"}
-                    )
-        native_content = native.get("content") if isinstance(native, dict) and isinstance(native.get("content"), dict) else {}
-        report_content = report.get("content") if isinstance(report, dict) and isinstance(report.get("content"), dict) else {}
-        native_id = str(native.get("artifact_id") or "") if isinstance(native, dict) else ""
-        available = bool(
-            native
-            and report
-            and native_content.get("report_allowed") is True
-            and int(native_content.get("critical_count") or 0) == 0
-            and report_content.get("report_allowed") is True
-            and int(report_content.get("critical_count") or 0) == 0
-            and str(report_content.get("native_analysis_artifact_id") or "") == native_id
-        )
-        if native is None:
-            gaps.append("uzi_native_analysis_missing")
-        elif native_content.get("report_allowed") is not True or int(native_content.get("critical_count") or 0):
-            gaps.append("uzi_critical_quality_gate_blocked")
-        if report is None:
-            gaps.append("uzi_native_research_report_missing")
-        return available, list(dict.fromkeys(gaps))
+        return report_state(detail)
 
-    @staticmethod
-    def _terminal_report_error(detail: dict[str, Any], final_status: str) -> str:
-        """Expose every UZI critical and suggested fix instead of a generic gate label."""
-
-        artifacts = [
-            row
-            for row in list(detail.get("artifacts") or [])
-            if isinstance(row, dict) and str(row.get("status") or "active") == "active"
-        ]
-        native = next(
-            (row for row in reversed(artifacts) if row.get("artifact_type") == "uzi_native_analysis"),
-            None,
-        )
-        content = (
-            native.get("content")
-            if isinstance(native, dict) and isinstance(native.get("content"), dict)
-            else {}
-        )
-        issue_rows = [
-            issue
-            for result in list(content.get("results") or [])
-            if isinstance(result, dict)
-            for issue in list((result.get("self_review") or {}).get("issues") or [])
-            if isinstance(issue, dict) and str(issue.get("severity") or "").lower() == "critical"
-        ]
-        terminal_agent_failure = any(
-            str(issue.get("dim") or "") == "agent_analysis"
-            and str(issue.get("evidence") or "")
-            in {"llm_transport_timeout", "llm_provider_unavailable"}
-            for issue in issue_rows
-        )
-        critical_rows: list[tuple[str, str]] = []
-        seen: set[tuple[str, str]] = set()
-        has_non_agent_critical = False
-        has_transport_timeout = False
-        has_provider_unavailable = False
-        for issue in issue_rows:
-            dimension = str(issue.get("dim") or "")
-            failure_kind = str(issue.get("evidence") or "")
-            raw_issue = str(issue.get("issue") or "")
-            if terminal_agent_failure and (
-                (
-                    dimension == "agent_analysis"
-                    and (
-                        failure_kind in {"file not found", "agent_reviewed!=true"}
-                        or "agent_analysis.json 不存在" in raw_issue
-                        or "Agent 分析缺失或未确认" in raw_issue
-                    )
-                )
-                or (
-                    dimension == "qualitative_deep_dive"
-                    and "not_requested" in failure_kind
-                )
-            ):
-                continue
-            issue_text = FundHoldingReportService._public_gate_text(
-                issue.get("issue"),
-                "未说明的质量缺口",
-            )
-            suggested_fix = FundHoldingReportService._public_gate_text(
-                issue.get("suggested_fix"),
-                "",
-            )
-            has_non_agent_critical = has_non_agent_critical or dimension != "agent_analysis"
-            if failure_kind == "llm_transport_timeout":
-                has_transport_timeout = True
-                suggested_fix = "模型服务响应超时；请稍后仅重试此项，系统会按当前研究档位重新生成结构化分析"
-            elif failure_kind == "llm_provider_unavailable":
-                has_provider_unavailable = True
-                suggested_fix = "模型上游服务暂时不可用；系统已完成短退避重试，可稍后仅重试此项"
-            elif dimension == "agent_analysis" and "可以忽略" in suggested_fix:
-                suggested_fix = "在 Agent OS 中完成结构化 Agent 分析后重算与自审，不允许忽略该 critical"
-            elif "run.py" in suggested_fix or "fetch_X" in suggested_fix:
-                suggested_fix = "先在数据中心补齐缺失维度并冻结新 Bundle，再生成报告修订；冻结报告不联网补采"
-            elif "stage2" in suggested_fix:
-                suggested_fix = "通过 Agent OS 重新合成并执行 UZI 质量自审"
-            key = (issue_text, suggested_fix)
-            if key not in seen:
-                seen.add(key)
-                critical_rows.append(key)
-
-        if critical_rows:
-            details = "；".join(
-                f"{issue}（建议：{suggested_fix}）" if suggested_fix else issue
-                for issue, suggested_fix in critical_rows
-            )
-            if has_transport_timeout and not has_non_agent_critical:
-                return f"UZI 质量门未通过：{details}。模型请求已超时，可稍后仅重试此项。"
-            if has_provider_unavailable and not has_non_agent_critical:
-                return f"UZI 质量门未通过：{details}。模型上游暂时不可用，可稍后仅重试此项。"
-            return f"UZI 质量门未通过：{details}。输入缺口需先在数据中心补齐并冻结新 Bundle；模型或内容错误可仅重试此项。"
-        if final_status == "gated":
-            return "UZI 质量门未通过，但子运行未返回具体 critical；请打开“证据”查看运行事件后仅重试此项。"
-        return f"子运行以 {final_status} 状态结束，未生成完整报告"
-
-    @staticmethod
-    def _public_gate_text(value: Any, fallback: str) -> str:
-        text = " ".join(str(value or "").split()).strip() or fallback
-        # The UI must retain the business reason without treating an exception
-        # class name as a raw stack-trace diagnostic and hiding the whole gate.
-        return re.sub(r"\b[A-Z][A-Za-z0-9_]*(?:Error|Exception)\b", "运行异常", text)
-
-    @staticmethod
-    def _failure_reason_code(detail: dict[str, Any], recovery: dict[str, Any]) -> str:
-        kind = recovery["kind"]
-        if kind == "deadline_exceeded" or FundHoldingReportService._detail_status(detail) == "timed_out":
-            return "timeout"
-        for record in recovery.get("failure_records", ()):
-            if record.get("kind"):
-                return record["kind"]
-        if kind == "complete":
-            return "holding_stock_report_incomplete"
-        return kind if kind != "unknown" else "holding_stock_report_failed"
-
-    @staticmethod
-    def _recovery_decision(detail: dict[str, Any]) -> dict[str, Any]:
-        native_recovery = finance.report_recovery.native_recovery
-
-        native = next((row for row in reversed(list(detail.get("artifacts") or []))
-                       if isinstance(row, dict) and row.get("artifact_type") == "uzi_native_analysis"
-                       and row.get("status", "active") == "active"), {})
-        content = native.get("content") if isinstance(native.get("content"), dict) else {}
-        return native_recovery(content, run_status=FundHoldingReportService._detail_status(detail))
-
-    @staticmethod
-    def _recovery_fingerprint(detail: dict[str, Any]) -> tuple[Any, ...]:
-        """Describe durable recovery progress without timestamps or counters.
-
-        A repeated fingerprint means the same suggested fixes, artifacts and
-        self-review issues were observed after a resume.  This terminates only
-        because no new recovery action is available, never because an
-        arbitrary round limit was reached.
-        """
-
-        artifacts = [
-            row
-            for row in list(detail.get("artifacts") or [])
-            if isinstance(row, dict) and str(row.get("status") or "active") == "active"
-        ]
-        native = next(
-            (row for row in reversed(artifacts) if row.get("artifact_type") == "uzi_native_analysis"),
-            {},
-        )
-        content = native.get("content") if isinstance(native.get("content"), dict) else {}
-        issues = [
-            issue
-            for result in list(content.get("results") or [])
-            if isinstance(result, dict)
-            for issue in list((result.get("self_review") or {}).get("issues") or [])
-            if isinstance(issue, dict)
-        ]
-        report_recovery = finance.report_recovery
-        recovery_content_hash = report_recovery.recovery_content_hash
-        recovery_issue_signature = report_recovery.recovery_issue_signature
-
-        artifact_signature = sorted(
-            (
-                str(row.get("artifact_type") or ""),
-                recovery_content_hash(row["content"]) if isinstance(row.get("content"), dict)
-                else str(row.get("content_hash") or ""),
-                str(row.get("status") or "active"),
-            )
-            for row in artifacts
-        )
-        return (
-            FundHoldingReportService._detail_status(detail),
-            tuple(artifact_signature),
-            recovery_issue_signature(issues),
-        )
+    _terminal_report_error = staticmethod(terminal_report_error)
+    _recovery_decision = staticmethod(recovery_decision)
+    _recovery_fingerprint = staticmethod(recovery_fingerprint)
 
     def _find_existing(self, **criteria) -> dict[str, Any] | None:
         user_id = criteria.pop("user_id", None)
@@ -1922,10 +1719,6 @@ class FundHoldingReportService(HoldingReportInputs):
             ),
             None,
         )
-
-    @staticmethod
-    def _detail_status(detail: dict[str, Any]) -> str:
-        return str((detail.get("turn") or {}).get("status") or (detail.get("snapshot") or {}).get("status") or "")
 
     @staticmethod
     def _profile(value: str) -> str:
