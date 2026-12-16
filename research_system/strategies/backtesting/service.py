@@ -1,15 +1,16 @@
 from __future__ import annotations
 
 import builtins
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from threading import Event, RLock, Thread
-from typing import Any, cast
+from typing import Any, NotRequired, TypedDict, cast
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
 from research_system.runtime.core.id_utils import generate_ulid
 from research_system.runtime.event_store import record_runtime_failure
@@ -67,6 +68,7 @@ from research_system.strategies.backtesting.technical_modes import TechnicalBack
 from research_system.strategies.contracts import (
     BacktestMode,
     StrategyDocument,
+    StrategyDocumentV2,
     is_report_conditions,
     parse_strategy_document,
 )
@@ -81,6 +83,7 @@ from research_system.strategies.models import (
     Strategy,
     StrategyAssignment,
     StrategyVersion,
+    TradeSignal,
 )
 from research_system.strategies.repository import StrategyRepository
 from research_system.strategies.service import OwnerScope
@@ -92,6 +95,151 @@ prune_dominated_signals = lineage.prune_dominated_signals
 
 class _BacktestControlRequested(RuntimeError):
     pass
+
+
+class _RunRequest(TypedDict):
+    strategy_version_id: str
+    fund_code: str
+    mode: str
+    start_date: str
+    end_date: str
+    initial_cash: float
+    benchmark: dict[str, str | bool]
+    report_policy: str
+    assignment_id: str
+    market_data_manifest_hash: NotRequired[str]
+
+
+def _preflight_sources(
+    session: Session,
+    scope: OwnerScope,
+    *,
+    assignment: StrategyAssignment,
+    version: StrategyVersion,
+    fund_code: str,
+    start_date: date,
+    end_date: date,
+    native_conditions: bool,
+) -> tuple[list[TradeSignal], list[DailyReportSet], list[str]]:
+    candidates = select_backtest_signals(
+        session,
+        assignment=assignment,
+        version=version,
+        start_date=start_date,
+        end_date=end_date,
+        native_conditions=native_conditions,
+        preflight=True,
+    )
+    signals = [row for row in candidates if row.effective_from <= end_date]
+    reports = select(DailyReportSet).where(
+        DailyReportSet.tenant_id == scope.tenant_id,
+        DailyReportSet.user_id == scope.user_id,
+        DailyReportSet.fund_code == fund_code,
+        DailyReportSet.as_of_date >= start_date,
+        DailyReportSet.as_of_date <= end_date,
+        DailyReportSet.status.in_(FINAL_REPORT_STATUSES),
+    )
+    if native_conditions:
+        reports = reports.where(DailyReportSet.id.in_({row.source_report_set_id for row in candidates}))
+    available_reports = list(session.scalars(reports))
+    native_symbols: list[str] = []
+    if native_conditions:
+        holdings = select(DailyReportNode.subject_code).where(
+            DailyReportNode.report_set_id.in_({row.source_report_set_id for row in signals}),
+            DailyReportNode.node_type == "holding_uzi",
+        )
+        native_symbols = sorted(set(session.scalars(holdings)))
+    return signals, available_reports, native_symbols
+
+
+def _require_run_coverage(preflight: Mapping[str, object], report_policy: str) -> None:
+    if not preflight["signal_count"]:
+        raise StrategyConflict("backtest_signals_missing", "该策略版本在区间内没有可回放信号")
+    if preflight.get("signal_model") == "report_conditions_v1" and not preflight["can_run"]:
+        if preflight.get("market_data_missing"):
+            raise StrategyConflict(
+                "backtest_market_data_incomplete",
+                "数据中心行情尚不满足回放，请先显式补采",
+                details={"market_data_missing": preflight["market_data_missing"]},
+            )
+        if preflight.get("report_plan_blockers") and not preflight.get("executable_plan_covered_dates"):
+            raise StrategyConflict(
+                "backtest_report_plans_blocked",
+                "报告计划均未满足可执行契约，不能用全现金结果代替报告/输入阻断",
+                details={
+                    "report_plan_blockers": preflight["report_plan_blockers"],
+                    "executable_plan_coverage": preflight["executable_plan_coverage"],
+                },
+            )
+        raise StrategyConflict(
+            "backtest_conditions_outside_period", "回测区间没有处于有效期内的报告条件"
+        )
+    if report_policy == "require_complete" and preflight["missing_report_dates"]:
+        raise StrategyConflict(
+            "backtest_reports_incomplete",
+            "回测区间日报不完整，请先补跑",
+            details={"missing_report_dates": preflight["missing_report_dates"]},
+        )
+
+
+def _reserve_run(
+    session: Session,
+    scope: OwnerScope,
+    *,
+    request: _RunRequest,
+    request_hash: str,
+    start_date: date,
+    end_date: date,
+    parent_backtest_run_id: str | None,
+    native_conditions: bool,
+    signal_core: TechnicalSignalCore,
+) -> BacktestRun:
+    active_query = select(BacktestRun).where(
+        BacktestRun.tenant_id == scope.tenant_id,
+        BacktestRun.user_id == scope.user_id,
+        BacktestRun.input_snapshot_hash == request_hash,
+        BacktestRun.status.in_(["queued", "running"]),
+        BacktestRun.cancel_requested.is_(False),
+    )
+    if parent_backtest_run_id is not None:
+        # A retry is a child of one specific attempt. Reusing an
+        # unrelated active run would silently erase that lineage.
+        active_query = active_query.where(BacktestRun.parent_backtest_run_id == parent_backtest_run_id)
+    active = session.scalar(active_query.order_by(BacktestRun.created_at.asc()).limit(1))
+    if active is not None:
+        return active
+    version = session.get(StrategyVersion, request["strategy_version_id"])
+    assignment = session.get(
+        StrategyAssignment,
+        request["assignment_id"],
+    )
+    if version is None or assignment is None:
+        raise StrategyConflict(
+            "backtest_context_changed",
+            "回测上下文已变化，请重新预检",
+        )
+    row = BacktestRun(
+        parent_backtest_run_id=parent_backtest_run_id,
+        tenant_id=scope.tenant_id,
+        user_id=scope.user_id,
+        strategy_id=version.strategy_id,
+        strategy_version_id=version.id,
+        strategy_content_hash=version.content_hash,
+        fund_code=request["fund_code"],
+        fund_name=assignment.fund_name,
+        mode=request["mode"],
+        start_date=start_date,
+        end_date=end_date,
+        initial_cash=request["initial_cash"],
+        benchmark_json=request["benchmark"],
+        request_json=request,
+        input_snapshot_hash=request_hash,
+        engine_version=(REPORT_CONDITION_ENGINE if native_conditions else signal_core.engine_version),
+        status="queued",
+    )
+    session.add(row)
+    session.flush()
+    return row
 
 
 class StrategyBacktestService:
@@ -148,32 +296,14 @@ class StrategyBacktestService:
                 mode=mode,
             )
             native_conditions = is_report_conditions(document)
-            candidates = select_backtest_signals(
-                session, assignment=assignment, version=version, start_date=start_date,
-                end_date=end_date, native_conditions=native_conditions, preflight=True,
+            signals, available_reports, native_symbols = _preflight_sources(
+                session, scope, assignment=assignment, version=version, fund_code=fund_code,
+                start_date=start_date, end_date=end_date, native_conditions=native_conditions,
             )
-            signals = [row for row in candidates if row.effective_from <= end_date]
-            reports = select(DailyReportSet).where(
-                DailyReportSet.tenant_id == scope.tenant_id,
-                DailyReportSet.user_id == scope.user_id,
-                DailyReportSet.fund_code == fund_code,
-                DailyReportSet.as_of_date >= start_date,
-                DailyReportSet.as_of_date <= end_date,
-                DailyReportSet.status.in_(FINAL_REPORT_STATUSES),
-            )
-            if native_conditions:
-                reports = reports.where(
-                    DailyReportSet.id.in_({row.source_report_set_id for row in candidates})
-                )
-            available_reports = list(session.scalars(reports))
-            native_symbols = sorted(set(session.scalars(select(DailyReportNode.subject_code).where(
-                DailyReportNode.report_set_id.in_({row.source_report_set_id for row in signals}),
-                DailyReportNode.node_type == "holding_uzi",
-            )))) if native_conditions else []
         expected = _trading_dates(start_date, end_date)
         report_dates = {row.as_of_date for row in available_reports}
         missing = [value for value in expected if value not in report_dates]
-        payload = {
+        payload: dict[str, object] = {
             "strategy_id": strategy.id,
             "strategy_version_id": version.id,
             "strategy_content_hash": version.content_hash,
@@ -190,8 +320,9 @@ class StrategyBacktestService:
             "carry_days": document.signal_thresholds.missing_report_carry_days,
         }
         if native_conditions:
+            # Native signal selection requires expires_after >= start_date in SQL.
             covered_days = [day for day in expected if any(
-                row.effective_from <= day <= row.expires_after
+                row.effective_from <= day <= cast(date, row.expires_after)
                 for row in signals
             )]
             plan_readiness = native_plan_readiness(
@@ -202,13 +333,14 @@ class StrategyBacktestService:
                 market_data_manifest_hash=market_data_manifest_hash,
                 price_basis_date=min([start_date, *(row.as_of_date for row in signals)]),
             )
+            ready = bool(plan_readiness["executable_plan_covered_dates"]) and bool(native_symbols) and not market_errors
             payload.update({
-                "signal_model": document.report_signal.model,
+                "signal_model": cast(StrategyDocumentV2, document).report_signal.model,
                 **plan_readiness,
-                "can_run": bool(plan_readiness["executable_plan_covered_dates"]) and bool(native_symbols) and not market_errors,
+                "can_run": ready,
                 # Native plans remain valid without a newly published report
                 # every day. Strict daily coverage is an explicit create policy.
-                "ready": bool(plan_readiness["executable_plan_covered_dates"]) and bool(native_symbols) and not market_errors,
+                "ready": ready,
                 "report_coverage": len(report_dates) / max(1, len(expected)),
                 "signal_coverage": len(covered_days) / max(1, len(expected)),
                 "signal_uncovered_dates": [day for day in expected if day not in covered_days],
@@ -281,26 +413,8 @@ class StrategyBacktestService:
             end_date=end_date,
             market_data_manifest_hash=market_data_manifest_hash,
         )
-        if not preflight["signal_count"]:
-            raise StrategyConflict("backtest_signals_missing", "该策略版本在区间内没有可回放信号")
-        if preflight.get("signal_model") == "report_conditions_v1" and not preflight["can_run"]:
-            if preflight.get("market_data_missing"):
-                raise StrategyConflict("backtest_market_data_incomplete", "数据中心行情尚不满足回放，请先显式补采",
-                                       details={"market_data_missing": preflight["market_data_missing"]})
-            if preflight.get("report_plan_blockers") and not preflight.get("executable_plan_covered_dates"):
-                raise StrategyConflict(
-                    "backtest_report_plans_blocked", "报告计划均未满足可执行契约，不能用全现金结果代替报告/输入阻断",
-                    details={"report_plan_blockers": preflight["report_plan_blockers"],
-                             "executable_plan_coverage": preflight["executable_plan_coverage"]},
-                )
-            raise StrategyConflict("backtest_conditions_outside_period", "回测区间没有处于有效期内的报告条件")
-        if report_policy == "require_complete" and preflight["missing_report_dates"]:
-            raise StrategyConflict(
-                "backtest_reports_incomplete",
-                "回测区间日报不完整，请先补跑",
-                details={"missing_report_dates": preflight["missing_report_dates"]},
-            )
-        request = {
+        _require_run_coverage(preflight,report_policy)
+        request: _RunRequest = {
             "strategy_version_id": strategy_version_id,
             "fund_code": fund_code,
             "mode": mode.value,
@@ -323,60 +437,17 @@ class StrategyBacktestService:
         # Coalesce rapid duplicate submissions while keeping completed runs
         # replayable for deterministic verification.
         with self._lock, self.database.session() as session:
-            active_query = (
-                select(BacktestRun)
-                .where(
-                    BacktestRun.tenant_id == scope.tenant_id,
-                    BacktestRun.user_id == scope.user_id,
-                    BacktestRun.input_snapshot_hash == request_hash,
-                    BacktestRun.status.in_(["queued", "running"]),
-                    BacktestRun.cancel_requested.is_(False),
-                )
+            row = _reserve_run(
+                session,
+                scope,
+                request=request,
+                request_hash=request_hash,
+                start_date=start_date,
+                end_date=end_date,
+                parent_backtest_run_id=parent_backtest_run_id,
+                native_conditions=preflight.get("signal_model") == "report_conditions_v1",
+                signal_core=self.signal_core,
             )
-            if parent_backtest_run_id is not None:
-                # A retry is a child of one specific attempt. Reusing an
-                # unrelated active run would silently erase that lineage.
-                active_query = active_query.where(
-                    BacktestRun.parent_backtest_run_id == parent_backtest_run_id
-                )
-            active = session.scalar(
-                active_query.order_by(BacktestRun.created_at.asc()).limit(1)
-            )
-            if active is not None:
-                row = active
-            else:
-                version = session.get(StrategyVersion, strategy_version_id)
-                assignment = session.get(
-                    StrategyAssignment,
-                    preflight["assignment_id"],
-                )
-                if version is None or assignment is None:
-                    raise StrategyConflict(
-                        "backtest_context_changed",
-                        "回测上下文已变化，请重新预检",
-                    )
-                row = BacktestRun(
-                    parent_backtest_run_id=parent_backtest_run_id,
-                    tenant_id=scope.tenant_id,
-                    user_id=scope.user_id,
-                    strategy_id=version.strategy_id,
-                    strategy_version_id=version.id,
-                    strategy_content_hash=version.content_hash,
-                    fund_code=fund_code,
-                    fund_name=assignment.fund_name,
-                    mode=mode.value,
-                    start_date=start_date,
-                    end_date=end_date,
-                    initial_cash=float(initial_cash),
-                    benchmark_json=benchmark_config,
-                    request_json=request,
-                    input_snapshot_hash=request_hash,
-                    engine_version=(REPORT_CONDITION_ENGINE if preflight.get("signal_model") == "report_conditions_v1"
-                                    else self.signal_core.engine_version),
-                    status="queued",
-                )
-                session.add(row)
-                session.flush()
             payload = self._payload(row)
             backtest_id = row.id
         self._submit(backtest_id)
@@ -933,7 +1004,7 @@ class StrategyBacktestService:
 
     def _context(
         self,
-        session,
+        session: Session,
         scope: OwnerScope,
         *,
         strategy_version_id: str,
@@ -969,7 +1040,7 @@ class StrategyBacktestService:
             raise StrategyConflict("backtest_mode_disabled", "策略版本未启用该回测模式")
         return strategy, version, assignment, document
 
-    def _require(self, session, scope: OwnerScope, backtest_id: str) -> BacktestRun:
+    def _require(self, session: Session, scope: OwnerScope, backtest_id: str) -> BacktestRun:
         row = session.scalar(
             select(BacktestRun).where(
                 BacktestRun.id == backtest_id,
