@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import difflib
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import Any
 
 from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
 from research_system.runtime.core.artifact_board import ArtifactBoard
 from research_system.runtime.core.id_utils import generate_ulid
@@ -68,14 +69,477 @@ def owner_scope(*, tenant_id: str | None, user_id: str | None, actor_id: str | N
     )
 
 
-class StrategyService:
+def _parse_version_labels(row: StrategyVersion) -> dict[str, str]:
+    # Old catalogue entries can predate full strategy documents. Read only display fields.
+    raw = dict(row.document_json) if row.document_json else {}
+    inputs = raw.get("report_inputs")
+    metadata = raw.get("metadata")
+    signal = raw.get("report_signal")
+    return {
+        "research_profile": str(inputs.get("research_profile", "deep")) if inputs else "deep",
+        "schema_version": str(metadata.get("schema_version") or "1") if metadata else "1",
+        "signal_model": str(signal.get("model") or "legacy_fund_composite")
+        if signal
+        else "legacy_fund_composite",
+    }
+
+
+class _StrategyQueries:
+    database: StrategyDatabase
+    repository: StrategyRepository
+
+    def list_strategies(
+        self, scope: OwnerScope, *, include_archived: bool = False
+    ) -> dict[str, object]:
+        with self.database.session() as session:
+            rows = self.repository.list_strategies(
+                session,
+                tenant_id=scope.tenant_id,
+                user_id=scope.user_id,
+                include_archived=include_archived,
+            )
+            return {"strategies": [self._strategy_payload(session, row) for row in rows]}
+
+    def list_catalog(self, scope: OwnerScope) -> dict[str, object]:
+        with self.database.session() as session:
+            rows = self.repository.list_strategies(
+                session,
+                tenant_id=scope.tenant_id,
+                user_id=scope.user_id,
+                include_archived=False,
+            )
+            return {
+                "strategies": [
+                    self._strategy_payload(session, row, detail=True)
+                    for row in rows
+                    if row.is_system_template
+                ]
+            }
+
+    def get_strategy(self, scope: OwnerScope, strategy_id: str) -> dict[str, object]:
+        with self.database.session() as session:
+            row = self._require_strategy(session, strategy_id, scope)
+            return self._strategy_payload(session, row, detail=True)
+
+    def list_versions(self, scope: OwnerScope, strategy_id: str) -> dict[str, object]:
+        with self.database.session() as session:
+            strategy = self._require_strategy(session, strategy_id, scope)
+            return {
+                "strategy_id": strategy.id,
+                "versions": [
+                    self._version_payload(row)
+                    for row in self.repository.list_versions(session, strategy.id)
+                ],
+            }
+
+    def list_events(
+        self, scope: OwnerScope, strategy_id: str, *, limit: int = 100
+    ) -> dict[str, object]:
+        with self.database.session() as session:
+            self._require_strategy(session, strategy_id, scope)
+            if (
+                self.repository.get_strategy(
+                    session,
+                    strategy_id,
+                    tenant_id=scope.tenant_id,
+                    user_id=scope.user_id,
+                    allow_system=False,
+                )
+                is None
+            ):
+                return {"strategy_id": strategy_id, "events": []}
+            rows = self.repository.list_events(
+                session,
+                tenant_id=scope.tenant_id,
+                user_id=scope.user_id,
+                strategy_id=strategy_id,
+                limit=limit,
+            )
+            return {
+                "strategy_id": strategy_id,
+                "events": [
+                    {
+                        "id": row.id,
+                        "strategy_id": row.strategy_id,
+                        "actor_id": row.actor_id,
+                        "event_type": row.event_type,
+                        "payload": row.payload_json,
+                        "created_at": row.created_at,
+                    }
+                    for row in rows
+                ],
+            }
+
+    def get_version(self, scope: OwnerScope, strategy_id: str, version_id: str) -> dict[str, object]:
+        with self.database.session() as session:
+            self._require_strategy(session, strategy_id, scope)
+            version = self.repository.get_version(session, strategy_id, version_id)
+            if version is None:
+                raise StrategyDomainError(
+                    "strategy_version_not_found", "未找到指定策略版本", status_code=404
+                )
+            return self._version_payload(version, include_document=True)
+
+    def version_diff(
+        self,
+        scope: OwnerScope,
+        strategy_id: str,
+        *,
+        from_version_id: str,
+        to_version_id: str,
+    ) -> dict[str, object]:
+        with self.database.session() as session:
+            self._require_strategy(session, strategy_id, scope)
+            before = self.repository.get_version(session, strategy_id, from_version_id)
+            after = self.repository.get_version(session, strategy_id, to_version_id)
+            if before is None or after is None:
+                raise StrategyDomainError(
+                    "strategy_version_not_found", "对比版本不存在", status_code=404
+                )
+            before_lines = canonical_strategy_json(before.document_json).splitlines()
+            after_lines = canonical_strategy_json(after.document_json).splitlines()
+            return {
+                "strategy_id": strategy_id,
+                "from": self._version_payload(before),
+                "to": self._version_payload(after),
+                "changes": self._deep_changes(before.document_json, after.document_json),
+                "unified_diff": list(
+                    difflib.unified_diff(before_lines, after_lines, fromfile=before.id, tofile=after.id)
+                ),
+            }
+
+    def list_assignments(
+        self,
+        scope: OwnerScope,
+        *,
+        strategy_id: str | None = None,
+        fund_code: str | None = None,
+    ) -> dict[str, object]:
+        with self.database.session() as session:
+            rows = self.repository.list_assignments(
+                session,
+                tenant_id=scope.tenant_id,
+                user_id=scope.user_id,
+                strategy_id=strategy_id,
+                fund_code=fund_code,
+            )
+            self._activate_pending_versions(rows)
+            return {"assignments": [self._assignment_payload(row) for row in rows]}
+
+    def list_paper_bindings(self, scope: OwnerScope) -> dict[str, object]:
+        with self.database.session() as session:
+            rows = list(
+                session.scalars(
+                    select(PaperStrategyBinding)
+                    .where(
+                        PaperStrategyBinding.tenant_id == scope.tenant_id,
+                        PaperStrategyBinding.user_id == scope.user_id,
+                    )
+                    .order_by(PaperStrategyBinding.promoted_at.desc())
+                )
+            )
+            return {
+                "bindings": [
+                    {
+                        "id": row.id,
+                        "account_id": row.account_id,
+                        "fund_code": row.fund_code,
+                        "mode": row.mode,
+                        "strategy_version_id": row.strategy_version_id,
+                        "promoted_by": row.promoted_by,
+                        "promoted_at": row.promoted_at,
+                    }
+                    for row in rows
+                ]
+            }
+
+    def _require_strategy(self, session: Session, strategy_id: str, scope: OwnerScope) -> Strategy:
+        row = self.repository.get_strategy(
+            session,
+            strategy_id,
+            tenant_id=scope.tenant_id,
+            user_id=scope.user_id,
+        )
+        if row is None:
+            raise StrategyNotFound()
+        return row
+
+    def _strategy_payload(
+        self, session: Session, row: Strategy, *, detail: bool = False
+    ) -> dict[str, object]:
+        draft = self.repository.get_draft(session, row.id)
+        latest = self.repository.latest_version(session, row.id)
+        version_count = int(
+            session.scalar(
+                select(func.count())
+                .select_from(StrategyVersion)
+                .where(StrategyVersion.strategy_id == row.id)
+            )
+            or 0
+        )
+        assignment_count = int(
+            session.scalar(
+                select(func.count())
+                .select_from(StrategyAssignment)
+                .where(StrategyAssignment.strategy_id == row.id)
+            )
+            or 0
+        )
+        payload: dict[str, object] = {
+            "id": row.id,
+            "name": row.name,
+            "kind": row.kind,
+            "system_key": row.system_key,
+            "is_system_template": row.is_system_template,
+            "lifecycle": row.lifecycle,
+            "has_draft": draft is not None,
+            "draft_revision": draft.draft_revision if draft else 0,
+            "version_count": version_count,
+            "assignment_count": assignment_count,
+            "latest_version": self._version_payload(latest) if latest else None,
+            "archived_at": row.archived_at,
+            "created_at": row.created_at,
+            "updated_at": row.updated_at,
+        }
+        if detail:
+            payload["draft"] = self._draft_payload(draft) if draft else None
+            payload["versions"] = [
+                self._version_payload(version)
+                for version in self.repository.list_versions(session, row.id)
+            ]
+            payload["assignments"] = (
+                [
+                    self._assignment_payload(assignment)
+                    for assignment in self.repository.list_assignments(
+                        session,
+                        tenant_id=row.tenant_id,
+                        user_id=row.user_id,
+                        strategy_id=row.id,
+                    )
+                ]
+                if not row.is_system_template
+                else []
+            )
+        return payload
+
+    @staticmethod
+    def _draft_payload(row: StrategyDraft) -> dict[str, object]:
+        return {
+            "strategy_id": row.strategy_id,
+            "base_version_id": row.base_version_id,
+            "draft_revision": row.draft_revision,
+            "document": row.document_json,
+            "validation": row.validation_json,
+            "updated_by": row.updated_by,
+            "updated_at": row.updated_at,
+        }
+
+    @staticmethod
+    def _version_payload(row: StrategyVersion, *, include_document: bool = False) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "id": row.id,
+            "strategy_id": row.strategy_id,
+            "version_number": row.version_number,
+            "content_hash": row.content_hash,
+            "governance_state": row.governance_state,
+            "artifact_id": row.artifact_id,
+            "artifact_run_id": row.artifact_run_id,
+            "published_at": row.published_at,
+            "published_by": row.published_by,
+            **_parse_version_labels(row),
+        }
+        if include_document:
+            payload["document"] = row.document_json
+        return payload
+
+    @staticmethod
+    def _assignment_payload(row: StrategyAssignment) -> dict[str, object]:
+        return {
+            "id": row.id,
+            "fund_code": row.fund_code,
+            "fund_name": row.fund_name,
+            "strategy_id": row.strategy_id,
+            "active_version_id": row.active_version_id,
+            "pending_version_id": row.pending_version_id,
+            "effective_from": row.effective_from,
+            "mode": row.mode,
+            "schedule": row.schedule_json,
+            "enabled": row.enabled,
+            "paused": row.paused,
+            "created_at": row.created_at,
+            "updated_at": row.updated_at,
+        }
+
+    @staticmethod
+    def _activate_pending_versions(rows: list[StrategyAssignment]) -> None:
+        today = date.today()
+        for assignment in rows:
+            if assignment.pending_version_id and assignment.effective_from <= today:
+                assignment.active_version_id = assignment.pending_version_id
+                assignment.pending_version_id = None
+
+    @staticmethod
+    def _deep_changes(before: object, after: object, path: str = "") -> list[dict[str, object]]:
+        if isinstance(before, dict) and isinstance(after, dict):
+            changes: list[dict[str, object]] = []
+            for key in sorted(set(before) | set(after)):
+                child = f"{path}.{key}" if path else key
+                if key not in before:
+                    changes.append({"path": child, "type": "added", "after": after[key]})
+                elif key not in after:
+                    changes.append({"path": child, "type": "removed", "before": before[key]})
+                else:
+                    changes.extend(_StrategyQueries._deep_changes(before[key], after[key], child))
+            return changes
+        if before != after:
+            return [{"path": path, "type": "changed", "before": before, "after": after}]
+        return []
+
+
+@dataclass(frozen=True)
+class _PaperPromotion:
+    scope: OwnerScope
+    strategy_id: str
+    account_id: str
+    fund_code: str
+    mode: BacktestMode
+
+    @classmethod
+    def from_request(
+        cls, scope: OwnerScope, strategy_id: str, account_id: str, fund_code: str, mode: BacktestMode
+    ) -> _PaperPromotion:
+        normalized_account_id = str(account_id or "").strip()
+        normalized_fund_code = str(fund_code or "").strip()
+        if not normalized_account_id or len(normalized_account_id) > 128:
+            raise StrategyDomainError(
+                "invalid_paper_account", "模拟账户 ID 不能为空且不能超过 128 字符"
+            )
+        if not normalized_fund_code or len(normalized_fund_code) > 32:
+            raise StrategyDomainError("invalid_fund_code", "基金代码不能为空且不能超过 32 字符")
+        return cls(scope, strategy_id, normalized_account_id, normalized_fund_code, mode)
+
+    def require_verification(self, session: Session, version: StrategyVersion) -> None:
+        assignment = session.scalar(
+            select(StrategyAssignment).where(
+                StrategyAssignment.tenant_id == self.scope.tenant_id,
+                StrategyAssignment.user_id == self.scope.user_id,
+                StrategyAssignment.strategy_id == self.strategy_id,
+                StrategyAssignment.fund_code == self.fund_code,
+                StrategyAssignment.mode == self.mode.value,
+            )
+        )
+        if assignment is None:
+            raise StrategyConflict(
+                "strategy_assignment_missing",
+                "晋级前必须存在同基金、同模式的 Strategy Assignment",
+            )
+        verified = session.scalar(
+            select(StrategyVerification)
+            .join(
+                BacktestRun,
+                StrategyVerification.backtest_run_id == BacktestRun.id,
+            )
+            .where(
+                StrategyVerification.tenant_id == self.scope.tenant_id,
+                StrategyVerification.user_id == self.scope.user_id,
+                StrategyVerification.strategy_version_id == version.id,
+                StrategyVerification.status == GovernanceState.VERIFIED.value,
+                StrategyVerification.machine_passed.is_(True),
+                StrategyVerification.confirmed_at.is_not(None),
+                BacktestRun.tenant_id == self.scope.tenant_id,
+                BacktestRun.user_id == self.scope.user_id,
+                BacktestRun.strategy_version_id == version.id,
+                BacktestRun.fund_code == self.fund_code,
+                BacktestRun.mode == self.mode.value,
+                BacktestRun.status == "completed",
+            )
+            .order_by(StrategyVerification.confirmed_at.desc())
+        )
+        if (
+            version.governance_state
+            not in {
+                GovernanceState.VERIFIED.value,
+                GovernanceState.PROMOTED.value,
+            }
+            or verified is None
+        ):
+            raise StrategyConflict(
+                "strategy_version_not_verified",
+                "只有通过同基金、同模式回测验证的 Verified 版本可以晋级模拟交易",
+            )
+
+    def bind(
+        self, session: Session, version: StrategyVersion, repository: StrategyRepository
+    ) -> dict[str, object]:
+        existing = session.scalar(
+            select(PaperStrategyBinding).where(
+                PaperStrategyBinding.tenant_id == self.scope.tenant_id,
+                PaperStrategyBinding.user_id == self.scope.user_id,
+                PaperStrategyBinding.account_id == self.account_id,
+                PaperStrategyBinding.fund_code == self.fund_code,
+                PaperStrategyBinding.mode == self.mode.value,
+            )
+        )
+        if existing is not None and existing.strategy_version_id == version.id:
+            return {
+                "binding_id": existing.id,
+                "strategy_version_id": version.id,
+                "governance_state": GovernanceState.PROMOTED.value,
+                "account_id": existing.account_id,
+                "fund_code": existing.fund_code,
+                "mode": existing.mode,
+                "idempotent_replay": True,
+            }
+        if existing is None:
+            existing = PaperStrategyBinding(
+                tenant_id=self.scope.tenant_id,
+                user_id=self.scope.user_id,
+                account_id=self.account_id,
+                fund_code=self.fund_code,
+                mode=self.mode.value,
+                strategy_version_id=version.id,
+                promoted_by=self.scope.actor_id,
+            )
+            session.add(existing)
+        else:
+            existing.strategy_version_id = version.id
+            existing.promoted_by = self.scope.actor_id
+            existing.promoted_at = datetime.now(UTC)
+        version.governance_state = GovernanceState.PROMOTED.value
+        repository.append_event(
+            session,
+            strategy_id=self.strategy_id,
+            tenant_id=self.scope.tenant_id,
+            user_id=self.scope.user_id,
+            actor_id=self.scope.actor_id,
+            event_type="promoted",
+            payload={
+                "version_id": version.id,
+                "account_id": self.account_id,
+                "fund_code": self.fund_code,
+                "mode": self.mode.value,
+            },
+        )
+        session.flush()
+        return {
+            "binding_id": existing.id,
+            "strategy_version_id": version.id,
+            "governance_state": version.governance_state,
+            "account_id": self.account_id,
+            "fund_code": self.fund_code,
+            "mode": self.mode.value,
+            "idempotent_replay": False,
+        }
+
+
+class StrategyService(_StrategyQueries):
     def __init__(
         self,
         database: StrategyDatabase,
         *,
         workspace_root: Path,
         auto_bootstrap: bool = True,
-        runtime_settings=None,
+        runtime_settings: object = None,
     ) -> None:
         self.database = database
         self.workspace_root = Path(workspace_root)
@@ -108,7 +572,9 @@ class StrategyService:
             existing = self.repository.get_system_template(session, key)
             if existing is not None:
                 return existing.id
-            from research_system.strategies.runtime_pins import resolve_publication_document
+            from research_system.strategies.runtime_pins import (
+                resolve_publication_document,
+            )
             document = resolve_publication_document(document, self.runtime_settings)
             strategy = Strategy(
                 tenant_id=SYSTEM_OWNER.tenant_id,
@@ -142,41 +608,15 @@ class StrategyService:
             )
             return strategy.id
 
-    def list_strategies(self, scope: OwnerScope, *, include_archived: bool = False) -> dict[str, Any]:
-        with self.database.session() as session:
-            rows = self.repository.list_strategies(
-                session,
-                tenant_id=scope.tenant_id,
-                user_id=scope.user_id,
-                include_archived=include_archived,
-            )
-            return {"strategies": [self._strategy_payload(session, row) for row in rows]}
-
-    def list_catalog(self, scope: OwnerScope) -> dict[str, Any]:
-        with self.database.session() as session:
-            rows = self.repository.list_strategies(
-                session,
-                tenant_id=scope.tenant_id,
-                user_id=scope.user_id,
-                include_archived=False,
-            )
-            return {
-                "strategies": [
-                    self._strategy_payload(session, row, detail=True)
-                    for row in rows
-                    if row.is_system_template
-                ]
-            }
-
     def create_strategy(
         self,
         scope: OwnerScope,
         *,
         name: str,
         description: str = "",
-        document: dict[str, Any] | None = None,
+        document: Mapping[str, object] | None = None,
         from_strategy_id: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, object]:
         normalized_name = self._name(name)
         with self.database.session() as session:
             base_version_id = None
@@ -230,20 +670,15 @@ class StrategyService:
             session.flush()
             return self._strategy_payload(session, strategy, detail=True)
 
-    def get_strategy(self, scope: OwnerScope, strategy_id: str) -> dict[str, Any]:
-        with self.database.session() as session:
-            row = self._require_strategy(session, strategy_id, scope)
-            return self._strategy_payload(session, row, detail=True)
-
     def update_draft(
         self,
         scope: OwnerScope,
         strategy_id: str,
         *,
         expected_revision: int,
-        document: dict[str, Any],
+        document: Mapping[str, object],
         name: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, object]:
         validated = parse_strategy_document(document)
         with self.database.session() as session:
             strategy = self._require_mutable_strategy(session, strategy_id, scope)
@@ -297,7 +732,7 @@ class StrategyService:
             session.flush()
             return self._strategy_payload(session, strategy, detail=True)
 
-    def publish(self, scope: OwnerScope, strategy_id: str) -> dict[str, Any]:
+    def publish(self, scope: OwnerScope, strategy_id: str) -> dict[str, object]:
         with self.database.session() as session:
             strategy = self._require_mutable_strategy(session, strategy_id, scope)
             if strategy.lifecycle == StrategyLifecycle.ARCHIVED.value:
@@ -306,7 +741,9 @@ class StrategyService:
             if draft is None:
                 raise StrategyConflict("strategy_draft_missing", "没有可发布的工作草稿")
             document = parse_strategy_document(draft.document_json)
-            from research_system.strategies.runtime_pins import resolve_publication_document
+            from research_system.strategies.runtime_pins import (
+                resolve_publication_document,
+            )
             document = resolve_publication_document(document, self.runtime_settings)
             content_hash = strategy_content_hash(document)
             latest = self.repository.latest_version(session, strategy.id)
@@ -361,7 +798,7 @@ class StrategyService:
         strategy_id: str,
         *,
         name: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, object]:
         with self.database.session() as session:
             source = self._require_strategy(session, strategy_id, scope)
             source_name = source.name
@@ -371,7 +808,7 @@ class StrategyService:
             from_strategy_id=strategy_id,
         )
 
-    def hard_delete(self, scope: OwnerScope, strategy_id: str) -> dict[str, Any]:
+    def hard_delete(self, scope: OwnerScope, strategy_id: str) -> dict[str, object]:
         with self.database.session() as session:
             strategy = self._require_mutable_strategy(session, strategy_id, scope)
             version_count = int(
@@ -398,7 +835,7 @@ class StrategyService:
             )
             return {"deleted": True, "strategy_id": strategy_id}
 
-    def archive(self, scope: OwnerScope, strategy_id: str) -> dict[str, Any]:
+    def archive(self, scope: OwnerScope, strategy_id: str) -> dict[str, object]:
         with self.database.session() as session:
             strategy = self._require_mutable_strategy(session, strategy_id, scope)
             if strategy.lifecycle == StrategyLifecycle.ARCHIVED.value:
@@ -424,7 +861,7 @@ class StrategyService:
             )
             return self._strategy_payload(session, strategy, detail=True)
 
-    def restore(self, scope: OwnerScope, strategy_id: str) -> dict[str, Any]:
+    def restore(self, scope: OwnerScope, strategy_id: str) -> dict[str, object]:
         with self.database.session() as session:
             strategy = self._require_mutable_strategy(session, strategy_id, scope)
             if strategy.lifecycle != StrategyLifecycle.ARCHIVED.value:
@@ -448,101 +885,11 @@ class StrategyService:
             )
             return self._strategy_payload(session, strategy, detail=True)
 
-    def list_versions(self, scope: OwnerScope, strategy_id: str) -> dict[str, Any]:
-        with self.database.session() as session:
-            strategy = self._require_strategy(session, strategy_id, scope)
-            return {
-                "strategy_id": strategy.id,
-                "versions": [
-                    self._version_payload(row)
-                    for row in self.repository.list_versions(session, strategy.id)
-                ],
-            }
-
-    def list_events(self, scope: OwnerScope, strategy_id: str, *, limit: int = 100) -> dict[str, Any]:
-        with self.database.session() as session:
-            self._require_strategy(session, strategy_id, scope)
-            if self.repository.get_strategy(
-                session,
-                strategy_id,
-                tenant_id=scope.tenant_id,
-                user_id=scope.user_id,
-                allow_system=False,
-            ) is None:
-                return {"strategy_id": strategy_id, "events": []}
-            rows = self.repository.list_events(
-                session,
-                tenant_id=scope.tenant_id,
-                user_id=scope.user_id,
-                strategy_id=strategy_id,
-                limit=limit,
-            )
-            return {
-                "strategy_id": strategy_id,
-                "events": [
-                    {
-                        "id": row.id,
-                        "strategy_id": row.strategy_id,
-                        "actor_id": row.actor_id,
-                        "event_type": row.event_type,
-                        "payload": row.payload_json,
-                        "created_at": row.created_at,
-                    }
-                    for row in rows
-                ],
-            }
-
-    def get_version(self, scope: OwnerScope, strategy_id: str, version_id: str) -> dict[str, Any]:
-        with self.database.session() as session:
-            self._require_strategy(session, strategy_id, scope)
-            version = self.repository.get_version(session, strategy_id, version_id)
-            if version is None:
-                raise StrategyDomainError("strategy_version_not_found", "未找到指定策略版本", status_code=404)
-            return self._version_payload(version, include_document=True)
-
-    def version_diff(
-        self,
-        scope: OwnerScope,
-        strategy_id: str,
-        *,
-        from_version_id: str,
-        to_version_id: str,
-    ) -> dict[str, Any]:
-        with self.database.session() as session:
-            self._require_strategy(session, strategy_id, scope)
-            before = self.repository.get_version(session, strategy_id, from_version_id)
-            after = self.repository.get_version(session, strategy_id, to_version_id)
-            if before is None or after is None:
-                raise StrategyDomainError("strategy_version_not_found", "对比版本不存在", status_code=404)
-            before_lines = canonical_strategy_json(before.document_json).splitlines()
-            after_lines = canonical_strategy_json(after.document_json).splitlines()
-            return {
-                "strategy_id": strategy_id,
-                "from": self._version_payload(before),
-                "to": self._version_payload(after),
-                "changes": self._deep_changes(before.document_json, after.document_json),
-                "unified_diff": list(
-                    difflib.unified_diff(before_lines, after_lines, fromfile=before.id, tofile=after.id)
-                ),
-            }
-
-    def list_assignments(
-        self,
-        scope: OwnerScope,
-        *,
-        strategy_id: str | None = None,
-        fund_code: str | None = None,
-    ) -> dict[str, Any]:
-        with self.database.session() as session:
-            rows = self.repository.list_assignments(
-                session,
-                tenant_id=scope.tenant_id,
-                user_id=scope.user_id,
-                strategy_id=strategy_id,
-                fund_code=fund_code,
-            )
-            self._activate_pending_versions(rows)
-            return {"assignments": [self._assignment_payload(row) for row in rows]}
+    @staticmethod
+    def _check_schedule_keys(schedule: Mapping[str, object]) -> None:
+        allowed = {"enabled", "timezone", "local_time", "settlement_cutoff", "skip_non_trading_days"}
+        if set(schedule) - allowed:
+            raise StrategyDomainError("assignment_override_forbidden", "Assignment 不能覆盖策略规则")
 
     def create_assignment(
         self,
@@ -553,8 +900,8 @@ class StrategyService:
         fund_name: str | None,
         mode: BacktestMode,
         enabled: bool = True,
-        schedule: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
+        schedule: Mapping[str, object] | None = None,
+    ) -> dict[str, object]:
         with self.database.session() as session:
             strategy = self._require_mutable_strategy(session, strategy_id, scope)
             if strategy.lifecycle != StrategyLifecycle.PUBLISHED.value:
@@ -570,9 +917,7 @@ class StrategyService:
                 raise StrategyDomainError("fund_code_required", "基金代码不能为空")
             schedule_payload = document.schedule_defaults.model_dump(mode="json")
             if schedule is not None:
-                allowed = {"enabled", "timezone", "local_time", "settlement_cutoff", "skip_non_trading_days"}
-                if set(schedule) - allowed:
-                    raise StrategyDomainError("assignment_override_forbidden", "Assignment 不能覆盖策略规则")
+                self._check_schedule_keys(schedule)
                 schedule_payload.update(schedule)
             assignment = StrategyAssignment(
                 tenant_id=scope.tenant_id,
@@ -610,8 +955,8 @@ class StrategyService:
         *,
         enabled: bool | None = None,
         paused: bool | None = None,
-        schedule: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
+        schedule: Mapping[str, object] | None = None,
+    ) -> dict[str, object]:
         with self.database.session() as session:
             assignment = self.repository.get_assignment(
                 session,
@@ -626,9 +971,7 @@ class StrategyService:
             if paused is not None:
                 assignment.paused = paused
             if schedule is not None:
-                allowed = {"enabled", "timezone", "local_time", "settlement_cutoff", "skip_non_trading_days"}
-                if set(schedule) - allowed:
-                    raise StrategyDomainError("assignment_override_forbidden", "Assignment 不能覆盖策略规则")
+                self._check_schedule_keys(schedule)
                 assignment.schedule_json = {**assignment.schedule_json, **schedule}
             self.repository.append_event(
                 session,
@@ -641,40 +984,13 @@ class StrategyService:
             )
             return self._assignment_payload(assignment)
 
-    def pause_assignment(self, scope: OwnerScope, assignment_id: str) -> dict[str, Any]:
+    def pause_assignment(self, scope: OwnerScope, assignment_id: str) -> dict[str, object]:
         return self.update_assignment(scope, assignment_id, paused=True)
 
-    def resume_assignment(self, scope: OwnerScope, assignment_id: str) -> dict[str, Any]:
+    def resume_assignment(self, scope: OwnerScope, assignment_id: str) -> dict[str, object]:
         return self.update_assignment(scope, assignment_id, paused=False)
 
-    def list_paper_bindings(self, scope: OwnerScope) -> dict[str, Any]:
-        with self.database.session() as session:
-            rows = list(
-                session.scalars(
-                    select(PaperStrategyBinding)
-                    .where(
-                        PaperStrategyBinding.tenant_id == scope.tenant_id,
-                        PaperStrategyBinding.user_id == scope.user_id,
-                    )
-                    .order_by(PaperStrategyBinding.promoted_at.desc())
-                )
-            )
-            return {
-                "bindings": [
-                    {
-                        "id": row.id,
-                        "account_id": row.account_id,
-                        "fund_code": row.fund_code,
-                        "mode": row.mode,
-                        "strategy_version_id": row.strategy_version_id,
-                        "promoted_by": row.promoted_by,
-                        "promoted_at": row.promoted_at,
-                    }
-                    for row in rows
-                ]
-            }
-
-    def delete_assignment(self, scope: OwnerScope, assignment_id: str) -> dict[str, Any]:
+    def delete_assignment(self, scope: OwnerScope, assignment_id: str) -> dict[str, object]:
         with self.database.session() as session:
             assignment = self.repository.get_assignment(
                 session,
@@ -719,13 +1035,8 @@ class StrategyService:
         account_id: str,
         fund_code: str,
         mode: BacktestMode,
-    ) -> dict[str, Any]:
-        normalized_account_id = str(account_id or "").strip()
-        normalized_fund_code = str(fund_code or "").strip()
-        if not normalized_account_id or len(normalized_account_id) > 128:
-            raise StrategyDomainError("invalid_paper_account", "模拟账户 ID 不能为空且不能超过 128 字符")
-        if not normalized_fund_code or len(normalized_fund_code) > 32:
-            raise StrategyDomainError("invalid_fund_code", "基金代码不能为空且不能超过 32 字符")
+    ) -> dict[str, object]:
+        promotion = _PaperPromotion.from_request(scope,strategy_id,account_id,fund_code,mode)
         with self.database.session() as session:
             strategy = self._require_mutable_strategy(session, strategy_id, scope)
             if strategy.lifecycle == StrategyLifecycle.ARCHIVED.value:
@@ -733,125 +1044,10 @@ class StrategyService:
             version = self.repository.get_version(session, strategy_id, version_id)
             if version is None:
                 raise StrategyDomainError("strategy_version_not_found", "策略版本不存在", status_code=404)
-            assignment = session.scalar(
-                select(StrategyAssignment).where(
-                    StrategyAssignment.tenant_id == scope.tenant_id,
-                    StrategyAssignment.user_id == scope.user_id,
-                    StrategyAssignment.strategy_id == strategy_id,
-                    StrategyAssignment.fund_code == normalized_fund_code,
-                    StrategyAssignment.mode == mode.value,
-                )
-            )
-            if assignment is None:
-                raise StrategyConflict(
-                    "strategy_assignment_missing",
-                    "晋级前必须存在同基金、同模式的 Strategy Assignment",
-                )
-            verified = session.scalar(
-                select(StrategyVerification)
-                .join(
-                    BacktestRun,
-                    StrategyVerification.backtest_run_id == BacktestRun.id,
-                )
-                .where(
-                    StrategyVerification.tenant_id == scope.tenant_id,
-                    StrategyVerification.user_id == scope.user_id,
-                    StrategyVerification.strategy_version_id == version.id,
-                    StrategyVerification.status == GovernanceState.VERIFIED.value,
-                    StrategyVerification.machine_passed.is_(True),
-                    StrategyVerification.confirmed_at.is_not(None),
-                    BacktestRun.tenant_id == scope.tenant_id,
-                    BacktestRun.user_id == scope.user_id,
-                    BacktestRun.strategy_version_id == version.id,
-                    BacktestRun.fund_code == normalized_fund_code,
-                    BacktestRun.mode == mode.value,
-                    BacktestRun.status == "completed",
-                )
-                .order_by(StrategyVerification.confirmed_at.desc())
-            )
-            if (
-                version.governance_state not in {
-                    GovernanceState.VERIFIED.value,
-                    GovernanceState.PROMOTED.value,
-                }
-                or verified is None
-            ):
-                raise StrategyConflict(
-                    "strategy_version_not_verified",
-                    "只有通过同基金、同模式回测验证的 Verified 版本可以晋级模拟交易",
-                )
-            existing = session.scalar(
-                select(PaperStrategyBinding).where(
-                    PaperStrategyBinding.tenant_id == scope.tenant_id,
-                    PaperStrategyBinding.user_id == scope.user_id,
-                    PaperStrategyBinding.account_id == normalized_account_id,
-                    PaperStrategyBinding.fund_code == normalized_fund_code,
-                    PaperStrategyBinding.mode == mode.value,
-                )
-            )
-            if existing is not None and existing.strategy_version_id == version.id:
-                return {
-                    "binding_id": existing.id,
-                    "strategy_version_id": version.id,
-                    "governance_state": GovernanceState.PROMOTED.value,
-                    "account_id": existing.account_id,
-                    "fund_code": existing.fund_code,
-                    "mode": existing.mode,
-                    "idempotent_replay": True,
-                }
-            if existing is None:
-                existing = PaperStrategyBinding(
-                    tenant_id=scope.tenant_id,
-                    user_id=scope.user_id,
-                    account_id=normalized_account_id,
-                    fund_code=normalized_fund_code,
-                    mode=mode.value,
-                    strategy_version_id=version.id,
-                    promoted_by=scope.actor_id,
-                )
-                session.add(existing)
-            else:
-                existing.strategy_version_id = version.id
-                existing.promoted_by = scope.actor_id
-                existing.promoted_at = datetime.now(UTC)
-            version.governance_state = GovernanceState.PROMOTED.value
-            self.repository.append_event(
-                session,
-                strategy_id=strategy_id,
-                tenant_id=scope.tenant_id,
-                user_id=scope.user_id,
-                actor_id=scope.actor_id,
-                event_type="promoted",
-                payload={
-                    "version_id": version.id,
-                    "account_id": normalized_account_id,
-                    "fund_code": normalized_fund_code,
-                    "mode": mode.value,
-                },
-            )
-            session.flush()
-            return {
-                "binding_id": existing.id,
-                "strategy_version_id": version.id,
-                "governance_state": version.governance_state,
-                "account_id": normalized_account_id,
-                "fund_code": normalized_fund_code,
-                "mode": mode.value,
-                "idempotent_replay": False,
-            }
+            promotion.require_verification(session, version)
+            return promotion.bind(session, version, self.repository)
 
-    def _require_strategy(self, session, strategy_id: str, scope: OwnerScope) -> Strategy:
-        row = self.repository.get_strategy(
-            session,
-            strategy_id,
-            tenant_id=scope.tenant_id,
-            user_id=scope.user_id,
-        )
-        if row is None:
-            raise StrategyNotFound()
-        return row
-
-    def _require_mutable_strategy(self, session, strategy_id: str, scope: OwnerScope) -> Strategy:
+    def _require_mutable_strategy(self, session: Session, strategy_id: str, scope: OwnerScope) -> Strategy:
         row = self._require_strategy(session, strategy_id, scope)
         if row.is_system_template:
             raise StrategyDomainError(
@@ -860,122 +1056,6 @@ class StrategyService:
                 status_code=403,
             )
         return row
-
-    def _strategy_payload(self, session, row: Strategy, *, detail: bool = False) -> dict[str, Any]:
-        draft = self.repository.get_draft(session, row.id)
-        latest = self.repository.latest_version(session, row.id)
-        version_count = int(
-            session.scalar(
-                select(func.count()).select_from(StrategyVersion).where(
-                    StrategyVersion.strategy_id == row.id
-                )
-            )
-            or 0
-        )
-        assignment_count = int(
-            session.scalar(
-                select(func.count()).select_from(StrategyAssignment).where(
-                    StrategyAssignment.strategy_id == row.id
-                )
-            )
-            or 0
-        )
-        payload: dict[str, Any] = {
-            "id": row.id,
-            "name": row.name,
-            "kind": row.kind,
-            "system_key": row.system_key,
-            "is_system_template": row.is_system_template,
-            "lifecycle": row.lifecycle,
-            "has_draft": draft is not None,
-            "draft_revision": draft.draft_revision if draft else 0,
-            "version_count": version_count,
-            "assignment_count": assignment_count,
-            "latest_version": self._version_payload(latest) if latest else None,
-            "archived_at": row.archived_at,
-            "created_at": row.created_at,
-            "updated_at": row.updated_at,
-        }
-        if detail:
-            payload["draft"] = self._draft_payload(draft) if draft else None
-            payload["versions"] = [
-                self._version_payload(version)
-                for version in self.repository.list_versions(session, row.id)
-            ]
-            payload["assignments"] = [
-                self._assignment_payload(assignment)
-                for assignment in self.repository.list_assignments(
-                    session,
-                    tenant_id=row.tenant_id,
-                    user_id=row.user_id,
-                    strategy_id=row.id,
-                )
-            ] if not row.is_system_template else []
-        return payload
-
-    @staticmethod
-    def _draft_payload(row: StrategyDraft) -> dict[str, Any]:
-        return {
-            "strategy_id": row.strategy_id,
-            "base_version_id": row.base_version_id,
-            "draft_revision": row.draft_revision,
-            "document": row.document_json,
-            "validation": row.validation_json,
-            "updated_by": row.updated_by,
-            "updated_at": row.updated_at,
-        }
-
-    @staticmethod
-    def _version_payload(row: StrategyVersion | None, *, include_document: bool = False) -> dict[str, Any] | None:
-        if row is None:
-            return None
-        payload: dict[str, Any] = {
-            "id": row.id,
-            "strategy_id": row.strategy_id,
-            "version_number": row.version_number,
-            "content_hash": row.content_hash,
-            "governance_state": row.governance_state,
-            "artifact_id": row.artifact_id,
-            "artifact_run_id": row.artifact_run_id,
-            "published_at": row.published_at,
-            "published_by": row.published_by,
-            "research_profile": str(
-                (dict(row.document_json or {}).get("report_inputs") or {}).get(
-                    "research_profile", "deep"
-                )
-            ),
-            "schema_version": str((dict(row.document_json or {}).get("metadata") or {}).get("schema_version") or "1"),
-            "signal_model": str((dict(row.document_json or {}).get("report_signal") or {}).get("model") or "legacy_fund_composite"),
-        }
-        if include_document:
-            payload["document"] = row.document_json
-        return payload
-
-    @staticmethod
-    def _assignment_payload(row: StrategyAssignment) -> dict[str, Any]:
-        return {
-            "id": row.id,
-            "fund_code": row.fund_code,
-            "fund_name": row.fund_name,
-            "strategy_id": row.strategy_id,
-            "active_version_id": row.active_version_id,
-            "pending_version_id": row.pending_version_id,
-            "effective_from": row.effective_from,
-            "mode": row.mode,
-            "schedule": row.schedule_json,
-            "enabled": row.enabled,
-            "paused": row.paused,
-            "created_at": row.created_at,
-            "updated_at": row.updated_at,
-        }
-
-    @staticmethod
-    def _activate_pending_versions(rows: list[StrategyAssignment]) -> None:
-        today = date.today()
-        for assignment in rows:
-            if assignment.pending_version_id and assignment.effective_from <= today:
-                assignment.active_version_id = assignment.pending_version_id
-                assignment.pending_version_id = None
 
     def _attach_publication_artifact(
         self,
@@ -1016,23 +1096,6 @@ class StrategyService:
         )
         version.artifact_id = artifact.artifact_id
         version.artifact_run_id = run_id
-
-    @staticmethod
-    def _deep_changes(before: Any, after: Any, path: str = "") -> list[dict[str, Any]]:
-        if isinstance(before, dict) and isinstance(after, dict):
-            changes: list[dict[str, Any]] = []
-            for key in sorted(set(before) | set(after)):
-                child = f"{path}.{key}" if path else key
-                if key not in before:
-                    changes.append({"path": child, "type": "added", "after": after[key]})
-                elif key not in after:
-                    changes.append({"path": child, "type": "removed", "before": before[key]})
-                else:
-                    changes.extend(StrategyService._deep_changes(before[key], after[key], child))
-            return changes
-        if before != after:
-            return [{"path": path, "type": "changed", "before": before, "after": after}]
-        return []
 
     @staticmethod
     def _name(value: str) -> str:
