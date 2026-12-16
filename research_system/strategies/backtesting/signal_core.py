@@ -2,14 +2,17 @@ from __future__ import annotations
 
 import json
 import os
-from importlib.util import find_spec
-from pathlib import Path
 import subprocess
 import sys
+from collections.abc import Mapping, Sequence
+from importlib.util import find_spec
+from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, Protocol
+from typing import Protocol
 
-from research_system.strategies.backtesting.hikyuu_signal_engine import prepare_hikyuu_home
+from research_system.strategies.backtesting.hikyuu_signal_engine import (
+    prepare_hikyuu_home,
+)
 from research_system.strategies.backtesting.instruments import TradableInstrument
 from research_system.strategies.errors import StrategyDomainError
 
@@ -21,11 +24,11 @@ class TechnicalSignalCore(Protocol):
         self,
         *,
         instrument: TradableInstrument,
-        bars: list[dict[str, Any]],
-        signals: list[dict[str, Any]],
+        bars: Sequence[Mapping[str, object]],
+        signals: Sequence[Mapping[str, object]],
         fast_period: int,
         slow_period: int,
-    ) -> list[dict[str, Any]]: ...
+    ) -> list[dict[str, object]]: ...
 
 
 class HikyuuSignalCore:
@@ -40,11 +43,11 @@ class HikyuuSignalCore:
         self,
         *,
         instrument: TradableInstrument,
-        bars: list[dict[str, Any]],
-        signals: list[dict[str, Any]],
+        bars: Sequence[Mapping[str, object]],
+        signals: Sequence[Mapping[str, object]],
         fast_period: int,
         slow_period: int,
-    ) -> list[dict[str, Any]]:
+    ) -> list[dict[str, object]]:
         if find_spec("hikyuu") is None:
             raise StrategyDomainError(
                 "backtest_engine_unavailable",
@@ -69,57 +72,62 @@ class HikyuuSignalCore:
             request_path = Path(temporary) / "request.json"
             response_path = Path(temporary) / "response.json"
             request_path.write_text(json.dumps(request, ensure_ascii=False), encoding="utf-8")
-            environment = dict(os.environ)
-            environment.update(
-                {
-                    "HOME": str(home),
-                    "MPLCONFIGDIR": str(home / ".cache" / "matplotlib"),
-                    "GIT_PYTHON_REFRESH": "quiet",
-                    "QT_QPA_PLATFORM": "offscreen",
-                }
+            self._run_engine(request_path, response_path, home)
+            return _parse_signal_events(response_path)
+
+    def _run_engine(self, request_path: Path, response_path: Path, home: Path) -> None:
+        environment = dict(os.environ)
+        environment.update(
+            {
+                "HOME": str(home),
+                "MPLCONFIGDIR": str(home / ".cache" / "matplotlib"),
+                "GIT_PYTHON_REFRESH": "quiet",
+                "QT_QPA_PLATFORM": "offscreen",
+            }
+        )
+        try:
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "research_system.strategies.backtesting.hikyuu_signal_runner",
+                    str(request_path),
+                    str(response_path),
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=self.timeout_seconds,
+                env=environment,
             )
-            try:
-                completed = subprocess.run(
-                    [
-                        sys.executable,
-                        "-m",
-                        "research_system.strategies.backtesting.hikyuu_signal_runner",
-                        str(request_path),
-                        str(response_path),
-                    ],
-                    check=False,
-                    capture_output=True,
-                    text=True,
-                    timeout=self.timeout_seconds,
-                    env=environment,
-                )
-            except subprocess.TimeoutExpired as exc:
-                raise StrategyDomainError(
-                    "backtest_engine_timeout",
-                    "Hikyuu 技术信号计算超时",
-                    status_code=504,
-                ) from exc
-            if completed.returncode != 0 or not response_path.exists():
-                diagnostics = "\n".join(
-                    value.strip()
-                    for value in (completed.stderr, completed.stdout)
-                    if value.strip()
-                )
-                raise StrategyDomainError(
-                    "backtest_engine_failed",
-                    "Hikyuu 技术信号计算失败",
-                    status_code=500,
-                    details={"diagnostics": diagnostics[-2000:]},
-                )
-            try:
-                result = json.loads(response_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError) as exc:
-                raise StrategyDomainError(
-                    "backtest_engine_invalid_output",
-                    "Hikyuu 返回了无效技术信号",
-                    status_code=500,
-                ) from exc
-            return [dict(row) for row in result.get("events") or [] if isinstance(row, dict)]
+        except subprocess.TimeoutExpired as exc:
+            raise StrategyDomainError(
+                "backtest_engine_timeout",
+                "Hikyuu 技术信号计算超时",
+                status_code=504,
+            ) from exc
+        if completed.returncode != 0 or not response_path.exists():
+            diagnostics = "\n".join(
+                value.strip() for value in (completed.stderr, completed.stdout) if value.strip()
+            )
+            raise StrategyDomainError(
+                "backtest_engine_failed",
+                "Hikyuu 技术信号计算失败",
+                status_code=500,
+                details={"diagnostics": diagnostics[-2000:]},
+            )
+
+
+def _parse_signal_events(response_path: Path) -> list[dict[str, object]]:
+    try:
+        result: dict[str, list[object] | None] = json.loads(response_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise StrategyDomainError(
+            "backtest_engine_invalid_output",
+            "Hikyuu 返回了无效技术信号",
+            status_code=500,
+        ) from exc
+    return [dict(row) for row in result.get("events") or [] if isinstance(row, dict)]
 
 
 __all__ = ["HikyuuSignalCore", "TechnicalSignalCore"]
