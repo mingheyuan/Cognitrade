@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import re
 from datetime import date
-from typing import Any
+from typing import Any, cast
 
 from domain_packs.finance_ashare.subagents.uzi_kline_features import (
     derive_kline_features,
@@ -19,6 +19,12 @@ from domain_packs.finance_ashare.subagents.uzi_panel_registry import (
     PANEL_REGISTRY,
 )
 from domain_packs.finance_ashare.subagents.uzi_panel_rules import evaluate_investor
+from domain_packs.finance_ashare.subagents.uzi_quick_scan import (
+    ScanVote,
+    parse_scan_risks,
+    render_scan,
+    summarize_votes,
+)
 from research_system.adapters.vendors.market_router import MarketRouter
 from research_system.common.numbers import parse_percentage_points
 from research_system.common.timeutil import parse_digit_date
@@ -1207,21 +1213,11 @@ UZI_QUICK_SCAN_DIMENSIONS: tuple[str, ...] = (
 )
 
 
-def _quick_scan_dimension_data(
-    snapshot_rows: list[dict[str, Any]],
-    symbol: str,
-    snapshot_type: str,
-) -> tuple[dict[str, Any], str]:
-    rows = [
-        row
-        for row in snapshot_rows
-        if isinstance(row, dict)
-        and str(row.get("symbol") or "") == symbol
-        and str(row.get("snapshot_type") or "") == snapshot_type
-    ]
-    if not rows:
+def _parse_scan_dimension(
+    row: dict[str, object] | None,
+) -> tuple[dict[str, object], str]:
+    if row is None:
         return {}, "data_gap"
-    row = rows[-1]
     facts = _facts(row)
     raw = facts.get("_uzi_raw_result")
     data = raw.get("data") if isinstance(raw, dict) else None
@@ -1239,23 +1235,19 @@ def _quick_scan_dimension_data(
     return dict(data), quality or "available"
 
 
-def build_quick_scan(snapshot_rows: list[dict[str, Any]], symbols: list[str]) -> dict[str, Any]:
-    """Implement UZI 3.9.4 `/quick-scan` as its own delivery contract.
-
-    The command is deliberately not an alias for Cognitrade's historical
-    ``lite`` profile: it consumes exactly dimensions 1/2/10/18, evaluates the
-    exact ten seats named by upstream, and emits Markdown rather than HTML.
-    """
-
+def build_quick_scan(snapshot_rows: list[dict[str, object]], symbols: list[str]) -> dict[str, object]:
+    """Evaluate the four quick-scan dimensions with the ten UZI 3.9.4 seats."""
     symbol = str((symbols or [""])[0] or "").strip()
-    snapshot_types = ("fundamental", "kline", "valuation", "trap")
-    dimension_status: dict[str, str] = {}
-    for dimension_id, snapshot_type in zip(UZI_QUICK_SCAN_DIMENSIONS, snapshot_types):
-        _data, status = _quick_scan_dimension_data(snapshot_rows, symbol, snapshot_type)
-        dimension_status[dimension_id] = status
-
+    grouped = _snapshot_for_symbol(snapshot_rows, symbol)
+    dimensions = {
+        key: _parse_scan_dimension(grouped.get(kind))
+        for key, kind in zip(
+            UZI_QUICK_SCAN_DIMENSIONS, ("fundamental", "kline", "valuation", "trap"), strict=True
+        )
+    }
+    dimension_status = {key: status for key, (_, status) in dimensions.items()}
     features = build_features(snapshot_rows, symbol) if symbol else {}
-    trap_data, trap_status = _quick_scan_dimension_data(snapshot_rows, symbol, "trap")
+    trap_data, trap_status = dimensions["18_trap"]
     trap_level = str(trap_data.get("trap_level") or "").strip() or None
     # Upstream stock_features defaults an absent trap payload to safe.  The
     # product policy is stricter: only a real dimension-18 observation can
@@ -1263,100 +1255,22 @@ def build_quick_scan(snapshot_rows: list[dict[str, Any]], symbols: list[str]) ->
     features["trap_level"] = trap_level
     features["is_safe"] = ("安全" in trap_level) if trap_level else None
 
-    seats_by_id = {str(row.get("id") or ""): row for row in PANEL_REGISTRY}
+    seats_by_id = {str(row["id"]): row for row in PANEL_REGISTRY}
     votes = [
-        {"symbol": symbol, **_registered_panel_vote(dict(seats_by_id[investor_id]), features)}
+        _registered_panel_vote(symbol, seats_by_id[investor_id], features)
         for investor_id in UZI_QUICK_SCAN_INVESTOR_IDS
     ]
-    active_votes = [
-        vote
-        for vote in votes
-        if vote.get("signal") != "skip"
-        and int(vote.get("pass_count") or 0) + int(vote.get("fail_count") or 0) > 0
-    ]
-    scores = [
-        float(vote["score"])
-        for vote in active_votes
-        if isinstance(vote.get("score"), (int, float)) and float(vote["score"]) >= 0
-    ]
-    aggregate_score = round(sum(scores) / len(scores), 1) if scores else None
-    if aggregate_score is None:
-        verdict = "核心维度证据不足，暂不能形成速判结论"
-    elif aggregate_score >= 65:
-        verdict = "核心四维与方法论投票整体偏积极，但仍需核对风险与缺口"
-    elif aggregate_score < 35:
-        verdict = "核心四维与方法论投票整体偏谨慎，不宜忽略已识别风险"
-    else:
-        verdict = "核心四维与方法论投票分歧较大，当前以中性观察为宜"
-
-    risks: list[str] = []
-    for detail in list(trap_data.get("signals_hit_detail") or []):
-        if not isinstance(detail, dict):
-            continue
-        name = str(detail.get("name") or "").strip()
-        evidence = "、".join(str(item) for item in list(detail.get("evidence_kws") or []) if str(item).strip())
-        if name:
-            risks.append(f"{name}{f'（{evidence}）' if evidence else ''}")
+    result = summarize_votes(votes)
     missing_dimensions = [key for key, status in dimension_status.items() if status == "data_gap"]
-    if trap_status == "data_gap":
-        risks.append("杀猪盘检测没有取得真实来源结果，安全等级未知")
-    if missing_dimensions:
-        risks.append(f"数据维度缺口：{', '.join(missing_dimensions)}")
-    risks = list(dict.fromkeys(risks))[:2]
-    if not risks:
-        risks = ["未命中明确推广风险，但速判只覆盖四个核心维度"]
-
-    signal_labels = {
-        "bullish": "看多",
-        "bearish": "看空",
-        "neutral": "中性",
-        "skip": "跳过",
-    }
-    vote_lines = [
-        (
-            f"- {vote['perspective_label']}：{signal_labels.get(str(vote.get('signal') or ''), str(vote.get('signal') or '未知'))}"
-            + (
-                f" · {float(vote['score']):.1f} 分"
-                if isinstance(vote.get("score"), (int, float)) and float(vote["score"]) >= 0
-                else ""
-            )
-            + f" · {vote.get('headline') or vote.get('reasoning') or '无有效规则命中'}"
-        )
-        for vote in votes
-    ]
-    markdown = "\n".join(
-        [
-            f"# {symbol or '未知标的'} · UZI 速判",
-            "",
-            f"**一句话定调：** {verdict}。",
-            "",
-            f"**综合评分：** {f'{aggregate_score:.1f}/100' if aggregate_score is not None else '数据不足，未评分'}",
-            "",
-            "## 10 位方法论投票",
-            "",
-            *vote_lines,
-            "",
-            f"**杀猪盘安全等级：** {trap_level or '数据缺口，无法判断'}",
-            "",
-            "## 关键风险",
-            "",
-            *[f"- {risk}" for risk in risks],
-            "",
-            "> 仅为基于当前真实来源的研究辅助信息，不构成投资建议。",
-        ]
-    )
+    risks = parse_scan_risks(trap_data, missing_dimensions)
+    markdown = render_scan(symbol, result, votes, trap_level, risks)
     available_count = sum(status != "data_gap" for status in dimension_status.values())
     quality_status = (
         "available"
-        if available_count == len(UZI_QUICK_SCAN_DIMENSIONS) and aggregate_score is not None
+        if available_count == len(UZI_QUICK_SCAN_DIMENSIONS) and result.score is not None
         else "degraded"
         if available_count
         else "data_gap"
-    )
-    confidence = (
-        round(sum(float(vote.get("confidence") or 0.0) for vote in active_votes) / len(active_votes), 4)
-        if active_votes
-        else 0.0
     )
     return {
         "command": "quick-scan",
@@ -1366,8 +1280,8 @@ def build_quick_scan(snapshot_rows: list[dict[str, Any]], symbols: list[str]) ->
         "required_dimensions": list(UZI_QUICK_SCAN_DIMENSIONS),
         "dimension_status": dimension_status,
         "investor_ids": list(UZI_QUICK_SCAN_INVESTOR_IDS),
-        "verdict": verdict,
-        "aggregate_score": aggregate_score,
+        "verdict": result.verdict,
+        "aggregate_score": result.score,
         "votes": votes,
         "trap_level": trap_level,
         "trap_signals_hit": trap_data.get("signals_hit_count"),
@@ -1376,17 +1290,23 @@ def build_quick_scan(snapshot_rows: list[dict[str, Any]], symbols: list[str]) ->
         "output_format": "markdown",
         "html_generated": False,
         "quality_status": quality_status,
-        "confidence": confidence,
+        "confidence": result.confidence,
         "data_gap": missing_dimensions,
         "risk_flags": [
             "decision_support_only",
-            *(('trap_status_unknown',) if trap_status == "data_gap" else ()),
+            *(("trap_status_unknown",) if trap_status == "data_gap" else ()),
         ],
     }
 
 
 _PANEL_FIELD_FEATURES: dict[str, tuple[str, ...]] = {
-    "1_financials": ("revenue_latest_yi", "net_profit_latest_yi", "operating_cash_flow_yi", "roe", "net_margin"),
+    "1_financials": (
+        "revenue_latest_yi",
+        "net_profit_latest_yi",
+        "operating_cash_flow_yi",
+        "roe",
+        "net_margin",
+    ),
     "2_kline": ("stage_num", "ma_bull_aligned", "rsi", "volatility_1y"),
     "3_macro": ("macro_rate_cycle", "macro_rate_easing"),
     "4_peers": ("vs_peer_avg_pe", "industry_rank"),
@@ -1405,9 +1325,12 @@ _PANEL_FIELD_FEATURES: dict[str, tuple[str, ...]] = {
 }
 
 
-def _registered_panel_vote(investor: dict[str, object], features: dict[str, Any]) -> dict[str, Any]:
-    fields = [str(item) for item in list(investor.get("fields") or [])]
-    checks: list[dict[str, Any]] = []
+def _registered_panel_vote(
+    symbol: str, investor: dict[str, object], features: dict[str, object]
+) -> ScanVote:
+    investor_id = str(investor["id"])
+    fields = list(cast(list[str], investor["fields"]))
+    checks: list[dict[str, object]] = []
     for field in fields:
         feature_names = _PANEL_FIELD_FEATURES.get(field, ())
         present = any(features.get(name) is not None for name in feature_names)
@@ -1418,44 +1341,36 @@ def _registered_panel_vote(investor: dict[str, object], features: dict[str, Any]
                 "feature_names": list(feature_names),
             }
         )
-    # Preserve explicit ``None`` observations.  UZI main (22e65f2) relies on
-    # those values to distinguish "source missing" (rule skipped) from a real
-    # observation that fails the threshold.  Removing them would activate
-    # many ``dict.get(..., default)`` fallbacks and silently recreate the old
-    # "missing data = failed rule" behaviour.
-    rule_result = evaluate_investor(str(investor.get("id") or ""), features)
-    available = [item for item in checks if item["status"] == "available"]
-    passed = len(available)
-    total = len(checks)
-    score = float(rule_result.get("score") or 0.0)
-    uzi_confidence = float(rule_result.get("confidence") or 0.0)
+    # Preserve None so the rule engine distinguishes unobserved fields from failed rules.
+    rule_result = evaluate_investor(investor_id, features)
+    score = float(rule_result["score"])
+    uzi_confidence = float(rule_result["confidence"])
     confidence = max(0.0, min(1.0, uzi_confidence / 100.0))
-    signal = str(rule_result.get("signal") or "neutral")
-    label = str(investor.get("name") or investor.get("id") or "方法论席位")
     return {
-        "investor_id": str(investor.get("id") or ""),
-        "perspective_id": str(investor.get("id") or ""),
-        "perspective_label": label,
+        "symbol": symbol,
+        "investor_id": investor_id,
+        "perspective_id": investor_id,
+        "perspective_label": str(investor["name"]),
         "investor_name_en": investor.get("en"),
         "methodology_source": investor.get("source"),
         "avatar_seed": investor.get("avatar_seed"),
         "tier": investor.get("tier"),
-        "school": str(investor.get("group") or ""),
+        "school": str(investor["group"]),
         "required_dimensions": fields,
-        "signal": signal,
+        "signal": str(rule_result["signal"]),
         "score": score,
         "confidence": confidence,
         "uzi_confidence": uzi_confidence,
-        "reasoning": str(rule_result.get("rationale") or f"{label}规则覆盖 {passed}/{total} 个声明维度。"),
-        "headline": str(rule_result.get("headline") or "数据不足，暂无判断。"),
-        "pass_rules": list(rule_result.get("pass_rules") or []),
-        "fail_rules": list(rule_result.get("fail_rules") or []),
-        "pass_count": int(rule_result.get("pass_count") or 0),
-        "fail_count": int(rule_result.get("fail_count") or 0),
-        "skipped_rule_count": int(rule_result.get("skipped_rule_count") or 0),
-        "weight_pass": int(rule_result.get("weight_pass") or 0),
-        "weight_total": int(rule_result.get("weight_total") or 0),
-        "rule_engine_version": str(rule_result.get("rule_engine_version") or ""),
+        "reasoning": str(rule_result["rationale"]),
+        "headline": str(rule_result["headline"]),
+        "pass_rules": list(rule_result["pass_rules"]),
+        "fail_rules": list(rule_result["fail_rules"]),
+        "pass_count": int(rule_result["pass_count"]),
+        "fail_count": int(rule_result["fail_count"]),
+        "skipped_rule_count": int(rule_result.get("skipped_rule_count", 0)),
+        "weight_pass": int(rule_result["weight_pass"]),
+        "weight_total": int(rule_result["weight_total"]),
+        "rule_engine_version": str(rule_result["rule_engine_version"]),
         "skip_reason": rule_result.get("skip_reason"),
         "time_horizon": rule_result.get("time_horizon"),
         "position_sizing": rule_result.get("position_sizing"),
@@ -1465,7 +1380,6 @@ def _registered_panel_vote(investor: dict[str, object], features: dict[str, Any]
         "is_real_person_advice": False,
         "rule_mode": "uzi_3_9_2_source_parity",
     }
-
 
 
 __all__ = [
