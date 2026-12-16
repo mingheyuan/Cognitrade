@@ -27,6 +27,7 @@ from pydantic import (
 )
 
 from research_system.common.hashing import parse_sha256
+from research_system.common.records import parse_required_mapping
 from research_system.market_data.research_suggestion_diagnostics import (
     append_rejection_diagnostic,
 )
@@ -204,8 +205,7 @@ def resolve_fact_suggestions(suggestions, *, inputs, diagnostics=None):
                 raise _Refusal("field_not_supported")
             raw = row.get("raw")
             context["stage"] = "input_binding"
-            if not isinstance(raw, Mapping):
-                raise _Refusal("frozen_input_invalid")
+            raw = parse_required_mapping(raw, lambda: _Refusal("frozen_input_invalid"))
             context["stage"] = "period_resolution"
             try:
                 period = parse_fact_period(suggestion.period_text)
@@ -275,8 +275,7 @@ def resolve_profile_suggestions(suggestions, *, scope, diagnostics=None):
             target = scope["target"]
             raw = target.get("raw")
             context["stage"] = "input_binding"
-            if not isinstance(raw, Mapping):
-                raise _Refusal("frozen_input_invalid")
+            raw = parse_required_mapping(raw, lambda: _Refusal("frozen_input_invalid"))
             context["stage"] = "proposal_binding"
             proposal = {
                 **suggestion.model_dump(exclude={"citations", "classification_citations"}),

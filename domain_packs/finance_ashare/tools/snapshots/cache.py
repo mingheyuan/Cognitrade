@@ -12,6 +12,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol, TypedDict
 
+from research_system.common.records import parse_required_record
 from research_system.runtime.storage.jsonl import read_json, write_json
 
 from .quality import normalize_json_value, parse_snapshot_quality
@@ -152,9 +153,7 @@ class SnapshotCache:
             return
         context = self.context(snapshot_type=snapshot_type, target=target, profile=profile)
         path = _partition_path(cache_root, context)
-        safe_snapshot = normalize_json_value(snapshot)
-        if not isinstance(safe_snapshot, dict):
-            raise TypeError("snapshot cache payload must normalize to an object")
+        safe_snapshot = parse_required_record(normalize_json_value(snapshot), lambda: TypeError("snapshot cache payload must normalize to an object"))
         now = datetime.now(UTC)
         ttl = _SNAPSHOT_CACHE_TTLS.get(snapshot_type, _DEFAULT_SNAPSHOT_CACHE_TTL)
         write_json(

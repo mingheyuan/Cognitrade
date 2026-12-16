@@ -24,6 +24,7 @@ from research_system.adapters.storage.resource_lease import (
     ResourceLeaseStoreError,
     build_resource_lease_store,
 )
+from research_system.common.records import parse_required_record
 from research_system.runtime.core.approvals import HumanApprovalStore
 from research_system.runtime.event_store import (
     append_canonical_event,
@@ -1121,9 +1122,7 @@ def request_intake(arguments: dict[str, object], context: CoreToolContext) -> di
         raise CoreToolError("no RequestIntake resolver is registered")
     from research_system.schemas.protocol import RequestEnvelope
 
-    request_payload = arguments.get("request")
-    if not isinstance(request_payload, dict):
-        raise CoreToolError("request intake requires a serialized RequestEnvelope")
+    request_payload = parse_required_record(arguments.get("request"), lambda: CoreToolError("request intake requires a serialized RequestEnvelope"))
     request = RequestEnvelope.model_validate(request_payload)
     decision = resolver(
         request,

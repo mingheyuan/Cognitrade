@@ -6,6 +6,7 @@ from collections.abc import Callable
 from threading import RLock
 from typing import TYPE_CHECKING, cast
 
+from research_system.common.records import parse_required_record
 from research_system.runtime.agent_catalog import AgentCatalog
 from research_system.runtime.agent_clarification import RequestClarification
 from research_system.runtime.agent_recovery import RunRecovery
@@ -397,9 +398,7 @@ class AgentOS(AgentCatalog, RequestClarification, RunRecovery):
             self._active[run_id] = runner
         try:
             if resume:
-                persisted = read_json(runner.snapshot_path)
-                if not isinstance(persisted, dict):
-                    raise ValueError(f"graph snapshot is missing: {run_id}")
+                persisted = parse_required_record(read_json(runner.snapshot_path), lambda: ValueError(f"graph snapshot is missing: {run_id}"))
                 snapshot = ExecutionRunSnapshot.model_validate(persisted)
                 step_outcome = runner.step(
                     graph=snapshot.graph,

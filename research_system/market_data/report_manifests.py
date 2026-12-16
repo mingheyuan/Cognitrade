@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any
 
-from research_system.common.records import parse_record
+from research_system.common.records import parse_record, parse_required_mapping
 from research_system.common.symbols import SIX_DIGIT_CODE, normalize_code
 from research_system.common.timeutil import as_aware_utc, parse_report_date
 from research_system.market_data.commodity_pit import (
@@ -263,8 +263,7 @@ def validate_bundle_only_input(
 ) -> None:
     """Strictly validate supplied Bundle rows without contacting providers."""
 
-    if not isinstance(manifest, Mapping):
-        raise ReportInputError("report_manifest_missing", "bundle_only 缺少冻结的报告 manifest")
+    manifest = parse_required_mapping(manifest, lambda: ReportInputError("report_manifest_missing", "bundle_only 缺少冻结的报告 manifest"))
     normalized = normalize_manifest(manifest, expected_symbols=unique_report_symbols(symbols or ()))
     manifest_hash = str(normalized["manifest_hash"])
     if isinstance(bundle, Mapping):

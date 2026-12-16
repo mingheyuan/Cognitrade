@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any
 
-from research_system.common.records import parse_record
+from research_system.common.records import parse_record, parse_required_mapping
 from research_system.common.timeutil import as_aware_utc
 from research_system.market_data.bundles import BundleMaterializer
 from research_system.market_data.contracts import (
@@ -71,9 +71,7 @@ def materialize_quant_auxiliary(
         )
         item["context"]["native_quant_auxiliary"] = binding
     else:
-        binding = item["context"].get("native_quant_auxiliary")
-        if not isinstance(binding, Mapping):
-            raise ReportInputError("native_quant_binding_missing", "冻结辅助输入绑定缺失")
+        binding = parse_required_mapping(item["context"].get("native_quant_auxiliary"), lambda: ReportInputError("native_quant_binding_missing", "冻结辅助输入绑定缺失"))
     item["native_quant_auxiliary_recording"] = load_quant_auxiliary_recording(
         repository,
         binding=binding,

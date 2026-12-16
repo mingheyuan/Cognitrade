@@ -12,10 +12,12 @@ and refusing to declare a stock safe when social-promotion search coverage is ze
 """
 from __future__ import annotations
 
+from collections.abc import Iterable
 from copy import deepcopy
-from typing import Any
+from typing import Any, cast
 
 from research_system.common.numbers import to_float
+from research_system.common.records import iter_records
 
 POLICY = "trap-quant-and-search-guard-v1"
 
@@ -118,11 +120,9 @@ def _social_search_coverage(data: dict[str, Any]) -> tuple[int, list[str], list[
 
     social_signals: list[str] = []
     social_flags: list[str] = []
-    for item in (data.get("signals_hit_detail") or []):
-        if not isinstance(item, dict):
-            continue
+    for item in iter_records(data.get("signals_hit_detail") or []):
         name = str(item.get("name") or "").strip()
-        kws = [str(k) for k in (item.get("evidence_kws") or []) if str(k).strip()]
+        kws = [str(k) for k in cast(Iterable[object], item.get("evidence_kws") or []) if str(k).strip()]
         if name:
             desc = f"{name}（命中词：{', '.join(kws)}）" if kws else name
             social_signals.append(desc)

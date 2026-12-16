@@ -12,12 +12,13 @@ from functools import wraps
 from pathlib import Path
 from threading import RLock
 from time import monotonic
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, cast
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
 from research_system.common import isolate_optional_operation
 from research_system.common.failures import record_runtime_failure
+from research_system.common.records import iter_record_items
 from research_system.runtime.storage.jsonl import append_jsonl
 
 if TYPE_CHECKING:
@@ -916,9 +917,7 @@ def observe_report_inputs(request: Any) -> None:
     snapshots = slots.get("snapshots") or []
     emit_field_details = len(snapshots) <= 25
     seen = set()
-    for index, snapshot in enumerate(snapshots):
-        if not isinstance(snapshot, dict):
-            continue
+    for index, snapshot in iter_record_items(enumerate(snapshots)):
         identity = snapshot.get("snapshot_id") or snapshot.get("content_hash") or f"input-slot-{index}"
         if identity in seen:
             continue
@@ -942,9 +941,9 @@ def observe_report_inputs(request: Any) -> None:
             )
             observe_data_fields(
                 payload=compact_facts,
-                field_sources=snapshot.get("field_sources") or {},
+                field_sources=cast(Mapping[str, object], snapshot.get("field_sources") or {}),
                 attributes=attrs,
-                evidence=snapshot.get("source_refs") or [],
+                evidence=cast(Iterable[Mapping[str, object]], snapshot.get("source_refs") or []),
             )
     telemetry_event("report.inputs", attributes={"snapshot_count": len(seen),
                     "manifest_id": manifest.get("manifest_id") or manifest.get("id")})

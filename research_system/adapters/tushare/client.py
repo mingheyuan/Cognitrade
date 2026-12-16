@@ -10,6 +10,8 @@ from itertools import count
 from typing import Any, Protocol, TypeVar
 from urllib.parse import urlsplit
 
+from research_system.common.records import parse_required_record
+
 _LOGGER = logging.getLogger(__name__)
 _FAILURES = count(1)
 T = TypeVar("T")
@@ -164,8 +166,7 @@ TushareClient = _TushareClient
 def parse_proxy_table(
     source_id: str, payload: object
 ) -> tuple[list[str], list[list[object] | tuple[object, ...]]]:
-    if not isinstance(payload, dict):
-        raise TushareClientError(f"{source_id} invalid response schema")
+    payload = parse_required_record(payload, lambda: TushareClientError(f"{source_id} invalid response schema"))
     if payload.get("code") != 0:
         raise _safe_error(source_id, str(payload.get("msg") or ""), code=payload.get("code")) from None
     data = payload.get("data")

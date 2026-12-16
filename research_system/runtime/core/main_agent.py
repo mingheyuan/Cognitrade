@@ -10,6 +10,7 @@ from threading import RLock
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 from research_system.common import isolate_optional_operation
+from research_system.common.records import parse_required_record
 from research_system.configuration import Settings
 from research_system.runtime.core.artifact_board import ArtifactBoard
 from research_system.runtime.core.main_agent_planner import MainAgentPlanRole
@@ -533,9 +534,7 @@ class MainAgent:
                 trace={"source": "main_agent_route_fallback", "error": result.error},
             )
         else:
-            payload = result.output.get("decision")
-            if not isinstance(payload, dict):
-                raise RuntimeError("core.request.intake returned no decision")
+            payload = parse_required_record(result.output.get("decision"), lambda: RuntimeError("core.request.intake returned no decision"))
             decision = RequestIntakeDecision.model_validate(payload)
         decision = self._materialize_intake_clarification(
             request=request,

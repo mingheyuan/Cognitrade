@@ -6,7 +6,12 @@ from domain_packs.finance_ashare.tools.snapshot_collector import (
     collect_snapshot_bundle,
     normalize_json_value,
 )
-from research_system.common.records import iter_records, parse_mapping, parse_values
+from research_system.common.records import (
+    iter_records,
+    parse_mapping,
+    parse_required_record,
+    parse_values,
+)
 
 
 def _integer_or_default(value: object, default: int) -> int:
@@ -63,9 +68,8 @@ def invoke(arguments: dict[str, Any], context) -> dict[str, Any]:
             progress_callback=emit_progress,
         )
     )
-    if not isinstance(payload, dict):
-        raise TypeError("financial data provider payload must normalize to an object")
-    source_refs: list[dict[str, Any]] = []
+    payload = parse_required_record(payload, lambda: TypeError("financial data provider payload must normalize to an object"))
+    source_refs: list[dict[str, object]] = []
     for row in iter_records(parse_values(payload.get("snapshots"))):
         source = parse_mapping(row.get("source"))
         provider = str(

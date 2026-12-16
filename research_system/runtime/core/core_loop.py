@@ -11,6 +11,7 @@ from typing import Any, TypedDict, cast
 
 from pydantic import ValidationError
 
+from research_system.common.records import iter_records
 from research_system.runtime.core.approvals import HumanApprovalStore
 from research_system.runtime.core.artifact_board import ArtifactBoard
 from research_system.runtime.core.main_agent import MainAgent, provider_available
@@ -647,12 +648,8 @@ class CoreLoopExecutor:
     @staticmethod
     def _load_tool_results(root: Path) -> list[CoreToolResult]:
         payload = read_json(root / "core_tool_results.json")
-        if not isinstance(payload, list):
-            return []
         results: list[CoreToolResult] = []
-        for item in payload:
-            if not isinstance(item, dict):
-                continue
+        for item in iter_records(payload if isinstance(payload, list) else ()):
             try:
                 results.append(CoreToolResult.model_validate(item))
             except ValidationError as exc:

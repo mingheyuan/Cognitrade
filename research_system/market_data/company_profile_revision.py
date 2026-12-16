@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
 from time import monotonic
-from typing import Literal
+from typing import Literal, TypedDict, cast
 
 from pydantic import (
     BaseModel,
@@ -23,6 +23,7 @@ from pydantic import (
     field_validator,
 )
 
+from research_system.common.records import parse_required_record
 from research_system.common.timeutil import as_aware_utc
 from research_system.market_data.company_profile_dependencies import (
     DEPENDENCY_LINEAGE_RULES_VERSION,
@@ -342,6 +343,16 @@ def _with_lineage(summary, lineage):
     }
 
 
+class _LineageIdentity(TypedDict):
+    snapshot_id: str
+    snapshot_hash: str
+
+
+class _ProfileProposals(TypedDict):
+    source_snapshot_inputs: list[_LineageIdentity]
+    facts: list[dict[str, object]]
+
+
 def _profile_lineage(repository, basic, cutoff, *, deadline_at=None, cancellation=None):
     """Validate the explicit 0-basic parent chain, never resolve 'latest'.
 
@@ -357,9 +368,7 @@ def _profile_lineage(repository, basic, cutoff, *, deadline_at=None, cancellatio
         if len(seen) >= 256:
             raise CompanyProfileRefusal("profile_lineage_depth_exceeded")
         seen.add(cursor.id)
-        marker = cursor.query_manifest_json["company_profile_revision"]
-        if not isinstance(marker, dict):
-            raise CompanyProfileRefusal("profile_lineage_marker_invalid")
+        marker = parse_required_record(cursor.query_manifest_json["company_profile_revision"], lambda: CompanyProfileRefusal("profile_lineage_marker_invalid"))
         error = profile_fingerprint_error(cursor, marker)
         if error:
             raise CompanyProfileRefusal(error)
@@ -374,7 +383,8 @@ def _profile_lineage(repository, basic, cutoff, *, deadline_at=None, cancellatio
         before = deepcopy(project_native_result(parent, version="uzi-dim-result-v3").get("data") or {})
         after = deepcopy(project_native_result(cursor, version="uzi-dim-result-v3").get("data") or {})
         sources = []
-        for identity in marker["source_snapshot_inputs"]:
+        proposals = cast(_ProfileProposals, marker)
+        for identity in proposals["source_snapshot_inputs"]:
             _stop(deadline_at, cancellation)
             source = repository.require_snapshot(identity["snapshot_id"])
             if any(getattr(source, field) != getattr(basic, field)
@@ -395,7 +405,7 @@ def _profile_lineage(repository, basic, cutoff, *, deadline_at=None, cancellatio
         fields, used = set(), set()
         expected_payload = deepcopy(parent.payload_json)
         expected_payload["raw"] = deepcopy(before)
-        for fact in marker["facts"]:
+        for fact in proposals["facts"]:
             try:
                 proposal, cited = validate_profile_proposal(fact, fact_scope)
             except CompanyProfileRefusal:
@@ -476,7 +486,8 @@ def persist_company_profile_revisions(repository, *, proposals, scope, authorize
         _stop(deadline_at, cancellation)
         if write_fence is not None and not write_fence(repository.session):
             raise CompanyProfileRefusal("worker_lease_lost")
-        if not isinstance(scope, dict) or scope.get("scope_hash") != canonical_hash({key: value for key, value in scope.items() if key != "scope_hash"}):
+        scope = parse_required_record(scope, lambda: CompanyProfileRefusal("scope_hash_mismatch"))
+        if scope.get("scope_hash") != canonical_hash({key: value for key, value in scope.items() if key != "scope_hash"}):
             raise CompanyProfileRefusal("scope_hash_mismatch")
         if scope.get("version") != COMPANY_PROFILE_VERSION:
             raise CompanyProfileRefusal("scope_version_unsupported")

@@ -9,6 +9,7 @@ from __future__ import annotations
 from datetime import date, datetime
 import math
 
+from research_system.common.records import iter_records
 from research_system.common.timeutil import parse_date_object
 
 POLICY = "main-flow-cny-latest-days-v1"
@@ -69,9 +70,7 @@ def normalize_main_fund_flow(data: dict, *, as_of_date=None) -> dict:
         if not isinstance(rows, list):
             continue
         by_date = {}
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
+        for row in iter_records(rows):
             day = next((d for name in ("日期", "交易日期", "trade_date", "date")
                         if (d := _day(row.get(name))) is not None), None)
             amount = _amount(row)

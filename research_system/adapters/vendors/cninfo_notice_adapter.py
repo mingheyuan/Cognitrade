@@ -6,7 +6,7 @@ import json
 import re
 import time
 from datetime import date, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 from zoneinfo import ZoneInfo
 
 import akshare as ak
@@ -15,6 +15,7 @@ from research_system.adapters.vendors.provider_execution import (
     RESPONSE_ERRORS,
     record_source_failure,
 )
+from research_system.common.records import parse_required_list, parse_required_record
 
 
 class CninfoNoticeAdapter:
@@ -24,7 +25,7 @@ class CninfoNoticeAdapter:
     def search_public_documents(
         self, *, query: str, start_date: date, end_date: date,
         deadline: float, page_size: int = 50, max_pages: int = 2, get=None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, object]:
         """Search announcement bodies across issuers, with bounded pagination.
 
         Unlike hisAnnouncement/query, this endpoint searches PDF contents, so
@@ -54,12 +55,10 @@ class CninfoNoticeAdapter:
                 response.raise_for_status()
                 if response.status_code != 200:
                     raise ValueError("unexpected announcement search response")
-                payload = response.json()
-                if not isinstance(payload, dict) or not isinstance(payload.get("announcements"), list):
-                    raise ValueError("invalid announcement search schema")
+                payload = parse_required_record(response.json(), lambda: ValueError("invalid announcement search schema"))
+                rows = parse_required_list(payload.get("announcements"), lambda: ValueError("invalid announcement search schema"))
                 receipt = hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
-                rows = payload["announcements"]
-                total = int(payload.get("totalAnnouncement") or payload.get("totalRecordNum") or 0)
+                total = int(cast(str | int, payload.get("totalAnnouncement") or payload.get("totalRecordNum") or 0))
                 rejected = 0
                 for row in rows:
                     if not isinstance(row, dict):
@@ -108,7 +107,7 @@ class CninfoNoticeAdapter:
 
     def get_notice_snapshot(
         self, *, symbol: str, as_of_date: date | None = None
-    ) -> dict[str, Any]:
+    ) -> dict[str, object]:
         end_date = as_of_date or date.today()
         begin_date = end_date - timedelta(days=30)
         notice_df = ak.stock_zh_a_disclosure_report_cninfo(

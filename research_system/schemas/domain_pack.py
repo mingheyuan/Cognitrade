@@ -4,6 +4,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from research_system.common.records import parse_required_record
 from research_system.schemas.execution_graph import ArtifactPort, ExecutionGovernance
 from research_system.schemas.tools import ToolDefinition
 
@@ -349,9 +350,7 @@ class DomainPackManifest(BaseModel):
 
         normalized = str(method_id or "").strip().lower()
         raw_catalog = self.planner_policies.get("method_catalog") or {}
-        raw = raw_catalog.get(normalized)
-        if not isinstance(raw, dict):
-            raise KeyError(f"unknown method contract: {self.domain_id}:{normalized}")
+        raw = parse_required_record(raw_catalog.get(normalized), lambda: KeyError(f"unknown method contract: {self.domain_id}:{normalized}"))
         return MethodDefinition.model_validate({"method_id": normalized, **dict(raw)})
 
     def method_definitions(self) -> dict[str, MethodDefinition]:
@@ -388,14 +387,11 @@ class DomainPackManifest(BaseModel):
         capability_ids = {item.capability for item in self.capabilities}
         subagent_types = {item.subagent_type for item in self.capabilities}
         method_catalog = self.planner_policies.get("method_catalog") or {}
-        if not isinstance(method_catalog, dict):
-            raise ValueError("Pack method_catalog must be a mapping")
+        method_catalog = parse_required_record(method_catalog, lambda: ValueError("Pack method_catalog must be a mapping"))
+        definitions: list[MethodDefinition] = []
         for method_id, raw_definition in method_catalog.items():
-            if not isinstance(raw_definition, dict):
-                raise ValueError(f"Pack method contract must be a mapping: {method_id}")
-            definition = MethodDefinition.model_validate(
-                {"method_id": str(method_id), **dict(raw_definition)}
-            )
+            definition = _parse_catalog_entry(method_id, raw_definition)
+            definitions.append(definition)
             unknown_outputs = set(definition.output_artifact_types) - declared_artifacts
             if unknown_outputs:
                 raise ValueError(
@@ -443,10 +439,7 @@ class DomainPackManifest(BaseModel):
                         f"capability references undeclared artifact: {capability.capability}->{port.artifact_type}"
                     )
         gate_ids = {gate.gate_id for gate in self.quality_gates}
-        for method_id, raw_definition in method_catalog.items():
-            definition = MethodDefinition.model_validate(
-                {"method_id": str(method_id), **dict(raw_definition)}
-            )
+        for definition in definitions:
             unknown_method_gate_ids = set(definition.required_gate_ids) - gate_ids
             if unknown_method_gate_ids:
                 raise ValueError(
@@ -512,3 +505,10 @@ __all__ = [
     "ReportContractDefinition",
     "SkillDefinition",
 ]
+
+
+def _parse_catalog_entry(method_id: str, raw: object) -> MethodDefinition:
+    definition = parse_required_record(
+        raw, lambda: ValueError(f"Pack method contract must be a mapping: {method_id}")
+    )
+    return MethodDefinition.model_validate({"method_id": str(method_id), **dict(definition)})

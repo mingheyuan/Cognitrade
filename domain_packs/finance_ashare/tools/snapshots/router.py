@@ -21,6 +21,7 @@ from research_system.adapters.vendors.provider_registry import VendorProviderReg
 from research_system.adapters.vendors.uzi_request_timeout import (
     uzi_request_timeout_scope,
 )
+from research_system.common.records import parse_required_record
 from research_system.runtime.event_store import record_runtime_failure
 
 from ..security_master import AShareSecurityMaster
@@ -72,9 +73,7 @@ def is_cancelled(cancellation: Cancellation | None) -> bool:
 
 
 def _parse_symbol_result(raw: object) -> Mapping[str, object]:
-    result = normalize_json_value(raw)
-    if not isinstance(result, dict):
-        raise TypeError("UZI symbol collection must normalize to an object")
+    result = parse_required_record(normalize_json_value(raw), lambda: TypeError("UZI symbol collection must normalize to an object"))
     return result
 
 

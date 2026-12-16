@@ -15,12 +15,12 @@ import os
 import re
 import statistics
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from datetime import time as day_time
 from threading import Lock
-from typing import Any
+from typing import Any, cast
 
 import requests
 
@@ -30,6 +30,7 @@ from research_system.adapters.vendors.provider_execution import (
     safe_provider_error_type,
 )
 from research_system.common.numbers import to_float
+from research_system.common.records import iter_records, parse_section
 from research_system.contracts.providers import ProviderError
 
 _LOGGER = logging.getLogger(__name__)
@@ -95,24 +96,22 @@ def normalize_yahoo_timeseries(symbol: str, payload: dict[str, Any]) -> dict[str
     periods: dict[str, dict[str, Any]] = {}
     currency: str | None = None
     result = ((payload or {}).get("timeseries") or {}).get("result") or []
-    for series in result:
-        if not isinstance(series, dict):
-            continue
-        meta_types = (series.get("meta") or {}).get("type") or []
+    for series in iter_records(result):
+        meta_types = cast(Iterable[str], parse_section(series.get("meta")).get("type") or [])
         yahoo_key = next((key for key in meta_types if key in _YAHOO_FACTS), None)
         if yahoo_key is None:
             yahoo_key = next((key for key in _YAHOO_FACTS if key in series), None)
         if yahoo_key is None:
             continue
         canonical_key = _YAHOO_FACTS[yahoo_key]
-        for point in series.get(yahoo_key) or []:
-            if not isinstance(point, dict) or point.get("periodType") not in (None, "12M"):
+        for point in iter_records(cast(Iterable[object], series.get(yahoo_key) or [])):
+            if point.get("periodType") not in (None, "12M"):
                 continue
             period = str(point.get("asOfDate") or "")[:10]
-            value = to_float((point.get("reportedValue") or {}).get("raw"))
+            value = to_float(parse_section(point.get("reportedValue")).get("raw"))
             if not period or value is None:
                 continue
-            currency = currency or point.get("currencyCode")
+            currency = currency or cast(str | None, point.get("currencyCode"))
             periods.setdefault(period, {})[canonical_key] = value
 
     for facts in periods.values():
@@ -216,9 +215,7 @@ def rank_global_candidates(
     target_symbol = str(target.get("symbol") or "").upper()
     target_issuer = issuer_key(str(target.get("name") or ""))
     best_by_issuer: dict[str, dict[str, Any]] = {}
-    for raw in candidates or []:
-        if not isinstance(raw, dict):
-            continue
+    for raw in iter_records(candidates or []):
         symbol = str(raw.get("symbol") or "").upper()
         key = issuer_key(str(raw.get("name") or symbol))
         if not symbol or symbol == target_symbol or (target_issuer and key == target_issuer):

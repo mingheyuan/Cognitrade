@@ -11,6 +11,7 @@ from threading import RLock, get_ident
 from time import monotonic
 from typing import Any, Literal, cast
 
+from research_system.common.records import parse_required_record
 from research_system.common.timeutil import utc_now
 from research_system.runtime.core.id_utils import generate_ulid
 from research_system.runtime.core.time_utils import parse_utc_datetime
@@ -150,8 +151,7 @@ class TurnControl:
         now = datetime.now(UTC)
         existing = read_json(lease_path)
         if lease_path.exists():
-            if not isinstance(existing, dict):
-                raise ValueError(f"Turn execution lease is unreadable: {run_id}")
+            existing = parse_required_record(existing, lambda: ValueError(f"Turn execution lease is unreadable: {run_id}"))
             expires_at = parse_utc_datetime(existing.get("expires_at"))
             if expires_at is not None and expires_at > now:
                 raise ValueError(

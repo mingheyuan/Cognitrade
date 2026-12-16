@@ -21,6 +21,7 @@ from research_system.adapters.vendors.disclosure_cache import (
     disclosure_cache_directory,
     publish_disclosure,
 )
+from research_system.common.records import parse_required_list
 
 _LOGGER = logging.getLogger(__name__)
 _FAILURES = count(1)
@@ -101,7 +102,8 @@ def get_catalog(ticker, target, *, deadline, session=None):
             response.raise_for_status()
             body = response.json()
             rows, total = body["announcements"], int(body["totalAnnouncement"])
-            if not isinstance(rows, list) or (expected is not None and total != expected):
+            parse_required_list(rows, lambda: ValueError("unstable chairman announcement catalog"))
+            if expected is not None and total != expected:
                 raise ValueError("unstable chairman announcement catalog")
             expected = total
             receipts.append({"page": page, "count": len(rows), "total": total,

@@ -1331,9 +1331,7 @@ def _weight_for_symbol(symbol: str, context: Mapping[str, Any]) -> float | None:
                 return float(value)
             except (TypeError, ValueError):
                 return None
-    for row in context.get("holdings") or []:
-        if not isinstance(row, Mapping):
-            continue
+    for row in iter_mappings(context.get("holdings") or []):
         ticker = str(row.get("ticker") or row.get("symbol") or "")
         if report_symbol_key(ticker) != report_symbol_key(symbol):
             continue

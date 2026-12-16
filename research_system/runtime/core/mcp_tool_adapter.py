@@ -3,10 +3,11 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+from collections.abc import Mapping
 from time import monotonic
-from typing import Any
 
 from research_system.adapters.vendors.mcp_source_registry import McpServerSource
+from research_system.common.records import parse_required_record
 
 
 class McpToolInvocationError(RuntimeError):
@@ -17,10 +18,10 @@ def invoke_mcp_tool(
     *,
     server_source: McpServerSource,
     tool_name: str,
-    arguments: dict[str, Any],
+    arguments: dict[str, object],
     timeout_seconds: float,
     cancellation=None,
-) -> dict[str, Any]:
+) -> dict[str, object]:
     """Invoke one configured stdio MCP tool inside the current Tool boundary."""
     request_bytes = b"".join(
         _encode_message(message)
@@ -109,13 +110,9 @@ def invoke_mcp_tool(
         for message in _parse_messages(stdout)
         if isinstance(message, dict) and "id" in message
     }
-    response = responses.get(2)
-    if not isinstance(response, dict):
-        raise McpToolInvocationError(
-            f"mcp tool invocation missing tools/call response: {server_source.id}/{tool_name}"
-        )
-    if isinstance(response.get("error"), dict):
-        error = response["error"]
+    response = parse_required_record(responses.get(2), lambda: McpToolInvocationError(f'mcp tool invocation missing tools/call response: {server_source.id}/{tool_name}'))
+    error = response.get("error")
+    if isinstance(error, dict):
         raise McpToolInvocationError(
             f"mcp tool invocation returned error: {server_source.id}/{tool_name} "
             f"{error.get('message') or error}"
@@ -146,7 +143,7 @@ def invoke_mcp_tool(
     return dict(result)
 
 
-def _encode_message(message: dict[str, Any]) -> bytes:
+def _encode_message(message: Mapping[str, object]) -> bytes:
     payload = json.dumps(message, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
     return (
         f"Content-Length: {len(payload)}\r\n"
@@ -154,8 +151,8 @@ def _encode_message(message: dict[str, Any]) -> bytes:
     ).encode("ascii") + payload
 
 
-def _parse_messages(buffer: bytes) -> list[dict[str, Any]]:
-    messages: list[dict[str, Any]] = []
+def _parse_messages(buffer: bytes) -> list[dict[str, object]]:
+    messages: list[dict[str, object]] = []
     offset = 0
     while offset < len(buffer):
         header_end = buffer.find(b"\r\n\r\n", offset)

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from typing import Any, TypeVar, cast, overload
 
 _T = TypeVar("_T")
@@ -68,3 +68,32 @@ def iter_record_items(
 def parse_records(value: object) -> list[dict[str, object]]:
     """Materialize before filtering to retain the input's original iteration semantics."""
     return list(iter_records(parse_values(value)))
+
+
+def parse_required_record(value: object, error: Callable[[], Exception]) -> dict[str, object]:
+    """Require a JSON object, preserving the caller's domain error and original record."""
+    if not isinstance(value, dict):
+        raise error()
+    return value
+
+
+@overload
+def parse_required_mapping(value: Mapping[str, _T], error: Callable[[], Exception]) -> Mapping[str, _T]: ...
+
+
+@overload
+def parse_required_mapping(value: object, error: Callable[[], Exception]) -> Mapping[str, object]: ...
+
+
+def parse_required_mapping(value: object, error: Callable[[], Exception]) -> Mapping[str, object]:
+    """Accept read-only mappings as well as JSON objects from injected providers."""
+    if not isinstance(value, Mapping):
+        raise error()
+    return value
+
+
+def parse_required_list(value: object, error: Callable[[], Exception]) -> list[object]:
+    """Keep ordered input rows intact. Their schemas belong to the consuming domain."""
+    if not isinstance(value, list):
+        raise error()
+    return value

@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 
 from research_system.adapters.tushare.mapping import tushare_code
 from research_system.common.numbers import to_positive_float
+from research_system.common.records import iter_records
 from research_system.contracts.native_fields import (
     EVIDENCE_INSUFFICIENT,
     native_empty_value,
@@ -237,8 +238,8 @@ def _macro_sentiment_rule() -> Callable[[list[str]], str]:
 def macro_growth_snippets(rows: Iterable[object]) -> list[_Raw]:
     """Use the native three-result/200-character summary limits; no empty defaults."""
     output = []
-    for row in rows:
-        if not isinstance(row, dict) or "error" in row or not trusted_snippet(row, "3_macro"):
+    for row in iter_records(rows):
+        if "error" in row or not trusted_snippet(row, "3_macro"):
             continue
         body = str(row.get("body") or "")[:200]
         if not body.strip():

@@ -10,7 +10,13 @@ from pydantic import ValidationError
 
 from research_system.common.failures import record_runtime_failure
 from research_system.common.numbers import parse_non_boolean_float
-from research_system.common.records import iter_mappings, parse_record, parse_values
+from research_system.common.records import (
+    iter_mappings,
+    parse_record,
+    parse_required_list,
+    parse_required_mapping,
+    parse_values,
+)
 from research_system.common.timeutil import parse_calendar_date
 from research_system.contracts.instruments import SecurityIdentity
 from research_system.market_data.contracts import (
@@ -510,18 +516,9 @@ class FundTopHoldingsSnapshotAdapter:
     def _artifact(value: Mapping[str, Any]) -> tuple[dict[str, object], Mapping[str, Any]]:
         raw = dict(value)
         if str(raw.get("artifact_type") or "") == "fund_snapshot":
-            content = raw.get("content")
-            if not isinstance(content, Mapping):
-                raise FundHoldingsAdapterError(
-                    "fund_snapshot_content_invalid",
-                    "fund_snapshot artifact 缺少对象 content",
-                )
+            content = parse_required_mapping(raw.get("content"), lambda: FundHoldingsAdapterError('fund_snapshot_content_invalid', 'fund_snapshot artifact 缺少对象 content'))
             return raw, dict(content)
-        if not isinstance(raw.get("funds"), list):
-            raise FundHoldingsAdapterError(
-                "fund_snapshot_output_invalid",
-                "输入不是 FundSnapshotSkill 输出或 fund_snapshot artifact",
-            )
+        parse_required_list(raw.get("funds"), lambda: FundHoldingsAdapterError('fund_snapshot_output_invalid', '输入不是 FundSnapshotSkill 输出或 fund_snapshot artifact'))
         content_hash = canonical_hash(raw)
         envelope = {
             "artifact_id": f"fund-skill-{content_hash[:26]}",

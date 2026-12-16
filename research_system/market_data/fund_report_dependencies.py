@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Mapping, MutableMapping, Sequence
 from datetime import date, datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
-from research_system.common.records import parse_record
+from research_system.common.records import parse_record, parse_required_mapping
 from research_system.common.timeutil import as_aware_utc
 from research_system.market_data.report_manifests import (
     ReportInputError,
@@ -99,12 +99,7 @@ def validate_fund_portfolio(items: Sequence[Mapping[str, Any]], context: Mapping
             "fund_holding_portfolio_mismatch",
             "报告股票组合必须与父基金披露的前十大持仓顺序完全一致",
         )
-    holding_weights = context.get("holding_weights")
-    if not isinstance(holding_weights, Mapping):
-        raise ReportInputError(
-            "fund_report_dependency_integrity_mismatch",
-            "基金报告 manifest 缺少父披露权重承诺",
-        )
+    holding_weights = parse_required_mapping(context.get("holding_weights"), lambda: ReportInputError('fund_report_dependency_integrity_mismatch', '基金报告 manifest 缺少父披露权重承诺'))
     for item in items:
         symbol = str(item.get("symbol") or "")
         expected_weight = holding_weights.get(
@@ -112,7 +107,7 @@ def validate_fund_portfolio(items: Sequence[Mapping[str, Any]], context: Mapping
             holding_weights.get(report_symbol_key(symbol)),
         )
         try:
-            matches = abs(float(item["weight"]) - float(expected_weight)) <= 1e-8
+            matches = abs(float(item["weight"]) - float(cast(str | float, expected_weight))) <= 1e-8
         except (TypeError, ValueError, KeyError):
             matches = False
         if not matches:

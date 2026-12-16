@@ -7,6 +7,7 @@ from datetime import date
 from inspect import Parameter, signature
 from typing import Protocol, TypedDict
 
+from research_system.common.records import parse_required_mapping
 from research_system.market_data.collection import MarketDataCollectionCoordinator
 from research_system.market_data.fund_collection_jobs import FundExpansionFailure
 from research_system.runtime.domain_packs.providers import Cancellation
@@ -104,7 +105,4 @@ def load_external_holdings(
         for parameter in parameters
     ):
         arguments["cancellation"] = cancellation
-    payload = call(**arguments)
-    if not isinstance(payload, Mapping):
-        raise TypeError(error_message)
-    return payload
+    return parse_required_mapping(call(**arguments), lambda: TypeError(error_message))

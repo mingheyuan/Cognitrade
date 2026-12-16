@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
 
-from research_system.common.records import parse_record
+from research_system.common.records import parse_record, parse_required_record
 from research_system.market_data.company_profile_dependencies import (
     DEPENDENCY_RECEIPT_VERSION,
     check_company_profile_dependencies,
@@ -338,8 +338,8 @@ def _persist(repository, *, registry, job, scope, requested, packet, rows, cance
             raise CompanyProfileRefusal("collector_result_duplicate")
         facts = row.get("facts")
         raw = facts.get("_uzi_raw_result") if isinstance(facts, dict) else None
-        if not isinstance(raw, dict) or not isinstance(raw.get("data"), dict):
-            raise CompanyProfileRefusal("collector_dimresult_invalid")
+        raw = parse_required_record(raw, lambda: CompanyProfileRefusal("collector_dimresult_invalid"))
+        parse_required_record(raw.get("data"), lambda: CompanyProfileRefusal("collector_dimresult_invalid"))
         if day != _today(zone):
             proof = row.get("historical_reconstruction") or {}
             try:

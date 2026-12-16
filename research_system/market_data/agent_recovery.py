@@ -10,7 +10,11 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from research_system.common.records import parse_record, parse_values
+from research_system.common.records import (
+    parse_record,
+    parse_required_mapping,
+    parse_values,
+)
 from research_system.common.timeutil import as_aware_utc
 from research_system.market_data.bundles import native_transport_facts
 from research_system.market_data.contracts import (
@@ -225,11 +229,7 @@ def _recover_research_pipeline(
     if _cancelled(cancellation):
         stages = {key: not_run("collection_cancelled") for key in _RESEARCH_STAGES}
     elif research_pipeline is not None:
-        output = research_pipeline()
-        if not isinstance(output, Mapping):
-            raise DraftAgentRecoveryError(
-                "research_pipeline_result_invalid", "研究补证流程没有返回可核验的分阶段结果"
-            )
+        output = parse_required_mapping(research_pipeline(), lambda: DraftAgentRecoveryError('research_pipeline_result_invalid', '研究补证流程没有返回可核验的分阶段结果'))
         stages = {
             key: deepcopy(dict(output[key]))
             if isinstance(output.get(key), Mapping)

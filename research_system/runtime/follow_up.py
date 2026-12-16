@@ -8,6 +8,7 @@ from pathlib import Path
 from threading import get_ident
 from typing import Any, Callable, Iterator
 
+from research_system.common.records import parse_required_record
 from research_system.runtime.core.id_utils import generate_ulid
 from research_system.runtime.storage.jsonl import read_json, write_json
 from research_system.schemas.turn_runtime import (
@@ -35,8 +36,7 @@ def mailbox_lease(
     now = datetime.now(timezone.utc)
     existing = read_json(lease_path)
     if lease_path.exists():
-        if not isinstance(existing, dict):
-            raise ValueError(f"Turn mailbox lease is unreadable: {run_id}")
+        existing = parse_required_record(existing, lambda: ValueError(f"Turn mailbox lease is unreadable: {run_id}"))
         try:
             expires_at = datetime.fromisoformat(str(existing.get("expires_at") or ""))
         except ValueError:

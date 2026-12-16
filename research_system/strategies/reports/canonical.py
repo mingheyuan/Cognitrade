@@ -14,6 +14,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from research_system.common import hashing
+from research_system.common.records import iter_record_items
 from research_system.common.timeutil import optional_timestamp_utc
 from research_system.contracts.report_sources import HoldingReportSource
 from research_system.runtime.event_store import record_runtime_failure
@@ -104,9 +105,7 @@ def parse_slim_raw(raw: Mapping[str, Any]) -> dict[str, Any]:
                     if k in basic_data
                 }
             }
-        for dim_key, dim_val in dims.items():
-            if not isinstance(dim_val, dict):
-                continue
+        for dim_key, dim_val in iter_record_items(dims.items()):
             obs = dim_val.get("_market_data_observation")
             reason_code = obs.get("reason_code") if isinstance(obs, dict) else None
             if reason_code:

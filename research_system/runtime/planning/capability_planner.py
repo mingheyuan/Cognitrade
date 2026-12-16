@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, TypedDict, cast
 
+from research_system.common.records import parse_required_record
 from research_system.runtime.domain_packs.registry import DomainPackRegistry
 from research_system.schemas.artifacts import ArtifactRecord
 from research_system.schemas.domain_pack import (
@@ -1158,8 +1159,7 @@ class CapabilityDynamicPlanner:
         artifacts: list[ArtifactRecord],
     ) -> ExecutionGraphPatch:
         payload = compound.metadata.get("planning_request") or graph.metadata.get("planning_request")
-        if not isinstance(payload, dict):
-            raise CapabilityPlanningError(f"lazy compound has no planning request: {compound.node_id}")
+        payload = parse_required_record(payload, lambda: CapabilityPlanningError(f"lazy compound has no planning request: {compound.node_id}"))
         request = CapabilityPlanningRequest.model_validate(payload)
         policy = _parse_artifact_policy(request, graph)
         available = {

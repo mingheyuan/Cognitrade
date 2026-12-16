@@ -11,6 +11,7 @@ from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING, Protocol, TypedDict
 
+from research_system.common.records import parse_required_record
 from research_system.runtime.event_store import record_runtime_failure
 
 if TYPE_CHECKING:
@@ -129,8 +130,7 @@ def text_binding_identity(metadata: Mapping[str, object]) -> dict[str, object] |
     binding = metadata.get("text_extraction")
     if binding is None:
         return None
-    if not isinstance(binding, dict):
-        raise ResearchTextError("archive_text_binding_invalid")
+    binding = parse_required_record(binding, lambda: ResearchTextError("archive_text_binding_invalid"))
     return {key: value for key, value in binding.items() if key != "text_content_ref"}
 
 

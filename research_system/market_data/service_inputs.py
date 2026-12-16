@@ -7,7 +7,11 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Any
 
-from research_system.common.records import parse_record, parse_values
+from research_system.common.records import (
+    parse_record,
+    parse_required_mapping,
+    parse_values,
+)
 from research_system.common.symbols import normalize_code
 from research_system.common.timeutil import parse_date
 from research_system.contracts.instruments import AssetType
@@ -142,10 +146,7 @@ class ManualSnapshotInput:
         raw_evidence = parse_values(request.get("evidence"))
         evidence: list[dict[str, object]] = []
         for item in raw_evidence:
-            if not isinstance(item, Mapping):
-                raise MarketDataServiceError(
-                    "manual_evidence_invalid", "人工证据格式无效"
-                )
+            item = parse_required_mapping(item, lambda: MarketDataServiceError('manual_evidence_invalid', '人工证据格式无效'))
             row = dict(item)
             row.update({"grade": "B", "is_manual": True})
             row.setdefault("immutable_proof", False)

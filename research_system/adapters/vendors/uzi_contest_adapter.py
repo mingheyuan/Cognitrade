@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import re
 from itertools import count
-from typing import Any
+from typing import Any, TypedDict
 
 import requests
 
@@ -13,10 +13,18 @@ from research_system.adapters.vendors.provider_execution import (
     record_source_failure,
 )
 from research_system.common.numbers import parse_python_float
+from research_system.common.records import iter_records, parse_mapping
 from research_system.configuration import Settings
 
 _LOGGER = logging.getLogger(__name__)
 _FAILURES = count(1)
+
+
+class ContestTrace(TypedDict, total=False):
+    source_id: str
+    status: str
+    count: int
+    error_type: str
 
 
 class UziContestAdapter:
@@ -28,9 +36,9 @@ class UziContestAdapter:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
 
-    def get_snapshot(self, *, symbol: str) -> dict[str, Any]:
-        trace: list[dict[str, Any]] = []
-        xueqiu: list[dict[str, Any]] = []
+    def get_snapshot(self, *, symbol: str) -> dict[str, object]:
+        trace: list[ContestTrace] = []
+        xueqiu: list[dict[str, object]] = []
         xueqiu_gap: str | None = None
         if not self.settings.sensitive_sources_enabled:
             xueqiu_gap = "sensitive_source_disabled:xueqiu"
@@ -59,7 +67,7 @@ class UziContestAdapter:
             "ths_simulator": lambda: self._ths(symbol),
             "dpswang": self._dpswang,
         }
-        public: dict[str, list[dict[str, Any]]] = {}
+        public: dict[str, list[dict[str, object]]] = {}
         for source_id, loader in public_loaders.items():
             try:
                 rows = loader()
@@ -93,7 +101,7 @@ class UziContestAdapter:
             "source_policy": "explicit_sensitive_source_for_xueqiu_public_fallbacks_enabled",
         }
 
-    def _xueqiu_http(self, symbol: str) -> list[dict[str, Any]]:
+    def _xueqiu_http(self, symbol: str) -> list[dict[str, object]]:
         response = requests.get(
             "https://xueqiu.com/query/v1/search/cube/stock.json",
             params={"q": self._xueqiu_symbol(symbol), "count": 50, "page": 1},
@@ -104,7 +112,7 @@ class UziContestAdapter:
         payload = response.json()
         return self._normalize_cubes(payload.get("list") or payload.get("cubes") or [])
 
-    def _xueqiu_playwright(self, symbol: str) -> list[dict[str, Any]]:
+    def _xueqiu_playwright(self, symbol: str) -> list[dict[str, object]]:
         from playwright.sync_api import sync_playwright
 
         url = (
@@ -120,7 +128,7 @@ class UziContestAdapter:
             browser.close()
         return self._normalize_cubes(payload.get("list") or payload.get("cubes") or [])
 
-    def _taoguba(self, symbol: str) -> list[dict[str, Any]]:
+    def _taoguba(self, symbol: str) -> list[dict[str, object]]:
         response = requests.get(
             "https://www.taoguba.com.cn/Article/list/all",
             params={"keyword": symbol[-6:]},
@@ -131,7 +139,7 @@ class UziContestAdapter:
         matches = re.findall(r'<a[^>]+href="(/Article/\d+/\d+)"[^>]*>([^<]{4,80})</a>', response.text)
         return [{"title": title.strip(), "url": f"https://www.taoguba.com.cn{href}"} for href, title in matches[:30]]
 
-    def _ths(self, symbol: str) -> list[dict[str, Any]]:
+    def _ths(self, symbol: str) -> list[dict[str, object]]:
         response = requests.get(
             "https://moni.10jqka.com.cn/holder/",
             params={"stock": symbol[-6:]},
@@ -144,18 +152,16 @@ class UziContestAdapter:
         matches = re.findall(r'<a[^>]+class="user[^"]*"[^>]*>([^<]+)</a>.*?(\d+\.\d+)%', response.text)
         return [{"nickname": name.strip(), "return_pct": float(value)} for name, value in matches[:20]]
 
-    def _dpswang(self) -> list[dict[str, Any]]:
+    def _dpswang(self) -> list[dict[str, object]]:
         response = requests.get("https://www.dpswang.com/match/list", headers={"User-Agent": self._UA}, timeout=12)
         response.raise_for_status()
         return [{"reachable": True, "url": response.url}] if response.text else []
 
     @staticmethod
-    def _normalize_cubes(rows: list[Any]) -> list[dict[str, Any]]:
+    def _normalize_cubes(rows: list[object]) -> list[dict[str, object]]:
         normalized = []
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            owner = row.get("owner") if isinstance(row.get("owner"), dict) else {}
+        for row in iter_records(rows):
+            owner = parse_mapping(row.get("owner"))
             cube_symbol = str(row.get("symbol") or "").strip()
             normalized.append(
                 {

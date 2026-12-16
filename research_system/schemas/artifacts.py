@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime, timezone
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from research_system.common.identifiers import generate_ulid
+from research_system.common.records import parse_required_list
 
 
 def utc_now() -> datetime:
@@ -36,15 +38,14 @@ class SourceRef(BaseModel):
         return self
 
 
-def normalize_source_refs(value: Any) -> list[dict[str, Any]]:
+def normalize_source_refs(value: object) -> list[dict[str, object]]:
     if value is None:
         return []
-    if not isinstance(value, list):
-        raise ValueError("source_refs must be a list")
-    normalized: list[dict[str, Any]] = []
+    value = parse_required_list(value, lambda: ValueError("source_refs must be a list"))
+    normalized: list[dict[str, object]] = []
     for item in value:
         reference = SourceRef.model_validate(item)
-        payload = dict(item)
+        payload = dict(cast(Mapping[str, object], item))
         canonical = reference.model_dump(mode="json", exclude_none=True)
         payload.update(canonical)
         normalized.append(payload)

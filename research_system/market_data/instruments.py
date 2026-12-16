@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from typing import Any, Protocol, runtime_checkable
 
-from research_system.common.records import parse_values
+from research_system.common.records import iter_records, parse_values
 from research_system.contracts.instruments import (
     A_SHARE_CODE,
     HK_CODE,
@@ -327,9 +327,7 @@ class SecurityIdentityResolver(StockIdentityResolver):
             allow_network=allow_network,
         )
         source = self._text(getattr(result, "source", None))
-        for match in parse_values(getattr(result, "matches", None)):
-            if not isinstance(match, dict):
-                continue
+        for match in iter_records(parse_values(getattr(result, "matches", None))):
             if self._normalized_fund_code(match.get("fund_code")) == code:
                 return dict(match), source
         fund_codes = [

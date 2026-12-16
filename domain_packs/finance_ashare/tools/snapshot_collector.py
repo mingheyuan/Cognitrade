@@ -173,6 +173,7 @@ from research_system.adapters.vendors.tushare_client import TushareClientError
 from research_system.adapters.vendors.uzi_request_timeout import (
     uzi_request_timeout_scope,
 )
+from research_system.common.records import parse_required_mapping
 from research_system.runtime.platform.settings import Settings
 
 P = ParamSpec("P")
@@ -367,7 +368,7 @@ def _uzi_profile_environment(
 
 
 def _parse_fixed_basic(
-    fixed_basic_by_symbol: Mapping[str, dict[str, Any]] | None,
+    fixed_basic_by_symbol: Mapping[str, dict[str, object]] | None,
     *,
     symbols: list[str],
     requested: tuple[str, ...],
@@ -375,7 +376,7 @@ def _parse_fixed_basic(
     uzi_root_route: bool,
     as_of_date: date | None,
     cutoff_at: datetime | None,
-) -> dict[str, dict[str, Any]] | None:
+) -> dict[str, dict[str, object]] | None:
     if fixed_basic_by_symbol is None:
         return None
     if uzi_root_route:
@@ -386,14 +387,13 @@ def _parse_fixed_basic(
         raise ValueError("fixed_basic_market_request_conflict")
     if sector:
         raise ValueError("fixed_basic_sector_scope_forbidden")
-    if not isinstance(fixed_basic_by_symbol, Mapping):
-        raise ValueError("fixed_basic_mapping_invalid")  # noqa: TRY004 - static dependency validation contract
+    parse_required_mapping(fixed_basic_by_symbol, lambda: ValueError("fixed_basic_mapping_invalid"))
     if not symbols or set(fixed_basic_by_symbol) != set(symbols):
         raise ValueError("fixed_basic_symbol_scope_mismatch")
-    fixed: dict[str, dict[str, Any]] = {}
+    fixed: dict[str, dict[str, object]] = {}
     for symbol, raw in fixed_basic_by_symbol.items():
-        if not isinstance(raw, Mapping) or not isinstance(raw.get("data"), Mapping):
-            raise ValueError("fixed_basic_dimresult_invalid")  # noqa: TRY004 - static dependency validation contract
+        parse_required_mapping(raw, lambda: ValueError("fixed_basic_dimresult_invalid"))
+        data = parse_required_mapping(raw.get("data"), lambda: ValueError("fixed_basic_dimresult_invalid"))
         if as_of_date is not None:
             from research_system.market_data.fixed_pit_inputs import validate_pit_input
             # _parse_fixed_basic requires the historical day and cutoff as a pair.
@@ -401,7 +401,7 @@ def _parse_fixed_basic(
                 raw, symbol=symbol, dimension="0_basic", day=as_of_date,
                 cutoff=cast(datetime, cutoff_at),
             )
-        fixed[symbol] = deepcopy({**raw, "data": dict(raw["data"])})
+        fixed[symbol] = deepcopy({**raw, "data": dict(data)})
     return fixed
 
 
@@ -419,11 +419,12 @@ def _parse_fixed_materials(
         raise ValueError("fixed_materials_request_conflict")
     if "futures" not in requested:
         raise ValueError("fixed_materials_futures_required")
-    if not isinstance(value, Mapping) or set(value) != set(symbols):
+    parse_required_mapping(value, lambda: ValueError("fixed_materials_symbol_scope_mismatch"))
+    if set(value) != set(symbols):
         raise ValueError("fixed_materials_symbol_scope_mismatch")
     for raw in value.values():
-        if not isinstance(raw, Mapping) or not isinstance(raw.get("data"), Mapping):
-            raise ValueError("fixed_materials_dimresult_invalid")  # noqa: TRY004 - static dependency validation contract
+        parse_required_mapping(raw, lambda: ValueError("fixed_materials_dimresult_invalid"))
+        parse_required_mapping(raw.get("data"), lambda: ValueError("fixed_materials_dimresult_invalid"))
     return deepcopy(dict(value))
 
 
@@ -444,8 +445,8 @@ def collect_snapshots(
     no_resume: bool = False,
     as_of_date: date | None = None,
     cutoff_at: datetime | None = None,
-    fixed_basic_by_symbol: Mapping[str, dict[str, Any]] | None = None,
-    fixed_materials_by_symbol: Mapping[str, dict[str, Any]] | None = None,
+    fixed_basic_by_symbol: Mapping[str, dict[str, object]] | None = None,
+    fixed_materials_by_symbol: Mapping[str, dict[str, object]] | None = None,
 ) -> list[dict[str, Any]]:
     """Collect current/PIT snapshots, optionally rebuilding from caller-bound basic.
 
@@ -858,7 +859,7 @@ def _run_snapshot_skill_with_deadline(
     symbol: str,
     snapshot_type: str,
     provider_registry: VendorProviderRegistry,
-    dependencies: dict[str, dict[str, Any]] | None,
+    dependencies: dict[str, dict[str, object]] | None,
     timeout_seconds: float,
     research_profile: str | None = None,
     occupies_mini_racer_lane: bool = False,
@@ -989,7 +990,7 @@ def _run_uzi_fetcher_snapshot(
     snapshot_type: str,
     provider_registry: VendorProviderRegistry | None,
     industry: str | None = None,
-    dependencies: dict[str, dict[str, Any]] | None = None,
+    dependencies: dict[str, dict[str, object]] | None = None,
     research_profile: str | None = None,
 ) -> dict[str, Any]:
     fetcher_id = _UZI_FETCHER_BY_SNAPSHOT_TYPE[snapshot_type]
@@ -1042,7 +1043,7 @@ def _fetcher_timeout_snapshot(
     snapshot_type: str,
     timeout_seconds: float,
     provider_registry: VendorProviderRegistry | None = None,
-    dependencies: dict[str, dict[str, Any]] | None = None,
+    dependencies: dict[str, dict[str, object]] | None = None,
     reason: str | None = None,
     as_of_date: date | None = None,
     cutoff_at: datetime | None = None,

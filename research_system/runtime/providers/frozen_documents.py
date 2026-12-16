@@ -10,6 +10,8 @@ import json
 import re
 from threading import Lock
 
+from research_system.common.records import parse_required_list
+
 VERSION = "frozen-reader-v1"
 READ_CHARACTERS = 6000
 
@@ -134,8 +136,7 @@ class FrozenReadSession:
         for key_name, spec in properties.items():
             value = arguments[key_name]
             if spec["type"] == "array":
-                if not isinstance(value, list):
-                    raise ValueError("frozen_tool_arguments_invalid")
+                value = parse_required_list(value, lambda: ValueError("frozen_tool_arguments_invalid"))
                 if not spec.get("minItems", 0) <= len(value) <= spec.get("maxItems", 100):
                     raise ValueError("frozen_tool_range_invalid")
                 item_spec = spec.get("items") or {}
