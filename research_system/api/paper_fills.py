@@ -381,3 +381,301 @@ class PaperFills(PaperOrderLedger):
         if isinstance(source, dict):
             return str(source.get("provider_id") or source.get("vendor") or "finance_pack")
         return str(source or "finance_pack")
+
+    def _place_pending_order(
+        self,
+        request: ExchangeOrder,
+        quote: Mapping[str, object],
+        quote_price: Decimal,
+        trade_moment: datetime,
+        engine: str,
+    ) -> dict[str, object]:
+        limit_price = request.limit_price
+        if request.order_type != "limit" or limit_price is None:
+            raise PaperTradingError(
+                "market_order_not_filled",
+                "市价委托未能由撮合引擎成交",
+                status_code=409,
+            )
+        board_lot = request.profile["board_lot"]
+        if request.side == "buy" and request.quantity % board_lot != 0:
+            raise PaperTradingError("invalid_board_lot", f"买入数量必须是 {board_lot} 份的整数倍")
+        now = timestamp_iso(trade_moment)
+        trade_date = self.trading_calendar.trading_date(trade_moment).isoformat()
+        with self._lock, self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            account = self._active_account(connection, tenant_id=request.tenant_id, user_id=request.user_id)
+            existing = self._prior_order(connection, account, request.client_order_id)
+            if existing is not None:
+                return self._replay_exchange_order(existing, request)
+            reserved_cash, reserved_quantity = self._reserve_limit_order(
+                connection,
+                account,
+                request,
+                limit_price,
+                quote,
+                trade_date,
+            )
+            order_id = generate_ulid()
+            self._insert_limit_order(
+                connection,
+                account,
+                order_id,
+                request,
+                quote,
+                quote_price,
+                limit_price,
+                engine,
+                trade_date,
+                now,
+                reserved_cash,
+                reserved_quantity,
+            )
+            order = connection.execute(
+                "SELECT * FROM paper_orders WHERE order_id = ?",
+                (order_id,),
+            ).fetchone()
+            connection.commit()
+            return self._order_payload(order)
+
+    def _reserve_limit_order(
+        self,
+        connection: sqlite3.Connection,
+        account: sqlite3.Row,
+        request: ExchangeOrder,
+        limit_price: Decimal,
+        quote: Mapping[str, object],
+        trade_date: str,
+    ) -> tuple[int, int]:
+        if request.side == "buy":
+            gross = (limit_price * request.quantity).quantize(CENT, rounding=ROUND_HALF_UP)
+            commission, transfer_fee, stamp_duty = self._fees(
+                gross,
+                side=request.side,
+                execution_profile=request.profile,
+            )
+            cash = self._to_cents(gross + commission + transfer_fee + stamp_duty)
+            available_cash = self._available_cash_cents(connection, account=account)
+            if cash > available_cash:
+                raise PaperTradingError(
+                    "insufficient_cash",
+                    "可用资金不足，无法冻结限价委托资金",
+                    status_code=409,
+                    details={
+                        "required": self._from_cents(cash),
+                        "available": self._from_cents(available_cash),
+                    },
+                )
+            return cash, 0
+        available_quantity = self._available_sell_quantity(
+            connection,
+            account_id=str(account["account_id"]),
+            symbol=str(quote["symbol"]),
+            trade_date=trade_date,
+        )
+        if request.quantity > available_quantity:
+            raise PaperTradingError(
+                "insufficient_position",
+                "T+1 可卖持仓不足，无法冻结限价卖单",
+                status_code=409,
+                details={"requested": request.quantity, "available": available_quantity},
+            )
+        board_lot = request.profile["board_lot"]
+        if request.quantity % board_lot != 0 and request.quantity != available_quantity:
+            raise PaperTradingError(
+                "invalid_board_lot",
+                f"卖出数量应为 {board_lot} 份整数倍；清仓时允许卖出全部可用零份",
+            )
+        return 0, request.quantity
+
+    def _insert_limit_order(
+        self,
+        connection: sqlite3.Connection,
+        account: sqlite3.Row,
+        order_id: str,
+        request: ExchangeOrder,
+        quote: Mapping[str, object],
+        quote_price: Decimal,
+        limit_price: Decimal,
+        engine: str,
+        trade_date: str,
+        now: str,
+        reserved_cash_cents: int,
+        reserved_quantity: int,
+    ) -> None:
+        connection.execute(
+            """
+                INSERT INTO paper_orders (
+                    order_id, account_id, client_order_id, symbol, security_name, side,
+                    quantity, quote_price_micros, fill_price_micros, gross_amount_cents,
+                    commission_cents, transfer_fee_cents, stamp_duty_cents,
+                    total_fees_cents, cash_effect_cents, realized_pnl_cents,
+                    quote_as_of, quote_source, trade_date, status, created_at,
+                    order_type, limit_price_micros, matching_engine,
+                    reserved_cash_cents, reserved_quantity, updated_at, filled_at,
+                    execution_profile_json, asset_type, shares_micros
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, 0, 0, NULL,
+                    ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
+                """,
+            (
+                order_id,
+                account["account_id"],
+                request.client_order_id,
+                str(quote["symbol"]),
+                str(quote["name"]),
+                request.side,
+                request.quantity,
+                self._to_micros(quote_price),
+                str(quote.get("as_of") or ""),
+                self._quote_source(quote),
+                trade_date,
+                now,
+                request.order_type,
+                self._to_micros(limit_price),
+                engine,
+                reserved_cash_cents,
+                reserved_quantity,
+                now,
+                self._execution_profile_json(request.profile),
+                str(request.profile["asset_type"]),
+                request.quantity * 1_000_000,
+            ),
+        )
+
+    def _fill_pending_order(
+        self,
+        *,
+        tenant_id: str,
+        user_id: str,
+        order_id: str,
+        quote: Mapping[str, object],
+        fill_price: Decimal,
+        trade_moment: datetime,
+        engine: str,
+    ) -> dict[str, object]:
+        dates = self._trading_dates(trade_moment)
+        with self._lock, self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            account = self._active_account(connection, tenant_id=tenant_id, user_id=user_id)
+            order = connection.execute(
+                "SELECT * FROM paper_orders WHERE account_id = ? AND order_id = ?",
+                (account["account_id"], order_id),
+            ).fetchone()
+            if order is None:
+                raise PaperTradingError("order_not_found", "未找到指定模拟委托", status_code=404)
+            if str(order["status"]) != "pending":
+                return self._order_payload(order)
+            side = str(order["side"])
+            quantity = int(order["quantity"])
+            profile = self._stored_execution_profile(order)
+            amounts = self._fill_amounts(fill_price, quantity, side, profile)
+            change = self._apply_pending_trade(
+                connection, account, order, order_id, side, quantity, amounts, dates
+            )
+            if side == "buy":
+                self._insert_exchange_lot(
+                    connection,
+                    account,
+                    order_id,
+                    str(order["symbol"]),
+                    str(order["security_name"]),
+                    quantity,
+                    profile["asset_type"],
+                    amounts,
+                    dates,
+                )
+            self._mark_order_filled(connection, order_id, quote, engine, amounts, change, dates)
+            return self._commit_exchange_fill(connection, account, order_id, change.balance, dates.now)
+
+    def _apply_pending_trade(
+        self,
+        connection: sqlite3.Connection,
+        account: sqlite3.Row,
+        order: sqlite3.Row,
+        order_id: str,
+        side: str,
+        quantity: int,
+        amounts: FillAmounts,
+        dates: TradingDates,
+    ) -> CashChange:
+        total = self._to_cents(amounts.gross + amounts.fees)
+        if side == "buy":
+            available_cash = self._available_cash_cents(
+                connection, account=account, exclude_order_id=order_id
+            )
+            if total > available_cash:
+                raise PaperTradingError(
+                    "insufficient_cash",
+                    "限价单触发时可用资金不足",
+                    status_code=409,
+                )
+            return CashChange(int(account["cash_cents"]) - total, -total, None)
+        lots = connection.execute(
+            """
+                    SELECT * FROM paper_position_lots
+                    WHERE account_id = ? AND symbol = ? AND remaining_quantity > 0
+                      AND available_date <= ?
+                    ORDER BY acquired_at ASC, lot_id ASC
+                    """,
+            (account["account_id"], order["symbol"], dates.trade_date.isoformat()),
+        ).fetchall()
+        available_quantity = self._available_sell_quantity(
+            connection,
+            account_id=str(account["account_id"]),
+            symbol=str(order["symbol"]),
+            trade_date=dates.trade_date.isoformat(),
+            exclude_order_id=order_id,
+        )
+        if quantity > available_quantity:
+            raise PaperTradingError(
+                "insufficient_position",
+                "限价单触发时 T+1 可卖持仓不足",
+                status_code=409,
+            )
+        cost = self._consume_lots(connection, lots=lots, quantity=quantity, now=dates.now)
+        proceeds = self._to_cents(amounts.gross - amounts.fees)
+        realized = proceeds - self._to_cents(Decimal(cost) / Decimal(1_000_000))
+        return CashChange(int(account["cash_cents"]) + proceeds, proceeds, realized)
+
+    def _mark_order_filled(
+        self,
+        connection: sqlite3.Connection,
+        order_id: str,
+        quote: Mapping[str, object],
+        engine: str,
+        amounts: FillAmounts,
+        change: CashChange,
+        dates: TradingDates,
+    ) -> None:
+        connection.execute(
+            """
+                UPDATE paper_orders SET
+                    quote_price_micros = ?, fill_price_micros = ?,
+                    gross_amount_cents = ?, commission_cents = ?,
+                    transfer_fee_cents = ?, stamp_duty_cents = ?,
+                    total_fees_cents = ?, cash_effect_cents = ?,
+                    realized_pnl_cents = ?, quote_as_of = ?, quote_source = ?,
+                    trade_date = ?, status = 'filled', matching_engine = ?,
+                    reserved_cash_cents = 0, reserved_quantity = 0,
+                    updated_at = ?, filled_at = ?
+                WHERE order_id = ?
+                """,
+            (
+                self._to_micros(self._decimal(quote["latest_price"])),
+                self._to_micros(amounts.price),
+                self._to_cents(amounts.gross),
+                self._to_cents(amounts.commission),
+                self._to_cents(amounts.transfer_fee),
+                self._to_cents(amounts.stamp_duty),
+                self._to_cents(amounts.fees),
+                change.effect,
+                change.realized,
+                str(quote.get("as_of") or ""),
+                self._quote_source(quote),
+                dates.trade_date.isoformat(),
+                engine,
+                dates.now,
+                dates.now,
+                order_id,
+            ),
+        )
