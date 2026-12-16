@@ -16,6 +16,7 @@ from hashlib import sha256
 from pathlib import Path
 from time import monotonic
 
+from research_system.common.failures import record_runtime_failure
 from research_system.market_data.contracts import canonical_hash
 
 VERSION = "uzi-pit-moat-archive-v3"
@@ -156,6 +157,7 @@ def _native_worker(connection, recording):
                   "actual_source": ARCHIVE_BASIS,
                   "calls": calls, "isolation_events": events}
     except BaseException as exc:  # noqa: BLE001 - child failure envelope never includes raw inputs
+        record_runtime_failure("moat.worker", exc)
         result = {"status": "isolation_failed" if events else "failed",
                   "error_type": type(exc).__name__, "isolation_events": events}
     try:
